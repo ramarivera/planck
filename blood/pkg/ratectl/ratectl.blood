@@ -1,0 +1,564 @@
+namespace planck.ratectl
+
+// Sender-side video bitrate controller in the style of Google Congestion Control:
+// a delay-gradient trendline detects queue build-up early, loss caps the rate when
+// the path drops packets, and a per-path ceiling bounds both.
+
+/// Network path classification used to apply per-path bitrate ceilings.
+@derive(Copy, Eq, Hash, Show)
+pub enum Path {
+    Unknown,
+    LAN,
+    TailscaleDirect,
+    TailscaleRelay,
+}
+
+pub fn Path.to_str(p: Path) -> str {
+    match p {
+        .LAN => "lan"
+        .TailscaleDirect => "tailscale-direct"
+        .TailscaleRelay => "tailscale-relay"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn classify_v4(o: [u8; 4]) -> Path {
+    // 100.64.0.0/10 (Tailscale CGNAT space)
+    if o[0u64] == 100u8 && (o[1u64] & 0xc0u8) == 64u8 {
+        return .TailscaleDirect
+    }
+    // Loopback 127.0.0.0/8
+    if o[0u64] == 127u8 {
+        return .LAN
+    }
+    // RFC 1918 private: 10/8, 172.16/12, 192.168/16
+    if o[0u64] == 10u8
+        || (o[0u64] == 172u8 && (o[1u64] & 0xf0u8) == 16u8)
+        || (o[0u64] == 192u8 && o[1u64] == 168u8)
+    {
+        return .LAN
+    }
+    // Link-local unicast 169.254.0.0/16
+    if o[0u64] == 169u8 && o[1u64] == 254u8 {
+        return .LAN
+    }
+    .Unknown
+}
+
+priv fn is_v4_mapped(b: [u8; 16]) -> bool {
+    for i in 0u64..10u64 {
+        if b[i] != 0u8 {
+            return false
+        }
+    }
+    b[10u64] == 0xffu8 && b[11u64] == 0xffu8
+}
+
+priv fn is_v6_loopback(b: [u8; 16]) -> bool {
+    for i in 0u64..15u64 {
+        if b[i] != 0u8 {
+            return false
+        }
+    }
+    b[15u64] == 1u8
+}
+
+/// Classifies a peer's IP address into a network path.
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are unmapped first.
+/// Tailscale addresses (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) are assumed direct;
+/// distinguishing a DERP relay requires external probing.
+pub fn classify_addr(a: std.sys.IpAddr) -> Path {
+    match a {
+        .V4(v4) => classify_v4(v4.octets())
+        .V6(v6) => {
+            let b = v6.octets()
+            if is_v4_mapped(b) {
+                return classify_v4([b[12u64], b[13u64], b[14u64], b[15u64]])
+            }
+            // Tailscale fd7a:115c:a1e0::/48
+            if b[0u64] == 0xfdu8
+                && b[1u64] == 0x7au8
+                && b[2u64] == 0x11u8
+                && b[3u64] == 0x5cu8
+                && b[4u64] == 0xa1u8
+                && b[5u64] == 0xe0u8
+            {
+                return .TailscaleDirect
+            }
+            // Loopback ::1, ULA fc00::/7, link-local unicast fe80::/10
+            if is_v6_loopback(b)
+                || (b[0u64] & 0xfeu8) == 0xfcu8
+                || (b[0u64] == 0xfeu8 && (b[1u64] & 0xc0u8) == 0x80u8)
+            {
+                return .LAN
+            }
+            .Unknown
+        }
+    }
+}
+
+/// Configuration for `Controller`. Durations are in nanoseconds.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub min_kbps: i64 = 0i64,
+    pub max_kbps: i64 = 0i64,
+    pub start_kbps: i64 = 0i64,
+    pub tailscale_direct_kbps: i64 = 0i64,
+    pub tailscale_relay_kbps: i64 = 0i64,
+    pub min_keyframe_interval_ns: i64 = 0i64,
+}
+
+/// Default configuration suited to 1080p–1440p game streaming.
+pub fn default_config() -> Config {
+    Config {
+        min_kbps: 1000i64,
+        max_kbps: 300000i64,
+        start_kbps: 20000i64,
+        tailscale_direct_kbps: 100000i64,
+        tailscale_relay_kbps: 8000i64,
+        min_keyframe_interval_ns: 100000000i64,
+    }
+}
+
+/// Feedback for one video frame in the sender's terms (timestamps and RTT in nanoseconds).
+@derive(Copy, Show)
+pub struct Ack {
+    pub now: i64 = 0i64,
+    pub send_ts: i64 = 0i64,
+    pub arrival_ts: i64 = 0i64,
+    pub bytes: i64 = 0i64,
+    pub rtt_ns: i64 = 0i64,
+    pub loss: f64 = 0.0,
+    pub frame_lost: bool = false,
+}
+
+/// Delay-gradient overuse detector state.
+@derive(Copy, Eq, Show)
+pub enum Usage {
+    Normal,
+    Over,
+    Under,
+}
+
+/// Rate control output produced by `Controller.update`.
+@derive(Copy, Eq, Show)
+pub struct Decision {
+    pub target_kbps: i64 = 0i64,
+    pub request_keyframe: bool = false,
+    pub usage: Usage = Usage.Normal,
+}
+
+priv const TREND_WINDOW: u64 = 20u64
+priv const SMOOTHING: f64 = 0.9
+priv const TREND_GAIN: f64 = 4.0
+priv const MAX_TREND_DELTAS: i64 = 60i64
+priv const THRESHOLD_INIT: f64 = 12.5
+priv const THRESHOLD_UP: f64 = 0.0087
+priv const THRESHOLD_DOWN: f64 = 0.039
+priv const OVERUSE_TIME_MS: f64 = 10.0
+priv const DECREASE_FACTOR: f64 = 0.85
+priv const HIGH_LOSS: f64 = 0.10
+priv const LOW_LOSS: f64 = 0.02
+priv const LOSS_SMOOTHING: f64 = 0.05
+priv const RATE_WINDOW_NS: i64 = 500000000i64
+priv const DEFAULT_RTT_NS: i64 = 50000000i64
+priv const DELIVERED_HISTORY: u64 = 256u64
+priv const BASE_BUCKET_NS: i64 = 5000000000i64
+priv const DRAIN_TARGET: f64 = 0.5
+priv const HOLD_QUEUE_NS: i64 = 15000000i64
+priv const APP_LIMITED_SHARE: f64 = 0.7
+priv const APP_LIMITED_QUEUE_NS: i64 = 5000000i64
+
+@derive(Copy)
+priv struct Point {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+}
+
+@derive(Copy)
+priv struct Delivery {
+    at: i64 = 0i64,
+    sent: i64 = 0i64,
+    bytes: i64 = 0i64,
+}
+
+/// Sender-side bitrate controller. Not safe for concurrent use without external synchronization.
+pub struct Controller {
+    priv cfg: Config,
+    priv path: Path,
+
+    priv target: f64,
+    priv last_decrease: f64,
+    priv last_update: i64,
+    priv last_cut: i64,
+    priv last_loss_cut: i64,
+    priv last_keyframe: i64,
+    priv have_keyframe: bool,
+
+    priv have_last: bool,
+    priv last_send: i64,
+    priv last_arrival: i64,
+    priv first_arr: i64,
+    priv acc: f64,
+    priv smoothed: f64,
+    priv points: [Point; 20],
+    priv npoints: u64,
+    priv head: u64,
+    priv deltas: i64,
+
+    priv threshold: f64,
+    priv prev_trend: f64,
+    priv overuse_ms: f64,
+    priv overuse_hits: i64,
+    priv usage: Usage,
+
+    priv loss: f64,
+    priv have_loss: bool,
+
+    priv base_cur: i64,
+    priv base_prev: i64,
+    priv base_start: i64,
+    priv have_base: bool,
+    priv queue_ns: i64,
+
+    priv hist: [Delivery; 256],
+    priv hist_head: u64,
+    priv hist_len: u64,
+    priv avg_frame: f64,
+}
+
+pub fn Controller.new(cfg: Config) -> Controller {
+    let def = default_config()
+    let c_cfg = cfg
+    if c_cfg.max_kbps <= 0i64 {
+        c_cfg.max_kbps = def.max_kbps
+    }
+    if c_cfg.min_kbps <= 0i64 {
+        c_cfg.min_kbps = std.num.min(def.min_kbps, c_cfg.max_kbps)
+    }
+    if c_cfg.start_kbps <= 0i64 {
+        c_cfg.start_kbps = std.num.min(def.start_kbps, c_cfg.max_kbps)
+    }
+    if c_cfg.tailscale_direct_kbps <= 0i64 {
+        c_cfg.tailscale_direct_kbps = def.tailscale_direct_kbps
+    }
+    if c_cfg.tailscale_relay_kbps <= 0i64 {
+        c_cfg.tailscale_relay_kbps = def.tailscale_relay_kbps
+    }
+    if c_cfg.min_keyframe_interval_ns <= 0i64 {
+        c_cfg.min_keyframe_interval_ns = def.min_keyframe_interval_ns
+    }
+    let c = Controller {
+        cfg: c_cfg,
+        path: .Unknown,
+        target: 0.0,
+        last_decrease: 0.0,
+        last_update: 0i64,
+        last_cut: 0i64,
+        last_loss_cut: 0i64,
+        last_keyframe: 0i64,
+        have_keyframe: false,
+        have_last: false,
+        last_send: 0i64,
+        last_arrival: 0i64,
+        first_arr: 0i64,
+        acc: 0.0,
+        smoothed: 0.0,
+        points: [Point {}; 20],
+        npoints: 0u64,
+        head: 0u64,
+        deltas: 0i64,
+        threshold: THRESHOLD_INIT,
+        prev_trend: 0.0,
+        overuse_ms: 0.0,
+        overuse_hits: 0i64,
+        usage: .Normal,
+        loss: 0.0,
+        have_loss: false,
+        base_cur: 0i64,
+        base_prev: 0i64,
+        base_start: 0i64,
+        have_base: false,
+        queue_ns: 0i64,
+        hist: [Delivery {}; 256],
+        hist_head: 0u64,
+        hist_len: 0u64,
+        avg_frame: 0.0,
+    }
+    c.target = c.clamp(c_cfg.start_kbps.to_f64())
+    c
+}
+
+@inline
+pub fn Controller.target_kbps(c: Controller) -> i64 {
+    c.target.to_i64()
+}
+
+@inline
+pub fn Controller.path(c: Controller) -> Path {
+    c.path
+}
+
+/// Changes the path and applies its ceiling immediately.
+pub fn Controller.set_path(mut c: Controller, p: Path) {
+    c.path = p
+    c.target = c.clamp(c.target)
+}
+
+/// Updates the stream's maximum bitrate and optionally resets the starting target.
+pub fn Controller.set_limits(mut c: Controller, max_kbps: i64, start_kbps: i64) {
+    if max_kbps > 0i64 {
+        c.cfg.max_kbps = max_kbps
+    }
+    if start_kbps > 0i64 {
+        c.target = start_kbps.to_f64()
+    }
+    c.target = c.clamp(c.target)
+}
+
+/// Highest bitrate allowed on the current path.
+pub fn Controller.ceiling(c: Controller) -> i64 {
+    match c.path {
+        .TailscaleDirect => std.num.min(c.cfg.max_kbps, c.cfg.tailscale_direct_kbps)
+        .TailscaleRelay => std.num.min(c.cfg.max_kbps, c.cfg.tailscale_relay_kbps)
+        _ => c.cfg.max_kbps
+    }
+}
+
+priv fn Controller.clamp(c: Controller, kbps: f64) -> f64 {
+    std.f64.max(c.cfg.min_kbps.to_f64(), std.f64.min(kbps, c.ceiling().to_f64()))
+}
+
+/// Receive rate over the last half second of acks, or 0 before enough history exists.
+pub fn Controller.delivered_kbps(c: Controller) -> i64 {
+    c.rate_kbps(true)
+}
+
+priv fn Controller.sent_kbps(c: Controller) -> i64 {
+    c.rate_kbps(false)
+}
+
+priv fn Controller.rate_kbps(c: Controller, use_arrival: bool) -> i64 {
+    if c.hist_len < 2u64 {
+        return 0i64
+    }
+    let newest = c.hist[(c.hist_head + DELIVERED_HISTORY - 1u64) % DELIVERED_HISTORY]
+    let newest_ts = if use_arrival { newest.at } else { newest.sent }
+    let bytes: i64 = 0i64
+    let oldest = newest_ts
+    for i in 0u64..c.hist_len {
+        let d = c.hist[(c.hist_head + 2u64 * DELIVERED_HISTORY - 1u64 - i) % DELIVERED_HISTORY]
+        let d_ts = if use_arrival { d.at } else { d.sent }
+        if newest_ts - d_ts > RATE_WINDOW_NS {
+            break
+        }
+        oldest = d_ts
+        if i > 0u64 {
+            bytes += d.bytes
+        }
+    }
+    let span = newest_ts - oldest
+    if span <= 0i64 {
+        return 0i64
+    }
+    ((bytes + newest.bytes).to_f64() * 8.0 * 1e6 / span.to_f64()).to_i64()
+}
+
+/// Current standing-queue estimate in nanoseconds.
+@inline
+pub fn Controller.queue_delay_ns(c: Controller) -> i64 {
+    c.queue_ns
+}
+
+/// Folds one frame ack into the estimator and returns the updated rate decision.
+pub fn Controller.update(mut c: Controller, a: Ack) -> Decision {
+    let rtt = if a.rtt_ns > 0i64 { a.rtt_ns } else { DEFAULT_RTT_NS }
+    if a.loss >= 0.0 {
+        if c.have_loss {
+            c.loss = c.loss + LOSS_SMOOTHING * (a.loss - c.loss)
+        } else {
+            c.loss = a.loss
+            c.have_loss = true
+        }
+    }
+    if a.arrival_ts != 0i64 {
+        c.record_delivery(a)
+        c.track_queue(a)
+        c.detect(a)
+    }
+    let usage = c.usage
+    c.adjust(a.now, rtt)
+
+    let req_kf = false
+    if a.frame_lost {
+        let gap = std.num.max(c.cfg.min_keyframe_interval_ns, 2i64 * rtt)
+        if !c.have_keyframe || a.now - c.last_keyframe >= gap {
+            req_kf = true
+            c.last_keyframe = a.now
+            c.have_keyframe = true
+        }
+    }
+    Decision {
+        target_kbps: c.target.to_i64(),
+        request_keyframe: req_kf,
+        usage: usage,
+    }
+}
+
+priv fn Controller.record_delivery(mut c: Controller, a: Ack) {
+    c.hist[c.hist_head] = Delivery { at: a.arrival_ts, sent: a.send_ts, bytes: a.bytes }
+    c.hist_head = (c.hist_head + 1u64) % DELIVERED_HISTORY
+    c.hist_len = std.num.min(c.hist_len + 1u64, DELIVERED_HISTORY)
+    if c.avg_frame == 0.0 {
+        c.avg_frame = a.bytes.to_f64()
+    } else {
+        c.avg_frame = c.avg_frame + 0.05 * (a.bytes.to_f64() - c.avg_frame)
+    }
+}
+
+priv fn Controller.track_queue(mut c: Controller, a: Ack) {
+    let owd = a.arrival_ts - a.send_ts
+    if !c.have_base || a.now - c.base_start >= BASE_BUCKET_NS {
+        if !c.have_base {
+            c.base_prev = owd
+        } else {
+            c.base_prev = c.base_cur
+        }
+        c.base_cur = owd
+        c.base_start = a.now
+        c.have_base = true
+    }
+    c.base_cur = std.num.min(c.base_cur, owd)
+    c.queue_ns = std.num.max(0i64, owd - std.num.min(c.base_cur, c.base_prev))
+}
+
+priv fn Controller.detect(mut c: Controller, a: Ack) {
+    if !c.have_last {
+        c.have_last = true
+        c.last_send = a.send_ts
+        c.last_arrival = a.arrival_ts
+        c.first_arr = a.arrival_ts
+        return
+    }
+    if a.send_ts <= c.last_send || a.arrival_ts < c.last_arrival {
+        return
+    }
+    let inter_arrival = (a.arrival_ts - c.last_arrival).to_f64()
+    let inter_send = (a.send_ts - c.last_send).to_f64()
+    let dt_ms = inter_arrival / 1e6
+    c.last_send = a.send_ts
+    c.last_arrival = a.arrival_ts
+
+    c.acc = c.acc + (inter_arrival - inter_send) / 1e6
+    c.smoothed = SMOOTHING * c.smoothed + (1.0 - SMOOTHING) * c.acc
+    c.points[c.head] = Point { x: (a.arrival_ts - c.first_arr).to_f64() / 1e6, y: c.smoothed }
+    c.head = (c.head + 1u64) % TREND_WINDOW
+    c.npoints = std.num.min(c.npoints + 1u64, TREND_WINDOW)
+    c.deltas = std.num.min(c.deltas + 1i64, MAX_TREND_DELTAS)
+    if c.npoints < TREND_WINDOW {
+        return
+    }
+    let trend = c.slope() * c.deltas.to_f64() * TREND_GAIN
+
+    if trend > c.threshold {
+        c.overuse_ms = c.overuse_ms + dt_ms
+        c.overuse_hits += 1i64
+        if c.overuse_ms > OVERUSE_TIME_MS && c.overuse_hits > 1i64 && trend >= c.prev_trend {
+            c.overuse_ms = 0.0
+            c.overuse_hits = 0i64
+            c.usage = .Over
+        }
+    } else if trend < -c.threshold {
+        c.overuse_ms = 0.0
+        c.overuse_hits = 0i64
+        c.usage = .Under
+    } else {
+        c.overuse_ms = 0.0
+        c.overuse_hits = 0i64
+        c.usage = .Normal
+    }
+    c.prev_trend = trend
+    c.adapt_threshold(trend, dt_ms)
+}
+
+priv fn Controller.slope(c: Controller) -> f64 {
+    let sx = 0.0
+    let sy = 0.0
+    for i in 0u64..TREND_WINDOW {
+        sx = sx + c.points[i].x
+        sy = sy + c.points[i].y
+    }
+    let mx = sx / TREND_WINDOW.to_f64()
+    let my = sy / TREND_WINDOW.to_f64()
+    let num = 0.0
+    let den = 0.0
+    for i in 0u64..TREND_WINDOW {
+        let dx = c.points[i].x - mx
+        num = num + dx * (c.points[i].y - my)
+        den = den + dx * dx
+    }
+    if den == 0.0 {
+        return 0.0
+    }
+    num / den
+}
+
+priv fn Controller.adapt_threshold(mut c: Controller, trend: f64, dt_ms: f64) {
+    let abs_t = std.f64.abs(trend)
+    if abs_t > c.threshold + 15.0 {
+        return
+    }
+    let k = if abs_t < c.threshold { THRESHOLD_DOWN } else { THRESHOLD_UP }
+    c.threshold = c.threshold + k * (abs_t - c.threshold) * std.f64.min(dt_ms, 100.0)
+    c.threshold = std.f64.max(6.0, std.f64.min(c.threshold, 600.0))
+}
+
+priv fn Controller.adjust(mut c: Controller, now: i64, rtt_ns: i64) {
+    let dt = 0.0
+    if c.last_update != 0i64 {
+        dt = std.f64.min((now - c.last_update).to_f64() / 1e9, 1.0)
+    }
+    c.last_update = now
+    let delivered = c.delivered_kbps().to_f64()
+    let response_ns = rtt_ns + 100000000i64
+
+    if c.loss > HIGH_LOSS && now - c.last_loss_cut >= std.num.max(300000000i64, rtt_ns) {
+        c.target = c.target * (1.0 - 0.5 * c.loss)
+        c.last_loss_cut = now
+        c.last_decrease = c.target
+    }
+
+    let app_limited = c.sent_kbps().to_f64() < APP_LIMITED_SHARE * c.target
+    match c.usage {
+        .Over => {
+            let congested = !app_limited || c.queue_ns >= APP_LIMITED_QUEUE_NS
+            if congested && now - c.last_cut >= response_ns {
+                let base = c.target
+                if delivered > 0.0 {
+                    base = std.f64.min(base, delivered)
+                }
+                let factor = std.f64.max(0.5, std.f64.min(DECREASE_FACTOR, 1.0 - c.queue_ns.to_f64() / 1e9 / DRAIN_TARGET))
+                c.target = factor * base
+                c.last_decrease = c.target
+                c.last_cut = now
+            }
+            c.usage = .Normal
+        }
+        .Under => ()
+        .Normal => {
+            if c.loss <= LOW_LOSS && dt != 0.0 && c.queue_ns <= HOLD_QUEUE_NS {
+                let prev = c.target
+                if c.last_decrease > 0.0 && c.target < 1.2 * c.last_decrease {
+                    let half_frame_kbits = c.avg_frame * 4.0 / 1000.0
+                    c.target = c.target + std.f64.max(half_frame_kbits, 1.0) * dt * 1e9 / response_ns.to_f64()
+                } else {
+                    c.target = c.target * std.f64.pow(1.08, dt)
+                }
+                if delivered > 0.0 {
+                    c.target = std.f64.max(prev, std.f64.min(c.target, 1.5 * delivered + 10.0))
+                }
+            }
+        }
+    }
+    c.target = c.clamp(c.target)
+}

@@ -1,0 +1,366 @@
+namespace planck.ratectl
+
+priv const US: i64 = 1000i64
+priv const MS: i64 = 1000000i64
+priv const SEC: i64 = 1000000000i64
+
+@derive(Copy)
+priv struct Rng {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn Rng.new(s1: u64, s2: u64) -> Rng {
+    let st = (s1 * 0x9E3779B97F4A7C15u64) ^ (s2 * 0xBF58476D1CE4E5B9u64) ^ 0x94D049BB133111EBu64
+    if st == 0u64 {
+        st = 1u64
+    }
+    Rng { state: st }
+}
+
+@overflow(wrap)
+priv fn Rng.next_u64(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    r.state = x
+    x * 0x2545F4914F6CDD1Du64
+}
+
+priv fn Rng.int_n(mut r: Rng, n: i64) -> i64 {
+    (r.next_u64() % n.to_u64()).to_i64()
+}
+
+@derive(Copy)
+priv struct PendingAck {
+    at: i64,
+    ack: Ack,
+}
+
+priv struct SimResult {
+    targets: Vec<i64>,
+    queue_ms: Vec<f64>,
+    times: Vec<i64>,
+}
+
+priv fn simulate(
+    mut c: Controller,
+    prop: i64,
+    fps: i64,
+    dur: i64,
+    cap_kbps: (i64) -> f64,
+    loss_fn: (i64) -> (f64, bool),
+) -> SimResult {
+    let targets: Vec<i64> = []
+    let queue_ms: Vec<f64> = []
+    let times: Vec<i64> = []
+    let pending: Vec<PendingAck> = []
+    let head: u64 = 0u64
+    let free: i64 = 0i64
+    let interval = SEC / fps
+    let i: i64 = 0i64
+    while i * interval < dur {
+        let t = (i + 1i64) * interval
+        while head < pending.len() && pending[head].at <= t {
+            let a = pending[head].ack
+            a.now = pending[head].at
+            let _ = c.update(a)
+            head += 1u64
+        }
+        let bytes = c.target_kbps() * 1000i64 / 8i64 / fps
+        let start = std.num.max(t, free)
+        let arrival = start + ((bytes * 8i64).to_f64() / (cap_kbps(t) * 1000.0) * 1e9).to_i64()
+        free = arrival
+        let (loss_val, frame_lost) = loss_fn(i)
+        let a = Ack {
+            now: 0i64,
+            send_ts: t,
+            arrival_ts: arrival + prop,
+            bytes: bytes,
+            rtt_ns: 2i64 * prop + (start - t),
+            loss: loss_val,
+            frame_lost: frame_lost,
+        }
+        pending.push(PendingAck { at: arrival + 2i64 * prop, ack: a })
+        targets.push(c.target_kbps())
+        queue_ms.push((start - t).to_f64() / 1e6)
+        times.push(t)
+        i += 1i64
+    }
+    SimResult { targets: move targets, queue_ms: move queue_ms, times: move times }
+}
+
+priv fn simulate_source(
+    mut c: Controller,
+    prop: i64,
+    dur: i64,
+    cap_kbps: (i64) -> f64,
+    src: (i64, i64) -> (i64, i64),
+    jitter: (i64) -> i64,
+) -> SimResult {
+    let targets: Vec<i64> = []
+    let queue_ms: Vec<f64> = []
+    let times: Vec<i64> = []
+    let pending: Vec<PendingAck> = []
+    let head: u64 = 0u64
+    let free: i64 = 0i64
+    let t: i64 = 0i64
+    let i: i64 = 0i64
+    while t < dur {
+        let (gap, bytes) = src(i, c.target_kbps())
+        t += gap
+        while head < pending.len() && pending[head].at <= t {
+            let a = pending[head].ack
+            a.now = pending[head].at
+            let _ = c.update(a)
+            head += 1u64
+        }
+        let start = std.num.max(t, free)
+        let done = start + ((bytes * 8i64).to_f64() / (cap_kbps(t) * 1000.0) * 1e9).to_i64()
+        free = done
+        let arrival = done + prop + jitter(i)
+        let a = Ack {
+            now: 0i64,
+            send_ts: t,
+            arrival_ts: arrival,
+            bytes: bytes,
+            rtt_ns: 2i64 * prop + (start - t),
+            loss: 0.0,
+            frame_lost: false,
+        }
+        let at = arrival + prop
+        // Keep pending sorted by `at` from `head..pending.len()` via insertion.
+        pending.push(PendingAck { at: at, ack: a })
+        let k = pending.len() - 1u64
+        while k > head && pending[k - 1u64].at > pending[k].at {
+            let tmp = pending[k - 1u64]
+            pending[k - 1u64] = pending[k]
+            pending[k] = tmp
+            k -= 1u64
+        }
+        targets.push(c.target_kbps())
+        queue_ms.push((start - t).to_f64() / 1e6)
+        times.push(t)
+        i += 1i64
+    }
+    SimResult { targets: move targets, queue_ms: move queue_ms, times: move times }
+}
+
+priv fn window(r: SimResult, from: i64, to: i64) -> (f64, f64, f64) {
+    let n: i64 = 0i64
+    let avg_target = 0.0
+    let avg_queue = 0.0
+    let max_queue = 0.0
+    for i in 0u64..r.times.len() {
+        let t = r.times[i]
+        if t < from || t >= to {
+            continue
+        }
+        avg_target = avg_target + r.targets[i].to_f64()
+        avg_queue = avg_queue + r.queue_ms[i]
+        max_queue = std.f64.max(max_queue, r.queue_ms[i])
+        n += 1i64
+    }
+    (avg_target / n.to_f64(), avg_queue / n.to_f64(), max_queue)
+}
+
+priv fn min_target(r: SimResult, from: i64) -> i64 {
+    let m: i64 = 1i64 << 30i64
+    for i in 0u64..r.times.len() {
+        if r.times[i] >= from {
+            m = std.num.min(m, r.targets[i])
+        }
+    }
+    m
+}
+
+test "converges below bottleneck" {
+    let cfg = default_config()
+    cfg.start_kbps = 10000i64
+    let c = Controller.new(cfg)
+    let r = simulate(
+        mut c,
+        2i64 * MS,
+        120i64,
+        40i64 * SEC,
+        { _: i64 => 50000.0 },
+        { _: i64 => (-1.0, false) },
+    )
+    let (avg, q, _) = window(r, 25i64 * SEC, 40i64 * SEC)
+    assert avg >= 0.6 * 50000.0 && avg <= 1.05 * 50000.0
+    assert q <= 20.0
+}
+
+test "backs off when capacity drops" {
+    let cfg = default_config()
+    cfg.start_kbps = 60000i64
+    let c = Controller.new(cfg)
+    let r = simulate(
+        mut c,
+        2i64 * MS,
+        120i64,
+        20i64 * SEC,
+        { t: i64 => if t < 10i64 * SEC { 80000.0 } else { 30000.0 } },
+        { _: i64 => (-1.0, false) },
+    )
+    let (_, _, _) = window(r, 8i64 * SEC, 10i64 * SEC)
+    let (after, q, _) = window(r, 12i64 * SEC, 20i64 * SEC)
+    assert after <= 33000.0
+    assert q <= 30.0
+}
+
+test "grows on clean fast path" {
+    let cfg = default_config()
+    cfg.start_kbps = 10000i64
+    let c = Controller.new(cfg)
+    let r = simulate(
+        mut c,
+        MS,
+        120i64,
+        10i64 * SEC,
+        { _: i64 => 1000000.0 },
+        { _: i64 => (-1.0, false) },
+    )
+    let last = r.targets[r.targets.len() - 1u64]
+    assert last >= 15000i64
+}
+
+priv fn run_loss_case(loss_rate: f64) -> i64 {
+    let cfg = default_config()
+    cfg.start_kbps = 40000i64
+    let c = Controller.new(cfg)
+    let r = simulate(
+        mut c,
+        MS,
+        120i64,
+        5i64 * SEC,
+        { _: i64 => 1000000.0 },
+        { _: i64 => (loss_rate, false) },
+    )
+    r.targets[r.targets.len() - 1u64]
+}
+
+test "loss response" {
+    assert run_loss_case(0.15) < 40000i64 / 2i64
+    assert run_loss_case(0.02) >= 40000i64
+    assert run_loss_case(0.05) == 40000i64
+}
+
+test "path ceilings" {
+    let c = Controller.new(default_config())
+    c.set_path(.TailscaleRelay)
+    assert c.target_kbps() == 8000i64
+    c.set_path(.TailscaleDirect)
+    let r = simulate(
+        mut c,
+        MS,
+        120i64,
+        60i64 * SEC,
+        { _: i64 => 1000000.0 },
+        { _: i64 => (-1.0, false) },
+    )
+    for i in 0u64..r.targets.len() {
+        assert r.targets[i] <= 100000i64
+    }
+    assert r.targets[r.targets.len() - 1u64] == 100000i64
+}
+
+test "keyframe recommendation is rate limited" {
+    let c = Controller.new(default_config())
+    assert c.update(Ack { now: 1000i64 * MS, loss: -1.0, frame_lost: true, rtt_ns: 20i64 * MS }).request_keyframe
+    assert !c.update(Ack { now: 1050i64 * MS, loss: -1.0, frame_lost: true, rtt_ns: 20i64 * MS }).request_keyframe
+    assert c.update(Ack { now: 1101i64 * MS, loss: -1.0, frame_lost: true, rtt_ns: 20i64 * MS }).request_keyframe
+    assert !c.update(Ack { now: 2000i64 * MS, loss: -1.0 }).request_keyframe
+}
+
+test "classify addr" {
+    assert classify_addr(std.sys.IpAddr.parse("100.104.23.37")?) == .TailscaleDirect
+    assert classify_addr(std.sys.IpAddr.parse("fd7a:115c:a1e0::1")?) == .TailscaleDirect
+    assert classify_addr(std.sys.IpAddr.parse("192.168.188.165")?) == .LAN
+    assert classify_addr(std.sys.IpAddr.parse("::ffff:10.0.0.2")?) == .LAN
+    assert classify_addr(std.sys.IpAddr.parse("127.0.0.1")?) == .LAN
+    assert classify_addr(std.sys.IpAddr.parse("fe80::1")?) == .LAN
+    assert classify_addr(std.sys.IpAddr.parse("8.8.8.8")?) == .Unknown
+    assert classify_addr(std.sys.IpAddr.parse("2001:4860:4860::88")?) == .Unknown
+    assert Path.LAN.to_str() == "lan"
+    assert Path.TailscaleDirect.to_str() == "tailscale-direct"
+    assert Path.TailscaleRelay.to_str() == "tailscale-relay"
+    assert Path.Unknown.to_str() == "unknown"
+}
+
+test "app-limited capture holds target on lossless LAN" {
+    let cfg = default_config()
+    cfg.start_kbps = 40000i64
+    let c = Controller.new(cfg)
+    c.set_path(.LAN)
+    let rng_src = Rng.new(1u64, 2u64)
+    let rng_jit = Rng.new(101u64, 102u64)
+    let frame = SEC / 60i64
+    let r = simulate_source(
+        mut c,
+        300i64 * US,
+        60i64 * SEC,
+        { _: i64 => 940000.0 },
+        { (_: i64, _: i64) -> (i64, i64) =>
+            let gap = frame * (1i64 + rng_src.int_n(4i64))
+            if rng_src.int_n(20i64) == 0i64 {
+                gap = (200i64 + rng_src.int_n(1500i64)) * MS
+            }
+            let bytes = 2000i64 + rng_src.int_n(12000i64)
+            if rng_src.int_n(30i64) == 0i64 {
+                bytes = 150000i64 + rng_src.int_n(100000i64)
+            }
+            (gap, bytes)
+        },
+        { _: i64 => rng_jit.int_n(300i64) * US },
+    )
+    let low = min_target(r, 10i64 * SEC)
+    assert low >= 30000i64
+}
+
+test "tailscale jitter holds target" {
+    let cfg = default_config()
+    cfg.start_kbps = 40000i64
+    let c = Controller.new(cfg)
+    c.set_path(.TailscaleDirect)
+    let rng_src = Rng.new(3u64, 4u64)
+    let rng_jit = Rng.new(103u64, 104u64)
+    let frame = SEC / 120i64
+    let r = simulate_source(
+        mut c,
+        2i64 * MS,
+        60i64 * SEC,
+        { _: i64 => 150000.0 },
+        { (_: i64, target: i64) -> (i64, i64) =>
+            (frame, std.num.min(target * 1000i64 / 8i64 / 120i64, 3000i64 + rng_src.int_n(20000i64)))
+        },
+        { _: i64 =>
+            let j = (1000i64 + rng_jit.int_n(2000i64)) * US
+            if rng_jit.int_n(50i64) == 0i64 {
+                j += (5i64 + rng_jit.int_n(20i64)) * MS
+            }
+            j
+        },
+    )
+    let low = min_target(r, 10i64 * SEC)
+    assert low >= 30000i64
+}
+
+test "app-limited backs off when congested" {
+    let cfg = default_config()
+    cfg.start_kbps = 40000i64
+    let c = Controller.new(cfg)
+    let r = simulate_source(
+        mut c,
+        2i64 * MS,
+        30i64 * SEC,
+        { _: i64 => 4000.0 },
+        { (_: i64, target: i64) -> (i64, i64) =>
+            (SEC / 60i64, std.num.min(target * 1000i64 / 8i64 / 60i64, 16000i64))
+        },
+        { _: i64 => 0i64 },
+    )
+    let (avg, q, _) = window(r, 20i64 * SEC, 30i64 * SEC)
+    assert avg <= 4400.0 && q <= 40.0
+}
