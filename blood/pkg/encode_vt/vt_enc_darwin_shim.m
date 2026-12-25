@@ -16,6 +16,7 @@
 #import <dispatch/dispatch.h>
 #import <mach/mach_time.h>
 #import <pthread.h>
+#import <stdarg.h>
 #import <stdbool.h>
 #import <stddef.h>
 #import <stdint.h>
@@ -65,6 +66,14 @@ static void write_err(uint8_t *buf, size_t cap, const char *msg) {
     if (n >= cap) n = cap - 1;
     memcpy(buf, msg, n);
     buf[n] = 0;
+}
+
+static void write_err_fmt(uint8_t *buf, size_t cap, const char *fmt, ...) {
+    if (!buf || cap == 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf((char *)buf, cap, fmt, ap);
+    va_end(ap);
 }
 
 static void put_u32_be(uint8_t *dst, uint32_t v) {
@@ -203,7 +212,10 @@ int32_t planck_vt_enc_is_darwin(void) {
 }
 
 int32_t planck_vt_enc_hw_decode_supported(uint32_t codec_fourcc) {
-    return VTIsHardwareDecodeSupported((CMVideoCodecType)codec_fourcc) ? 1 : 0;
+    if (@available(macOS 11.0, *)) {
+        return VTIsHardwareDecodeSupported((CMVideoCodecType)codec_fourcc) ? 1 : 0;
+    }
+    return 0;
 }
 
 int32_t planck_vt_enc_hw_encode_supported(uint32_t codec_fourcc) {
@@ -302,7 +314,7 @@ int32_t planck_vt_enc_open(
 
     if (st != noErr || enc->session == NULL) {
         if (status_out) *status_out = (int32_t)st;
-        snprintf((char *)err_buf, err_cap, "vt-enc: VTCompressionSessionCreate failed (%d)", (int)st);
+        write_err_fmt(err_buf, err_cap, "vt-enc: VTCompressionSessionCreate failed (%d)", (int)st);
         CFRelease(enc->force_key_props);
         pthread_cond_destroy(&enc->cv);
         pthread_mutex_destroy(&enc->mu);
@@ -325,7 +337,7 @@ int32_t planck_vt_enc_open(
         (prop_st = set_prop_f64(enc->session, kVTCompressionPropertyKey_ExpectedFrameRate, (double)fps)) != noErr ||
         (prop_st = set_prop_i64(enc->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, 1LL << 30)) != noErr) {
         if (status_out) *status_out = (int32_t)prop_st;
-        snprintf((char *)err_buf, err_cap, "vt-enc: VTSessionSetProperty failed (%d)", (int)prop_st);
+        write_err_fmt(err_buf, err_cap, "vt-enc: VTSessionSetProperty failed (%d)", (int)prop_st);
         VTCompressionSessionInvalidate(enc->session);
         CFRelease(enc->session);
         CFRelease(enc->force_key_props);
@@ -348,7 +360,7 @@ int32_t planck_vt_enc_open(
     st = VTCompressionSessionPrepareToEncodeFrames(enc->session);
     if (st != noErr) {
         if (status_out) *status_out = (int32_t)st;
-        snprintf((char *)err_buf, err_cap, "vt-enc: VTCompressionSessionPrepareToEncodeFrames failed (%d)", (int)st);
+        write_err_fmt(err_buf, err_cap, "vt-enc: VTCompressionSessionPrepareToEncodeFrames failed (%d)", (int)st);
         VTCompressionSessionInvalidate(enc->session);
         CFRelease(enc->session);
         CFRelease(enc->force_key_props);
@@ -379,7 +391,7 @@ int32_t planck_vt_enc_set_bitrate(
     OSStatus st = set_prop_i64(enc->session, kVTCompressionPropertyKey_AverageBitRate, (int64_t)bitrate_kbps * 1000LL);
     if (st != noErr) {
         if (status_out) *status_out = (int32_t)st;
-        snprintf((char *)err_buf, err_cap, "vt-enc: set bitrate failed (%d)", (int)st);
+        write_err_fmt(err_buf, err_cap, "vt-enc: set bitrate failed (%d)", (int)st);
         return PLANCK_VT_ENC_ERR_VT;
     }
     return PLANCK_VT_ENC_OK;
@@ -425,7 +437,7 @@ int32_t planck_vt_enc_encode_surface(
         );
         if (cvr != kCVReturnSuccess || pb == NULL) {
             if (status_out) *status_out = (int32_t)cvr;
-            snprintf((char *)err_buf, err_cap, "vt-enc: CVPixelBufferCreateWithIOSurface failed (%d)", (int)cvr);
+            write_err_fmt(err_buf, err_cap, "vt-enc: CVPixelBufferCreateWithIOSurface failed (%d)", (int)cvr);
             return PLANCK_VT_ENC_ERR_VT;
         }
         owned_pb = true;
@@ -448,7 +460,7 @@ int32_t planck_vt_enc_encode_surface(
     }
     if (st != noErr) {
         if (status_out) *status_out = (int32_t)st;
-        snprintf((char *)err_buf, err_cap, "vt-enc: VTCompressionSessionEncodeFrame failed (%d)", (int)st);
+        write_err_fmt(err_buf, err_cap, "vt-enc: VTCompressionSessionEncodeFrame failed (%d)", (int)st);
         return PLANCK_VT_ENC_ERR_VT;
     }
 
@@ -465,7 +477,7 @@ int32_t planck_vt_enc_encode_surface(
 
     if (cb_st != noErr) {
         if (status_out) *status_out = (int32_t)cb_st;
-        snprintf((char *)err_buf, err_cap, "vt-enc: encode callback status %d", (int)cb_st);
+        write_err_fmt(err_buf, err_cap, "vt-enc: encode callback status %d", (int)cb_st);
         return PLANCK_VT_ENC_ERR_VT;
     }
     if (plen == 0) {

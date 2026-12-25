@@ -236,13 +236,16 @@ typedef struct {
 
     if (type == SCStreamOutputTypeAudio) {
         CMBlockBufferRef blockBuf = NULL;
-        AudioBufferList abl;
-        memset(&abl, 0, sizeof(abl));
+        union {
+            AudioBufferList list;
+            uint8_t bytes[sizeof(AudioBufferList) + sizeof(AudioBuffer)];
+        } abl_storage;
+        memset(&abl_storage, 0, sizeof(abl_storage));
         OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sampleBuffer,
             NULL,
-            &abl,
-            sizeof(abl),
+            &abl_storage.list,
+            sizeof(abl_storage),
             kCFAllocatorDefault,
             kCFAllocatorDefault,
             kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
@@ -252,6 +255,7 @@ typedef struct {
             if (blockBuf) CFRelease(blockBuf);
             return;
         }
+        AudioBufferList *abl = &abl_storage.list;
         CMFormatDescriptionRef fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer);
         const AudioStreamBasicDescription *asbd = fmtDesc ? CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) : NULL;
         uint32_t chans = asbd && asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : self.audioChannels;
@@ -280,14 +284,30 @@ typedef struct {
         slot->pts_ns = pts_ns;
         slot->frames = 0;
 
-        if (abl.mNumberBuffers == 1 && abl.mBuffers[0].mData && chans > 0) {
-            size_t total_floats = abl.mBuffers[0].mDataByteSize / sizeof(float);
+        if (abl->mNumberBuffers == 1 && abl->mBuffers[0].mData && chans > 0) {
+            size_t total_floats = abl->mBuffers[0].mDataByteSize / sizeof(float);
             if (total_floats > AUDIO_MAX_SAMPLES) {
                 total_floats = AUDIO_MAX_SAMPLES;
             }
             uint32_t nframes = (uint32_t)(total_floats / chans);
-            memcpy(slot->pcm, abl.mBuffers[0].mData, (size_t)nframes * chans * sizeof(float));
+            memcpy(slot->pcm, abl->mBuffers[0].mData, (size_t)nframes * chans * sizeof(float));
             slot->frames = nframes;
+        } else if (abl->mNumberBuffers >= 2 && abl->mBuffers[0].mData && abl->mBuffers[1].mData) {
+            // Non-interleaved stereo planar float32 (ScreenCaptureKit default).
+            size_t f0 = abl->mBuffers[0].mDataByteSize / sizeof(float);
+            size_t f1 = abl->mBuffers[1].mDataByteSize / sizeof(float);
+            size_t nframes = f0 < f1 ? f0 : f1;
+            if (nframes * 2u > AUDIO_MAX_SAMPLES) {
+                nframes = AUDIO_MAX_SAMPLES / 2u;
+            }
+            const float *left = (const float *)abl->mBuffers[0].mData;
+            const float *right = (const float *)abl->mBuffers[1].mData;
+            for (size_t i = 0; i < nframes; i++) {
+                slot->pcm[i * 2u] = left[i];
+                slot->pcm[i * 2u + 1u] = right[i];
+            }
+            slot->channels = 2u;
+            slot->frames = (uint32_t)nframes;
         }
         if (slot->frames > 0) {
             r->acount += 1;
@@ -512,6 +532,7 @@ int32_t planck_sck_open(
                           sampleHandlerQueue:session.videoQueue
                                        error:&addErr]) {
             write_ns_err(err_buf, err_cap, "sck: addStreamOutput(screen)", addErr);
+            session.ring = NULL;
             pthread_cond_destroy(&ring->cv);
             pthread_mutex_destroy(&ring->mu);
             free(ring);
@@ -525,6 +546,7 @@ int32_t planck_sck_open(
                               sampleHandlerQueue:session.audioQueue
                                            error:&audioErr]) {
                 write_ns_err(err_buf, err_cap, "sck: addStreamOutput(audio)", audioErr);
+                session.ring = NULL;
                 pthread_cond_destroy(&ring->cv);
                 pthread_mutex_destroy(&ring->mu);
                 free(ring);
@@ -541,6 +563,7 @@ int32_t planck_sck_open(
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC));
         if (dispatch_semaphore_wait(sem, deadline) != 0) {
             write_err(err_buf, err_cap, "sck: startCapture timed out");
+            session.ring = NULL;
             pthread_cond_destroy(&ring->cv);
             pthread_mutex_destroy(&ring->mu);
             free(ring);
@@ -548,6 +571,7 @@ int32_t planck_sck_open(
         }
         if (startErr != nil) {
             write_ns_err(err_buf, err_cap, "sck: startCapture", startErr);
+            session.ring = NULL;
             pthread_cond_destroy(&ring->cv);
             pthread_mutex_destroy(&ring->mu);
             free(ring);
