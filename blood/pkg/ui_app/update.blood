@@ -1,0 +1,439 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+// MVU transition engine and DesktopApp harness for planck.ui_app.
+namespace planck.ui_app
+
+/// Apply `msg` against `AppState` and any `UiBackend` implementation.
+pub fn update_with<B: UiBackend>(mut s: AppState, mut b: B, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Noop => ()
+        .Nav(scr) => {
+            s.screen = scr
+            s.stream_menu_open = false
+            s.diagnostics_copied = false
+        }
+        .ToggleTheme => s.dark = !s.dark
+        .ToggleHosting => {
+            if s.hosting.running {
+                s.hosting = b.stop_hosting()
+            } else {
+                s.hosting = b.start_hosting()
+            }
+        }
+        .DismissToast => s.toast.visible = false
+
+        // Hosts
+        .RefreshHosts => {
+            s.hosts = b.refresh_hosts()
+            s.connect_error = ""
+        }
+        .QuickConnectChanged(v) => s.quick_connect = v
+        .QuickConnectSubmit => {
+            let err = b.connect_manual(s.quick_connect)
+            match err {
+                .Some(e) => s.connect_error = e
+                .None => {
+                    s.connect_error = ""
+                    s.quick_connect = ""
+                    s.hosts = b.refresh_hosts()
+                    s.screen = .Stream
+                    if s.client_settings.metrics_at_start {
+                        s.metrics_mode = .Full
+                    }
+                    if s.client_settings.fullscreen_on_connect {
+                        s.bridge.fullscreen = true
+                        cmds.fullscreen()
+                    }
+                }
+            }
+        }
+        .ConnectHost(host_id) => {
+            let err = b.connect(host_id)
+            match err {
+                .Some(e) => {
+                    s.connect_error = e
+                    s.connect_error_host_id = host_id
+                }
+                .None => {
+                    s.connect_error = ""
+                    s.connect_error_host_id = ""
+                    s.hosts = b.refresh_hosts()
+                    s.screen = .Stream
+                    s.stream_menu_open = false
+                    if s.client_settings.metrics_at_start {
+                        s.metrics_mode = .Full
+                    }
+                    if s.client_settings.fullscreen_on_connect {
+                        s.bridge.fullscreen = true
+                        cmds.fullscreen()
+                    }
+                }
+            }
+        }
+        .ResumeStream => {
+            if s.telemetry.connected {
+                s.screen = .Stream
+            }
+        }
+        .Disconnect => {
+            b.disconnect()
+            s.hosts = b.refresh_hosts()
+            s.stream_menu_open = false
+            s.stream_menu_sub = .Main
+            s.metrics_mode = .Off
+            s.bridge.cursor_lock = .Released
+            s.bridge.system_keys_active = false
+            if s.screen is .Stream {
+                s.screen = .Hosts
+            }
+        }
+        .StartRenameHost(host_id) => {
+            s.renaming_host_id = host_id.clone()
+            s.confirm_remove_host_id = ""
+            for h in s.hosts {
+                if h.id == host_id {
+                    s.rename_draft = h.name.clone()
+                    break
+                }
+            }
+        }
+        .RenameDraftChanged(v) => s.rename_draft = v
+        .CommitRenameHost => {
+            if !s.renaming_host_id.is_empty() {
+                let err = b.rename_host(s.renaming_host_id, s.rename_draft)
+                match err {
+                    .Some(e) => s.connect_error = e
+                    .None => {
+                        s.hosts = b.refresh_hosts()
+                        s.renaming_host_id = ""
+                        s.rename_draft = ""
+                        s.connect_error = ""
+                    }
+                }
+            }
+        }
+        .CancelRenameHost => {
+            s.renaming_host_id = ""
+            s.rename_draft = ""
+        }
+        .AskRemoveHost(host_id) => {
+            s.confirm_remove_host_id = host_id
+            s.renaming_host_id = ""
+        }
+        .ConfirmRemoveHost(host_id) => {
+            let _ = b.forget_host(host_id)
+            s.hosts = b.refresh_hosts()
+            let _ = s.client_settings.host_overrides.remove(host_id)
+            let _ = s.calibration_kept.remove(host_id)
+            s.confirm_remove_host_id = ""
+        }
+        .CancelRemoveHost => s.confirm_remove_host_id = ""
+        .ForgetAndRetry(host_id) => {
+            let _ = b.forget_host(host_id)
+            s.hosts = b.refresh_hosts()
+            s.connect_error = ""
+            s.connect_error_host_id = ""
+        }
+        .OpenHostSettings(host_id) => {
+            let name = host_id.clone()
+            for h in s.hosts {
+                if h.id == host_id {
+                    name = h.name.clone()
+                    break
+                }
+            }
+            s.override_scope = .Host { host_id, host_name: name }
+            s.settings_tab = .Video
+            s.screen = .Settings
+        }
+
+        // Pairing
+        .StartPair(host_id) => {
+            s.pair = b.start_pair(host_id)
+            s.connect_error = ""
+        }
+        .PairUsePin => {
+            if s.pair.status is .WaitingTrust {
+                s.pair.status = .WaitingPin
+                s.pair.error = ""
+            }
+        }
+        .PairPinChanged(raw) => {
+            s.pair.pin_input = clean_pin(raw)
+            s.pair.error = ""
+        }
+        .PairToggleFingerprintMatch => {
+            s.pair.fingerprint_matched = !s.pair.fingerprint_matched
+        }
+        .PairSubmitPin => {
+            if !s.pair.fingerprint_matched {
+                s.pair.error = "Confirm the fingerprint matches on both screens"
+            } else {
+                let matched = s.pair.fingerprint_matched
+                let res = b.submit_pair_pin(s.pair.pin_input)
+                s.pair = res
+                s.pair.fingerprint_matched = matched
+                if s.pair.status is .Succeeded {
+                    let hid = s.pair.host_id.clone()
+                    s.hosts = b.refresh_hosts()
+                    s.pair = PairState {}
+                    let _ = b.connect(hid)
+                    s.hosts = b.refresh_hosts()
+                    s.screen = .Stream
+                }
+            }
+        }
+        .PairTrustTailnet => {
+            let res = b.trust_pair_tailnet()
+            s.pair = res
+            if s.pair.status is .Succeeded {
+                let hid = s.pair.host_id.clone()
+                s.hosts = b.refresh_hosts()
+                s.pair = PairState {}
+                let _ = b.connect(hid)
+                s.hosts = b.refresh_hosts()
+                s.screen = .Stream
+            }
+        }
+        .PairCancel => {
+            b.cancel_pair()
+            s.pair = PairState {}
+        }
+
+        // Statistics
+        .SetStatsWindow(w) => s.stats_window = w
+        .CopyDiagnostics => {
+            s.bridge.last_copied_text = b.diagnostics_text(s.telemetry)
+            s.diagnostics_copied = true
+            s.toast = ToastState { visible: true, message: "Copied diagnostics to clipboard", is_error: false }
+        }
+
+        // Calibration
+        .OpenCalibration { host_id, host_name } => {
+            s.calibration = b.start_calibration(host_id, host_name)
+        }
+        .AdvanceCalibrationDemo => ()
+        .CancelCalibration => {
+            s.calibration = b.cancel_calibration()
+        }
+        .ApplyCalibration => {
+            let err = b.apply_calibration(s.calibration.host_id)
+            match err {
+                .Some(e) => s.calibration.error = e
+                .None => {
+                    s.calibration.applied = true
+                    s.calibration.error = ""
+                    s.calibration.note = "Applied calibrated profile for ${s.calibration.host_name}."
+                    if s.calibration.result is .Some(res) {
+                        s.client_settings.host_overrides.insert(s.calibration.host_id.clone(), res.recommended.clone())
+                        s.calibration_kept.insert(s.calibration.host_id.clone(), CalibrationSummary {
+                            host_id: s.calibration.host_id.clone()
+                            route: "LAN"
+                            codec: codec_label(res.recommended.codec)
+                            glass_ms: res.after_ms
+                            applied_at: "Just now"
+                        })
+                    }
+                }
+            }
+        }
+        .ResetCalibration => {
+            let err = b.reset_calibration(s.calibration.host_id)
+            match err {
+                .Some(e) => s.calibration.error = e
+                .None => {
+                    let _ = s.client_settings.host_overrides.remove(s.calibration.host_id)
+                    let _ = s.calibration_kept.remove(s.calibration.host_id)
+                    s.calibration.applied = false
+                    s.calibration.error = ""
+                    s.calibration.note = "${s.calibration.host_name} streams with the defaults again."
+                }
+            }
+        }
+        .CloseCalibration => s.calibration.open = false
+
+        // File transfer
+        .FileDragEnter => {
+            s.drop_active = true
+            s.drop_refusal = if !s.telemetry.connected {
+                "Connect to a host before dropping files"
+            } else if !(s.file_status.phase is .Idle || s.file_status.phase is .Done || s.file_status.phase is .Error) {
+                "A file transfer is already in progress"
+            } else {
+                ""
+            }
+        }
+        .FileDragLeave => {
+            s.drop_active = false
+            s.drop_refusal = ""
+        }
+        .FileDrop(path) => {
+            s.drop_active = false
+            s.drop_refusal = ""
+            if s.telemetry.connected {
+                s.file_status = b.offer_file(path)
+            } else {
+                s.file_status = FileStatus { phase: .Error, message: "Not connected to a host" }
+            }
+        }
+        .ReceiveFileOffer { file_name, bytes_total } => {
+            s.file_status = FileStatus {
+                phase: .Offering
+                file_name
+                bytes_done: 0
+                bytes_total
+                speed_mbps: 0.0
+                message: "Incoming file offer from host"
+            }
+        }
+        .AcceptFileTransfer => s.file_status = b.accept_file_transfer()
+        .CancelFileTransfer => s.file_status = b.cancel_file_transfer()
+        .DismissFileTransfer => s.file_status = FileStatus {}
+
+        // Stream overlay & HUD
+        .ToggleStreamMenu => {
+            s.stream_menu_open = !s.stream_menu_open
+            s.stream_menu_sub = .Main
+            if s.stream_menu_open { s.stream_btn_hidden = false }
+        }
+        .CloseStreamMenu => {
+            s.stream_menu_open = false
+            s.stream_menu_sub = .Main
+        }
+        .SetStreamMenuSub(sub) => s.stream_menu_sub = sub
+        .ToggleStreamButtonHidden => {
+            s.stream_btn_hidden = !s.stream_btn_hidden
+            s.stream_menu_open = false
+            if s.stream_btn_hidden {
+                s.toast = ToastState { visible: true, message: "Overlay hidden — press ${s.hotkey_label(.HideButton)} to restore", is_error: false }
+            }
+        }
+        .ToggleMetricsHud => {
+            s.metrics_mode = match s.metrics_mode {
+                .Off => if s.viewport_h < 720.0 { .Compact } else { .Full }
+                .Full | .Compact => .Off
+            }
+        }
+        .ToggleMetricsCompact => {
+            s.metrics_mode = match s.metrics_mode {
+                .Full => .Compact
+                .Compact => .Full
+                .Off => .Compact
+            }
+            s.client_settings.overlay.metrics_compact = s.metrics_mode is .Compact
+        }
+        .CloseMetricsHud => s.metrics_mode = .Off
+        .ToggleFullscreenNow => {
+            s.bridge.fullscreen = !s.bridge.fullscreen
+            cmds.fullscreen()
+        }
+        .ToggleCursorLock => {
+            s.bridge.cursor_lock = match s.bridge.cursor_lock {
+                .Released => if s.client_settings.relative_mouse { .RelativeRaw } else { .Confined }
+                .Confined | .RelativeRaw => .Released
+            }
+        }
+        .ToggleStreamImmersive => {
+            s.stream_immersive = !s.stream_immersive
+            s.bridge.system_keys_active = s.stream_immersive && s.client_settings.system_keys
+            if s.stream_immersive {
+                s.bridge.cursor_lock = if s.client_settings.relative_mouse { .RelativeRaw } else { .Confined }
+            }
+        }
+        .SelectStreamDisplay(disp_id) => {
+            let err = b.select_display(disp_id)
+            if err is .None {
+                s.active_display_id = disp_id
+                s.stream_menu_sub = .Main
+            }
+        }
+        .DockStreamButton(edge) => {
+            s.client_settings.overlay.dock_edge = edge
+            s.stream_dock_revealed = false
+        }
+        .RevealDockedButton(rev) => s.stream_dock_revealed = rev
+        .RequestKeyframe => {
+            b.request_keyframe()
+            s.toast = ToastState { visible: true, message: "Keyframe requested", is_error: false }
+        }
+        .SendCtrlAltDel => {
+            b.send_ctrl_alt_del()
+            s.toast = ToastState { visible: true, message: "Sent Ctrl+Alt+Del", is_error: false }
+        }
+
+        // Settings transitions live in `update_settings.blood`.
+        other => update_settings_with(mut s, mut b, move other)
+    }
+    s.bridge.overlay_rest = s.compute_overlay_rest()
+}
+
+/// Complete desktop app pairing `AppState` with a `FakeBackend` for headless tests & demos.
+pub struct DesktopApp {
+    pub ui: AppState
+    pub backend: FakeBackend
+}
+
+/// Synchronize snapshot fields from `FakeBackend` into `AppState`.
+pub fn DesktopApp.sync(mut app: DesktopApp) {
+    app.ui.hosts = app.backend.hosts.clone()
+    app.ui.telemetry = app.backend.telemetry.clone()
+    app.ui.last_session = app.backend.last_session.clone()
+    app.ui.displays = app.backend.displays.clone()
+    app.ui.active_display_id = app.backend.active_display_id.clone()
+    app.ui.audio_devices = app.backend.audio_devices.clone()
+    app.ui.virtual_audio = app.backend.virtual_audio.clone()
+    app.ui.encoders = app.backend.encoders.clone()
+    app.ui.paired_clients = app.backend.paired_clients.clone()
+    app.ui.hosting = app.backend.hosting.clone()
+    app.ui.tailnet = app.backend.tailnet.clone()
+    app.ui.port_status = app.backend.port_status.clone()
+    app.ui.client_settings = app.backend.client_settings.clone()
+    app.ui.host_settings = app.backend.host_settings.clone()
+    app.ui.gamepads = app.backend.gamepads.clone()
+    app.ui.gamepad_state = app.backend.gamepad_state
+    app.ui.virtual_pad = app.backend.virtual_pad.clone()
+    app.ui.gamepad_slots = app.backend.gamepad_slots.clone()
+    app.ui.input_trace = app.backend.input_trace.clone()
+    app.ui.file_status = app.backend.file_status.clone()
+    app.ui.bridge.overlay_rest = app.ui.compute_overlay_rest()
+}
+
+pub fn DesktopApp.from_backend(move backend: FakeBackend) -> DesktopApp {
+    let app = DesktopApp { ui: AppState {}, backend: move backend }
+    app.sync()
+    app
+}
+
+pub fn DesktopApp.demo() -> DesktopApp {
+    DesktopApp.from_backend(FakeBackend.demo())
+}
+
+pub fn DesktopApp.empty() -> DesktopApp {
+    DesktopApp.from_backend(FakeBackend.empty())
+}
+
+/// MVU `on` handler for `DesktopApp` compatible with `ui.Scene.input_with` and `ui.run`.
+pub fn desktop_on(mut app: DesktopApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .AdvanceCalibrationDemo {
+        app.ui.calibration = app.backend.advance_calibration()
+        app.ui.bridge.overlay_rest = app.ui.compute_overlay_rest()
+        return move cmds
+    }
+    let sync_file_from_ui = msg is .ReceiveFileOffer { .. } || msg is .DismissFileTransfer
+    let b = std.mem.replace(mut app.backend, FakeBackend {})
+    let u = std.mem.replace(mut app.ui, AppState {})
+    let c = move cmds
+    update_with(mut u, mut b, move msg, mut c)
+    if sync_file_from_ui {
+        b.file_status = u.file_status.clone()
+    }
+    u.telemetry = b.telemetry.clone()
+    u.last_session = b.last_session.clone()
+    u.hosting = b.hosting.clone()
+    u.paired_clients = b.paired_clients.clone()
+    u.port_status = b.port_status.clone()
+    u.file_status = b.file_status.clone()
+    u.bridge.overlay_rest = u.compute_overlay_rest()
+    app.backend = move b
+    app.ui = move u
+    move c
+}
