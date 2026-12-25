@@ -259,6 +259,166 @@ priv fn build_host_capabilities(
     }
 }
 
+priv fn build_synth_host_capabilities(
+    cfg: HostConfig,
+) -> planck.defaults.HostCapabilities needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native,
+} {
+    let encoders = probe_linux_encoders(cfg.adapter)
+    let devs = planck.encode.linux_devices()
+    let luid: u64 = 0u64
+    for d in devs {
+        if matches_adapter(d.adapter, cfg.adapter) {
+            luid = d.adapter.luid.raw
+            break
+        }
+    }
+    let w = if cfg.width > 0u32 { cfg.width.to_i64() } else { 1920i64 }
+    let h = if cfg.height > 0u32 { cfg.height.to_i64() } else { 1080i64 }
+    let hz = if cfg.fps >= 60u32 { cfg.fps.to_i64() } else { 60i64 }
+    let displays: Vec<planck.defaults.HostDisplay> = [
+        planck.defaults.HostDisplay {
+            id: "synthetic",
+            name: "Synthetic",
+            width: w,
+            height: h,
+            refresh_hz: hz,
+            adapter: luid,
+            primary: true,
+        },
+    ]
+    let forced = cfg.policy.clone()
+    if forced.codec.is_empty() {
+        forced.codec = match cfg.codec {
+            .H264 => "h264",
+            .Hevc => "hevc",
+            .Av1 => "av1",
+            .PyroWave => "pyrowave",
+        }
+    }
+    if forced.fps.is_empty() && cfg.fps > 0u32 {
+        forced.fps = "${cfg.fps}"
+    }
+    if forced.bitrate_mbps == 0i64 && cfg.bitrate_kbps > 0u32 {
+        forced.bitrate_mbps = ((cfg.bitrate_kbps + 500u32) / 1000u32).to_i64()
+    }
+    planck.defaults.HostCapabilities {
+        os: "linux",
+        encoders: move encoders,
+        displays: move displays,
+        pinned_display: cfg.display.clone(),
+        vdd: planck.defaults.VDDCap {},
+        link: planck.defaults.Link { speed_mbps: 1000i64, wired: true },
+        forced: move forced,
+    }
+}
+
+priv fn host_start_with_caps(
+    cfg_resolved: HostConfig,
+    move caps: planck.defaults.HostCapabilities,
+) -> Host needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+} fails { SessionError } {
+    let id = load_or_create_host_identity(cfg_resolved)?
+    let id_fp = id.fingerprint()
+    let host_id = id.fingerprint_hex()
+
+    let pairing = if cfg_resolved.config_dir.is_empty() {
+        PairingStore.in_memory()
+    } else {
+        PairingStore.load(std.path.join(cfg_resolved.config_dir, PAIRED_CLIENTS_FILE))?
+    }
+    for fp in cfg_resolved.trusted_fingerprints {
+        if !pairing.is_trusted(fp) {
+            pairing.add(fp, PairedClient { name: "pre-trusted", method: "config" })?
+        }
+    }
+
+    let active_pin = if !cfg_resolved.pin.is_empty() {
+        cfg_resolved.pin.clone()
+    } else if !cfg_resolved.allow_all {
+        generate_pin()?
+    } else {
+        ""
+    }
+
+    let caps_json = std.bytes.of_str(std.json.encode(caps))
+
+    let scfg = planck.transport.ServerConfig {
+        identity: move id,
+        name: cfg_resolved.name.clone(),
+        pin: active_pin.clone(),
+        trusted_fingerprints: pairing.trusted_fingerprints(),
+        allow_all: cfg_resolved.allow_all,
+        lan_path: true,
+        capabilities_json: move caps_json,
+        calibration: true,
+        disable_files: !cfg_resolved.file_transfer,
+        handshake_timeout_ms: cfg_resolved.handshake_timeout_ms,
+        media_timeout_ms: cfg_resolved.media_timeout_ms,
+        media_port_min: cfg_resolved.media_port,
+        media_port_max: cfg_resolved.media_port,
+    }
+    let srv = planck.transport.listen(cfg_resolved.listen_addr, scfg) catch {
+        e => fail err_from_transport(e)
+    }
+
+    let marker = ReadyMarker.for_dir(cfg_resolved.config_dir, host_id)
+    if !cfg_resolved.config_dir.is_empty() {
+        marker.set() catch {
+            e => {
+                srv.close()
+                fail move e
+            }
+        }
+    }
+
+    let clip = SessionClipboard.new(cfg_resolved.clipboard)
+
+    Host {
+        cfg: cfg_resolved.clone(),
+        host_id,
+        capabilities: move caps,
+        sessions_served: 0u64,
+        server: move srv,
+        identity_fp: id_fp,
+        pin: active_pin,
+        pairing: move pairing,
+        pin_limiter: PinLimiter.new(),
+        ready_marker: move marker,
+        clipboard: move clip,
+    }
+}
+
+/// Starts a synthetic-source Planck host without requiring `std.sys.Env`
+/// (safe to run directly inside `fork` tasks and headless loopback suites).
+pub fn Host.start_synth(
+    cfg: HostConfig,
+) -> Host needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native,
+} fails { SessionError } {
+    let cfg_resolved = cfg.clone()
+    cfg_resolved.synth = true
+    let caps = build_synth_host_capabilities(cfg_resolved)
+    host_start_with_caps(cfg_resolved, move caps)?
+}
+
 /// Starts a Planck host: probes encoders/displays, loads pairing store, binds the mTLS
 /// QUIC listener, and writes `host.ready` when `cfg.config_dir` is set.
 pub fn Host.start(
@@ -276,103 +436,23 @@ pub fn Host.start(
     planck.encode_nvenc.Native,
     planck.capture_linux.Native,
 } fails { SessionError } {
-    let id = load_or_create_host_identity(cfg)?
-    let id_fp = id.fingerprint()
-    let host_id = id.fingerprint_hex()
-
-    let pairing = if cfg.config_dir.is_empty() {
-        PairingStore.in_memory()
-    } else {
-        PairingStore.load(std.path.join(cfg.config_dir, PAIRED_CLIENTS_FILE))?
-    }
-    for fp in cfg.trusted_fingerprints {
-        if !pairing.is_trusted(fp) {
-            pairing.add(fp, PairedClient { name: "pre-trusted", method: "config" })?
-        }
-    }
-
-    let active_pin = if !cfg.pin.is_empty() {
-        cfg.pin.clone()
-    } else if !cfg.allow_all {
-        generate_pin()?
-    } else {
-        ""
-    }
-
     let caps = build_host_capabilities(cfg)
-    let caps_json = std.bytes.of_str(std.json.encode(caps))
-
-    let scfg = planck.transport.ServerConfig {
-        identity: move id,
-        name: cfg.name.clone(),
-        pin: active_pin.clone(),
-        trusted_fingerprints: pairing.trusted_fingerprints(),
-        allow_all: cfg.allow_all,
-        lan_path: true,
-        capabilities_json: move caps_json,
-        calibration: true,
-        disable_files: !cfg.file_transfer,
-        handshake_timeout_ms: cfg.handshake_timeout_ms,
-        media_timeout_ms: cfg.media_timeout_ms,
-        media_port_min: cfg.media_port,
-        media_port_max: cfg.media_port,
+    let cfg_resolved = cfg.clone()
+    if cfg_resolved.trace_host_path.is_empty() {
+        cfg_resolved.trace_host_path = std.sys.Env.var(TRACE_HOST_ENV) ?? ""
     }
-    let srv = planck.transport.listen(cfg.listen_addr, scfg) catch {
-        e => fail err_from_transport(e)
+    if cfg_resolved.trace_input_path.is_empty() {
+        cfg_resolved.trace_input_path = std.sys.Env.var(TRACE_INPUT_ENV) ?? ""
     }
-
-    let marker = ReadyMarker.for_dir(cfg.config_dir, host_id)
-    if !cfg.config_dir.is_empty() {
-        marker.set() catch {
-            e => {
-                srv.close()
-                fail move e
-            }
-        }
-    }
-
-    let clip = SessionClipboard.new(cfg.clipboard)
-
-    Host {
-        cfg: cfg.clone(),
-        host_id,
-        capabilities: move caps,
-        sessions_served: 0u64,
-        server: move srv,
-        identity_fp: id_fp,
-        pin: active_pin,
-        pairing: move pairing,
-        pin_limiter: PinLimiter.new(),
-        ready_marker: move marker,
-        clipboard: move clip,
-    }
+    host_start_with_caps(cfg_resolved, move caps)?
 }
 
 pub fn Host.local_addr(h: Host) -> std.sys.SocketAddr { h.server.local_addr() }
 pub fn Host.fingerprint(h: Host) -> [u8; 32] { h.identity_fp }
 pub fn Host.pin(h: Host) -> str { h.pin.clone() }
 
-/// Accepts one client connection, negotiates its video profile, streams live VA-API
-/// encoded video and bidirectional control/input/clipboard/file-transfer until the
-/// client disconnects or `cfg.max_frames`/`cfg.max_duration_ms` is reached, and
-/// returns the session's `HostStats`.
-pub fn Host.accept_and_serve_one(
-    mut h: Host,
-    accept_timeout_ms: u64,
-) -> HostStats needs {
-    std.sys.Fs,
-    std.sys.Env,
-    std.sys.Net,
-    std.sys.Clock,
-    std.sys.Poll,
-    std.sys.Random,
-    planck.quic_mtls.Native,
-    planck.transport_core.Native,
-    planck.gpu.Native,
-    planck.encode_vaapi.Native,
-    planck.capture_linux.Native,
-} fails { SessionError } {
-    let hooks = HostServerHooks {
+priv fn Host.make_hooks(h: Host) -> HostServerHooks {
+    HostServerHooks {
         host_id: h.host_id.clone(),
         allow_all: h.cfg.allow_all,
         pairing: PairingStore {
@@ -392,15 +472,15 @@ pub fn Host.accept_and_serve_one(
         forced_slices: h.cfg.slices,
         link_mbps: h.capabilities.link.speed_mbps,
     }
+}
 
-    let sess = h.server.accept_with(mut hooks, accept_timeout_ms) catch {
-        e => fail err_from_transport(e)
-    }
-
-    // Persist newly PIN-paired client and rotate one-time PIN if not fixed
+priv fn Host.apply_pairing_outcome(
+    mut h: Host,
+    hooks: HostServerHooks,
+) needs { std.sys.Fs, std.sys.Random } {
     let pair_warn = ""
     if hooks.last_paired_fp is .Some(fp) {
-        let cname = if hooks.last_paired_name.is_empty() { "client" } else { hooks.last_paired_name }
+        let cname = if hooks.last_paired_name.is_empty() { "client" } else { hooks.last_paired_name.clone() }
         match try h.pairing.add(fp, PairedClient { name: cname, method: "pin" }) {
             .Ok(()) => ()
             .Err(pe) => { pair_warn = pe.detail }
@@ -419,22 +499,26 @@ pub fn Host.accept_and_serve_one(
         }
     }
     let _ = pair_warn
+}
 
-    h.sessions_served += 1u64
-    h.clipboard.connected(sess.peer_fingerprint)
-
+priv fn Host.build_video_params(
+    h: Host,
+    sess: planck.transport.Session,
+    hooks: HostServerHooks,
+    force_synth: bool,
+) -> HostVideoParams {
     let negotiated_codec = codec_from_wire(sess.config.codec)
     let negotiated_chroma: planck.encode.Chroma = if hooks.resolved_profile is .Some(prof) {
         stream_chroma(prof)
     } else {
         h.cfg.chroma
     }
-    let src_mode: VideoSourceMode = if h.cfg.synth {
+    let src_mode: VideoSourceMode = if force_synth || h.cfg.synth {
         .Synth
     } else {
         .LiveDisplay { display_id: h.cfg.display.clone() }
     }
-    let vparams = HostVideoParams {
+    HostVideoParams {
         codec: negotiated_codec,
         chroma: negotiated_chroma,
         width: if sess.config.width > 0u16 { sess.config.width.to_u32() } else { h.cfg.width },
@@ -445,30 +529,28 @@ pub fn Host.accept_and_serve_one(
         adapter_match: h.cfg.adapter.clone(),
         source: move src_mode,
     }
+}
 
-    let trace_path = if !h.cfg.trace_host_path.is_empty() {
-        h.cfg.trace_host_path.clone()
-    } else {
-        std.sys.Env.var(TRACE_HOST_ENV) ?? ""
-    }
-    let video = HostVideoPipeline.open(vparams, trace_path) catch {
-        e => {
-            sess.close(.ProtocolError, e.detail)
-            h.clipboard.disconnected(false, planck.transport_core.mono_ns())
-            fail move e
-        }
-    }
-
-    let input_trace_path = if !h.cfg.trace_input_path.is_empty() {
-        h.cfg.trace_input_path.clone()
-    } else {
-        std.sys.Env.var(TRACE_INPUT_ENV) ?? ""
-    }
+priv fn Host.run_accepted_session(
+    mut h: Host,
+    move sess: planck.transport.Session,
+    move video: HostVideoPipeline,
+    resolved_profile: Option<planck.defaults.ResolvedProfile>,
+) -> HostStats needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.encode_vaapi.Native,
+    planck.capture_linux.Native,
+} fails { SessionError } {
     let events = HostSessionEvents.new(
         h.cfg.file_transfer,
         h.cfg.file_transfer_dir,
         h.cfg.gamepad,
-        input_trace_path,
+        h.cfg.trace_input_path,
     )
 
     let start_ns = planck.transport_core.mono_ns()
@@ -573,7 +655,7 @@ pub fn Host.accept_and_serve_one(
         input_events: events.input_events,
         input_errors: events.input_errors,
         report: events.last_report,
-        profile: hooks.resolved_profile,
+        profile: resolved_profile.clone(),
         sessions: h.sessions_served,
         last_error: events.goodbye_reason,
     }
@@ -582,6 +664,81 @@ pub fn Host.accept_and_serve_one(
     sess.close(.Normal, "session finished")
     h.clipboard.disconnected(false, planck.transport_core.mono_ns())
     final_stats
+}
+
+/// Accepts and serves one synthetic-source client session without requiring `std.sys.Env`
+/// (safe to invoke directly inside `fork` tasks).
+pub fn Host.accept_and_serve_synth(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.capture_linux.Native,
+} fails { SessionError } {
+    let hooks = h.make_hooks()
+    let sess = h.server.accept_with(mut hooks, accept_timeout_ms) catch {
+        e => fail err_from_transport(e)
+    }
+    h.apply_pairing_outcome(hooks)
+    h.sessions_served += 1u64
+    h.clipboard.connected(sess.peer_fingerprint)
+
+    let vparams = h.build_video_params(sess, hooks, true)
+    let video = HostVideoPipeline.open_synth(vparams, h.cfg.trace_host_path) catch {
+        e => {
+            sess.close(.ProtocolError, e.detail)
+            h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+            fail move e
+        }
+    }
+    h.run_accepted_session(move sess, move video, hooks.resolved_profile)?
+}
+
+/// Accepts one client connection, negotiates its video profile, streams live VA-API
+/// encoded video (synthetic or live display) and bidirectional control/input/clipboard/
+/// file-transfer until the client disconnects or `cfg.max_frames`/`cfg.max_duration_ms`
+/// is reached, and returns the session's `HostStats`.
+pub fn Host.accept_and_serve_one(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.capture_linux.Native,
+} fails { SessionError } {
+    let hooks = h.make_hooks()
+    let sess = h.server.accept_with(mut hooks, accept_timeout_ms) catch {
+        e => fail err_from_transport(e)
+    }
+    h.apply_pairing_outcome(hooks)
+    h.sessions_served += 1u64
+    h.clipboard.connected(sess.peer_fingerprint)
+
+    let vparams = h.build_video_params(sess, hooks, false)
+    let video = HostVideoPipeline.open(vparams, h.cfg.trace_host_path) catch {
+        e => {
+            sess.close(.ProtocolError, e.detail)
+            h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+            fail move e
+        }
+    }
+    h.run_accepted_session(move sess, move video, hooks.resolved_profile)?
 }
 
 /// Stops the host, clears `host.ready`, and releases transport and clipboard resources.

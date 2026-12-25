@@ -180,6 +180,91 @@ pub linear struct HostVideoPipeline {
     priv last_encode_us: u32,
 }
 
+/// Opens a synthetic Linux VA-API host video pipeline without requiring `std.sys.Env`
+/// (safe to run inside `fork` tasks and headless benchmarks).
+pub fn HostVideoPipeline.open_synth(
+    params: HostVideoParams,
+    trace_path: str,
+) -> HostVideoPipeline needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+} fails { SessionError } {
+    let va_codec = vaapi_codec_from_encode(params.codec)?
+    let va_chroma = if va_codec is .H264 {
+        planck.encode_vaapi.Chroma.Nv12
+    } else {
+        vaapi_chroma_from_encode(params.chroma)
+    }
+
+    let eff_w = if params.width > 0u32 { params.width } else { 1920u32 }
+    let eff_h = if params.height > 0u32 { params.height } else { 1080u32 }
+    let eff_fps = if params.fps > 0u32 { params.fps } else { 60u32 }
+    let eff_kbps = std.num.clamp(
+        if params.bitrate_kbps > 0u32 { params.bitrate_kbps } else { 20_000u32 },
+        MIN_BITRATE_KBPS,
+        MAX_BITRATE_KBPS,
+    )
+    let eff_slices = if params.slices > 0u32 { params.slices } else { 1u32 }
+    let src_fmt: planck.capture.Format = if va_chroma.is_ten_bit() { .P010 } else { .Nv12 }
+    let synth_ring = build_synth_ring(eff_w, eff_h, va_chroma)
+
+    let adapter = select_vaapi_adapter(params.adapter_match)
+    let enc_cfg = planck.encode_vaapi.Config {
+        codec: va_codec,
+        chroma: va_chroma,
+        source: src_fmt,
+        width: eff_w,
+        height: eff_h,
+        fps: eff_fps,
+        bitrate_kbps: eff_kbps,
+        slices: eff_slices,
+    }
+    let encoder = planck.encode_vaapi.Encoder.open(adapter, enc_cfg) catch {
+        ee => fail err_from_vaapi_enc(ee)
+    }
+
+    let period_ns = 1_000_000_000u64 / eff_fps.to_u64()
+    let eff_params = HostVideoParams {
+        codec: params.codec,
+        chroma: if va_chroma.is_ten_bit() { .P010 } else { .Nv12 },
+        width: eff_w,
+        height: eff_h,
+        fps: eff_fps,
+        bitrate_kbps: eff_kbps,
+        slices: eff_slices,
+        adapter_match: params.adapter_match.clone(),
+        source: .Synth,
+    }
+
+    HostVideoPipeline {
+        params: move eff_params,
+        frames_encoded: 0u64,
+        keyframes: 0u64,
+        dropped: 0u64,
+        last_bitrate_kbps: eff_kbps,
+        encode_ms: LatencyWindow.new(LATENCY_WINDOW),
+        rate: RateTracker.new(),
+        tracer: HostTracer.from_path(trace_path),
+        encoder: move encoder,
+        va_chroma,
+        synth_ring: move synth_ring,
+        live_source: .None,
+        enc_buf: std.bytes.Bytes.with_capacity(2u64 * 1024u64 * 1024u64),
+        frame_id: 0u32,
+        force_idr: true,
+        recovery_next: false,
+        period_ns,
+        next_frame_ns: 0u64,
+        phase: planck.phaselock.Controller.new(planck.phaselock.ControllerConfig {
+            frame_period: period_ns.to_i64(),
+            steerable: true,
+        }),
+        last_capture_us: 0u32,
+        last_encode_us: 0u32,
+    }
+}
+
 /// Opens a Linux VA-API host video pipeline for `params` (synthetic or live display).
 pub fn HostVideoPipeline.open(
     params: HostVideoParams,
@@ -191,6 +276,9 @@ pub fn HostVideoPipeline.open(
     planck.encode_vaapi.Native,
     planck.capture_linux.Native,
 } fails { SessionError } {
+    if params.source is .Synth {
+        return HostVideoPipeline.open_synth(params, trace_path)?
+    }
     let va_codec = vaapi_codec_from_encode(params.codec)?
     let va_chroma = if va_codec is .H264 {
         planck.encode_vaapi.Chroma.Nv12
