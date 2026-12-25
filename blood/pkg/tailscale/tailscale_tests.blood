@@ -1,0 +1,337 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// Unit and mock Unix-socket / TCP LocalAPI tests for `planck.tailscale`.
+namespace planck.tailscale
+
+priv const FAKE_STATUS: str = "{\"BackendState\":\"Running\",\"Self\":{\"ID\":\"nSELF\",\"HostName\":\"mac\",\"DNSName\":\"mac.tail.ts.net.\",\"OS\":\"macOS\",\"UserID\":42,\"TailscaleIPs\":[\"100.74.237.90\",\"fd7a:115c:a1e0::1\"],\"Online\":true,\"Relay\":\"den\"},\"Peer\":{\"nodekey:b\":{\"ID\":\"nFAR\",\"HostName\":\"laptop\",\"DNSName\":\"laptop.tail.ts.net.\",\"OS\":\"linux\",\"UserID\":7,\"TailscaleIPs\":[\"100.83.24.50\"],\"Online\":true,\"CurAddr\":\"\",\"Relay\":\"sea\"},\"nodekey:a\":{\"ID\":\"nBIG\",\"HostName\":\"bigboi\",\"DNSName\":\"bigboi.tail.ts.net.\",\"OS\":\"windows\",\"UserID\":42,\"TailscaleIPs\":[\"100.104.23.37\"],\"Online\":true,\"CurAddr\":\"192.168.188.126:41641\",\"Relay\":\"den\"}},\"User\":{\"42\":{\"ID\":42,\"LoginName\":\"chris@example.org\"},\"7\":{\"ID\":7,\"LoginName\":\"guest@example.org\"}}}"
+
+priv const WHOIS_SAME_USER: str = "{\"Node\":{\"StableID\":\"nBIG\",\"Name\":\"bigboi.tail.ts.net.\",\"ComputedName\":\"bigboi\",\"Hostinfo\":{\"Hostname\":\"bigboi\"}},\"UserProfile\":{\"ID\":42,\"LoginName\":\"chris@example.org\"}}"
+priv const WHOIS_OTHER_USER: str = "{\"Node\":{\"StableID\":\"nFAR\",\"Name\":\"laptop.tail.ts.net.\",\"Hostinfo\":{\"Hostname\":\"laptop\"}},\"UserProfile\":{\"ID\":7,\"LoginName\":\"guest@example.org\"}}"
+priv const WHOIS_TAGGED: str = "{\"Node\":{\"StableID\":\"nTAG\",\"Name\":\"srv.tail.ts.net.\",\"ComputedName\":\"srv\",\"Hostinfo\":{}},\"UserProfile\":{\"ID\":0,\"LoginName\":\"tagged-devices\"}}"
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0 {
+        out.push_byte('0')
+        return
+    }
+    let digits: Vec<u8> = []
+    let x: u64 = v
+    while x > 0 {
+        digits.push(std.enc.hex_digit_lower(x & 15))
+        x = x >> 4
+    }
+    let i: u64 = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn handle_mock_conn(conn: std.os.Fd, expected_token: str, status_json: str, chunked: bool) needs { std.sys.Net } {
+    let req_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        let got: u64 = (try std.sys.Net.recv_upto(conn, mut req_buf, 1024)).ok() ?? 0
+        if got == 0 { break }
+        if find_header_end(req_buf.view_of()) is .Some(_) { break }
+    }
+    let req_text: str = (try std.text.from_utf8_slice(req_buf.view_of())).ok() ?? ""
+    let lines: Vec<str> = req_text.lines()
+    if lines.is_empty() { return }
+
+    // Parse "GET <path> HTTP/1.1"
+    let first: str = lines[0].trim()
+    let sp1: u64 = (try first.find(" ")).ok() ?? 0
+    let after: str = first[sp1 + 1..]
+    let sp2: u64 = (try after.find(" ")).ok() ?? after.len()
+    let req_path: str = after[0..sp2]
+
+    let host_ok: bool = false
+    let auth_header: str = ""
+    for i in 1..lines.len() {
+        let ln: str = lines[i].trim()
+        if (try ln.find(":")) is .Ok(c) {
+            let k: str = ln[0..c].trim()
+            let v: str = ln[c + 1..].trim()
+            if eq_ignore_ascii_case(k, "host") && v == "local-tailscaled.sock" {
+                host_ok = true
+            } else if eq_ignore_ascii_case(k, "authorization") {
+                auth_header = v.clone()
+            }
+        }
+    }
+
+    let status_line: str = "200 OK"
+    let body: str = ""
+    if !host_ok {
+        status_line = "403 Forbidden"
+        body = "bad host"
+    } else if !expected_token.is_empty() {
+        let want_cred: str = ":$expected_token"
+        let want_hdr: str = "Basic ${std.enc.base64_str(want_cred, std.enc.Base64.Standard)}"
+        if auth_header != want_hdr {
+            status_line = "401 Unauthorized"
+            body = "auth required"
+        }
+    }
+
+    if status_line == "200 OK" {
+        if req_path == "/localapi/v0/status" {
+            body = status_json.clone()
+        } else if req_path == "/localapi/v0/whois?addr=100.104.23.37%3A5000" || req_path == "/localapi/v0/whois?addr=100.104.23.37" {
+            body = WHOIS_SAME_USER
+        } else if req_path == "/localapi/v0/whois?addr=100.83.24.50%3A5000" {
+            body = WHOIS_OTHER_USER
+        } else if req_path == "/localapi/v0/whois?addr=100.88.88.88" {
+            body = WHOIS_TAGGED
+        } else {
+            status_line = "404 Not Found"
+            body = "no match for IP:port"
+        }
+    }
+
+    let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 ")
+    resp.push_str(status_line)
+    if chunked {
+        resp.push_str("\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        let body_bytes: Vec<u8> = std.bytes.of_str(body)
+        if body_bytes.len() > 0 {
+            let split: u64 = if body_bytes.len() > 16 { 16 } else { body_bytes.len() }
+            push_hex_u64(mut resp, split)
+            resp.push_str("\r\n")
+            resp.push_bytes(body_bytes[0..split])
+            resp.push_str("\r\n")
+            if split < body_bytes.len() {
+                push_hex_u64(mut resp, body_bytes.len() - split)
+                resp.push_str("\r\n")
+                resp.push_bytes(body_bytes[split..])
+                resp.push_str("\r\n")
+            }
+        }
+        resp.push_str("0\r\n\r\n")
+    } else {
+        resp.push_str("\r\nContent-Length: ")
+        resp.push_u64(body.len())
+        resp.push_str("\r\nConnection: close\r\n\r\n")
+        resp.push_str(body)
+    }
+    let _ = try std.sys.Net.send(conn, resp.view_of())
+}
+
+priv fn serve_n_unix(listener: std.os.Fd, count: u64, expected_token: str, status_json: str, chunked: bool) needs { std.sys.Unix, std.sys.Net } {
+    for _ in 0..count {
+        if (try std.sys.Unix.accept(listener)) is .Ok(conn) {
+            handle_mock_conn(conn, expected_token, status_json, chunked)
+            std.sys.Net.close_quiet(move conn)
+        }
+    }
+}
+
+priv fn serve_n_tcp(listener: std.os.Fd, count: u64, expected_token: str, status_json: str) needs { std.sys.Net } {
+    for _ in 0..count {
+        if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+            handle_mock_conn(conn, expected_token, status_json, false)
+            std.sys.Net.close_quiet(move conn)
+        }
+    }
+}
+
+test "status over Unix socket decodes self, sorted peers, and relay flags" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("pts")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sock: str = std.path.join(td.path(), "ts.sock")
+        let ln: std.os.Fd = std.sys.Unix.listen(sock, 8)?
+        defer std.sys.Net.close_quiet(move ln)
+
+        let st_res: Result<Status, TailscaleError> = scope {
+            let srv = fork {
+                serve_n_unix(ln, 1, "", FAKE_STATUS, false)
+            }
+            let client: Client = Client.new_unix(sock)
+            let res: Result<Status, TailscaleError> = try client.status()
+            let _ = std.tasks.Task.join_ok(move srv)
+            res
+        }
+        let st: Status = st_res?
+        assert st.backend_state == "Running"
+        assert st.self_node.id == "nSELF"
+        assert st.self_node.user_login == "chris@example.org"
+        assert st.self_node.tailscale_ips.len() == 2
+        assert st.peers.len() == 2
+
+        // Sorted by DNSName: bigboi.tail.ts.net. < laptop.tail.ts.net.
+        let big: Node = st.peers[0].clone()
+        let far: Node = st.peers[1].clone()
+        assert big.host_name == "bigboi" && big.direct && big.cur_addr == "192.168.188.126:41641"
+        assert big.tailscale_ips[0] == std.sys.IpAddr.parse("100.104.23.37")?
+        assert far.host_name == "laptop" && !far.direct && far.relay == "sea" && far.user_login == "guest@example.org"
+    }
+}
+
+test "whois identifies same-user, other-user, tagged device, 404, and invalid address" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("pts")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sock: str = std.path.join(td.path(), "ts.sock")
+        let ln: std.os.Fd = std.sys.Unix.listen(sock, 16)?
+        defer std.sys.Net.close_quiet(move ln)
+
+        let (r1, r2, r3, nf, bad) = scope {
+            // 4 whois calls × 2 HTTP requests each (status + whois) = 8 requests
+            let srv = fork {
+                serve_n_unix(ln, 8, "", FAKE_STATUS, false)
+            }
+            let c: Client = Client.new_unix(sock)
+            let o1: Result<PeerIdentity, TailscaleError> = try c.whois("100.104.23.37:5000")
+            let o2: Result<PeerIdentity, TailscaleError> = try c.whois("100.83.24.50:5000")
+            let o3: Result<PeerIdentity, TailscaleError> = try c.whois("100.88.88.88")
+            let o4: Result<PeerIdentity, TailscaleError> = try c.whois("100.99.99.99:5000")
+            let o5: Result<PeerIdentity, TailscaleError> = try c.whois("not-an-ip")
+            let _ = std.tasks.Task.join_ok(move srv)
+            (o1, o2, o3, o4, o5)
+        }
+
+        let id1: PeerIdentity = r1?
+        assert id1.is_same_user && id1.node_id == "nBIG" && id1.host_name == "bigboi"
+        assert id1.login_name == "chris@example.org" && id1.user_id == 42
+
+        let id2: PeerIdentity = r2?
+        assert !id2.is_same_user && id2.login_name == "guest@example.org"
+
+        // Tagged device (UserID == 0, empty Hostinfo.Hostname -> falls back to ComputedName)
+        let id3: PeerIdentity = r3?
+        assert !id3.is_same_user && id3.host_name == "srv" && id3.user_id == 0
+
+        assert nf is .Err(.PeerNotFound { .. })
+        assert bad is .Err(.InvalidAddress { .. })
+    }
+}
+
+test "path_info reports direct vs DERP relay and unmaps IPv4-mapped IPv6" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("pts")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sock: str = std.path.join(td.path(), "ts.sock")
+        let ln: std.os.Fd = std.sys.Unix.listen(sock, 8)?
+        defer std.sys.Net.close_quiet(move ln)
+
+        let ip1: std.sys.IpAddr = std.sys.IpAddr.parse("100.104.23.37")?
+        let ip2: std.sys.IpAddr = std.sys.IpAddr.parse("::ffff:100.83.24.50")?
+        let ip3: std.sys.IpAddr = std.sys.IpAddr.parse("100.1.2.3")?
+
+        let (r1, r2, r3) = scope {
+            let srv = fork {
+                serve_n_unix(ln, 3, "", FAKE_STATUS, true)
+            }
+            let c: Client = Client.new_unix(sock)
+            let o1: Result<PathInfo, TailscaleError> = try c.path_info(ip1)
+            let o2: Result<PathInfo, TailscaleError> = try c.path_info(ip2)
+            let o3: Result<PathInfo, TailscaleError> = try c.path_info(ip3)
+            let _ = std.tasks.Task.join_ok(move srv)
+            (o1, o2, o3)
+        }
+
+        assert r1? == PathInfo {
+            direct: true,
+            relay: "den",
+            mtu: TUNNEL_MTU,
+            recommended_max_bitrate_kbps: DIRECT_MAX_BITRATE_KBPS,
+        }
+        assert r2? == PathInfo {
+            direct: false,
+            relay: "sea",
+            mtu: TUNNEL_MTU,
+            recommended_max_bitrate_kbps: RELAY_MAX_BITRATE_KBPS,
+        }
+        assert r3 is .Err(.PeerNotFound { .. })
+    }
+}
+
+test "TCP LocalAPI Basic Auth token enforcement" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ln: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move ln)
+        let port: u16 = std.sys.Net.local_port(ln)?
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+
+        let (ok_res, unauth) = scope {
+            let srv = fork {
+                serve_n_tcp(ln, 2, "s3cret", FAKE_STATUS)
+            }
+            let ok_client: Client = Client.new_tcp(addr, "s3cret")
+            let r1: Result<Status, TailscaleError> = try ok_client.status()
+            let bad_client: Client = Client.new_tcp(addr, "")
+            let r2: Result<Status, TailscaleError> = try bad_client.status()
+            let _ = std.tasks.Task.join_ok(move srv)
+            (r1, r2)
+        }
+        let st: Status = ok_res?
+        assert st.self_node.id == "nSELF"
+        assert unauth is .Err(.Http { code: 401u16, .. })
+    }
+}
+
+test "parse_status_json handles pure JSON payload and Unavailable endpoint" {
+    let st: Status = parse_status_json(std.bytes.of_str(FAKE_STATUS))?
+    assert st.self_node.id == "nSELF"
+    assert st.peers.len() == 2 && st.peers[0].online && st.peers[0].tailscale_ips[0].text() == "100.104.23.37"
+    provide { std.sys.Host } {
+        let c: Client = Client { endpoint: .Unavailable, timeout_ns: DEFAULT_TIMEOUT_NS, cli_fallback: false }
+        assert (try c.status()) is .Err(.NotRunning { .. })
+    }
+}
+
+test "not running handles absent socket and stopped backend state" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("pts")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let missing: Client = Client.new_unix(std.path.join(td.path(), "absent.sock"))
+        let r1: Result<Status, TailscaleError> = try missing.status()
+        assert r1 is .Err(.NotRunning { .. })
+
+        let sock: str = std.path.join(td.path(), "stopped.sock")
+        let ln: std.os.Fd = std.sys.Unix.listen(sock, 4)?
+        defer std.sys.Net.close_quiet(move ln)
+
+        scope {
+            let srv = fork {
+                serve_n_unix(ln, 2, "", "{\"BackendState\":\"Stopped\",\"Self\":{\"ID\":\"x\"}}", false)
+            }
+            let stopped: Client = Client.new_unix(sock)
+            assert (try stopped.status()) is .Err(.NotRunning { .. })
+            assert (try stopped.whois("100.104.23.37")) is .Err(.NotRunning { .. })
+
+            let _ = std.tasks.Task.join_ok(move srv)
+        }
+    }
+}
+
+test "timeout cancels hung LocalAPI daemon promptly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("pts")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let sock: str = std.path.join(td.path(), "hung.sock")
+        let ln: std.os.Fd = std.sys.Unix.listen(sock, 4)?
+        defer std.sys.Net.close_quiet(move ln)
+        let release: std.sync.WaitFlag = std.sync.WaitFlag.new()
+
+        scope {
+            let srv = fork {
+                if (try std.sys.Unix.accept(ln)) is .Ok(conn) {
+                    let _ = release.wait_timeout(2_000_000_000)
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+            let c: Client = Client.new_unix(sock).with_timeout_ms(100)
+            let t0: u64 = std.sys.Clock.now()
+            let res: Result<Status, TailscaleError> = try c.status()
+            let elapsed_ns: u64 = std.sys.Clock.now() - t0
+            release.notify_all()
+            let _ = std.tasks.Task.join_ok(move srv)
+            assert res is .Err(.Timeout)
+            assert elapsed_ns < 2_000_000_000
+        }
+        std.sync.WaitFlag.close(move release)
+    }
+}

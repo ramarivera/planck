@@ -1,0 +1,108 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// Local route lookup and interface probing for Planck.
+namespace planck.linkinfo
+
+/// Narrow POSIX FFI service querying the kernel route source address (`connect` + `getsockname`
+/// + `getifaddrs`) without sending packets. Wire with `provide { planck.linkinfo.RouteSys }`.
+@target(os: "linux", os: "macos")
+pub shareable extern service RouteSys {
+    priv fn route_iface(is_v6: i32, addr: [u8], mut name_out: [u8]) -> i32 fails { std.os.Errno } = "planck_linkinfo_route_iface";
+}
+
+/// Unmaps an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) into an IPv4 address.
+pub fn unmap_ip(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V4(_) => ip,
+        .V6(v6) => {
+            let b: [u8; 16] = v6.octets()
+            let is_mapped: bool = b[0] == 0u8 && b[1] == 0u8 && b[2] == 0u8 && b[3] == 0u8
+                && b[4] == 0u8 && b[5] == 0u8 && b[6] == 0u8 && b[7] == 0u8
+                && b[8] == 0u8 && b[9] == 0u8 && b[10] == 0xFFu8 && b[11] == 0xFFu8
+            if is_mapped {
+                std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]]))
+            } else {
+                ip
+            }
+        }
+    }
+}
+
+/// Reads the live IPv4 default-route interface name from `/proc/net/route`.
+pub fn default_route_interface() -> str needs { std.sys.Fs } fails { LinkError } {
+    let text: str = try {
+        std.sys.Fs.read_text(DEFAULT_PROC_ROUTE)?
+    } catch {
+        std.Malformed { .. } => fail LinkError.Route { message: "non-utf8 /proc/net/route" },
+        e => fail LinkError.Route { message: "$e" },
+    }
+    proc_route_default(text)?
+}
+
+/// Probes live sysfs metadata (wired/speed/MTU/lan_datagram) for an interface by name.
+pub fn probe_interface(name: str) -> InterfaceInfo needs { std.sys.Fs } fails { LinkError } {
+    sysfs_interface_info(DEFAULT_SYS_CLASS_NET, name)?
+}
+
+/// Returns the local interface name that routes to `remote`, asking the kernel first
+/// (UDP connect + getsockname + getifaddrs) and falling back to `/proc/net/route`.
+pub fn route_interface(remote: std.sys.IpAddr) -> str needs { RouteSys, std.sys.Fs } fails { LinkError } {
+    let clean: std.sys.IpAddr = unmap_ip(remote)
+    let buf: [u8; 256] = [0u8; 256]
+    let kernel_res: Result<i32, std.os.Errno> = match clean {
+        .V4(v4) => {
+            let octs: [u8; 4] = v4.octets()
+            try RouteSys.route_iface(0i32, octs, mut buf)
+        }
+        .V6(v6) => {
+            let octs: [u8; 16] = v6.octets()
+            try RouteSys.route_iface(1i32, octs, mut buf)
+        }
+    }
+    match kernel_res {
+        .Ok(n) if n > 0 => {
+            let len: u64 = n.to_u64()
+            let s: str = try {
+                std.text.from_utf8_slice(buf[..len])?
+            } catch {
+                std.Malformed { .. } => fail LinkError.Route { message: "non-utf8 interface name" },
+            }
+            s
+        }
+        .Ok(_) => fail LinkError.NoInterface,
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                fail LinkError.NoInterface
+            }
+            default_route_interface()?
+        }
+    }
+}
+
+/// Probes the local interface that routes to `remote` and returns its link, speed, MTU,
+/// and LAN datagram capability.
+pub fn route(remote: std.sys.IpAddr) -> InterfaceInfo needs { RouteSys, std.sys.Fs } fails { LinkError } {
+    let name: str = route_interface(remote)?
+    probe_interface(name)?
+}
+
+/// Convenience wrapper matching Go's `linkinfo.Route(remote) (name, link, err)`.
+pub fn route_link(remote: std.sys.IpAddr) -> (str, planck.defaults.Link) needs { RouteSys, std.sys.Fs } fails { LinkError } {
+    let info: InterfaceInfo = route(remote)?
+    (info.name, info.link)
+}
+
+/// Pure-`std.sys.Fs` route probe using `/proc/net/route` and `/sys/class/net` (no FFI).
+pub fn route_via_proc(remote: std.sys.IpAddr) -> InterfaceInfo needs { std.sys.Fs } fails { LinkError } {
+    let text: str = try {
+        std.sys.Fs.read_text(DEFAULT_PROC_ROUTE)?
+    } catch {
+        std.Malformed { .. } => fail LinkError.Route { message: "non-utf8 /proc/net/route" },
+        e => fail LinkError.Route { message: "$e" },
+    }
+    let clean: std.sys.IpAddr = unmap_ip(remote)
+    let name: str = match clean {
+        .V4(v4) => proc_route_for_ipv4(text, v4)?,
+        .V6(_) => proc_route_default(text)?,
+    }
+    probe_interface(name)?
+}

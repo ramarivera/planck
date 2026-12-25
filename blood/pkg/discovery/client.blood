@@ -1,0 +1,447 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// Client-side discovery scanner: LAN beacon listener, unicast/broadcast prober,
+/// and Tailscale peer prober.
+namespace planck.discovery
+
+/// Bitrate ceiling (kbps) sustained on wired LAN (150 Mbps).
+pub const LAN_MAX_BITRATE_KBPS: i64 = 150_000
+
+/// Resend cadence for unicast/broadcast discovery probes (100 ms).
+pub const PROBE_RETRY_NS: u64 = 100_000_000
+
+/// Network path classification ordered from best to worst.
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub enum PathKind {
+    LanDirect
+    TailscaleDirect
+    TailscaleDerp
+}
+
+pub fn PathKind.as_str(k: PathKind) -> str {
+    match k {
+        .LanDirect => "lan-direct",
+        .TailscaleDirect => "tailscale-direct",
+        .TailscaleDerp => "tailscale-derp",
+    }
+}
+
+/// Bitrate ceiling in kbps for a path kind.
+pub fn PathKind.recommended_max_bitrate_kbps(k: PathKind) -> i64 {
+    match k {
+        .LanDirect => LAN_MAX_BITRATE_KBPS,
+        .TailscaleDirect => planck.tailscale.DIRECT_MAX_BITRATE_KBPS,
+        .TailscaleDerp => planck.tailscale.RELAY_MAX_BITRATE_KBPS,
+    }
+}
+
+/// One way to reach a host for multi-path racing.
+/// When `host_id` is non-empty, the reply beacon's `host_id` must match.
+@derive(std.Eq, std.Show)
+pub struct Candidate {
+    pub host_id: str = ""
+    pub kind: PathKind = PathKind.LanDirect
+    pub addr: std.sys.SocketAddr = std.sys.SocketAddr.unspecified(0u16)
+}
+
+/// Host discovered via LAN beacon or probe reply.
+@derive(std.Eq, std.Show)
+pub struct Announcement {
+    pub beacon: Beacon = Beacon {}
+    pub addr: std.sys.SocketAddr = std.sys.SocketAddr.unspecified(0u16)
+    pub kind: PathKind = PathKind.LanDirect
+    pub rtt_ns: u64 = 0
+}
+
+/// Converts an `Announcement` into a racing `Candidate`.
+pub fn Announcement.candidate(a: Announcement) -> Candidate {
+    Candidate {
+        host_id: a.beacon.host_id.clone(),
+        kind: a.kind,
+        addr: a.addr,
+    }
+}
+
+priv fn unmap_socket_addr(a: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    let ip: std.sys.IpAddr = planck.tailscale.unmap_ip(a.ip())
+    std.sys.SocketAddr.from_ip(ip, a.port())
+}
+
+priv fn random_nonce() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    let bytes: Vec<u8> = match try std.sys.Random.bytes(8) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    if bytes.len() < 8 {
+        return std.sys.Clock.now() | 1u64
+    }
+    let n: u64 = bytes[0].to_u64()
+        | (bytes[1].to_u64() << 8)
+        | (bytes[2].to_u64() << 16)
+        | (bytes[3].to_u64() << 24)
+        | (bytes[4].to_u64() << 32)
+        | (bytes[5].to_u64() << 40)
+        | (bytes[6].to_u64() << 48)
+        | (bytes[7].to_u64() << 56)
+    n | 1u64
+}
+
+/// Listens for LAN beacons arriving on `conn` until `cancel` is signalled.
+pub fn listen(
+    conn: std.os.Fd,
+    cancel: std.tasks.CancelSource,
+    on_found: Announcement -> (),
+) needs { std.sys.Net, std.sys.Poll } fails { DiscoveryError } {
+    try {
+        std.sys.Net.set_nonblocking(conn, true)?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: listen set_nonblocking: $e" },
+    }
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: listen poll open: $e" },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let tok: std.sys.Token = std.sys.Token { raw: POLL_TOKEN_UDP }
+    try {
+        std.sys.Poll.register_fd(mut poller, conn.borrow(), tok, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: listen poll register: $e" },
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_MESSAGE_LEN + 64)
+    while !cancel.is_cancelled() {
+        buf.clear()
+        let recv_res: Result<std.sys.DatagramInfo, std.sys.IoError> =
+            try std.sys.Net.recv_from(conn, mut buf, MAX_MESSAGE_LEN + 1)
+        match recv_res {
+            .Ok(info) => {
+                if (try decode_message(buf.view_of())) is .Ok(m) && (m.kind is .Beacon) {
+                    if m.beacon is .Some(b) {
+                        on_found(Announcement {
+                            beacon: b,
+                            addr: unmap_socket_addr(info.addr),
+                            kind: .LanDirect,
+                            rtt_ns: 0,
+                        })
+                    }
+                }
+            }
+            .Err(_) => {
+                match try std.sys.Poll.wait(mut poller, mut events, .Some(SERVE_POLL_SLICE_NS)) {
+                    .Ok(_) | .Err(_) => {}
+                }
+            }
+        }
+    }
+    fail DiscoveryError.Cancelled
+}
+
+/// Probes the host at `addr` for its beacon and measures the monotonic round-trip time (ns).
+/// Resends every 100 ms until a nonce-matched reply arrives, `timeout_ns` expires, or `cancel` fires.
+pub fn probe(
+    addr: std.sys.SocketAddr,
+    timeout_ns: u64,
+    cancel: std.tasks.CancelSource,
+) -> (Beacon, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DiscoveryError } {
+    let dst: std.sys.SocketAddr = unmap_socket_addr(addr)
+    let bind_addr: std.sys.SocketAddr = if dst.is_v6() {
+        std.sys.SocketAddr.unspecified_v6(0u16)
+    } else {
+        std.sys.SocketAddr.unspecified(0u16)
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Net.socket(dst.family(), std.sys.SockKind.Datagram)?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: probe socket: $e" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    try {
+        std.sys.Net.bind(fd, bind_addr)?
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: probe bind: $e" },
+    }
+
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: probe poll open: $e" },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let tok: std.sys.Token = std.sys.Token { raw: POLL_TOKEN_UDP }
+    try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: probe poll register: $e" },
+    }
+
+    let sent: Map<u64, u64> = Map.new()
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = if timeout_ns > 0 { start_ns + timeout_ns } else { 0 }
+    let next_send_ns: u64 = start_ns
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_MESSAGE_LEN + 64)
+
+    loop {
+        if cancel.is_cancelled() {
+            fail DiscoveryError.Cancelled
+        }
+        let now: u64 = std.sys.Clock.now()
+        if deadline_ns > 0 && now >= deadline_ns {
+            fail DiscoveryError.Timeout
+        }
+        if now >= next_send_ns {
+            let nonce: u64 = random_nonce()
+            let pkt: Vec<u8> = encode_message(Message {
+                version: PROTOCOL_VERSION,
+                kind: .Probe,
+                nonce,
+                beacon: .None,
+            })?
+            let send_ts: u64 = std.sys.Clock.now()
+            sent.insert(nonce, send_ts)
+            let send_res: Result<u64, std.sys.IoError> = try std.sys.Net.send_to(fd, dst, pkt)
+            if send_res is .Err(e) && sent.len() == 1 {
+                fail DiscoveryError.Io { message: "discovery: probe send: $e" }
+            }
+            next_send_ns = send_ts + PROBE_RETRY_NS
+        }
+
+        // Drain any arrived replies before sleeping in poll.
+        let drained_would_block: bool = false
+        while !drained_would_block {
+            buf.clear()
+            let recv_res: Result<std.sys.DatagramInfo, std.sys.IoError> =
+                try std.sys.Net.recv_from(fd, mut buf, MAX_MESSAGE_LEN + 1)
+            match recv_res {
+                .Ok(_) => {
+                    if (try decode_message(buf.view_of())) is .Ok(m) && (m.kind is .Reply) {
+                        if sent.lookup(m.nonce) is .Some(sent_at) {
+                            if m.beacon is .Some(b) {
+                                let recv_ts: u64 = std.sys.Clock.now()
+                                let rtt: u64 = if recv_ts > sent_at { recv_ts - sent_at } else { 1 }
+                                return (b, rtt)
+                            }
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if e.kind is .WouldBlock {
+                        drained_would_block = true
+                    } else {
+                        drained_would_block = true
+                    }
+                }
+            }
+        }
+
+        let after_ns: u64 = std.sys.Clock.now()
+        if deadline_ns > 0 && after_ns >= deadline_ns {
+            fail DiscoveryError.Timeout
+        }
+        let wait_ns: u64 = 15_000_000
+        if next_send_ns > after_ns {
+            let until_send: u64 = next_send_ns - after_ns
+            if until_send < wait_ns { wait_ns = until_send }
+        } else {
+            wait_ns = 1_000_000
+        }
+        if deadline_ns > 0 {
+            let until_dl: u64 = deadline_ns - after_ns
+            if until_dl < wait_ns { wait_ns = until_dl }
+        }
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns)) {
+            .Ok(_) | .Err(_) => {}
+        }
+    }
+}
+
+/// Probes every address in `dst` (e.g. `broadcast_addrs(DEFAULT_PORT)`), resending three times
+/// (at 0 ms, +100 ms, +300 ms), reporting every reply via `on_found` until `timeout_ns` expires
+/// or `cancel` fires.
+pub fn probe_all(
+    dst: [std.sys.SocketAddr],
+    timeout_ns: u64,
+    cancel: std.tasks.CancelSource,
+    on_found: Announcement -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, DiscSys } fails { DiscoveryError } {
+    if dst.is_empty() { return }
+    let fd: std.os.Fd = open_udp(std.sys.SocketAddr.unspecified(0u16), UdpOptions { broadcast: true, reuse: false })?
+    defer std.sys.Net.close_quiet(move fd)
+
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: probe_all set_nonblocking: $e" },
+    }
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: probe_all poll open: $e" },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let tok: std.sys.Token = std.sys.Token { raw: POLL_TOKEN_UDP }
+    try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: probe_all poll register: $e" },
+    }
+
+    let sent: Map<u64, u64> = Map.new()
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = if timeout_ns > 0 { start_ns + timeout_ns } else { 0 }
+    let round: u64 = 0
+    let next_round_ns: u64 = start_ns
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_MESSAGE_LEN + 64)
+
+    loop {
+        if cancel.is_cancelled() { return }
+        let now: u64 = std.sys.Clock.now()
+        if deadline_ns > 0 && now >= deadline_ns { return }
+
+        if round < 3 && now >= next_round_ns {
+            for i in 0..dst.len() {
+                let nonce: u64 = random_nonce()
+                let pkt: Vec<u8> = encode_message(Message {
+                    version: PROTOCOL_VERSION,
+                    kind: .Probe,
+                    nonce,
+                    beacon: .None,
+                })?
+                sent.insert(nonce, std.sys.Clock.now())
+                match try std.sys.Net.send_to(fd, dst[i], pkt) {
+                    .Ok(_) | .Err(_) => {}
+                }
+            }
+            round += 1
+            next_round_ns = std.sys.Clock.now() + round * PROBE_RETRY_NS
+        }
+
+        let drained: bool = false
+        while !drained {
+            buf.clear()
+            let recv_res: Result<std.sys.DatagramInfo, std.sys.IoError> =
+                try std.sys.Net.recv_from(fd, mut buf, MAX_MESSAGE_LEN + 1)
+            match recv_res {
+                .Ok(info) => {
+                    if (try decode_message(buf.view_of())) is .Ok(m) && (m.kind is .Reply) {
+                        if sent.lookup(m.nonce) is .Some(sent_at) {
+                            if m.beacon is .Some(b) {
+                                let recv_ts: u64 = std.sys.Clock.now()
+                                let rtt: u64 = if recv_ts > sent_at { recv_ts - sent_at } else { 1 }
+                                on_found(Announcement {
+                                    beacon: b,
+                                    addr: unmap_socket_addr(info.addr),
+                                    kind: .LanDirect,
+                                    rtt_ns: rtt,
+                                })
+                            }
+                        }
+                    }
+                }
+                .Err(_) => drained = true,
+            }
+        }
+
+        let after_ns: u64 = std.sys.Clock.now()
+        if deadline_ns > 0 && after_ns >= deadline_ns { return }
+        let wait_ns: u64 = 15_000_000
+        if round < 3 && next_round_ns > after_ns {
+            let until_round: u64 = next_round_ns - after_ns
+            if until_round < wait_ns { wait_ns = until_round }
+        }
+        if deadline_ns > 0 {
+            let until_dl: u64 = deadline_ns - after_ns
+            if until_dl < wait_ns { wait_ns = until_dl }
+        }
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns)) {
+            .Ok(_) | .Err(_) => {}
+        }
+    }
+}
+
+priv fn prefer_ipv4(ips: Vec<std.sys.IpAddr>) -> Option<std.sys.IpAddr> {
+    for ip in ips {
+        if ip is .V4(_) {
+            return .Some(ip)
+        }
+    }
+    if ips.len() > 0 {
+        return .Some(ips[0])
+    }
+    .None
+}
+
+/// Probes every online peer in a `planck.tailscale.Status` in parallel on `port`,
+/// returning discovered hosts sorted fastest-RTT first. `timeout_ns` must be `> 0`.
+pub fn probe_tailscale_status(
+    st: planck.tailscale.Status,
+    port: u16,
+    timeout_ns: u64,
+    cancel: std.tasks.CancelSource,
+) -> Vec<Announcement> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { DiscoveryError } {
+    if timeout_ns == 0 {
+        fail DiscoveryError.DeadlineRequired
+    }
+    let targets: Vec<(std.sys.SocketAddr, PathKind)> = []
+    for i in 0..st.peers.len() {
+        if !st.peers[i].online { continue }
+        let .Some(ip) = prefer_ipv4(st.peers[i].tailscale_ips) else { continue }
+        let kind: PathKind = if st.peers[i].direct { PathKind.TailscaleDirect } else { PathKind.TailscaleDerp }
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.from_ip(ip, port)
+        targets.push((addr, kind))
+    }
+    let ch: std.sync.Channel<Announcement> = std.sync.Channel.unbounded()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..targets.len() {
+            let t = fork {
+                let (addr, kind) = targets[i]
+                if (try probe(addr, timeout_ns, cancel)) is .Ok((b, rtt_ns)) {
+                    let _ = ch.try_send(Announcement {
+                        beacon: b,
+                        addr,
+                        kind,
+                        rtt_ns,
+                    })
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        std.Vec.drain_with(move tasks) { move t =>
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+    std.sync.Channel.close(ch)
+    let found: Vec<Announcement> = std.sync.Channel.into_vec(move ch)
+    found.sort_by { a, b => a.rtt_ns.cmp(b.rtt_ns) }
+    found
+}
+
+/// Queries the local Tailscale daemon via `ts` and probes every online peer on `port`.
+/// `timeout_ns` must be `> 0`.
+pub fn probe_tailscale(
+    ts: planck.tailscale.Client,
+    port: u16,
+    timeout_ns: u64,
+    cancel: std.tasks.CancelSource,
+) -> Vec<Announcement> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { DiscoveryError } {
+    if timeout_ns == 0 {
+        fail DiscoveryError.DeadlineRequired
+    }
+    let st: planck.tailscale.Status = try {
+        ts.status()?
+    } catch {
+        e => fail DiscoveryError.Tailscale { message: "$e" },
+    }
+    probe_tailscale_status(st, port, timeout_ns, cancel)?
+}
