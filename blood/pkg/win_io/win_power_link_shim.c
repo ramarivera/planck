@@ -99,11 +99,11 @@ static void ensure_pl_api(void) {
     (void)InitOnceExecuteOnce(&g_pl_once, pl_init_once_cb, NULL, NULL);
 }
 
-int32_t planck_win_is_windows(void) {
+int32_t planck_winio_is_windows(void) {
     return 1;
 }
 
-int32_t planck_win_qpc_now_ns(int64_t *ns_out) {
+int32_t planck_winio_qpc_now_ns(int64_t *ns_out) {
     ensure_pl_api();
     if (!ns_out) {
         return PLANCK_WIN_ERR_INVALID;
@@ -145,7 +145,7 @@ static DWORD WINAPI wake_guard_thread(LPVOID param) {
     return 0;
 }
 
-void *planck_win_power_keep_awake(
+void *planck_winio_power_keep_awake(
     uint32_t flags, int32_t *err_code_out, uint32_t *win32_err_out,
     uint8_t *err_ptr, size_t err_len) {
     ensure_pl_api();
@@ -222,7 +222,7 @@ void *planck_win_power_keep_awake(
     return w;
 }
 
-void planck_win_power_release_awake(void *ctx) {
+void planck_winio_power_release_awake(void *ctx) {
     if (!ctx) {
         return;
     }
@@ -246,7 +246,7 @@ void planck_win_power_release_awake(void *ctx) {
     free(w);
 }
 
-int32_t planck_win_power_lock_screen(
+int32_t planck_winio_power_lock_screen(
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     ensure_pl_api();
     if (win32_err_out) {
@@ -286,7 +286,9 @@ static int desktop_names_equal(HDESK a, HDESK b) {
     return na[0] != 0 && wcscmp(na, nb) == 0;
 }
 
-int32_t planck_win_sync_thread_desktop(
+static _Thread_local HDESK g_pl_owned_desktop = NULL;
+
+int32_t planck_winio_sync_thread_desktop(
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     ensure_pl_api();
     if (win32_err_out) {
@@ -321,11 +323,14 @@ int32_t planck_win_sync_thread_desktop(
         pl_write_win32_err(err_ptr, err_len, "SetThreadDesktop", e);
         return PLANCK_WIN_ERR_WIN32;
     }
-    (void)g_pl_api.close_desktop(input_desk);
+    if (g_pl_owned_desktop != NULL && g_pl_owned_desktop != input_desk) {
+        (void)g_pl_api.close_desktop(g_pl_owned_desktop);
+    }
+    g_pl_owned_desktop = input_desk;
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_dpi_enter_per_monitor_v2(
+int32_t planck_winio_dpi_enter_per_monitor_v2(
     uint64_t *prev_ctx_out, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     ensure_pl_api();
     if (prev_ctx_out) {
@@ -353,7 +358,7 @@ int32_t planck_win_dpi_enter_per_monitor_v2(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_dpi_restore(
+int32_t planck_winio_dpi_restore(
     uint64_t prev_ctx, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     ensure_pl_api();
     if (win32_err_out) {
@@ -377,7 +382,7 @@ int32_t planck_win_dpi_restore(
     return PLANCK_WIN_OK;
 }
 
-static void fill_link_info(planck_win_link_info_t *dst, const IP_ADAPTER_ADDRESSES *a) {
+static void fill_link_info(planck_winio_link_info_t *dst, const IP_ADAPTER_ADDRESSES *a) {
     memset(dst, 0, sizeof(*dst));
     dst->if_index = a->IfIndex;
     dst->ipv6_if_index = a->Ipv6IfIndex;
@@ -436,8 +441,8 @@ static IP_ADAPTER_ADDRESSES *fetch_adapters(uint32_t *win32_err_out, uint8_t *er
     return NULL;
 }
 
-int32_t planck_win_link_probe_index(
-    uint32_t if_index, planck_win_link_info_t *info_out,
+int32_t planck_winio_link_probe_index(
+    uint32_t if_index, planck_winio_link_info_t *info_out,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
         *win32_err_out = 0;
@@ -465,8 +470,8 @@ int32_t planck_win_link_probe_index(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_link_list_adapters(
-    planck_win_link_info_t *out_ptr, size_t out_len, size_t *count_out,
+int32_t planck_winio_link_list_adapters(
+    planck_winio_link_info_t *out_ptr, size_t out_len, size_t *count_out,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
         *win32_err_out = 0;
@@ -492,9 +497,9 @@ int32_t planck_win_link_list_adapters(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_link_route_for_addr(
+int32_t planck_winio_link_route_for_addr(
     uint32_t is_v6, const uint8_t *addr_ptr, size_t addr_len,
-    planck_win_link_info_t *info_out, uint32_t *win32_err_out,
+    planck_winio_link_info_t *info_out, uint32_t *win32_err_out,
     uint8_t *err_ptr, size_t err_len) {
     ensure_pl_api();
     if (win32_err_out) {
@@ -533,9 +538,9 @@ int32_t planck_win_link_route_for_addr(
         pl_write_win32_err(err_ptr, err_len, "GetBestInterfaceEx", rc);
         return PLANCK_WIN_ERR_WIN32;
     }
-    return planck_win_link_probe_index(best_idx, info_out, win32_err_out, err_ptr, err_len);
+    return planck_winio_link_probe_index(best_idx, info_out, win32_err_out, err_ptr, err_len);
 }
 
 #else /* !_WIN32 */
-typedef int planck_win_power_link_non_windows_tu;
+typedef int planck_winio_power_link_non_windows_tu;
 #endif /* _WIN32 */

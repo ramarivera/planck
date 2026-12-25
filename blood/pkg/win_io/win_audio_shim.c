@@ -121,7 +121,7 @@ typedef struct win_capture_ctx {
     int64_t last_data_ns;
 } win_capture_ctx;
 
-void *planck_win_audio_capture_open(
+void *planck_winio_audio_capture_open(
     uint32_t is_mic, uint32_t endpoint_only, const uint8_t *id_ptr, size_t id_len,
     uint32_t *mode_out, uint32_t *channels_out, int32_t *err_code_out,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
@@ -253,7 +253,7 @@ fail_cap:
     return NULL;
 }
 
-int32_t planck_win_audio_capture_read(
+int32_t planck_winio_audio_capture_read(
     void *ctx, int16_t *pcm_ptr, size_t pcm_len, int64_t *pts_ns_out,
     uint32_t timeout_ms, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     if (!ctx || !pcm_ptr || pcm_len == 0) {
@@ -322,7 +322,7 @@ int32_t planck_win_audio_capture_read(
     return (int32_t)copy_n;
 }
 
-void planck_win_audio_capture_stop(void *ctx) {
+void planck_winio_audio_capture_stop(void *ctx) {
     if (!ctx) {
         return;
     }
@@ -333,12 +333,12 @@ void planck_win_audio_capture_stop(void *ctx) {
     }
 }
 
-void planck_win_audio_capture_close(void *ctx) {
+void planck_winio_audio_capture_close(void *ctx) {
     if (!ctx) {
         return;
     }
     win_capture_ctx *c = (win_capture_ctx *)ctx;
-    planck_win_audio_capture_stop(c);
+    planck_winio_audio_capture_stop(c);
     if (c->client) {
         typedef uint32_t (WINAPI *pfn_stop)(com_obj *);
         (void)((pfn_stop)c->client->vtbl[VT_CLIENT_STOP])(c->client);
@@ -387,7 +387,7 @@ static DWORD WINAPI sink_render_thread(LPVOID param) {
     int unmuted = 0;
     size_t idl = strlen(s->device_id);
     if (s->is_mic && idl > 0) {
-        planck_win_endpoint_state_t st;
+        planck_winio_endpoint_state_t st;
         if (read_endpoint_locked((const uint8_t *)s->device_id, idl, &st, NULL, NULL, 0) == PLANCK_WIN_OK && st.muted) {
             if (set_mute_locked((const uint8_t *)s->device_id, idl, 0u, NULL, NULL, 0) == PLANCK_WIN_OK) {
                 unmuted = 1;
@@ -441,6 +441,7 @@ static DWORD WINAPI sink_render_thread(LPVOID param) {
     }
     if (hr_bad(hr) || !render) {
         set_hr_err(&s->open_hr, (uint8_t *)s->open_err, sizeof(s->open_err), "GetService(IAudioRenderClient)", hr);
+        com_rel(&render);
         CloseHandle(ev);
         s->open_rc = PLANCK_WIN_ERR_HRESULT;
         goto sink_exit;
@@ -522,7 +523,7 @@ sink_exit:
     return 0;
 }
 
-void *planck_win_audio_sink_open(
+void *planck_winio_audio_sink_open(
     const uint8_t *id_ptr, size_t id_len, uint32_t channels, uint32_t is_mic,
     float input_gain_db, uint32_t max_queue_ms, int32_t *err_code_out,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
@@ -612,13 +613,13 @@ void *planck_win_audio_sink_open(
             memcpy(err_ptr, s->open_err, el);
             err_ptr[el] = 0;
         }
-        planck_win_audio_sink_close(s);
+        planck_winio_audio_sink_close(s);
         return NULL;
     }
     return s;
 }
 
-int32_t planck_win_audio_sink_write(
+int32_t planck_winio_audio_sink_write(
     void *ctx, const int16_t *pcm_ptr, size_t pcm_len,
     uint8_t *err_ptr, size_t err_len) {
     if (!ctx) {
@@ -634,22 +635,30 @@ int32_t planck_win_audio_sink_write(
     if (!pcm_ptr || pcm_len == 0) {
         return PLANCK_WIN_OK;
     }
+    size_t ch = (size_t)s->channels;
+    size_t aligned = (pcm_len / ch) * ch;
+    if (aligned == 0) {
+        return PLANCK_WIN_OK;
+    }
     EnterCriticalSection(&s->cs);
-    for (size_t i = 0; i < pcm_len; i++) {
-        if (s->ring_count == s->ring_cap) {
-            s->ring_head = (s->ring_head + 1u) % s->ring_cap;
-            s->ring_count--;
-            s->dropped++;
+    for (size_t i = 0; i < aligned; i += ch) {
+        if (s->ring_count + ch > s->ring_cap) {
+            size_t drop = (s->ring_count >= ch) ? ch : s->ring_count;
+            s->ring_head = (s->ring_head + drop) % s->ring_cap;
+            s->ring_count -= drop;
+            s->dropped += (uint64_t)drop;
         }
-        size_t tail = (s->ring_head + s->ring_count) % s->ring_cap;
-        s->ring[tail] = pcm_ptr[i];
-        s->ring_count++;
+        for (size_t c = 0; c < ch; c++) {
+            size_t tail = (s->ring_head + s->ring_count) % s->ring_cap;
+            s->ring[tail] = pcm_ptr[i + c];
+            s->ring_count++;
+        }
     }
     LeaveCriticalSection(&s->cs);
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_audio_sink_stats(
+int32_t planck_winio_audio_sink_stats(
     void *ctx, uint64_t *queued_samples_out, uint64_t *dropped_samples_out,
     uint32_t *stopped_out) {
     if (!ctx) {
@@ -670,7 +679,7 @@ int32_t planck_win_audio_sink_stats(
     return PLANCK_WIN_OK;
 }
 
-void planck_win_audio_sink_close(void *ctx) {
+void planck_winio_audio_sink_close(void *ctx) {
     if (!ctx) {
         return;
     }
@@ -695,5 +704,5 @@ void planck_win_audio_sink_close(void *ctx) {
 }
 
 #else /* !_WIN32 */
-typedef int planck_win_audio_stream_non_windows_tu;
+typedef int planck_winio_audio_stream_non_windows_tu;
 #endif /* _WIN32 */

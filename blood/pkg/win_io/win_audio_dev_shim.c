@@ -8,7 +8,10 @@
 
 #include "win_audio_com_win.h"
 
-static void append_str(char **buf, size_t *len, size_t *cap, const char *s) {
+static void append_str(char **buf, size_t *len, size_t *cap, const char *s, int *oom) {
+    if (*oom) {
+        return;
+    }
     size_t sl = strlen(s);
     if (*len + sl + 1 > *cap) {
         size_t ncap = (*cap == 0) ? 1024u : (*cap * 2u);
@@ -17,6 +20,7 @@ static void append_str(char **buf, size_t *len, size_t *cap, const char *s) {
         }
         char *nb = (char *)realloc(*buf, ncap);
         if (!nb) {
+            *oom = 1;
             return;
         }
         *buf = nb;
@@ -27,7 +31,7 @@ static void append_str(char **buf, size_t *len, size_t *cap, const char *s) {
     (*buf)[*len] = '\0';
 }
 
-int32_t planck_win_audio_list_devices(
+int32_t planck_winio_audio_list_devices(
     uint32_t is_input, uint8_t *out_ptr, size_t out_len, size_t *needed_out,
     uint8_t *err_ptr, size_t err_len) {
     if (needed_out) {
@@ -75,6 +79,7 @@ int32_t planck_win_audio_list_devices(
     char *acc = NULL;
     size_t acc_len = 0;
     size_t acc_cap = 0;
+    int oom = 0;
     for (uint32_t i = 0; i < count; i++) {
         com_obj *dev = NULL;
         if (hr_bad(((pfn_item)coll->vtbl[VT_COLL_ITEM])(coll, i, &dev)) || !dev) {
@@ -86,15 +91,19 @@ int32_t planck_win_audio_list_devices(
         com_rel(&dev);
         if (id[0] != '\0') {
             int is_def = (def_id[0] != '\0' && strcmp(id, def_id) == 0) ? 1 : 0;
-            append_str(&acc, &acc_len, &acc_cap, is_def ? "1\t" : "0\t");
-            append_str(&acc, &acc_len, &acc_cap, id);
-            append_str(&acc, &acc_len, &acc_cap, "\t");
-            append_str(&acc, &acc_len, &acc_cap, name);
-            append_str(&acc, &acc_len, &acc_cap, "\n");
+            append_str(&acc, &acc_len, &acc_cap, is_def ? "1\t" : "0\t", &oom);
+            append_str(&acc, &acc_len, &acc_cap, id, &oom);
+            append_str(&acc, &acc_len, &acc_cap, "\t", &oom);
+            append_str(&acc, &acc_len, &acc_cap, name, &oom);
+            append_str(&acc, &acc_len, &acc_cap, "\n", &oom);
         }
     }
     com_rel(&coll);
     com_end(need_uninit);
+    if (oom) {
+        free(acc);
+        return PLANCK_WIN_ERR_NOMEM;
+    }
 
     if (needed_out) {
         *needed_out = acc_len + 1;
@@ -111,7 +120,7 @@ int32_t planck_win_audio_list_devices(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_audio_running_apps(
+int32_t planck_winio_audio_running_apps(
     uint8_t *out_ptr, size_t out_len, size_t *needed_out,
     uint8_t *err_ptr, size_t err_len) {
     if (needed_out) {
@@ -130,6 +139,7 @@ int32_t planck_win_audio_running_apps(
     char *acc = NULL;
     size_t acc_len = 0;
     size_t acc_cap = 0;
+    int oom = 0;
     if (Process32FirstW(snap, &pe)) {
         do {
             if (pe.th32ProcessID != 0 && pe.szExeFile[0] != 0) {
@@ -139,11 +149,15 @@ int32_t planck_win_audio_running_apps(
                 utf8[sizeof(utf8) - 1] = '\0';
                 char line[600];
                 (void)snprintf(line, sizeof(line), "%lu\t%s\n", (unsigned long)pe.th32ProcessID, utf8);
-                append_str(&acc, &acc_len, &acc_cap, line);
+                append_str(&acc, &acc_len, &acc_cap, line, &oom);
             }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
+    if (oom) {
+        free(acc);
+        return PLANCK_WIN_ERR_NOMEM;
+    }
 
     if (needed_out) {
         *needed_out = acc_len + 1;
@@ -160,7 +174,7 @@ int32_t planck_win_audio_running_apps(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_audio_planck_driver_installed(
+int32_t planck_winio_audio_planck_driver_installed(
     uint32_t *installed_out, uint8_t *err_ptr, size_t err_len) {
     if (installed_out) {
         *installed_out = 0;
@@ -183,8 +197,8 @@ int32_t planck_win_audio_planck_driver_installed(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_audio_read_endpoint(
-    const uint8_t *id_ptr, size_t id_len, planck_win_endpoint_state_t *state_out,
+int32_t planck_winio_audio_read_endpoint(
+    const uint8_t *id_ptr, size_t id_len, planck_winio_endpoint_state_t *state_out,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     if (!state_out) {
         return PLANCK_WIN_ERR_INVALID;
@@ -201,7 +215,7 @@ int32_t planck_win_audio_read_endpoint(
     return rc;
 }
 
-int32_t planck_win_audio_mute_default_output(
+int32_t planck_winio_audio_mute_default_output(
     uint8_t *id_out, size_t id_cap, size_t *id_len_out, uint32_t *was_muted_out,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     if (id_len_out) {
@@ -227,7 +241,7 @@ int32_t planck_win_audio_mute_default_output(
     dev_id_and_name(dev, id, sizeof(id), name, sizeof(name));
     com_rel(&dev);
     size_t idl = strlen(id);
-    planck_win_endpoint_state_t st;
+    planck_winio_endpoint_state_t st;
     int32_t rc = read_endpoint_locked((const uint8_t *)id, idl, &st, hr_out, err_ptr, err_len);
     if (rc == PLANCK_WIN_OK) {
         rc = set_mute_locked((const uint8_t *)id, idl, 1u, hr_out, err_ptr, err_len);
@@ -250,7 +264,7 @@ int32_t planck_win_audio_mute_default_output(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_audio_set_mute(
+int32_t planck_winio_audio_set_mute(
     const uint8_t *id_ptr, size_t id_len, uint32_t mute,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     if (!ensure_audio_api(err_ptr, err_len)) {
@@ -266,5 +280,5 @@ int32_t planck_win_audio_set_mute(
 }
 
 #else /* !_WIN32 */
-typedef int planck_win_audio_dev_non_windows_tu;
+typedef int planck_winio_audio_dev_non_windows_tu;
 #endif /* _WIN32 */

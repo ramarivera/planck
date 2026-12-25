@@ -21,18 +21,18 @@ static void win_pl_stub_set_unsup(uint8_t *err_ptr, size_t err_len, const char *
     err_ptr[pos] = 0;
 }
 
-int32_t planck_win_is_windows(void) {
+int32_t planck_winio_is_windows(void) {
     return 0;
 }
 
-int32_t planck_win_qpc_now_ns(int64_t *ns_out) {
+int32_t planck_winio_qpc_now_ns(int64_t *ns_out) {
     if (ns_out) {
         *ns_out = 0;
     }
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-void *planck_win_power_keep_awake(
+void *planck_winio_power_keep_awake(
     uint32_t flags, int32_t *err_code_out, uint32_t *win32_err_out,
     uint8_t *err_ptr, size_t err_len) {
     (void)flags;
@@ -46,11 +46,11 @@ void *planck_win_power_keep_awake(
     return NULL;
 }
 
-void planck_win_power_release_awake(void *ctx) {
+void planck_winio_power_release_awake(void *ctx) {
     (void)ctx;
 }
 
-int32_t planck_win_power_lock_screen(
+int32_t planck_winio_power_lock_screen(
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
         *win32_err_out = 0;
@@ -59,7 +59,7 @@ int32_t planck_win_power_lock_screen(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_sync_thread_desktop(
+int32_t planck_winio_sync_thread_desktop(
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
         *win32_err_out = 0;
@@ -68,7 +68,7 @@ int32_t planck_win_sync_thread_desktop(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_dpi_enter_per_monitor_v2(
+int32_t planck_winio_dpi_enter_per_monitor_v2(
     uint64_t *prev_ctx_out, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (prev_ctx_out) {
         *prev_ctx_out = 0;
@@ -80,7 +80,7 @@ int32_t planck_win_dpi_enter_per_monitor_v2(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_dpi_restore(
+int32_t planck_winio_dpi_restore(
     uint64_t prev_ctx, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     (void)prev_ctx;
     if (win32_err_out) {
@@ -90,8 +90,8 @@ int32_t planck_win_dpi_restore(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_link_probe_index(
-    uint32_t if_index, planck_win_link_info_t *info_out,
+int32_t planck_winio_link_probe_index(
+    uint32_t if_index, planck_winio_link_info_t *info_out,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     (void)if_index;
     if (info_out) {
@@ -104,8 +104,8 @@ int32_t planck_win_link_probe_index(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_link_list_adapters(
-    planck_win_link_info_t *out_ptr, size_t out_len, size_t *count_out,
+int32_t planck_winio_link_list_adapters(
+    planck_winio_link_info_t *out_ptr, size_t out_len, size_t *count_out,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     (void)out_ptr;
     (void)out_len;
@@ -119,9 +119,9 @@ int32_t planck_win_link_list_adapters(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_link_route_for_addr(
+int32_t planck_winio_link_route_for_addr(
     uint32_t is_v6, const uint8_t *addr_ptr, size_t addr_len,
-    planck_win_link_info_t *info_out, uint32_t *win32_err_out,
+    planck_winio_link_info_t *info_out, uint32_t *win32_err_out,
     uint8_t *err_ptr, size_t err_len) {
     (void)is_v6;
     (void)addr_ptr;
@@ -136,7 +136,7 @@ int32_t planck_win_link_route_for_addr(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-void *planck_win_gpu_drs_acquire(
+void *planck_winio_gpu_drs_acquire(
     const uint8_t *exe_ptr, size_t exe_len, int32_t *err_code_out,
     int32_t *nv_status_out, uint8_t *err_ptr, size_t err_len) {
     (void)exe_ptr;
@@ -151,7 +151,7 @@ void *planck_win_gpu_drs_acquire(
     return NULL;
 }
 
-int32_t planck_win_gpu_drs_release(
+int32_t planck_winio_gpu_drs_release(
     void *ctx, int32_t *nv_status_out, uint8_t *err_ptr, size_t err_len) {
     (void)ctx;
     if (nv_status_out) {
@@ -161,7 +161,7 @@ int32_t planck_win_gpu_drs_release(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_gpu_drs_read_pstate(
+int32_t planck_winio_gpu_drs_read_pstate(
     const uint8_t *exe_ptr, size_t exe_len, uint32_t *value_out,
     uint32_t *is_set_out, int32_t *nv_status_out, uint8_t *err_ptr, size_t err_len) {
     (void)exe_ptr;

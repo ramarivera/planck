@@ -95,7 +95,7 @@ static wchar_t *vigem_get_interface_list(void) {
     return buf;
 }
 
-int32_t planck_win_vigem_is_installed(uint32_t *installed_out) {
+int32_t planck_winio_vigem_is_installed(uint32_t *installed_out) {
     wchar_t *list = vigem_get_interface_list();
     if (installed_out) {
         *installed_out = list ? 1u : 0u;
@@ -142,7 +142,7 @@ typedef struct vigem_plugin_req {
     uint16_t pid;
 } vigem_plugin_req;
 
-void *planck_win_vigem_open(
+void *planck_winio_vigem_open(
     int32_t *err_code_out, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
         *win32_err_out = 0;
@@ -211,7 +211,7 @@ void *planck_win_vigem_open(
     return opened;
 }
 
-int32_t planck_win_vigem_plug(
+int32_t planck_winio_vigem_plug(
     void *bus_ctx, uint32_t target_type, uint16_t vid, uint16_t pid,
     uint32_t *serial_out, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (serial_out) {
@@ -264,7 +264,7 @@ int32_t planck_win_vigem_plug(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_vigem_submit_raw(
+int32_t planck_winio_vigem_submit_raw(
     void *bus_ctx, uint32_t ioctl_code, const uint8_t *report_ptr, size_t report_len,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
@@ -290,7 +290,7 @@ int32_t planck_win_vigem_submit_raw(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_vigem_poll_rumble(
+int32_t planck_winio_vigem_poll_rumble(
     void *bus_ctx, uint32_t serial, uint32_t is_ds4,
     uint8_t *large_out, uint8_t *small_out, uint32_t *has_event_out,
     uint32_t timeout_ms, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
@@ -372,7 +372,7 @@ int32_t planck_win_vigem_poll_rumble(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_vigem_unplug(
+int32_t planck_winio_vigem_unplug(
     void *bus_ctx, uint32_t serial, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
         *win32_err_out = 0;
@@ -395,7 +395,7 @@ int32_t planck_win_vigem_unplug(
     return PLANCK_WIN_OK;
 }
 
-void planck_win_vigem_close(void *bus_ctx) {
+void planck_winio_vigem_close(void *bus_ctx) {
     if (!bus_ctx) {
         return;
     }
@@ -451,7 +451,7 @@ static BOOL CALLBACK xi_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     return TRUE;
 }
 
-void *planck_win_xinput_open(
+void *planck_winio_xinput_open(
     int32_t *err_code_out, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
         *win32_err_out = 0;
@@ -467,8 +467,8 @@ void *planck_win_xinput_open(
     return &g_xinput;
 }
 
-int32_t planck_win_xinput_controllers(
-    void *ctx, planck_win_xinput_info_t *out_ptr, size_t out_len, size_t *count_out) {
+int32_t planck_winio_xinput_controllers(
+    void *ctx, planck_winio_xinput_info_t *out_ptr, size_t out_len, size_t *count_out) {
     if (count_out) {
         *count_out = 0;
     }
@@ -478,7 +478,7 @@ int32_t planck_win_xinput_controllers(
     xinput_ctx *x = (xinput_ctx *)ctx;
     size_t n = 0;
     for (DWORD i = 0; i < 4u; i++) {
-        planck_win_xinput_state_t st;
+        planck_winio_xinput_state_t st;
         if (x->get_state(i, &st) != ERROR_SUCCESS) {
             continue;
         }
@@ -511,8 +511,8 @@ int32_t planck_win_xinput_controllers(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_xinput_read(
-    void *ctx, uint32_t slot, planck_win_xinput_state_t *state_out,
+int32_t planck_winio_xinput_read(
+    void *ctx, uint32_t slot, planck_winio_xinput_state_t *state_out,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
         *win32_err_out = 0;
@@ -535,7 +535,7 @@ int32_t planck_win_xinput_read(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_xinput_rumble(
+int32_t planck_winio_xinput_rumble(
     void *ctx, uint32_t slot, uint16_t left_motor, uint16_t right_motor,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
@@ -560,10 +560,10 @@ int32_t planck_win_xinput_rumble(
     return PLANCK_WIN_OK;
 }
 
-void planck_win_xinput_close(void *ctx) {
+void planck_winio_xinput_close(void *ctx) {
     (void)ctx;
 }
 
 #else /* !_WIN32 */
-typedef int planck_win_vigem_non_windows_tu;
+typedef int planck_winio_vigem_non_windows_tu;
 #endif /* _WIN32 */

@@ -159,8 +159,8 @@ static void read_client_wh(HWND hwnd, uint32_t *w_out, uint32_t *h_out) {
     }
 }
 
-void *planck_win_player_open(
-    uint64_t hwnd_u64, uint32_t composite, planck_win_player_info_t *info_out,
+void *planck_winio_player_open(
+    uint64_t hwnd_u64, uint32_t composite, planck_winio_player_info_t *info_out,
     int32_t *err_code_out, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     ensure_papi();
     if (info_out) {
@@ -320,14 +320,14 @@ void *planck_win_player_open(
     return p;
 
 fail_open:
-    planck_win_player_close(p);
+    planck_winio_player_close(p);
     if (err_code_out) {
         *err_code_out = PLANCK_WIN_ERR_HRESULT;
     }
     return NULL;
 }
 
-int32_t planck_win_player_present_slice(
+int32_t planck_winio_player_present_slice(
     void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
@@ -362,7 +362,7 @@ int32_t planck_win_player_present_slice(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_player_resize(
+int32_t planck_winio_player_resize(
     void *ctx, uint32_t width, uint32_t height,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     if (hr_out) {
@@ -388,7 +388,7 @@ int32_t planck_win_player_resize(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_player_window_dpi(uint64_t hwnd_u64, uint32_t *dpi_out) {
+int32_t planck_winio_player_window_dpi(uint64_t hwnd_u64, uint32_t *dpi_out) {
     ensure_papi();
     UINT dpi = 96u;
     if (g_papi.get_dpi_wnd && hwnd_u64 != 0) {
@@ -403,7 +403,7 @@ int32_t planck_win_player_window_dpi(uint64_t hwnd_u64, uint32_t *dpi_out) {
     return PLANCK_WIN_OK;
 }
 
-void planck_win_player_close(void *ctx) {
+void planck_winio_player_close(void *ctx) {
     if (!ctx) {
         return;
     }
@@ -418,5 +418,5 @@ void planck_win_player_close(void *ctx) {
 }
 
 #else /* !_WIN32 */
-typedef int planck_win_player_non_windows_tu;
+typedef int planck_winio_player_non_windows_tu;
 #endif /* _WIN32 */

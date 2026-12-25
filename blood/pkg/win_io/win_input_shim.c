@@ -116,7 +116,7 @@ static void ensure_in_api(void) {
     (void)InitOnceExecuteOnce(&g_in_once, in_init_once_cb, NULL, NULL);
 }
 
-int32_t planck_win_input_get_repeat_params(
+int32_t planck_winio_input_get_repeat_params(
     uint32_t *delay_val_out, uint32_t *speed_val_out,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     ensure_in_api();
@@ -140,7 +140,7 @@ int32_t planck_win_input_get_repeat_params(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_input_send_key(
+int32_t planck_winio_input_send_key(
     uint16_t vk, uint16_t scan, uint32_t flags, uint64_t extra_info,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     ensure_in_api();
@@ -170,7 +170,7 @@ int32_t planck_win_input_send_key(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_input_send_mouse(
+int32_t planck_winio_input_send_mouse(
     int32_t dx, int32_t dy, uint32_t mouse_data, uint32_t flags, uint64_t extra_info,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     ensure_in_api();
@@ -201,7 +201,7 @@ int32_t planck_win_input_send_mouse(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_input_send_sas(
+int32_t planck_winio_input_send_sas(
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     ensure_in_api();
     if (win32_err_out) {
@@ -229,7 +229,7 @@ typedef struct win_hook_ctx {
     HWND target_hwnd;
     int ready_ok;
     DWORD open_err;
-    planck_win_llhook_event_t ring[WIN_HOOK_RING_CAP];
+    planck_winio_llhook_event_t ring[WIN_HOOK_RING_CAP];
     size_t head;
     size_t count;
 } win_hook_ctx;
@@ -311,7 +311,7 @@ static DWORD WINAPI hook_thread_fn(LPVOID param) {
     return 0;
 }
 
-void *planck_win_input_hook_open(
+void *planck_winio_input_hook_open(
     uint64_t target_hwnd, int32_t *err_code_out, uint32_t *win32_err_out,
     uint8_t *err_ptr, size_t err_len) {
     ensure_in_api();
@@ -403,8 +403,8 @@ void *planck_win_input_hook_open(
     return h;
 }
 
-int32_t planck_win_input_hook_poll(
-    void *ctx, planck_win_llhook_event_t *events_out, size_t events_cap,
+int32_t planck_winio_input_hook_poll(
+    void *ctx, planck_winio_llhook_event_t *events_out, size_t events_cap,
     size_t *count_out, uint32_t timeout_ms) {
     if (count_out) {
         *count_out = 0;
@@ -433,7 +433,7 @@ int32_t planck_win_input_hook_poll(
     return PLANCK_WIN_OK;
 }
 
-void planck_win_input_hook_close(void *ctx) {
+void planck_winio_input_hook_close(void *ctx) {
     if (!ctx) {
         return;
     }
@@ -456,7 +456,7 @@ void planck_win_input_hook_close(void *ctx) {
     free(h);
 }
 
-int32_t planck_win_input_clip_cursor(
+int32_t planck_winio_input_clip_cursor(
     uint32_t has_rect, int32_t left, int32_t top, int32_t right, int32_t bottom,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     ensure_in_api();
@@ -483,7 +483,7 @@ int32_t planck_win_input_clip_cursor(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_input_set_cursor_pos(
+int32_t planck_winio_input_set_cursor_pos(
     int32_t x, int32_t y, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     ensure_in_api();
     if (win32_err_out) {
@@ -504,7 +504,7 @@ int32_t planck_win_input_set_cursor_pos(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_input_show_cursor(uint32_t show, int32_t *display_count_out) {
+int32_t planck_winio_input_show_cursor(uint32_t show, int32_t *display_count_out) {
     ensure_in_api();
     if (!g_in_api.show_cursor) {
         if (display_count_out) {
@@ -520,5 +520,5 @@ int32_t planck_win_input_show_cursor(uint32_t show, int32_t *display_count_out) 
 }
 
 #else /* !_WIN32 */
-typedef int planck_win_input_non_windows_tu;
+typedef int planck_winio_input_non_windows_tu;
 #endif /* _WIN32 */

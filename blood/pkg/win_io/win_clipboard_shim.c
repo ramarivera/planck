@@ -162,7 +162,9 @@ static void exec_read_on_wnd_thread(clip_ctx *c) {
     if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         HGLOBAL h = GetClipboardData(CF_UNICODETEXT);
         if (h) {
-            size_t limit = (size_t)c->op_max_bytes * 4u;
+            size_t limit = (c->op_max_bytes > (UINT32_MAX / 4u))
+                               ? (size_t)UINT32_MAX
+                               : (size_t)c->op_max_bytes * 4u;
             if (read_global_bytes(h, limit, c->op_out_buf, c->op_out_cap, &c->op_out_len, &c->op_reported_size)) {
                 c->op_fmt = PLANCK_WIN_CLIP_FMT_TEXT;
                 c->op_has_item = 1u;
@@ -308,10 +310,14 @@ static DWORD WINAPI clip_thread_fn(LPVOID param) {
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         DispatchMessageW(&m);
     }
+    InterlockedExchange(&c->closed, 1);
+    c->op_rc = PLANCK_WIN_ERR_CLOSED;
+    SetEvent(c->op_done_ev);
+    SetEvent(c->change_ev);
     return 0;
 }
 
-void *planck_win_clip_open(
+void *planck_winio_clip_open(
     int32_t *err_code_out, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
         *win32_err_out = 0;
@@ -395,7 +401,7 @@ void *planck_win_clip_open(
     return c;
 }
 
-int32_t planck_win_clip_sequence(void *ctx, uint32_t *seq_out) {
+int32_t planck_winio_clip_sequence(void *ctx, uint32_t *seq_out) {
     if (!ctx) {
         return PLANCK_WIN_ERR_INVALID;
     }
@@ -425,7 +431,7 @@ static int32_t clip_dispatch_op(clip_ctx *c, uint8_t *err_ptr, size_t err_len) {
     return c->op_rc;
 }
 
-int32_t planck_win_clip_read(
+int32_t planck_winio_clip_read(
     void *ctx, uint32_t max_bytes, uint8_t *out_ptr, size_t out_cap,
     size_t *out_len, uint64_t *reported_size_out, uint32_t *fmt_out,
     uint32_t *has_item_out, uint8_t *err_ptr, size_t err_len) {
@@ -456,7 +462,7 @@ int32_t planck_win_clip_read(
     return rc;
 }
 
-int32_t planck_win_clip_write_text(
+int32_t planck_winio_clip_write_text(
     void *ctx, const uint8_t *utf16_ptr, size_t utf16_len,
     uint32_t *seq_after_out, uint8_t *err_ptr, size_t err_len) {
     if (!ctx || !utf16_ptr || utf16_len == 0) {
@@ -478,7 +484,7 @@ int32_t planck_win_clip_write_text(
     return rc;
 }
 
-int32_t planck_win_clip_write_image(
+int32_t planck_winio_clip_write_image(
     void *ctx, const uint8_t *png_ptr, size_t png_len,
     const uint8_t *dib_ptr, size_t dib_len,
     uint32_t *seq_after_out, uint8_t *err_ptr, size_t err_len) {
@@ -501,7 +507,7 @@ int32_t planck_win_clip_write_image(
     return rc;
 }
 
-int32_t planck_win_clip_poll_changed(
+int32_t planck_winio_clip_poll_changed(
     void *ctx, uint32_t timeout_ms, uint32_t *changed_out, uint32_t *seq_out) {
     if (changed_out) {
         *changed_out = 0;
@@ -519,6 +525,9 @@ int32_t planck_win_clip_poll_changed(
     LONG had = InterlockedExchange(&c->changed_flag, 0);
     if (had == 0 && timeout_ms > 0) {
         if (WaitForSingleObject(c->change_ev, timeout_ms) == WAIT_OBJECT_0) {
+            if (InterlockedCompareExchange(&c->closed, 0, 0) != 0) {
+                return PLANCK_WIN_ERR_CLOSED;
+            }
             (void)InterlockedExchange(&c->changed_flag, 0);
             had = 1;
         }
@@ -532,12 +541,15 @@ int32_t planck_win_clip_poll_changed(
     return PLANCK_WIN_OK;
 }
 
-void planck_win_clip_close(void *ctx) {
+void planck_winio_clip_close(void *ctx) {
     if (!ctx) {
         return;
     }
     clip_ctx *c = (clip_ctx *)ctx;
     InterlockedExchange(&c->closed, 1);
+    if (c->change_ev) {
+        SetEvent(c->change_ev);
+    }
     if (c->hwnd) {
         (void)PostMessageW(c->hwnd, WM_CLOSE, 0, 0);
     }
@@ -559,5 +571,5 @@ void planck_win_clip_close(void *ctx) {
 }
 
 #else /* !_WIN32 */
-typedef int planck_win_clipboard_non_windows_tu;
+typedef int planck_winio_clipboard_non_windows_tu;
 #endif /* _WIN32 */

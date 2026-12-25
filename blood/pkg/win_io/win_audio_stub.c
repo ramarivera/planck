@@ -21,7 +21,7 @@ static void win_audio_stub_set_unsup(uint8_t *err_ptr, size_t err_len, const cha
     err_ptr[pos] = 0;
 }
 
-int32_t planck_win_audio_list_devices(
+int32_t planck_winio_audio_list_devices(
     uint32_t is_input, uint8_t *out_ptr, size_t out_len, size_t *needed_out,
     uint8_t *err_ptr, size_t err_len) {
     (void)is_input;
@@ -34,7 +34,7 @@ int32_t planck_win_audio_list_devices(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_audio_running_apps(
+int32_t planck_winio_audio_running_apps(
     uint8_t *out_ptr, size_t out_len, size_t *needed_out,
     uint8_t *err_ptr, size_t err_len) {
     (void)out_ptr;
@@ -46,7 +46,7 @@ int32_t planck_win_audio_running_apps(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_audio_planck_driver_installed(
+int32_t planck_winio_audio_planck_driver_installed(
     uint32_t *installed_out, uint8_t *err_ptr, size_t err_len) {
     if (installed_out) {
         *installed_out = 0;
@@ -55,8 +55,8 @@ int32_t planck_win_audio_planck_driver_installed(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_audio_read_endpoint(
-    const uint8_t *id_ptr, size_t id_len, planck_win_endpoint_state_t *state_out,
+int32_t planck_winio_audio_read_endpoint(
+    const uint8_t *id_ptr, size_t id_len, planck_winio_endpoint_state_t *state_out,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     (void)id_ptr;
     (void)id_len;
@@ -70,7 +70,7 @@ int32_t planck_win_audio_read_endpoint(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_audio_mute_default_output(
+int32_t planck_winio_audio_mute_default_output(
     uint8_t *id_out, size_t id_cap, size_t *id_len_out, uint32_t *was_muted_out,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     if (id_out && id_cap > 0) {
@@ -89,7 +89,7 @@ int32_t planck_win_audio_mute_default_output(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_audio_set_mute(
+int32_t planck_winio_audio_set_mute(
     const uint8_t *id_ptr, size_t id_len, uint32_t mute,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     (void)id_ptr;
@@ -102,7 +102,7 @@ int32_t planck_win_audio_set_mute(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-void *planck_win_audio_capture_open(
+void *planck_winio_audio_capture_open(
     uint32_t is_mic, uint32_t endpoint_only, const uint8_t *id_ptr, size_t id_len,
     uint32_t *mode_out, uint32_t *channels_out, int32_t *err_code_out,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
@@ -126,7 +126,7 @@ void *planck_win_audio_capture_open(
     return NULL;
 }
 
-int32_t planck_win_audio_capture_read(
+int32_t planck_winio_audio_capture_read(
     void *ctx, int16_t *pcm_ptr, size_t pcm_len, int64_t *pts_ns_out,
     uint32_t timeout_ms, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     (void)ctx;
@@ -143,15 +143,15 @@ int32_t planck_win_audio_capture_read(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-void planck_win_audio_capture_stop(void *ctx) {
+void planck_winio_audio_capture_stop(void *ctx) {
     (void)ctx;
 }
 
-void planck_win_audio_capture_close(void *ctx) {
+void planck_winio_audio_capture_close(void *ctx) {
     (void)ctx;
 }
 
-void *planck_win_audio_sink_open(
+void *planck_winio_audio_sink_open(
     const uint8_t *id_ptr, size_t id_len, uint32_t channels, uint32_t is_mic,
     float input_gain_db, uint32_t max_queue_ms, int32_t *err_code_out,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
@@ -171,7 +171,7 @@ void *planck_win_audio_sink_open(
     return NULL;
 }
 
-int32_t planck_win_audio_sink_write(
+int32_t planck_winio_audio_sink_write(
     void *ctx, const int16_t *pcm_ptr, size_t pcm_len,
     uint8_t *err_ptr, size_t err_len) {
     (void)ctx;
@@ -181,7 +181,7 @@ int32_t planck_win_audio_sink_write(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_audio_sink_stats(
+int32_t planck_winio_audio_sink_stats(
     void *ctx, uint64_t *queued_samples_out, uint64_t *dropped_samples_out,
     uint32_t *stopped_out) {
     (void)ctx;
@@ -197,6 +197,6 @@ int32_t planck_win_audio_sink_stats(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-void planck_win_audio_sink_close(void *ctx) {
+void planck_winio_audio_sink_close(void *ctx) {
     (void)ctx;
 }

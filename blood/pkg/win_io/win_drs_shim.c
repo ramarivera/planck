@@ -148,7 +148,7 @@ typedef struct nv_drs_undo {
     uint32_t old_value;
 } nv_drs_undo;
 
-void *planck_win_gpu_drs_acquire(
+void *planck_winio_gpu_drs_acquire(
     const uint8_t *exe_ptr, size_t exe_len, int32_t *err_code_out,
     int32_t *nv_status_out, uint8_t *err_ptr, size_t err_len) {
     if (!exe_ptr || exe_len == 0) {
@@ -323,7 +323,7 @@ fail_drs:
     return NULL;
 }
 
-int32_t planck_win_gpu_drs_release(
+int32_t planck_winio_gpu_drs_release(
     void *ctx, int32_t *nv_status_out, uint8_t *err_ptr, size_t err_len) {
     if (!ctx) {
         return PLANCK_WIN_OK;
@@ -378,6 +378,8 @@ int32_t planck_win_gpu_drs_release(
                                 nv_put_u32(sb, NV_OFF_SETTING_VAL, u->old_value);
                                 st = set_setting(sess, profile, (uintptr_t)sb);
                                 free(sb);
+                            } else {
+                                st = -1;
                             }
                         } else {
                             int32_t ds = del_setting(sess, profile, NV_PSTATE_ID);
@@ -406,7 +408,7 @@ int32_t planck_win_gpu_drs_release(
     return PLANCK_WIN_OK;
 }
 
-int32_t planck_win_gpu_drs_read_pstate(
+int32_t planck_winio_gpu_drs_read_pstate(
     const uint8_t *exe_ptr, size_t exe_len, uint32_t *value_out,
     uint32_t *is_set_out, int32_t *nv_status_out, uint8_t *err_ptr, size_t err_len) {
     if (value_out) {
@@ -483,5 +485,5 @@ int32_t planck_win_gpu_drs_read_pstate(
 }
 
 #else /* !_WIN32 */
-typedef int planck_win_drs_non_windows_tu;
+typedef int planck_winio_drs_non_windows_tu;
 #endif /* _WIN32 */

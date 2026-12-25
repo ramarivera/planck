@@ -338,7 +338,7 @@ static void dev_id_and_name(com_obj *dev, char *id_buf, size_t id_cap, char *nam
 }
 
 static int32_t read_endpoint_locked(
-    const uint8_t *id_ptr, size_t id_len, planck_win_endpoint_state_t *st,
+    const uint8_t *id_ptr, size_t id_len, planck_winio_endpoint_state_t *st,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     memset(st, 0, sizeof(*st));
     com_obj *dev = open_mm_device(W_E_RENDER, id_ptr, id_len, hr_out, err_ptr, err_len);

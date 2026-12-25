@@ -21,7 +21,7 @@ static void win_clip_stub_unsup(uint8_t *err_ptr, size_t err_len, const char *op
     err_ptr[pos] = 0;
 }
 
-void *planck_win_clip_open(
+void *planck_winio_clip_open(
     int32_t *err_code_out, uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (err_code_out) {
         *err_code_out = PLANCK_WIN_ERR_UNSUPPORTED;
@@ -33,7 +33,7 @@ void *planck_win_clip_open(
     return NULL;
 }
 
-int32_t planck_win_clip_sequence(void *ctx, uint32_t *seq_out) {
+int32_t planck_winio_clip_sequence(void *ctx, uint32_t *seq_out) {
     (void)ctx;
     if (seq_out) {
         *seq_out = 0;
@@ -41,7 +41,7 @@ int32_t planck_win_clip_sequence(void *ctx, uint32_t *seq_out) {
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_clip_read(
+int32_t planck_winio_clip_read(
     void *ctx, uint32_t max_bytes, uint8_t *out_ptr, size_t out_cap,
     size_t *out_len, uint64_t *reported_size_out, uint32_t *fmt_out,
     uint32_t *has_item_out, uint8_t *err_ptr, size_t err_len) {
@@ -65,7 +65,7 @@ int32_t planck_win_clip_read(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_clip_write_text(
+int32_t planck_winio_clip_write_text(
     void *ctx, const uint8_t *utf16_ptr, size_t utf16_len,
     uint32_t *seq_after_out, uint8_t *err_ptr, size_t err_len) {
     (void)ctx;
@@ -78,7 +78,7 @@ int32_t planck_win_clip_write_text(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_clip_write_image(
+int32_t planck_winio_clip_write_image(
     void *ctx, const uint8_t *png_ptr, size_t png_len,
     const uint8_t *dib_ptr, size_t dib_len,
     uint32_t *seq_after_out, uint8_t *err_ptr, size_t err_len) {
@@ -94,7 +94,7 @@ int32_t planck_win_clip_write_image(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_win_clip_poll_changed(
+int32_t planck_winio_clip_poll_changed(
     void *ctx, uint32_t timeout_ms, uint32_t *changed_out, uint32_t *seq_out) {
     (void)ctx;
     (void)timeout_ms;
@@ -107,6 +107,6 @@ int32_t planck_win_clip_poll_changed(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
-void planck_win_clip_close(void *ctx) {
+void planck_winio_clip_close(void *ctx) {
     (void)ctx;
 }
