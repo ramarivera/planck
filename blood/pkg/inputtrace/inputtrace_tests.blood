@@ -1,0 +1,359 @@
+/// Unit tests for `planck.inputtrace`, covering all Go `pkg/inputtrace` tests plus zero-alloc budget checks.
+namespace planck.inputtrace
+
+@derive(Eq, Show, std.Json)
+priv struct Sample {
+    pub x: i64,
+    pub mode: str,
+}
+
+priv fn val_str(v: std.json.Value, key: str) -> str {
+    match try v.get(key) {
+        .Ok(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn val_i64(v: std.json.Value, key: str) -> i64 {
+    match try v.get(key) {
+        .Ok(.Number { value }) => {
+            let p: Option<i64> = try std.num.parse_i64(value.text)
+            p ?? -999999i64
+        },
+        _ => -999999i64,
+    }
+}
+
+priv fn val_u64(v: std.json.Value, key: str) -> u64 {
+    match try v.get(key) {
+        .Ok(.Number { value }) => {
+            let p: Option<u64> = try std.num.parse_u64(value.text)
+            p ?? 0u64
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn join_kinds(recs: Vec<std.json.Value>) -> str {
+    let ks: Vec<str> = []
+    for r in recs.view_of() {
+        ks.push(val_str(r, "kind"))
+    }
+    std.text.join(ks, ",")
+}
+
+priv fn close_td(move td: std.r#test.TempDir) needs { std.sys.Fs } {
+    match try std.r#test.TempDir.close(move td) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn run_bg_writer(tr: Tracer, stop_ch: std.sync.Channel<()>) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Channel.with_receiver<(), ()>(stop_ch) { rx =>
+        tr.run_writer(rx, 2i64)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn disabled_emit_zero_alloc(tr: Tracer, s: Sample) needs { std.sys.Clock } {
+    for _ in 0..200 {
+        tr.emit("pointer_mode", s)
+        assert !tr.on()
+    }
+}
+
+test "disabled emit and on do not allocate" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let tr = Tracer.new(.Client)
+        let s = Sample { x: 7i64, mode: "relative" }
+        disabled_emit_zero_alloc(tr, s)
+        Tracer.close(move tr)
+    }
+}
+
+test "wire InputTrace conversion and dir helper" {
+    let w_on = to_wire(true)
+    assert w_on.on
+    assert from_wire(w_on)
+    assert !from_wire(to_wire(false))
+    assert planck.wire.FEATURE_INPUT_TRACE == (1u32 << 18u32)
+    std.test.assert_eq("dir", dir("/tmp/planck"), "/tmp/planck/logs")
+}
+
+priv layer EnvStub(val: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == ENV_NAME { .Some(val.clone()) } else { .None }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+test "env_on parses PLANCK_INPUT_TRACE like Go strconv.ParseBool" {
+    let cases = [
+        ("1", true),
+        ("true", true),
+        ("TRUE", true),
+        ("t", true),
+        ("0", false),
+        ("", false),
+        ("yes", false),
+        ("false", false),
+    ]
+    for pair in cases {
+        let (val, want) = pair
+        provide { std.sys.Env = EnvStub(val) } {
+            std.test.assert_eq("env $val", env_on(), want)
+        }
+    }
+}
+
+test "record format matches Go JSONL schema" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("planck-trace-fmt-")?
+        defer close_td(move td)
+        let tr = Tracer.new(.Host)
+        defer Tracer.close(move tr)
+        let path = tr.enable(td.path())?
+        let base = std.path.file_name_in(std.path.host_flavor(), path)?
+        assert base.starts_with("input-trace-host-")
+        assert base.ends_with(".jsonl")
+        let stamp_part = base[17u64..(base.len() - 6u64)]
+        assert is_valid_file_stamp(stamp_part)
+
+        tr.emit("cursor_poll", Sample { x: 3i64, mode: "emit" })
+        tr.emit("empty", EmptyFields {})
+        tr.disable()?
+        assert !tr.on()
+        std.test.assert_eq("path cleared", tr.path(), "")
+
+        let text = std.sys.Fs.read_text(path)?
+        let recs = parse_jsonl(text)?
+        std.test.assert_eq("kinds", join_kinds(recs), "trace_start,cursor_poll,empty,trace_stop")
+        let r1 = recs[1u64]
+        let ts = val_str(r1, "ts")
+        assert ts.ends_with("Z")
+        let _parsed_ts = std.time.parse_rfc3339(ts)?
+        std.test.assert_eq("side", val_str(r1, "side"), "host")
+        std.test.assert_eq("x", val_i64(r1, "x"), 3i64)
+        std.test.assert_eq("mode", val_str(r1, "mode"), "emit")
+        assert val_i64(recs[2u64], "t_ns") >= val_i64(r1, "t_ns")
+    }
+}
+
+test "full queue drops and counts accurately" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("planck-trace-drop-")?
+        defer close_td(move td)
+        let tr = Tracer.with_config(.Client, MAX_FILE_BYTES, KEEP_FILES, 4u64)
+        defer Tracer.close(move tr)
+        tr.set_hold(true)
+        let path = tr.enable(td.path())?
+        tr.emit("x", Sample { x: 0i64, mode: "" })
+        for _ in 0..1000 {
+            tr.emit("client_input", Sample { x: 1i64, mode: "" })
+        }
+        let dropped = tr.dropped()
+        assert dropped > 0u64
+        tr.set_hold(false)
+        tr.disable()?
+
+        let recs = parse_jsonl(std.sys.Fs.read_text(path)?)?
+        let total: u64 = 0u64
+        let stopped: u64 = 0u64
+        let written: u64 = 0u64
+        for r in recs.view_of() {
+            let k = val_str(r, "kind")
+            if k == "trace_dropped" {
+                total = val_u64(r, "total")
+            } else if k == "trace_stop" {
+                stopped = val_u64(r, "dropped")
+            } else if k == "client_input" || k == "x" {
+                written += 1u64
+            }
+        }
+        std.test.assert_eq("total == dropped", total, dropped)
+        std.test.assert_eq("stopped == total", stopped, total)
+        // trace_start occupied 1 of the 4 slots, leaving 3 for user emits.
+        std.test.assert_eq("written", written, 3u64)
+        std.test.assert_eq("written + dropped", written + dropped, 1001u64)
+    }
+}
+
+test "rotation keeps newest five files and leaves other files alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("planck-trace-rot-")?
+        defer close_td(move td)
+        let other = std.path.join(td.path(), "input-trace-host-20200101-000000.jsonl")
+        let unrelated = std.path.join(td.path(), "planck.log")
+        std.sys.write_text(other, "{}\n")?
+        std.sys.write_text(unrelated, "{}\n")?
+
+        let tr = Tracer.with_config(.Client, 4096u64, KEEP_FILES, QUEUE_LEN)
+        defer Tracer.close(move tr)
+        let _ = tr.enable(td.path())?
+        let pad_b = std.bytes.Bytes.with_capacity(200u64)
+        for _ in 0..200 { pad_b.push_byte(112u8) }
+        let pad = pad_b.into_str_lossy()
+        for i in 0..400 {
+            tr.emit("client_input", Sample { x: i.to_i64(), mode: pad.clone() })
+        }
+        tr.disable()?
+
+        let files = trace_files(td.path(), .Client)
+        std.test.assert_eq("kept count", files.len(), KEEP_FILES)
+        for f in files.view_of() {
+            let st = std.sys.Fs.stat(std.path.join(td.path(), f.name))?
+            assert st.len <= 4096u64
+        }
+        let last = std.path.join(td.path(), files[files.len() - 1u64].name)
+        let recs = parse_jsonl(std.sys.Fs.read_text(last)?)?
+        let last_x: i64 = -1i64
+        for r in recs.view_of() {
+            if val_str(r, "kind") == "client_input" {
+                last_x = val_i64(r, "x")
+            }
+        }
+        std.test.assert_eq("last x", last_x, 399i64)
+        assert std.sys.Fs.exists(other)?
+        assert std.sys.Fs.exists(unrelated)?
+    }
+}
+
+test "enable starts a unique file each time and prunes to keep" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("planck-trace-en-")?
+        defer close_td(move td)
+        let tr = Tracer.new(.Host)
+        defer Tracer.close(move tr)
+        let paths: Vec<str> = []
+        let seen = Set.new<str>()
+        for _ in 0..7 {
+            let p = tr.enable(td.path())?
+            let again = tr.enable(td.path())?
+            std.test.assert_eq("idempotent enable", again, p)
+            assert seen.insert(p.clone())
+            paths.push(p)
+            tr.disable()?
+        }
+        std.test.assert_eq("epoch", tr.epoch(), 7u32)
+
+        let files = trace_files(td.path(), .Host)
+        std.test.assert_eq("kept", files.len(), KEEP_FILES)
+        std.test.assert_eq("newest", std.path.join(td.path(), files[files.len() - 1u64].name), paths[paths.len() - 1u64])
+    }
+}
+
+test "trace_files sorts oldest first and ignores bogus names" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("planck-trace-ord-")?
+        defer close_td(move td)
+        let names = [
+            "input-trace-client-20261127-101010-2.jsonl",
+            "input-trace-client-20261127-101010.jsonl",
+            "input-trace-client-20261127-101009.jsonl",
+            "input-trace-client-20261127-101010-10.jsonl",
+            "input-trace-client-bogus.jsonl",
+            "input-trace-client-20261127-101010x.jsonl",
+        ]
+        for n in names {
+            std.sys.write_text(std.path.join(td.path(), n), "")?
+        }
+        let got: Vec<str> = []
+        for f in trace_files(td.path(), .Client).view_of() {
+            got.push(f.name.clone())
+        }
+        let want = "input-trace-client-20261127-101009.jsonl input-trace-client-20261127-101010.jsonl input-trace-client-20261127-101010-2.jsonl input-trace-client-20261127-101010-10.jsonl"
+        std.test.assert_eq("order", std.text.join(got, " "), want)
+    }
+}
+
+test "concurrent emit and enable/disable toggle with background writer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("planck-trace-conc-")?
+        defer close_td(move td)
+        let tr = Tracer.new(.Client)
+        defer Tracer.close(move tr)
+        let stop_flag = std.sync.Atomic.new<bool>(false)
+        let stop_ch = std.sync.Channel.new<()>(1u64)
+        defer std.sync.Channel.release<()>(move stop_ch)
+
+        scope(max_concurrency = 4) {
+            let emitter = fork {
+                while !stop_flag.load(.Acquire) {
+                    tr.emit("client_input", Sample { x: 1i64, mode: "conc" })
+                }
+            }
+            let writer = fork {
+                run_bg_writer(tr, stop_ch)
+            }
+            let loop_res: Result<(), Error> = try {
+                for _ in 0..10 {
+                    let _ = tr.enable(td.path())?
+                    tr.emit("client_input", Sample { x: 2i64, mode: "toggle" })
+                    tr.flush()
+                    tr.disable()?
+                }
+            }
+            stop_flag.store(true, .Release)
+            stop_ch.close()
+            let _ = std.tasks.Task.join(move emitter)
+            let _ = std.tasks.Task.join(move writer)
+            loop_res?
+        }
+    }
+}
+
+test "rotation into a file returns error and does not hang disable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("planck-trace-enotdir-")?
+        defer close_td(move td)
+        let log_dir = std.path.join(td.path(), "logs")
+        let tr = Tracer.with_config(.Client, 1024u64, KEEP_FILES, QUEUE_LEN)
+        defer Tracer.close(move tr)
+        tr.set_hold(true)
+        let _ = tr.enable(log_dir)?
+
+        std.sys.Fs.rename(log_dir, "${log_dir}.moved")?
+        std.sys.write_text(log_dir, "x")?
+
+        let pad_b = std.bytes.Bytes.with_capacity(200u64)
+        for _ in 0..200 { pad_b.push_byte(112u8) }
+        let pad = pad_b.into_str_lossy()
+        for i in 0..20 {
+            tr.emit("client_input", Sample { x: i.to_i64(), mode: pad.clone() })
+        }
+        tr.set_hold(false)
+        let res = try tr.disable()
+        assert res.is_err()
+        assert !tr.on()
+        std.test.assert_eq("path cleared", tr.path(), "")
+    }
+}
+
+test "rotation stops on flush error without creating a second file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("planck-trace-flusherr-")?
+        defer close_td(move td)
+        let tr = Tracer.with_config(.Client, 1024u64, KEEP_FILES, QUEUE_LEN)
+        defer Tracer.close(move tr)
+        tr.set_hold(true)
+        let _ = tr.enable(td.path())?
+
+        let pad_b = std.bytes.Bytes.with_capacity(200u64)
+        for _ in 0..200 { pad_b.push_byte(112u8) }
+        let pad = pad_b.into_str_lossy()
+        for i in 0..20 {
+            tr.emit("client_input", Sample { x: i.to_i64(), mode: pad.clone() })
+        }
+        tr.set_inject_flush_err(true)
+        tr.set_hold(false)
+        let res = try tr.disable()
+        assert res.is_err()
+
+        let files = trace_files(td.path(), .Client)
+        std.test.assert_eq("only one file created", files.len(), 1u64)
+    }
+}

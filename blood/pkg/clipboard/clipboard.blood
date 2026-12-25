@@ -1,0 +1,457 @@
+/// Clipboard model, SHA-256 loop guard, `planck.wire.Clip` integration, and sync state machine,
+/// ported from Go's `pkg/clipboard/clipboard.go` and `internal/session/clip.go`.
+namespace planck.clipboard
+
+/// Maximum payload length of one clipboard item (16 MiB, matching `planck.wire.MAX_CLIP`).
+pub const MAX_SIZE: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Canonical clipboard content format.
+@derive(Copy, Eq, Hash, Show)
+pub enum Format {
+    Text,
+    Png,
+    Unknown(u8),
+}
+
+pub fn Format.from_u8(v: u8) -> Format {
+    match v {
+        1u8 => .Text,
+        2u8 => .Png,
+        other => .Unknown(other),
+    }
+}
+
+pub fn Format.to_u8(f: Format) -> u8 {
+    match f {
+        .Text => 1u8,
+        .Png => 2u8,
+        .Unknown(other) => other,
+    }
+}
+
+pub fn Format.is_valid(f: Format) -> bool {
+    f is .Text | .Png
+}
+
+pub fn Format.to_wire(f: Format) -> planck.wire.ClipFormat {
+    match f {
+        .Text => .Text,
+        .Png => .Png,
+        .Unknown(v) => .Unknown(v),
+    }
+}
+
+pub fn Format.from_wire(f: planck.wire.ClipFormat) -> Format {
+    match f {
+        .Text => .Text,
+        .Png => .Png,
+        .Unknown(v) => .Unknown(v),
+    }
+}
+
+/// Errors reported by clipboard reads, writes, DIB/PNG conversion, or watcher startup.
+@derive(Eq, Show)
+pub enum Error {
+    Unsupported { msg: str },
+    TooLarge,
+    Format { format: u8 },
+    Watching,
+    Dib { msg: str },
+    Command { tool: str, msg: str },
+}
+
+/// One clipboard item in canonical form. An item larger than `MAX_SIZE` carries `size` with empty `data`.
+@derive(Eq, Show)
+pub struct Item {
+    pub format: Format = .Text,
+    pub data: Vec<u8> = [],
+    pub size: u64 = 0u64,
+}
+
+/// Constructs a canonical clipboard item with `size = data.len()`.
+pub fn Item.new(format: Format, move data: Vec<u8>) -> Item {
+    let size = data.len()
+    Item { format, data, size }
+}
+
+/// Deep-copies a clipboard item.
+pub fn Item.duplicate(it: Item) -> Item {
+    Item { format: it.format, data: it.data.clone(), size: it.size }
+}
+
+/// Reports whether the item was omitted because its size exceeds `MAX_SIZE`.
+@inline
+pub fn Item.too_large(it: Item) -> bool {
+    it.size > MAX_SIZE
+}
+
+/// Converts `it` into a `planck.wire.Clip` stamped with `origin` and `SHA-256(data)`.
+pub fn Item.to_wire_clip(it: Item, origin: [u8; 16]) -> planck.wire.Clip fails { Error } {
+    if !it.format.is_valid() {
+        fail Error.Format { format: it.format.to_u8() }
+    }
+    if it.too_large() || it.data.len() > MAX_SIZE {
+        fail Error.TooLarge
+    }
+    planck.wire.Clip.new(it.format.to_wire(), origin, it.data.clone())
+}
+
+/// Converts a validated `planck.wire.Clip` into a canonical `Item`.
+pub fn Item.from_wire_clip(c: planck.wire.Clip) -> Item fails { Error } {
+    let f = Format.from_wire(c.format)
+    if !f.is_valid() {
+        fail Error.Format { format: f.to_u8() }
+    }
+    if c.data.len() > MAX_SIZE {
+        fail Error.TooLarge
+    }
+    Item { format: f, data: c.data.clone(), size: c.data.len() }
+}
+
+priv struct GuardState {
+    has_last: bool,
+    last: [u8; 32],
+    pending: Vec<[u8; 32]>,
+}
+
+/// Stops clipboard echo loops between two devices.
+///
+/// Each device stamps outgoing items with its 16-byte random origin; it drops items of its own
+/// origin, does not resend what it just applied, and does not apply what it just sent. Only the
+/// most recent completed transfer is remembered, so re-copying older content after a peer change
+/// still sends it.
+pub struct Guard {
+    priv origin_id: [u8; 16],
+    priv state: std.sync.Mutex<GuardState>,
+}
+
+/// Creates a `Guard` with a fresh 16-byte cryptographic random origin.
+pub fn Guard.new() -> Guard needs { std.sys.Random } {
+    let orig = [0u8; 16]
+    let r = try std.sys.Random.bytes(16u64)
+    if r is .Ok(raw) {
+        let n = if raw.len() < 16u64 { raw.len() } else { 16u64 }
+        for i in 0u64..n {
+            orig[i] = raw[i]
+        }
+    }
+    Guard.with_origin(orig)
+}
+
+/// Creates a `Guard` with an explicit 16-byte origin (useful for deterministic tests).
+pub fn Guard.with_origin(origin: [u8; 16]) -> Guard {
+    Guard {
+        origin_id: origin,
+        state: std.sync.Mutex.new<GuardState>(GuardState {
+            has_last: false,
+            last: [0u8; 32],
+            pending: [],
+        }),
+    }
+}
+
+/// Returns this device's 16-byte clipboard origin stamp.
+@inline
+pub fn Guard.origin(g: Guard) -> [u8; 16] {
+    g.origin_id
+}
+
+/// Releases resources held by the guard.
+pub fn Guard.close(move g: Guard) {
+    let _ = std.sync.Mutex.into_inner<GuardState>(move g.state)
+}
+
+priv fn pending_contains(xs: [[u8; 32]], hash: [u8; 32]) -> bool {
+    for h in xs {
+        if h == hash { return true }
+    }
+    false
+}
+
+priv fn pending_remove(mut xs: Vec<[u8; 32]>, hash: [u8; 32]) {
+    let out: Vec<[u8; 32]> = Vec.with_capacity(xs.len())
+    let removed = false
+    for h in xs.view_of() {
+        if !removed && h == hash {
+            removed = true
+        } else {
+            out.push(h)
+        }
+    }
+    xs = out
+}
+
+/// Reserves `hash` while an in-flight send or write runs; returns `false` if it duplicates
+/// `last` or is already pending. Pair every `true` return with `finish_reserve`.
+pub fn Guard.try_reserve(g: Guard, hash: [u8; 32]) -> bool {
+    std.sync.Mutex.with(g.state) { mut st =>
+        if (st.has_last && st.last == hash) || pending_contains(st.pending.view_of(), hash) {
+            false
+        } else {
+            st.pending.push(hash)
+            true
+        }
+    }
+}
+
+/// Completes a `try_reserve(hash)` call; only `ok == true` updates `last`.
+pub fn Guard.finish_reserve(g: Guard, hash: [u8; 32], ok: bool) {
+    std.sync.Mutex.with(g.state) { mut st =>
+        pending_remove(mut st.pending, hash)
+        if ok {
+            st.has_last = true
+            st.last = hash
+        }
+    }
+}
+
+/// Reserves `hash` while `run` executes, updating `last` only if `run` succeeds.
+pub fn Guard.transfer(g: Guard, hash: [u8; 32], run: () -> () fails E) -> bool fails E {
+    if !g.try_reserve(hash) {
+        return false
+    }
+    errdefer g.finish_reserve(hash, false)
+    run()?
+    g.finish_reserve(hash, true)
+    true
+}
+
+/// Hashes a local clipboard change and reports `(sha256, should_send)`.
+pub fn Guard.outgoing(g: Guard, data: [u8]) -> ([u8; 32], bool) {
+    let hash = std.crypto.sha256(data)
+    let send = std.sync.Mutex.with(g.state) { mut st =>
+        if (st.has_last && st.last == hash) || pending_contains(st.pending.view_of(), hash) {
+            false
+        } else {
+            st.has_last = true
+            st.last = hash
+            true
+        }
+    }
+    (hash, send)
+}
+
+/// Records an incoming remote item unless it originated here or would echo the last transfer.
+pub fn Guard.incoming(g: Guard, origin: [u8; 16], hash: [u8; 32]) -> bool {
+    if origin == g.origin_id {
+        return false
+    }
+    std.sync.Mutex.with(g.state) { mut st =>
+        if (st.has_last && st.last == hash) || pending_contains(st.pending.view_of(), hash) {
+            false
+        } else {
+            st.has_last = true
+            st.last = hash
+            true
+        }
+    }
+}
+
+/// Directional clipboard sharing configuration (matches Go `session.ClipboardConfig`).
+@derive(Copy, Eq, Show)
+pub struct ClipboardConfig {
+    pub send: bool = false,
+    pub receive: bool = false,
+}
+
+@inline
+pub fn ClipboardConfig.any(c: ClipboardConfig) -> bool {
+    c.send || c.receive
+}
+
+/// Clipboard sharing counters (contents are never logged or kept in stats).
+@derive(Copy, Eq, Show)
+pub struct ClipboardStats {
+    pub sent: u64 = 0u64,
+    pub received: u64 = 0u64,
+    pub skipped: u64 = 0u64,
+}
+
+/// Route-switch grace window for retaining a pending local copy across reconnects (10 seconds).
+pub const RECONNECT_GRACE_NS: u64 = 10_000_000_000u64
+
+priv struct PendingCopy {
+    item: Item,
+    peer: [u8; 32],
+}
+
+priv struct SyncState {
+    cfg: ClipboardConfig,
+    peer: Option<[u8; 32]>,
+    pending: Option<PendingCopy>,
+    expiry_ns: Option<u64>,
+    stats: ClipboardStats,
+}
+
+/// Transport-independent clipboard sync state machine mirroring Go's `internal/session/clip.go`.
+pub struct ClipSyncEngine {
+    priv guard: Guard,
+    priv state: std.sync.Mutex<SyncState>,
+}
+
+pub fn ClipSyncEngine.new(cfg: ClipboardConfig) -> ClipSyncEngine needs { std.sys.Random } {
+    ClipSyncEngine.with_guard(Guard.new(), cfg)
+}
+
+pub fn ClipSyncEngine.with_guard(move guard: Guard, cfg: ClipboardConfig) -> ClipSyncEngine {
+    ClipSyncEngine {
+        guard,
+        state: std.sync.Mutex.new<SyncState>(SyncState {
+            cfg,
+            peer: .None,
+            pending: .None,
+            expiry_ns: .None,
+            stats: ClipboardStats {},
+        }),
+    }
+}
+
+pub fn ClipSyncEngine.origin(s: ClipSyncEngine) -> [u8; 16] {
+    s.guard.origin()
+}
+
+/// Releases resources held by the sync engine.
+pub fn ClipSyncEngine.close(move s: ClipSyncEngine) {
+    Guard.close(move s.guard)
+    let _ = std.sync.Mutex.into_inner<SyncState>(move s.state)
+}
+
+pub fn ClipSyncEngine.config(s: ClipSyncEngine) -> ClipboardConfig {
+    std.sync.Mutex.with(s.state) { mut st => st.cfg }
+}
+
+pub fn ClipSyncEngine.set_config(s: ClipSyncEngine, cfg: ClipboardConfig) {
+    std.sync.Mutex.with(s.state) { mut st => st.cfg = cfg }
+}
+
+pub fn ClipSyncEngine.stats(s: ClipSyncEngine) -> ClipboardStats {
+    std.sync.Mutex.with(s.state) { mut st => st.stats }
+}
+
+/// Records peer connection; clears any pending copy if the peer fingerprint changed.
+pub fn ClipSyncEngine.connected(s: ClipSyncEngine, peer_fp: [u8; 32]) {
+    std.sync.Mutex.with(s.state) { mut st =>
+        st.expiry_ns = .None
+        let same = match st.peer {
+            .Some(cur) => cur == peer_fp,
+            .None => false,
+        }
+        if !same {
+            st.pending = .None
+            st.peer = .Some(peer_fp)
+        }
+    }
+}
+
+/// Handles disconnect. When `reconnect` is true, keeps the peer/pending copy until `now_ns + RECONNECT_GRACE_NS`.
+pub fn ClipSyncEngine.disconnected(s: ClipSyncEngine, reconnect: bool, now_ns: u64) {
+    std.sync.Mutex.with(s.state) { mut st =>
+        if !reconnect || st.peer is .None {
+            st.peer = .None
+            st.pending = .None
+            st.expiry_ns = .None
+        } else {
+            st.expiry_ns = .Some(now_ns + RECONNECT_GRACE_NS)
+        }
+    }
+}
+
+/// Expires a pending reconnect grace window if `now_ns >= expiry_ns`.
+pub fn ClipSyncEngine.expire(s: ClipSyncEngine, now_ns: u64) {
+    std.sync.Mutex.with(s.state) { mut st =>
+        if st.expiry_ns is .Some(deadline) {
+            if now_ns >= deadline {
+                st.peer = .None
+                st.pending = .None
+                st.expiry_ns = .None
+            }
+        }
+    }
+}
+
+/// Records a local clipboard change; only the newest pending item is kept.
+pub fn ClipSyncEngine.on_local_change(s: ClipSyncEngine, move item: Item) {
+    std.sync.Mutex.with(s.state) { mut st =>
+        if !st.cfg.send {
+            return
+        }
+        if st.peer is .Some(fp) {
+            st.pending = .Some(PendingCopy { item, peer: fp })
+        }
+    }
+}
+
+/// Prepares the next outgoing `planck.wire.Clip` if sending is enabled, `peer_receives` is true,
+/// the peer fingerprint matches, and the guard admits the item. Oversize items increment `skipped`.
+pub fn ClipSyncEngine.take_outgoing(
+    s: ClipSyncEngine,
+    live_peer_fp: [u8; 32],
+    peer_receives: bool,
+) -> Option<planck.wire.Clip> {
+    let maybe_item: Option<Item> = std.sync.Mutex.with(s.state) { mut st =>
+        if !st.cfg.send {
+            return .None
+        }
+        let taken = std.mem.replace(mut st.pending, .None)
+        match move taken {
+            .None => .None,
+            .Some(p) => {
+                if p.peer != live_peer_fp {
+                    return .None
+                }
+                if !peer_receives {
+                    st.pending = .Some(p)
+                    return .None
+                }
+                if p.item.too_large() {
+                    st.stats.skipped += 1u64
+                    return .None
+                }
+                .Some(p.item)
+            },
+        }
+    }
+    let .Some(it) = move maybe_item else {
+        return .None
+    }
+    let (hash, send) = s.guard.outgoing(it.data.view_of())
+    if !send || !it.format.is_valid() {
+        return .None
+    }
+    std.sync.Mutex.with(s.state) { mut st =>
+        st.stats.sent += 1u64
+    }
+    .Some(planck.wire.Clip {
+        format: it.format.to_wire(),
+        origin: s.guard.origin(),
+        hash,
+        data: it.data,
+    })
+}
+
+/// Applies an incoming peer `planck.wire.Clip` via `write_item`, suppressing loops and clearing stale pending sends.
+pub fn ClipSyncEngine.apply_incoming(
+    s: ClipSyncEngine,
+    c: planck.wire.Clip,
+    write_item: (Item) -> () fails E,
+) -> bool fails E {
+    let cfg = s.config()
+    if !cfg.receive || c.origin == s.guard.origin() {
+        return false
+    }
+    let f = Format.from_wire(c.format)
+    if !f.is_valid() || c.data.len() > MAX_SIZE {
+        return false
+    }
+    let applied = s.guard.transfer(c.hash) {
+        let it = Item { format: f, data: c.data.clone(), size: c.data.len() }
+        write_item(it)?
+    }?
+    if applied {
+        std.sync.Mutex.with(s.state) { mut st =>
+            st.pending = .None
+            st.stats.received += 1u64
+        }
+    }
+    applied
+}

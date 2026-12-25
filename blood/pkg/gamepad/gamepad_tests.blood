@@ -1,0 +1,995 @@
+/// Unit, integration (mocked evdev/uinput/PadBus), and zero-allocation budget
+/// tests for `planck.gamepad`.
+namespace planck.gamepad
+
+// --- 1. Evdev ABI & ioctl tests ---
+
+test "evdev ioctl request numbers and FFEffectSize" {
+    std.test.assert_eq("EVIOCGID", eviocgid(), 0x80084502u64)
+    std.test.assert_eq("EVIOCGNAME(256)", eviocgname(256u32), 0x81004506u64)
+    std.test.assert_eq("EVIOCGABS(ABS_X)", eviocgabs(ABS_X.to_u32()), 0x80184540u64)
+    std.test.assert_eq("EVIOCGBIT(EV_KEY, 96)", eviocgbit(EV_KEY.to_u32(), 96u32), 0x80604521u64)
+    std.test.assert_eq("EVIOCGKEY(96)", eviocgkey(96u32), 0x80604518u64)
+    std.test.assert_eq("EVIOCRMFF", eviocrmff(), 0x40044581u64)
+    std.test.assert_eq("FF_EFFECT_SIZE", FF_EFFECT_SIZE, 48u64)
+    std.test.assert_eq("EVIOCSFF", eviocsff(), 0x40304580u64)
+}
+
+test "evdev event encode/parse round-trip and zeroed timeval" {
+    let want = EvdevEvent { kind: EV_ABS, code: ABS_RY, value: -32768i32 }
+    let syn = EvdevEvent { kind: EV_SYN, code: SYN_REPORT, value: 0i32 }
+    let dst = std.bytes.Bytes.new()
+    evdev_encode(mut dst, [want, syn])
+    std.test.assert_eq("encoded len", dst.len(), 2u64 * EVDEV_EVENT_SIZE)
+    let raw = dst.view_of()
+    std.test.assert_eq("first event", EvdevEvent.parse(raw), want)
+    std.test.assert_eq("second event", EvdevEvent.parse(raw[EVDEV_EVENT_SIZE..raw.len()]), syn)
+    for i in 0u64..EVDEV_TIMEVAL_SIZE {
+        std.test.assert_eq("zero timeval byte", raw[i], 0u8)
+    }
+}
+
+test "evdev_test_bit checks kernel bitmaps" {
+    let bm = [0x00u8, 0x04u8]
+    assert evdev_test_bit(bm, 10u64)
+    assert !evdev_test_bit(bm, 9u64)
+    assert !evdev_test_bit(bm, 100u64)
+}
+
+// --- 2. Uinput ioctl & ABI struct tests ---
+
+test "uinput ioctl request numbers" {
+    std.test.assert_eq("UI_DEV_CREATE", ui_dev_create(), 0x5501u64)
+    std.test.assert_eq("UI_DEV_DESTROY", ui_dev_destroy(), 0x5502u64)
+    std.test.assert_eq("UI_DEV_SETUP", ui_dev_setup(), 0x405c5503u64)
+    std.test.assert_eq("UI_ABS_SETUP", ui_abs_setup(), 0x401c5504u64)
+    std.test.assert_eq("UI_SET_EVBIT", ui_set_evbit(), 0x40045564u64)
+    std.test.assert_eq("UI_SET_KEYBIT", ui_set_keybit(), 0x40045565u64)
+    std.test.assert_eq("UI_SET_RELBIT", ui_set_relbit(), 0x40045566u64)
+    std.test.assert_eq("UI_SET_ABSBIT", ui_set_absbit(), 0x40045567u64)
+    std.test.assert_eq("UI_SET_FFBIT", ui_set_ffbit(), 0x4004556bu64)
+    std.test.assert_eq("UI_SET_PROPBIT", ui_set_propbit(), 0x4004556eu64)
+    std.test.assert_eq("UI_END_FF_ERASE", ui_end_ff_erase(), 0x400c55cbu64)
+    std.test.assert_eq("UI_BEGIN_FF_ERASE", ui_begin_ff_erase(), 0xc00c55cau64)
+    std.test.assert_eq("UI_BEGIN_FF_UPLOAD", ui_begin_ff_upload(), 0xc06855c8u64)
+    std.test.assert_eq("UI_END_FF_UPLOAD", ui_end_ff_upload(), 0x406855c9u64)
+}
+
+test "uinput setup_bytes and abs setup_bytes" {
+    let cfg = UinputConfig {
+        name: "Planck Test",
+        bus: BUS_USB,
+        vendor: 0x045eu16,
+        product: 0x028eu16,
+        version: 0x0110u16,
+        rumble: true,
+    }
+    let b = cfg.setup_bytes()
+    std.test.assert_eq("setup len", b.len(), 92u64)
+    std.test.assert_eq("vendor", std.bytes.load_u16_le(b, 2u64), 0x045eu16)
+    std.test.assert_eq("product", std.bytes.load_u16_le(b, 4u64), 0x028eu16)
+    std.test.assert_eq("name", std.text.from_utf8_lossy(b[8u64..19u64]), "Planck Test")
+    std.test.assert_eq("name nul", b[19u64], 0u8)
+    std.test.assert_eq("ff_effects_max", std.bytes.load_u32_le(b, 88u64), UINPUT_FF_EFFECTS_MAX)
+
+    let long_bytes = std.bytes.Bytes.new()
+    long_bytes.resize(200u64, 65u8)
+    let long_cfg = UinputConfig { name: long_bytes.into_str_lossy() }
+    let lb = long_cfg.setup_bytes()
+    std.test.assert_eq("long name capped len", lb.len(), 92u64)
+    std.test.assert_eq("long name nul terminated", lb[87u64], 0u8)
+
+    let ab = (UinputAbsAxis { code: ABS_RX, min: -32768i32, max: 32767i32, fuzz: 16i32, flat: 128i32 }).setup_bytes()
+    std.test.assert_eq("abs setup len", ab.len(), 28u64)
+    std.test.assert_eq("abs code", std.bytes.load_u16_le(ab, 0u64), ABS_RX)
+    std.test.assert_eq("abs min", std.bytes.load_i32_le(ab, 8u64), -32768i32)
+    std.test.assert_eq("abs max", std.bytes.load_i32_le(ab, 12u64), 32767i32)
+    std.test.assert_eq("abs fuzz", std.bytes.load_u32_le(ab, 16u64), 16u32)
+    std.test.assert_eq("abs flat", std.bytes.load_u32_le(ab, 20u64), 128u32)
+}
+
+test "uinput_ff_parse_upload parses rumble and rejects periodic" {
+    let up = [0u8; 104]
+    std.bytes.store_u16_le_slice(mut up, 8u64, FF_RUMBLE)
+    std.bytes.store_u16_le_slice(mut up, 10u64, 3u16)
+    std.bytes.store_u16_le_slice(mut up, 8u64 + FF_RUMBLE_OFFSET, 0xF000u16)
+    std.bytes.store_u16_le_slice(mut up, 8u64 + FF_RUMBLE_OFFSET + 2u64, 0x0123u16)
+    let parsed = uinput_ff_parse_upload(up)
+    std.test.assert_eq("rumble upload", parsed, .Some(UinputFFUpload { id: 3i16, strong: 0xF000u16, weak: 0x0123u16 }))
+
+    std.bytes.store_u16_le_slice(mut up, 8u64, 0x52u16)
+    assert uinput_ff_parse_upload(up) is .None
+}
+
+// --- 3. HID layout, hat, default bindings, and Sony rumble report tests ---
+
+test "HidLayout deduplicates cookies and sorts by page/usage/cookie" {
+    let l = HidLayout.new([
+        HidElement { page: PAGE_BUTTON, usage: 2u32, cookie: 11u32 },
+        HidElement { page: PAGE_GENERIC_DESKTOP, usage: USAGE_RZ, cookie: 5u32 },
+        HidElement { page: PAGE_BUTTON, usage: 1u32, cookie: 10u32 },
+        HidElement { page: PAGE_GENERIC_DESKTOP, usage: USAGE_X, cookie: 3u32 },
+        HidElement { page: PAGE_GENERIC_DESKTOP, usage: USAGE_HAT, cookie: 7u32 },
+        HidElement { page: PAGE_BUTTON, usage: 1u32, cookie: 10u32 },
+        HidElement { page: 0xFF00u32, usage: 0x20u32, cookie: 12u32 },
+        HidElement { page: PAGE_GENERIC_DESKTOP, usage: USAGE_Y, cookie: 4u32 },
+    ])
+    std.test.assert_eq("buttons len", l.buttons.len(), 2u64)
+    std.test.assert_eq("btn 0", l.buttons[0u64].usage, 1u32)
+    std.test.assert_eq("btn 1", l.buttons[1u64].usage, 2u32)
+    std.test.assert_eq("axes len", l.axes.len(), 3u64)
+    std.test.assert_eq("axis 0", l.axes[0u64].usage, USAGE_X)
+    std.test.assert_eq("axis 2", l.axes[2u64].usage, USAGE_RZ)
+    std.test.assert_eq("hats len", l.hats.len(), 1u64)
+}
+
+test "hat_bits decodes 8-way, 4-way, offset, and null states" {
+    let cases: Vec<(i32, i32, i32, u8)> = [
+        (0i32, 0i32, 7i32, HAT_UP),
+        (1i32, 0i32, 7i32, HAT_UP | HAT_RIGHT),
+        (4i32, 0i32, 7i32, HAT_DOWN),
+        (7i32, 0i32, 7i32, HAT_LEFT | HAT_UP),
+        (8i32, 0i32, 7i32, 0u8),
+        (15i32, 0i32, 7i32, 0u8),
+        (1i32, 1i32, 8i32, HAT_UP),
+        (3i32, 0i32, 3i32, HAT_LEFT),
+        (2i32, 0i32, 3i32, HAT_DOWN),
+        (0i32, 0i32, 1i32, 0u8),
+    ]
+    for tc in cases.view_of() {
+        std.test.assert_eq("hat_bits", hat_bits(tc.0, tc.1, tc.2), tc.3)
+    }
+}
+
+priv fn make_hid_axes(usages: [(u32, u32)]) -> Vec<HidElement> {
+    let out: Vec<HidElement> = []
+    for i in 0u64..usages.len() {
+        out.push(HidElement { page: usages[i].0, usage: usages[i].1, cookie: i.to_u32() })
+    }
+    out
+}
+
+priv fn ax_bind(i: u32) -> Binding {
+    Binding { kind: .Axis, index: i }
+}
+
+test "hid_default_bindings selects right stick and triggers for DS4, Xbox BT, and RX/RY" {
+    let ds4_axes = make_hid_axes([
+        (PAGE_GENERIC_DESKTOP, USAGE_X),
+        (PAGE_GENERIC_DESKTOP, USAGE_Y),
+        (PAGE_GENERIC_DESKTOP, USAGE_Z),
+        (PAGE_GENERIC_DESKTOP, USAGE_RX),
+        (PAGE_GENERIC_DESKTOP, USAGE_RY),
+        (PAGE_GENERIC_DESKTOP, USAGE_RZ),
+    ])
+    let b1 = hid_default_bindings(ds4_axes.view_of())
+    std.test.assert_eq("ds4 lx", b1[Input.LeftX.index()], ax_bind(0u32))
+    std.test.assert_eq("ds4 ly", b1[Input.LeftY.index()], ax_bind(1u32))
+    std.test.assert_eq("ds4 rx", b1[Input.RightX.index()], ax_bind(2u32))
+    std.test.assert_eq("ds4 ry", b1[Input.RightY.index()], ax_bind(5u32))
+    std.test.assert_eq("ds4 lt", b1[Input.LeftTrigger.index()], ax_bind(3u32))
+    std.test.assert_eq("ds4 rt", b1[Input.RightTrigger.index()], ax_bind(4u32))
+    std.test.assert_eq("ds4 A button", b1[Input.A.index()], default_bindings()[Input.A.index()])
+
+    let xbt_axes = make_hid_axes([
+        (PAGE_GENERIC_DESKTOP, USAGE_X),
+        (PAGE_GENERIC_DESKTOP, USAGE_Y),
+        (PAGE_GENERIC_DESKTOP, USAGE_Z),
+        (PAGE_GENERIC_DESKTOP, USAGE_RZ),
+        (PAGE_SIMULATION, USAGE_ACCELERATOR),
+        (PAGE_SIMULATION, USAGE_BRAKE),
+    ])
+    let b2 = hid_default_bindings(xbt_axes.view_of())
+    std.test.assert_eq("xbt rx", b2[Input.RightX.index()], ax_bind(2u32))
+    std.test.assert_eq("xbt ry", b2[Input.RightY.index()], ax_bind(3u32))
+    std.test.assert_eq("xbt lt", b2[Input.LeftTrigger.index()], ax_bind(5u32))
+    std.test.assert_eq("xbt rt", b2[Input.RightTrigger.index()], ax_bind(4u32))
+
+    let rxry_axes = make_hid_axes([
+        (PAGE_GENERIC_DESKTOP, USAGE_X),
+        (PAGE_GENERIC_DESKTOP, USAGE_Y),
+        (PAGE_GENERIC_DESKTOP, USAGE_RX),
+        (PAGE_GENERIC_DESKTOP, USAGE_RY),
+        (PAGE_GENERIC_DESKTOP, USAGE_Z),
+    ])
+    let b3 = hid_default_bindings(rxry_axes.view_of())
+    std.test.assert_eq("rxry rx", b3[Input.RightX.index()], ax_bind(2u32))
+    std.test.assert_eq("rxry ry", b3[Input.RightY.index()], ax_bind(3u32))
+    std.test.assert_eq("rxry lt", b3[Input.LeftTrigger.index()], ax_bind(4u32))
+    assert b3[Input.RightTrigger.index()].kind is .None
+}
+
+test "rumble_report produces DS4 and DualSense USB reports and None otherwise" {
+    let ds4 = ControllerInfo { vendor_id: 0x054Cu16, product_id: 0x09CCu16, connection: .Usb }
+    let .Some(r1) = rumble_report(ds4, 200u8, 50u8) else { assert false; return }
+    std.test.assert_eq("ds4 len", r1.len(), 32u64)
+    assert r1[0u64] == 0x05u8 && r1[4u64] == 50u8 && r1[5u64] == 200u8
+
+    let ds = ControllerInfo { vendor_id: 0x054Cu16, product_id: 0x0CE6u16, connection: .Usb }
+    let .Some(r2) = rumble_report(ds, 200u8, 50u8) else { assert false; return }
+    std.test.assert_eq("dualsense len", r2.len(), 63u64)
+    assert r2[0u64] == 0x02u8 && r2[3u64] == 50u8 && r2[4u64] == 200u8
+
+    let ds4_bt = ControllerInfo { vendor_id: 0x054Cu16, product_id: 0x09CCu16, connection: .Bluetooth }
+    assert rumble_report(ds4_bt, 1u8, 1u8) is .None
+    assert rumble_report(ControllerInfo { vendor_id: 0x045Eu16, connection: .Usb }, 1u8, 1u8) is .None
+}
+
+// --- 4. SDL mapping, GUIDs, parsing, formatting, and Mapping.apply tests ---
+
+priv const XINPUT_LINE: str = "78696e70757401000000000000000000,XInput Controller,a:b0,b:b1,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b10,leftshoulder:b4,leftstick:b8,lefttrigger:a4,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b9,righttrigger:a5,rightx:a2,righty:a3,start:b7,x:b2,y:b3,platform:Windows,"
+priv const PS4_MAC_LINE: str = "030000004c050000c405000000010000,PS4 Controller,a:b1,b:b2,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b4,leftstick:b10,lefttrigger:a3,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b11,righttrigger:a4,rightx:a2,righty:a5,start:b9,touchpad:b13,x:b0,y:b3,platform:Mac OS X,"
+priv const HALF_AXES_LINE: str = "03000000de2800000112000001000000,Steam Controller,a:b0,b:b1,lefttrigger:+a2,leftx:a0~,righttrigger:-a5~,platform:Linux,"
+
+test "SDL mapping parse/format round-trip and field extraction" {
+    let lines: Vec<str> = [XINPUT_LINE, PS4_MAC_LINE, HALF_AXES_LINE]
+    for line in lines.view_of() {
+        let m = parse_sdl_mapping(line)?
+        std.test.assert_eq("format_sdl", m.format_sdl(), line)
+        let again = parse_sdl_mapping(m.format_sdl())?
+        std.test.assert_eq("reparse", again, m)
+    }
+
+    let ps4 = parse_sdl_mapping(PS4_MAC_LINE)?
+    std.test.assert_eq("ps4 name", ps4.name, "PS4 Controller")
+    std.test.assert_eq("ps4 guid", ps4.guid, hid_guid(.Usb, 0x054Cu16, 0x05C4u16, 0x0100u16))
+    std.test.assert_eq("ps4 dpleft", ps4.bindings[Input.DPadLeft.index()], Binding { kind: .Hat, index: 0u32, hat_mask: HAT_LEFT })
+    std.test.assert_eq("ps4 righty", ps4.bindings[Input.RightY.index()], Binding { kind: .Axis, index: 5u32 })
+    std.test.assert_eq("ps4 extra", ps4.extra, ["touchpad:b13", "platform:Mac OS X"])
+
+    let h = parse_sdl_mapping(HALF_AXES_LINE)?
+    std.test.assert_eq(
+        "half rt",
+        h.bindings[Input.RightTrigger.index()],
+        Binding { kind: .Axis, index: 5u32, range: .Negative, invert: true },
+    )
+
+    let db = parse_sdl_db("# comment\n\n$XINPUT_LINE\ninvalid_line\n$PS4_MAC_LINE\n")
+    std.test.assert_eq("parse_sdl_db count", db.len(), 2u64)
+}
+
+test "parse_sdl_mapping rejects malformed inputs" {
+    let bad: Vec<str> = [
+        "",
+        "xyz,Pad,a:b0",
+        "030000004c050000c405000000010000,Pad,a:b0,a:b1",
+        "030000004c050000c405000000010000,Pad,a:q0",
+        "030000004c050000c405000000010000,Pad,a:h0",
+        "030000004c050000c405000000010000,Pad,a:+b0",
+        "030000004c050000c405000000010000,Pad,a",
+        "030000004c050000c405000000010000,Pad,+leftx:h0.2,+leftx:b1",
+        "030000004c050000c405000000010000,Pad,-leftx:garbage",
+    ]
+    for s in bad.view_of() {
+        let res = try parse_sdl_mapping(s)
+        assert res.is_err()
+    }
+}
+
+test "GUID builders and binding formatting" {
+    std.test.assert_eq("xinput_guid", xinput_guid(1u8), "78696e70757401000000000000000000")
+    std.test.assert_eq("hid_guid bt", hid_guid(.Bluetooth, 0x054Cu16, 0x05C4u16, 0x0100u16), "050000004c050000c405000000010000")
+
+    let bstrs: Vec<str> = ["b0", "a12", "+a2", "-a3", "a4~", "+a5~", "h1.8"]
+    for s in bstrs.view_of() {
+        let b = parse_binding(s)?
+        std.test.assert_eq("binding format", b.format(), s)
+    }
+}
+
+priv fn make_xinput_raw(pressed: [u64], hat: u8, axes: [i32; 6]) -> RawState {
+    let buttons: Vec<bool> = []
+    for _ in 0u64..11u64 {
+        buttons.push(false)
+    }
+    for b in pressed {
+        buttons[b] = true
+    }
+    let ax: Vec<Axis> = []
+    for i in 0u64..6u64 {
+        if i >= 4u64 {
+            ax.push(Axis { value: axes[i], min: 0i32, max: 255i32 })
+        } else {
+            ax.push(Axis { value: axes[i], min: -32768i32, max: 32767i32 })
+        }
+    }
+    RawState { buttons, axes: ax, hats: [hat] }
+}
+
+test "default_mapping apply, map/unmap/reset, half axes, and split output axes" {
+    let m = default_mapping(xinput_guid(1u8), "pad")
+    let raw = make_xinput_raw([0u64, 3u64, 10u64], HAT_UP | HAT_LEFT, [32767i32, -32768i32, -32768i32, 32767i32, 255i32, 0i32])
+    let got = m.apply(raw)
+    let want = State {
+        buttons: BUTTON_A | BUTTON_Y | BUTTON_GUIDE | BUTTON_DPAD_UP | BUTTON_DPAD_LEFT,
+        lx: 32767i16,
+        ly: 32767i16,
+        rx: -32768i16,
+        ry: -32768i16,
+        lt: 255u8,
+        rt: 0u8,
+    }
+    std.test.assert_eq("apply full", got, want)
+
+    let centred = m.apply(make_xinput_raw([], 0u8, [0i32, -1i32, 0i32, -1i32, 128i32, 0i32]))
+    assert centred.lx == 0i16 && centred.ly == 0i16 && centred.buttons == 0u32 && centred.lt == 128u8
+    std.test.assert_eq("empty raw", m.apply(RawState {}), State {})
+
+    // Map / unmap / reset
+    let raw1 = make_xinput_raw([1u64], 0u8, [0i32; 6])
+    m.map_input(.A, Binding { kind: .Button, index: 1u32 })
+    m.unmap_input(.B)
+    std.test.assert_eq("remapped A", m.apply(raw1).buttons, BUTTON_A)
+    m.map_input(.RightTrigger, Binding { kind: .Button, index: 1u32 })
+    std.test.assert_eq("button trigger", m.apply(raw1).rt, 255u8)
+    m.extra.push("platform:Windows")
+    m.reset()
+    assert m.extra.is_empty()
+    std.test.assert_eq("reset B", m.apply(raw1).buttons, BUTTON_B)
+
+    let custom_def = hid_default_bindings([])
+    let h = Mapping { bindings: custom_def, defaults: .Some(custom_def) }
+    h.map_input(.LeftX, Binding { kind: .Axis, index: 7u32 })
+    h.reset()
+    std.test.assert_eq("reset custom defaults", h.bindings, custom_def)
+
+    // Half axes & invert
+    let mh = parse_sdl_mapping(HALF_AXES_LINE)?
+    let haxes: Vec<Axis> = []
+    for _ in 0u64..6u64 {
+        haxes.push(Axis { value: 0i32, min: -32768i32, max: 32767i32 })
+    }
+    haxes[0u64].value = 32767i32
+    haxes[2u64].value = 32767i32
+    haxes[5u64].value = -32768i32
+    let sh = mh.apply(RawState { axes: haxes })
+    assert sh.lx == -32768i16 && sh.lt == 255u8 && sh.rt == 0u8
+
+    // Split output axes (Joy-Con)
+    let joycon = "050000007e0500000620000001000000,Joy-Con (L),a:b0,+leftx:h0.2,-leftx:h0.8,+lefty:h0.4,-lefty:h0.1,platform:Linux,"
+    let mj = parse_sdl_mapping(joycon)?
+    let mj2 = parse_sdl_mapping(mj.format_sdl())?
+    std.test.assert_eq("joycon roundtrip", mj2, mj)
+    let hat_cases: Vec<(u8, i16, i16)> = [
+        (HAT_RIGHT, 32767i16, 0i16),
+        (HAT_LEFT, -32768i16, 0i16),
+        (0u8, 0i16, 0i16),
+        (HAT_DOWN, 0i16, -32768i16),
+        (HAT_UP | HAT_RIGHT, 32767i16, 32767i16),
+    ]
+    for tc in hat_cases.view_of() {
+        let st = mj2.apply(RawState { buttons: [false], hats: [tc.0] })
+        std.test.assert_eq("joycon lx", st.lx, tc.1)
+        std.test.assert_eq("joycon ly", st.ly, tc.2)
+    }
+    mj.unmap_input(.LeftX)
+    std.test.assert_eq("unmapped split leftx", mj.apply(RawState { hats: [HAT_RIGHT] }).lx, 0i16)
+
+    // Missing source on split output axes
+    let guid = "030000005e0400008e02000014010000"
+    let m_miss1 = parse_sdl_mapping("$guid,Pad,+leftx:a0,")?
+    std.test.assert_eq("missing +leftx", m_miss1.apply(RawState {}).lx, 0i16)
+    let m_miss2 = parse_sdl_mapping("$guid,Pad,-leftx:a0,")?
+    std.test.assert_eq("missing -leftx", m_miss2.apply(RawState {}).lx, 0i16)
+    let m_miss3 = parse_sdl_mapping("$guid,Pad,+leftx:h0.2,-leftx:a0,")?
+    std.test.assert_eq("mixed missing", m_miss3.apply(RawState { hats: [HAT_RIGHT] }).lx, 32767i16)
+}
+
+// --- 5. Calibration tests ---
+
+test "calibration pass-through, radial deadzone, invert Y, trigger threshold, rumble scaling" {
+    let orig = State { buttons: BUTTON_A, lt: 3u8, rt: 250u8, lx: 120i16, ly: -32768i16, rx: 32767i16, ry: -5i16 }
+    std.test.assert_eq("default pass-through", default_calibration().apply(orig), orig)
+
+    let c = Calibration { left_deadzone: 20i32, right_deadzone: 50i32 }
+    let s1 = c.apply(State { lx: 3500i16, ly: 3500i16, rx: 32767i16 })
+    assert s1.lx == 0i16 && s1.ly == 0i16 && s1.rx == 32767i16
+
+    let s2 = c.apply(State { lx: 9830i16 })
+    let want_lx = to_i16((0.3f64 - 0.2f64) / 0.8f64)
+    let diff = s2.lx.to_i32() - want_lx.to_i32()
+    assert diff >= -2i32 && diff <= 2i32
+
+    let s3 = c.apply(State { lx: -20000i16, ly: 20000i16 })
+    assert s3.lx < 0i16 && s3.ly > 0i16
+    assert std.f64.abs(s3.lx.to_f64() + s3.ly.to_f64()) <= 2.0f64
+
+    let over = (Calibration { left_deadzone: 90i32 }).apply(State { lx: 19660i16 })
+    let at50 = (Calibration { left_deadzone: 50i32 }).apply(State { lx: 19660i16 })
+    assert over.lx != 0i16 && over == at50
+
+    let ci = Calibration { invert_left_y: true, trigger_threshold: 10i32 }
+    let si = ci.apply(State { ly: 1000i16, ry: 1000i16, lt: 20u8, rt: 255u8 })
+    assert si.ly == -1000i16 && si.ry == 1000i16 && si.lt == 0u8 && si.rt == 255u8
+    std.test.assert_eq("invert -32768", ci.apply(State { ly: -32768i16 }).ly, 32767i16)
+    let st = ci.apply(State { lt: 140u8 })
+    assert st.lt >= 125u8 && st.lt <= 130u8
+
+    std.test.assert_eq("rumble full", default_calibration().scale_rumble(65535u16, 32768u16), (255u8, 128u8))
+    std.test.assert_eq("rumble half", (Calibration { rumble_strength: 50i32 }).scale_rumble(65535u16, 0u16), (128u8, 0u8))
+    std.test.assert_eq("rumble off", (Calibration { rumble_off: true, rumble_strength: 100i32 }).scale_rumble(65535u16, 65535u16), (0u8, 0u8))
+    std.test.assert_eq("rumble neg", (Calibration { rumble_strength: -10i32 }).scale_rumble(65535u16, 0u16), (0u8, 0u8))
+}
+
+// --- 6. Learn tests ---
+
+priv fn make_learn_rest() -> RawState {
+    RawState {
+        buttons: [false, false, false, false],
+        hats: [0u8],
+        axes: [
+            Axis { value: 0i32, min: -32768i32, max: 32767i32 },
+            Axis { value: 0i32, min: -32768i32, max: 32767i32 },
+            Axis { value: 0i32, min: 0i32, max: 255i32 },
+        ],
+    }
+}
+
+test "parse_input and learn cover buttons, hats, sticks, triggers, and drift" {
+    for i in 0u64..NUM_INPUTS {
+        let .Some(inp) = Input.from_index(i) else { assert false; continue }
+        std.test.assert_eq("parse_input", parse_input(inp.sdl_name())?, inp)
+    }
+    let bad = try parse_input("paddle9")
+    assert bad.is_err()
+
+    let n1 = make_learn_rest(); n1.buttons[2u64] = true
+    std.test.assert_eq("learn button", learn(make_learn_rest(), n1, .A), .Some(Binding { kind: .Button, index: 2u32 }))
+
+    let n2 = make_learn_rest(); n2.hats[0u64] = HAT_LEFT
+    std.test.assert_eq("learn hat", learn(make_learn_rest(), n2, .DPadLeft), .Some(Binding { kind: .Hat, index: 0u32, hat_mask: HAT_LEFT }))
+
+    let n3 = make_learn_rest(); n3.axes[1u64].value = -30000i32
+    std.test.assert_eq("learn axis half", learn(make_learn_rest(), n3, .B), .Some(Binding { kind: .Axis, index: 1u32, range: .Negative }))
+
+    let n4 = make_learn_rest(); n4.axes[0u64].value = 30000i32
+    std.test.assert_eq("learn stick right", learn(make_learn_rest(), n4, .LeftX), .Some(Binding { kind: .Axis, index: 0u32 }))
+
+    let n5 = make_learn_rest(); n5.axes[1u64].value = -30000i32
+    std.test.assert_eq("learn stick inverted", learn(make_learn_rest(), n5, .LeftY), .Some(Binding { kind: .Axis, index: 1u32, invert: true }))
+
+    let n6 = make_learn_rest(); n6.buttons[0u64] = true
+    assert learn(make_learn_rest(), n6, .RightX) is .None
+
+    let n7 = make_learn_rest(); n7.axes[2u64].value = 255i32
+    std.test.assert_eq("learn trigger axis", learn(make_learn_rest(), n7, .RightTrigger), .Some(Binding { kind: .Axis, index: 2u32 }))
+
+    let n8 = make_learn_rest(); n8.buttons[3u64] = true
+    std.test.assert_eq("learn trigger btn", learn(make_learn_rest(), n8, .LeftTrigger), .Some(Binding { kind: .Button, index: 3u32 }))
+
+    let n9 = make_learn_rest(); n9.axes[0u64].value = 6000i32
+    assert learn(make_learn_rest(), n9, .A) is .None
+
+    let held = make_learn_rest(); held.buttons[1u64] = true
+    assert learn(held, held, .A) is .None
+
+    let sess = LearnSession.start(.A, make_learn_rest())
+    assert sess.poll(n9) is .None
+    std.test.assert_eq("session learns button", sess.poll(n1), .Some(Binding { kind: .Button, index: 2u32 }))
+}
+
+// --- 7. Evdev capture layout, classification, Sony swap, and FF tests ---
+
+priv fn xpad_caps() -> EvdevCaps {
+    EvdevCaps {
+        name: "Microsoft X-Box 360 pad",
+        bus: BUS_USB,
+        vendor: 0x045eu16,
+        product: 0x028eu16,
+        version: 0x0114u16,
+        keys: [0x130u16, 0x131u16, 0x133u16, 0x134u16, 0x136u16, 0x137u16, 0x13au16, 0x13bu16, 0x13cu16, 0x13du16, 0x13eu16],
+        abs: [
+            EvdevAxis { code: 0u16, min: -32768i32, max: 32767i32 },
+            EvdevAxis { code: 1u16, min: -32768i32, max: 32767i32 },
+            EvdevAxis { code: 2u16, min: 0i32, max: 255i32 },
+            EvdevAxis { code: 3u16, min: -32768i32, max: 32767i32 },
+            EvdevAxis { code: 4u16, min: -32768i32, max: 32767i32 },
+            EvdevAxis { code: 5u16, min: 0i32, max: 255i32 },
+            EvdevAxis { code: 0x10u16, min: -1i32, max: 1i32 },
+            EvdevAxis { code: 0x11u16, min: -1i32, max: 1i32 },
+        ],
+        rumble: true,
+    }
+}
+
+test "evdev is_gamepad, layout ordering, SDL match, Sony swap, fill, info, and FF bytes" {
+    let pad = xpad_caps()
+    assert pad.is_gamepad()
+    assert !(EvdevCaps { keys: [0x110u16, 0x111u16, 0x112u16], abs: [EvdevAxis { code: 0u16 }, EvdevAxis { code: 1u16 }] }).is_gamepad()
+    assert !(EvdevCaps { keys: [0x110u16, 0x145u16, 0x14au16], abs: [EvdevAxis { code: 0u16 }, EvdevAxis { code: 1u16 }] }).is_gamepad()
+    assert !(EvdevCaps { keys: [30u16, 48u16] }).is_gamepad()
+    assert !(EvdevCaps { keys: [0x140u16, 0x14au16], abs: [EvdevAxis { code: 0u16 }, EvdevAxis { code: 1u16 }] }).is_gamepad()
+    assert (EvdevCaps { keys: [0x120u16, 0x121u16], abs: [EvdevAxis { code: 0x10u16 }, EvdevAxis { code: 0x11u16 }] }).is_gamepad()
+
+    let with_low = xpad_caps()
+    let keys_with_low: Vec<u16> = [1u16, 30u16]
+    for k in with_low.keys.view_of() { keys_with_low.push(k) }
+    with_low.keys = keys_with_low
+    let llow = with_low.layout()
+    assert llow.buttons[0u64] == 0x130u16 && llow.buttons[1u64] == 0x131u16 && llow.buttons[2u64] == 0x133u16
+    assert llow.buttons[llow.buttons.len() - 2u64] == 1u16
+    std.test.assert_eq("axes count", llow.axes.len(), 6u64)
+    std.test.assert_eq("hats", llow.hats, [0x10u16])
+
+    let l = pad.layout()
+    let m = Mapping { guid: pad.info(1i32).guid, name: pad.name.clone(), bindings: l.bindings(pad.vendor) }
+    let want_sub = "a:b0,b:b1,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b8,leftshoulder:b4,leftstick:b9,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b10,righttrigger:a5,rightx:a3,righty:a4,start:b7,x:b2,y:b3,"
+    assert m.format_sdl().contains(want_sub)
+
+    let xbox = l.bindings(0x045eu16)
+    let sony = l.bindings(VENDOR_SONY)
+    assert xbox[Input.X.index()].index == 2u32 && sony[Input.X.index()].index == 3u32 && sony[Input.Y.index()].index == 2u32
+
+    let raw = RawState {}
+    l.fill(
+        mut raw,
+        { k => k == 0x130u16 || k == 0x137u16 },
+        { a =>
+            match a {
+                0u16 => 32767i32,
+                1u16 => -32768i32,
+                2u16 => 255i32,
+                0x10u16 => 1i32,
+                0x11u16 => -1i32,
+                _ => 0i32,
+            }
+        },
+    )
+    std.test.assert_eq("hat filled", raw.hats[0u64], HAT_RIGHT | HAT_UP)
+    let st = m.apply(raw)
+    std.test.assert_eq("filled buttons", st.buttons, BUTTON_A | BUTTON_RIGHT_SHOULDER | BUTTON_DPAD_RIGHT | BUTTON_DPAD_UP)
+    assert st.lx == 32767i16 && st.ly == 32767i16 && st.lt == 255u8 && st.rt == 0u8
+
+    // Trigger buttons without analog trigger axes
+    let c_btn_trig = EvdevCaps {
+        keys: [0x130u16, 0x138u16, 0x139u16],
+        abs: [EvdevAxis { code: 0u16, min: 0i32, max: 255i32 }, EvdevAxis { code: 1u16, min: 0i32, max: 255i32 }],
+    }
+    let b_trig = c_btn_trig.layout().bindings(0u16)
+    assert b_trig[Input.LeftTrigger.index()].kind is .Button
+    assert b_trig[Input.RightTrigger.index()].kind is .Button
+    assert b_trig[Input.DPadUp.index()].kind is .None
+
+    // Info & GUID
+    let info = pad.info(7i32)
+    assert info.id == 7i32 && info.connection is .Usb && info.battery_pct == -1i32 && info.connected && valid_guid(info.guid)
+    std.test.assert_eq("xpad guid", info.guid, "030000005e0400008e02000014010000")
+    let bt_pad = xpad_caps()
+    bt_pad.bus = BUS_BLUETOOTH
+    assert bt_pad.info(1i32).connection is .Bluetooth
+
+    // FF effect bytes
+    let eff = ff_effect_bytes(-1i16, motor_u16(255u8), motor_u16(128u8))
+    std.test.assert_eq("eff len", eff.len(), FF_EFFECT_SIZE)
+    std.test.assert_eq("eff id", ff_effect_id(eff), -1i16)
+    std.test.assert_eq("motor(255)", motor_u16(255u8), 0xFFFFu16)
+    assert eff[0u64] == FF_RUMBLE.to_u8() && eff[1u64] == 0u8
+}
+
+// --- 8. Virtual pad evdev, DS4, PadTypes, and mocked VirtualPads tests ---
+
+priv fn pad_val(evs: [EvdevEvent], kind: u16, code: u16) -> i32 {
+    for e in evs {
+        if e.kind == kind && e.code == code {
+            return e.value
+        }
+    }
+    -999i32
+}
+
+test "pad_events, virtual_pad_config, stick_value, and rumble_levels" {
+    let evs = pad_events(State {
+        buttons: BUTTON_A | BUTTON_X | BUTTON_GUIDE | BUTTON_DPAD_LEFT | BUTTON_DPAD_UP,
+        lt: 200u8,
+        rt: 7u8,
+        lx: -1000i16,
+        ly: 32767i16,
+        rx: 5i16,
+        ry: -32768i16,
+    })
+    let ev_slice = evs.view_of()
+    assert pad_val(ev_slice, EV_KEY, BTN_SOUTH) == 1i32
+    assert pad_val(ev_slice, EV_KEY, BTN_NORTH) == 1i32
+    assert pad_val(ev_slice, EV_KEY, BTN_MODE) == 1i32
+    assert pad_val(ev_slice, EV_KEY, BTN_EAST) == 0i32
+    assert pad_val(ev_slice, EV_ABS, ABS_X) == -1000i32
+    assert pad_val(ev_slice, EV_ABS, ABS_Y) == -32767i32
+    assert pad_val(ev_slice, EV_ABS, ABS_RX) == 5i32
+    assert pad_val(ev_slice, EV_ABS, ABS_RY) == 32767i32
+    assert pad_val(ev_slice, EV_ABS, ABS_Z) == 200i32
+    assert pad_val(ev_slice, EV_ABS, ABS_RZ) == 7i32
+    assert pad_val(ev_slice, EV_ABS, ABS_HAT0X) == -1i32
+    assert pad_val(ev_slice, EV_ABS, ABS_HAT0Y) == -1i32
+
+    let both = pad_events(State { buttons: BUTTON_DPAD_LEFT | BUTTON_DPAD_RIGHT })
+    std.test.assert_eq("opposite dpad cancel", pad_val(both.view_of(), EV_ABS, ABS_HAT0X), 0i32)
+
+    let cfg0 = virtual_pad_config(0u64)
+    assert cfg0.vendor == 0x045eu16 && cfg0.product == 0x028eu16 && cfg0.rumble
+    std.test.assert_eq("keys count", cfg0.keys.len(), 11u64)
+    std.test.assert_eq("abs count", cfg0.abs.len(), 8u64)
+    assert virtual_pad_config(2u64).name != cfg0.name
+
+    std.test.assert_eq("rumble_levels", rumble_levels(0xFFFFu16, 0x0100u16), (255u8, 1u8))
+    assert stick_value(-32768i16) == 32767i32 && stick_value(32767i16) == -32767i32 && stick_value(0i16) == 0i32
+}
+
+test "to_ds4, ds4_hat, PadType parsing, and PadDriverStatus.effective" {
+    let r = to_ds4(State {
+        buttons: BUTTON_A | BUTTON_Y | BUTTON_START | BUTTON_GUIDE | BUTTON_DPAD_UP | BUTTON_DPAD_RIGHT,
+        lt: 200u8,
+        lx: -32768i16,
+        ly: 32767i16,
+        rx: 32767i16,
+        ry: -32768i16,
+    })
+    let want_btn: u16 = DS4_CROSS | DS4_TRIANGLE | DS4_OPTIONS | DS4_TRIGGER_LEFT | 1u16
+    std.test.assert_eq("ds4 buttons", r.buttons, want_btn)
+    std.test.assert_eq("ds4 special", r.special, DS4_SPECIAL_PS)
+    assert r.trigger_l == 200u8 && r.trigger_r == 0u8
+    assert r.thumb_lx == 0u8 && r.thumb_ly == 0u8 && r.thumb_rx == 255u8 && r.thumb_ry == 255u8
+
+    let neutral = to_ds4(State {})
+    assert neutral.buttons == DS4_HAT_NONE && neutral.thumb_lx == 128u8 && neutral.thumb_ly == 127u8
+
+    std.test.assert_eq("hat up", ds4_hat(BUTTON_DPAD_UP), 0u16)
+    std.test.assert_eq("hat down", ds4_hat(BUTTON_DPAD_DOWN), 4u16)
+    std.test.assert_eq("hat left", ds4_hat(BUTTON_DPAD_LEFT), 6u16)
+    std.test.assert_eq("hat dl", ds4_hat(BUTTON_DPAD_DOWN | BUTTON_DPAD_LEFT), 5u16)
+    std.test.assert_eq("hat ul", ds4_hat(BUTTON_DPAD_UP | BUTTON_DPAD_LEFT), 7u16)
+    std.test.assert_eq("hat cancel", ds4_hat(BUTTON_DPAD_LEFT | BUTTON_DPAD_RIGHT), DS4_HAT_NONE)
+
+    for pt in [PadType.Xbox360, PadType.Ds4, PadType.DualSense] {
+        std.test.assert_eq("parse_pad_type", parse_pad_type(pt.name())?, pt)
+    }
+    assert (try parse_pad_type("wiimote")).is_err()
+
+    let vigem = PadDriverStatus { installed: true, supported_types: [.Xbox360, .Ds4] }
+    std.test.assert_eq("vigem dualsense->ds4", vigem.effective(.DualSense), .Ds4)
+    std.test.assert_eq("vigem ds4", vigem.effective(.Ds4), .Ds4)
+    let xonly = PadDriverStatus { supported_types: [.Xbox360] }
+    std.test.assert_eq("xonly fallback", xonly.effective(.DualSense), .Xbox360)
+
+    // Wire Input round-trip
+    let s = State { buttons: BUTTON_A | BUTTON_Y, lt: 100u8, rt: 200u8, lx: -1234i16, ly: 5678i16, rx: 9i16, ry: -9i16 }
+    let w = s.to_wire_input(2u8, 42u32, 999i64)
+    std.test.assert_eq("wire pad", w.pad, 2u8)
+    std.test.assert_eq("wire roundtrip", State.from_wire_input(w)?, s)
+}
+
+// Mock PadBus layer for deterministic VirtualPads tests.
+priv struct FakeTarget {
+    priv handle: u64,
+    priv plug_id: u64,
+    priv states: Vec<State>,
+    priv unplugs: u64,
+}
+
+priv struct FakeBusState {
+    priv targets: Vec<FakeTarget>,
+    priv next_handle: u64,
+    priv closed: bool,
+    priv fail_plug: bool,
+    priv last_type: PadType,
+}
+
+priv layer FakePadBus(bus: view std.sync.Mutex<FakeBusState>): PadBus {
+    fn plug(typ: PadType, plug_id: u64) -> u64 fails { Error } {
+        let res = std.sync.Mutex.with(bus) { mut st =>
+            if st.fail_plug {
+                return Result<u64, Error>.Err(Error.Unsupported { msg: "busy" })
+            }
+            st.next_handle += 1u64
+            let h = st.next_handle
+            st.last_type = typ
+            st.targets.push(FakeTarget { handle: h, plug_id, states: [], unplugs: 0u64 })
+            Result<u64, Error>.Ok(h)
+        }
+        match res {
+            .Ok(h) => h,
+            .Err(e) => fail e,
+        }
+    }
+    fn submit(handle: u64, state: State) fails { Error } {
+        std.sync.Mutex.with(bus) { mut st =>
+            for i in 0u64..st.targets.len() {
+                if st.targets[i].handle == handle {
+                    st.targets[i].states.push(state)
+                    return
+                }
+            }
+        }
+    }
+    fn unplug(handle: u64) fails { Error } {
+        std.sync.Mutex.with(bus) { mut st =>
+            for i in 0u64..st.targets.len() {
+                if st.targets[i].handle == handle {
+                    st.targets[i].unplugs += 1u64
+                    return
+                }
+            }
+        }
+    }
+    fn close_bus() fails { Error } {
+        std.sync.Mutex.with(bus) { mut st =>
+            st.closed = true
+        }
+    }
+}
+
+priv fn drop_fake_bus(move m: std.sync.Mutex<FakeBusState>) {
+    let _ = m.into_inner()
+}
+
+test "VirtualPads slot assignment, rumble routing, reorder, reset, and close" {
+    let bus_mu = std.sync.Mutex.new(FakeBusState {
+        targets: [],
+        next_handle: 0u64,
+        closed: false,
+        fail_plug: false,
+        last_type: .Xbox360,
+    })
+    errdefer drop_fake_bus(move bus_mu)
+    provide { FakePadBus(bus_mu) } {
+        let v = VirtualPads.new(.Ds4)
+        for pad in [7u8, 2u8, 7u8, 0u8, 9u8] {
+            v.submit(pad, State { buttons: pad.to_u32() })?
+        }
+        std.test.assert_eq("slots", v.slots(), [7i32, 2i32, 0i32, 9i32])
+
+        let r5 = try v.submit(3u8, State {})
+        assert r5 is .Err(Error.NoFreeSlot)
+
+        let (p0, p1) = std.sync.Mutex.with(bus_mu) { mut st =>
+            std.test.assert_eq("plugged count", st.targets.len(), 4u64)
+            std.test.assert_eq("last type", st.last_type, .Ds4)
+            std.test.assert_eq("first target states", st.targets[0u64].states.len(), 2u64)
+            (st.targets[0u64].plug_id, st.targets[1u64].plug_id)
+        }
+
+        // Rumble on slot 1 routes to pad 2 before reorder.
+        std.test.assert_eq("rumble before reorder", v.route_rumble(p1, 10u8, 20u8), .Some((2u8, 10u8, 20u8)))
+
+        v.reorder_slot(0u64, 1u64)?
+        std.test.assert_eq("slots after reorder", v.slots(), [2i32, 7i32, 0i32, 9i32])
+        // Reorder immediately resubmits swapped last states.
+        std.sync.Mutex.with(bus_mu) { mut st =>
+            let s0 = st.targets[0u64].states
+            let s1 = st.targets[1u64].states
+            std.test.assert_eq("target 0 got pad 2 state", s0[s0.len() - 1u64].buttons, 2u32)
+            std.test.assert_eq("target 1 got pad 7 state", s1[s1.len() - 1u64].buttons, 7u32)
+        }
+        v.submit(2u8, State { buttons: 99u32 })?
+        std.sync.Mutex.with(bus_mu) { mut st =>
+            let s0 = st.targets[0u64].states
+            std.test.assert_eq("pad 2 feeds target 0", s0[s0.len() - 1u64].buttons, 99u32)
+        }
+        // Rumble on target 1 now routes to client pad 7.
+        std.test.assert_eq("rumble after reorder", v.route_rumble(p1, 30u8, 40u8), .Some((7u8, 30u8, 40u8)))
+        assert (try v.reorder_slot(0u64, 4u64)).is_err()
+
+        v.set_type(.Xbox360)
+        v.reset_slots()?
+        std.sync.Mutex.with(bus_mu) { mut st =>
+            for t in st.targets.view_of() {
+                std.test.assert_eq("unplugged once", t.unplugs, 1u64)
+            }
+        }
+        assert v.route_rumble(p0, 1u8, 1u8) is .None
+
+        v.submit(9u8, State {})?
+        std.test.assert_eq("after reset", v.slots(), [9i32, -1i32, -1i32, -1i32])
+        v.close()?
+        assert (try v.submit(9u8, State {})) is .Err(Error.Closed)
+    }
+    let final_bus = bus_mu.into_inner()
+    assert final_bus.closed
+    std.test.assert_eq("last type after reset", final_bus.last_type, .Xbox360)
+}
+
+test "VirtualPads reorder into free slot and plug failure leaves slot free" {
+    let bus_mu = std.sync.Mutex.new(FakeBusState {
+        targets: [],
+        next_handle: 0u64,
+        closed: false,
+        fail_plug: false,
+        last_type: .Xbox360,
+    })
+    errdefer drop_fake_bus(move bus_mu)
+    provide { FakePadBus(bus_mu) } {
+        let v = VirtualPads.new(.Xbox360)
+        v.submit(5u8, State {})?
+        v.reorder_slot(0u64, 2u64)?
+        std.test.assert_eq("moved to slot 2", v.slots(), [-1i32, -1i32, 5i32, -1i32])
+        v.submit(5u8, State { buttons: 1u32 })?
+        std.sync.Mutex.with(bus_mu) { mut st =>
+            std.test.assert_eq("still 1 target", st.targets.len(), 1u64)
+            std.test.assert_eq("2 states submitted", st.targets[0u64].states.len(), 2u64)
+        }
+    }
+    let _ = bus_mu.into_inner()
+
+    let err_mu = std.sync.Mutex.new(FakeBusState {
+        targets: [],
+        next_handle: 0u64,
+        closed: false,
+        fail_plug: true,
+        last_type: .Xbox360,
+    })
+    provide { FakePadBus(err_mu) } {
+        let v = VirtualPads.new(.Xbox360)
+        assert (try v.submit(0u8, State {})).is_err()
+        std.test.assert_eq("slot remains free", v.slots(), [-1i32, -1i32, -1i32, -1i32])
+    }
+    let _ = err_mu.into_inner()
+}
+
+// --- 9. Mocked EvdevSys tests for virtual_pad_status, UinputDevice, and UinputFFState ---
+
+priv struct FakeEvdevState {
+    priv open_errno: i32,
+    priv last_retval: i32,
+    priv next_upload_type: u16,
+    priv next_upload_id: i16,
+    priv next_upload_strong: u16,
+    priv next_upload_weak: u16,
+    priv next_erase_id: u32,
+    priv written_events: Vec<EvdevEvent>,
+    priv closed_fds: Vec<i32>,
+}
+
+priv fn drop_fake_evdev(move m: std.sync.Shared<std.sync.Mutex<FakeEvdevState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer FakeEvdev(move st_mu: std.sync.Shared<std.sync.Mutex<FakeEvdevState>>): EvdevSys {
+    defer drop_fake_evdev(move st_mu)
+
+    fn open(_path: [u8], _mode: i32, _nonblock: i32, mut out_fd: i32) -> i32 {
+        std.sync.Shared.with_mutex(st_mu) { mut st =>
+            if st.open_errno != 0i32 {
+                out_fd = -1i32
+                return st.open_errno
+            }
+            out_fd = 42i32
+            0i32
+        }
+    }
+    fn close(fd: i32) -> i32 {
+        std.sync.Shared.with_mutex(st_mu) { mut st =>
+            st.closed_fds.push(fd)
+            0i32
+        }
+    }
+    fn read(_fd: i32, mut _buf: [u8], mut out_n: u64) -> i32 {
+        out_n = 0u64
+        ERRNO_AGAIN
+    }
+    fn write(_fd: i32, buf: [u8], mut out_n: u64) -> i32 {
+        std.sync.Shared.with_mutex(st_mu) { mut st =>
+            let off: u64 = 0u64
+            while off + EVDEV_EVENT_SIZE <= buf.len() {
+                st.written_events.push(EvdevEvent.parse(buf[off..off + EVDEV_EVENT_SIZE]))
+                off += EVDEV_EVENT_SIZE
+            }
+            out_n = buf.len()
+            0i32
+        }
+    }
+    fn ioctl_int(_fd: i32, _req: u64, _arg: u64) -> i32 {
+        0i32
+    }
+    fn ioctl_buf(_fd: i32, req: u64, mut buf: [u8]) -> i32 {
+        std.sync.Shared.with_mutex(st_mu) { mut st =>
+            if req == ui_begin_ff_upload() && buf.len() >= UINPUT_FF_UPLOAD_SIZE {
+                std.bytes.store_u16_le_slice(mut buf, 8u64, st.next_upload_type)
+                std.bytes.store_u16_le_slice(mut buf, 10u64, st.next_upload_id.to_u16())
+                std.bytes.store_u16_le_slice(mut buf, 8u64 + FF_RUMBLE_OFFSET, st.next_upload_strong)
+                std.bytes.store_u16_le_slice(mut buf, 8u64 + FF_RUMBLE_OFFSET + 2u64, st.next_upload_weak)
+            } else if req == ui_end_ff_upload() && buf.len() >= 8u64 {
+                st.last_retval = std.bytes.load_i32_le(buf, 4u64)
+            } else if req == ui_begin_ff_erase() && buf.len() >= UINPUT_FF_ERASE_SIZE {
+                std.bytes.store_u32_le_slice(mut buf, 8u64, st.next_erase_id)
+            }
+            0i32
+        }
+    }
+    fn poll_read(_fd: i32, _timeout_ms: i32, mut out_ready: i32) -> i32 {
+        out_ready = 0i32
+        0i32
+    }
+}
+
+test "mocked EvdevSys verifies virtual_pad_status, UinputDevice lifecycle, and FF upload/play/erase" {
+    let ev_mu = std.sync.Shared.new_mutex(FakeEvdevState {
+        open_errno: ERRNO_NOENT,
+        last_retval: 0i32,
+        next_upload_type: FF_RUMBLE,
+        next_upload_id: 3i16,
+        next_upload_strong: 0xF000u16,
+        next_upload_weak: 0x0400u16,
+        next_erase_id: 3u32,
+        written_events: [],
+        closed_fds: [],
+    })
+    defer drop_fake_evdev(move ev_mu)
+
+    provide { FakeEvdev(move ev_mu.share()) } {
+        let st_missing = virtual_pad_status()
+        assert !st_missing.installed && st_missing.install_hint.contains("modprobe uinput")
+
+        std.sync.Shared.with_mutex(ev_mu) { mut st => st.open_errno = ERRNO_ACCES }
+        let st_perm = virtual_pad_status()
+        assert !st_perm.installed && st_perm.install_hint.contains("60-planck-uinput.rules")
+
+        std.sync.Shared.with_mutex(ev_mu) { mut st => st.open_errno = 0i32 }
+        let st_ok = virtual_pad_status()
+        assert st_ok.installed && st_ok.driver_name == "uinput"
+
+        // UinputDevice create -> emit -> close writes events + SYN_REPORT
+        let dev = UinputDevice.create(virtual_pad_config(0u64))?
+        let evs = [EvdevEvent {}; 19]
+        let _ = pad_events_into(State { buttons: BUTTON_A, lx: 1000i16 }, mut evs)
+        dev.emit(evs)?
+        dev.close()?
+
+        // FF state machine: upload rumble -> play -> stop -> reject non-rumble -> erase
+        let ff = UinputFFState.new()
+        assert ff.handle_event(42i32, EvdevEvent { kind: EV_UINPUT, code: UI_FF_UPLOAD, value: 1i32 }) is .None
+        std.test.assert_eq(
+            "ff play",
+            ff.handle_event(42i32, EvdevEvent { kind: EV_FF, code: 3u16, value: 1i32 }),
+            .Some(UinputFFRumble { strong: 0xF000u16, weak: 0x0400u16 }),
+        )
+        std.test.assert_eq(
+            "ff stop",
+            ff.handle_event(42i32, EvdevEvent { kind: EV_FF, code: 3u16, value: 0i32 }),
+            .Some(UinputFFRumble { strong: 0u16, weak: 0u16 }),
+        )
+        assert ff.handle_event(42i32, EvdevEvent { kind: EV_FF, code: FF_GAIN, value: 100i32 }) is .None
+
+        std.sync.Shared.with_mutex(ev_mu) { mut st => st.next_upload_type = 0x52u16 }
+        assert ff.handle_event(42i32, EvdevEvent { kind: EV_UINPUT, code: UI_FF_UPLOAD, value: 2i32 }) is .None
+        assert ff.handle_event(42i32, EvdevEvent { kind: EV_UINPUT, code: UI_FF_ERASE, value: 3i32 }) is .None
+        assert ff.handle_event(42i32, EvdevEvent { kind: EV_FF, code: 3u16, value: 1i32 }) is .None
+    }
+    std.sync.Shared.with_mutex(ev_mu) { mut st =>
+        std.test.assert_eq("periodic rejected with -22", st.last_retval, -22i32)
+        std.test.assert_eq("emitted 19 + SYN_REPORT", st.written_events.len(), 20u64)
+        std.test.assert_eq("trailing SYN_REPORT", st.written_events[19u64], EvdevEvent { kind: EV_SYN, code: SYN_REPORT, value: 0i32 })
+    }
+}
+
+// --- 10. Zero-allocation budget tests for hot paths ---
+
+@budget(max_heap_allocs: 0)
+priv fn budget_mapping_apply(m: Mapping, raw: RawState) -> State {
+    m.apply(raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_calibration_apply(c: Calibration, s: State) -> State {
+    c.apply(s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_pad_events_and_encode(s: State, mut evs: [EvdevEvent], mut buf: [u8]) -> u64 {
+    let n = pad_events_into(s, mut evs)
+    evdev_encode_into(evs[0u64..n], mut buf)
+}
+
+test "gamepad hot paths perform zero heap allocations" {
+    let m = default_mapping(xinput_guid(1u8), "pad")
+    let raw = make_xinput_raw([0u64, 3u64], HAT_UP | HAT_RIGHT, [16000i32, -16000i32, 8000i32, -8000i32, 128i32, 255i32])
+    let s = budget_mapping_apply(m, raw)
+    assert (s.buttons & BUTTON_A) != 0u32 && s.rt == 255u8
+
+    let cal = Calibration { left_deadzone: 15i32, right_deadzone: 15i32, trigger_threshold: 5i32, invert_left_y: true, rumble_strength: 100i32 }
+    let sc = budget_calibration_apply(cal, s)
+    assert sc.rt == 255u8
+
+    let evs = [EvdevEvent {}; 19]
+    let buf = [0u8; 512]
+    let bytes = budget_pad_events_and_encode(sc, mut evs, mut buf)
+    std.test.assert_eq("encoded bytes", bytes, PAD_EVENT_COUNT * EVDEV_EVENT_SIZE)
+}

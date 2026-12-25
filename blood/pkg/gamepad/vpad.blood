@@ -1,0 +1,312 @@
+/// Virtual controller slots, driver status, DS4 report conversion, and `PadBus` service.
+namespace planck.gamepad
+
+/// Maximum virtual pads plugged in simultaneously (4 XInput slots).
+pub const MAX_VIRTUAL_PADS: u64 = 4u64
+
+/// Controller model presented by a host's virtual pads.
+@derive(Copy, Eq, Hash, Show)
+pub enum PadType {
+    Xbox360,
+    Ds4,
+    DualSense,
+}
+
+pub fn PadType.name(t: PadType) -> str {
+    match t {
+        .Xbox360 => "xbox360",
+        .Ds4 => "ds4",
+        .DualSense => "dualsense",
+    }
+}
+
+pub fn parse_pad_type(s: str) -> PadType fails { Error } {
+    if s == "xbox360" { return .Xbox360 }
+    if s == "ds4" { return .Ds4 }
+    if s == "dualsense" { return .DualSense }
+    fail Error.BadPadType { msg: "gamepad: unknown virtual pad type \"$s\" (want xbox360, ds4, or dualsense)" }
+}
+
+/// Capabilities of the host's virtual gamepad driver.
+@derive(Eq, Show)
+pub struct PadDriverStatus {
+    pub installed: bool = false,
+    pub driver_name: str = "",
+    pub supported_types: Vec<PadType> = [],
+    pub install_hint: str = "",
+}
+
+/// Effective virtual pad type for a requested `t` given driver capabilities.
+pub fn PadDriverStatus.effective(s: PadDriverStatus, t: PadType) -> PadType {
+    if s.supported_types.contains(t) {
+        return t
+    }
+    if t is .DualSense && s.supported_types.contains(.Ds4) {
+        return .Ds4
+    }
+    .Xbox360
+}
+
+/// Effect service abstracting virtual pad creation, submission, unplug, and teardown.
+pub service PadBus {
+    /// Plugs in a virtual pad of `typ`, returning an opaque handle for subsequent calls.
+    fn plug(typ: PadType, plug_id: u64) -> u64 fails { Error };
+    /// Submits a controller `State` to virtual pad `handle`.
+    fn submit(handle: u64, state: State) fails { Error };
+    /// Unplugs virtual pad `handle`.
+    fn unplug(handle: u64) fails { Error };
+    /// Closes the underlying bus.
+    fn close_bus() fails { Error };
+}
+
+@derive(Copy, Eq, Show)
+priv struct PadSlot {
+    priv pad: i32 = -1i32,
+    priv plug_id: u64 = 0u64,
+    priv handle: u64 = 0u64,
+    priv active: bool = false,
+    priv state: State = State {},
+}
+
+/// Routes client controller states onto up to `MAX_VIRTUAL_PADS` virtual controllers.
+pub struct VirtualPads {
+    priv typ: PadType,
+    priv slots: [PadSlot; 4],
+    priv plugs: u64,
+    priv closed: bool,
+}
+
+pub fn VirtualPads.new(typ: PadType) -> VirtualPads {
+    VirtualPads {
+        typ,
+        slots: [PadSlot {}; 4],
+        plugs: 0u64,
+        closed: false,
+    }
+}
+
+pub fn VirtualPads.set_type(mut v: VirtualPads, typ: PadType) {
+    v.typ = typ
+}
+
+/// Resolves a game's rumble event for `plug_id` to `(client_pad, large, small)`.
+/// Returns `.None` if `plug_id` is no longer active.
+pub fn VirtualPads.route_rumble(v: VirtualPads, plug_id: u64, large: u8, small: u8) -> Option<(u8, u8, u8)> {
+    for i in 0u64..MAX_VIRTUAL_PADS {
+        let s = v.slots[i]
+        if s.active && s.plug_id == plug_id && s.pad >= 0i32 {
+            return .Some((s.pad.to_u8(), large, small))
+        }
+    }
+    .None
+}
+
+/// Sends `state` for client `pad` to its virtual pad, plugging a new one into
+/// the lowest free slot when `pad` does not have one yet.
+pub fn VirtualPads.submit(mut v: VirtualPads, pad: u8, state: State) needs { PadBus } fails { Error } {
+    if v.closed {
+        fail Error.Closed
+    }
+    let pad_i = pad.to_i32()
+    let free: Option<u64> = .None
+    for i in 0u64..MAX_VIRTUAL_PADS {
+        if v.slots[i].pad == pad_i {
+            v.slots[i].state = state
+            PadBus.submit(v.slots[i].handle, state)?
+            return
+        }
+        if free is .None && v.slots[i].pad < 0i32 {
+            free = .Some(i)
+        }
+    }
+    let .Some(slot_idx) = free else {
+        fail Error.NoFreeSlot
+    }
+    v.plugs += 1u64
+    let id = v.plugs
+    let handle = PadBus.plug(v.typ, id)?
+    v.slots[slot_idx] = PadSlot {
+        pad: pad_i,
+        plug_id: id,
+        handle,
+        active: true,
+        state,
+    }
+    PadBus.submit(handle, state)?
+}
+
+/// Returns the client pad index in each slot, or `-1` for a free slot.
+pub fn VirtualPads.slots(v: VirtualPads) -> [i32; 4] {
+    let out = [-1i32; 4]
+    for i in 0u64..MAX_VIRTUAL_PADS {
+        out[i] = v.slots[i].pad
+    }
+    out
+}
+
+/// Unplugs every virtual pad so client pads claim slots fresh on their next state.
+pub fn VirtualPads.reset_slots(mut v: VirtualPads) needs { PadBus } fails { Error } {
+    unplug_all_slots(mut v)?
+}
+
+priv fn unplug_all_slots(mut v: VirtualPads) needs { PadBus } fails { Error } {
+    let first_err: Option<Error> = .None
+    for i in 0u64..MAX_VIRTUAL_PADS {
+        if v.slots[i].active {
+            let h = v.slots[i].handle
+            try {
+                PadBus.unplug(h)?
+            } catch {
+                e => {
+                    if first_err is .None {
+                        first_err = .Some(e)
+                    }
+                }
+            }
+        }
+        v.slots[i] = PadSlot {}
+    }
+    if first_err is .Some(e) {
+        fail e
+    }
+}
+
+/// Swaps the client pads feeding slots `from` and `to`. When both slots are
+/// occupied, the virtual pads stay plugged in and immediately receive their
+/// swapped client pad's last state.
+pub fn VirtualPads.reorder_slot(mut v: VirtualPads, from: u64, to: u64) needs { PadBus } fails { Error } {
+    if from >= MAX_VIRTUAL_PADS || to >= MAX_VIRTUAL_PADS {
+        fail Error.BadSlot { msg: "gamepad: slots $from and $to: want 0 to 3" }
+    }
+    if from == to {
+        return
+    }
+    let a = v.slots[from]
+    let b = v.slots[to]
+    if !a.active || !b.active {
+        v.slots[from] = b
+        v.slots[to] = a
+        return
+    }
+    v.slots[from].pad = b.pad
+    v.slots[from].state = b.state
+    v.slots[to].pad = a.pad
+    v.slots[to].state = a.state
+    let first_err: Option<Error> = .None
+    try {
+        PadBus.submit(v.slots[from].handle, v.slots[from].state)?
+    } catch {
+        e => { first_err = .Some(e) }
+    }
+    try {
+        PadBus.submit(v.slots[to].handle, v.slots[to].state)?
+    } catch {
+        e => {
+            if first_err is .None { first_err = .Some(e) }
+        }
+    }
+    if first_err is .Some(e) {
+        fail e
+    }
+}
+
+/// Unplugs all virtual pads and closes the bus. Safe to call repeatedly.
+pub fn VirtualPads.close(mut v: VirtualPads) needs { PadBus } fails { Error } {
+    if v.closed {
+        return
+    }
+    v.closed = true
+    let first_err: Option<Error> = .None
+    try {
+        unplug_all_slots(mut v)?
+    } catch {
+        e => { first_err = .Some(e) }
+    }
+    try {
+        PadBus.close_bus()?
+    } catch {
+        e => {
+            if first_err is .None { first_err = .Some(e) }
+        }
+    }
+    if first_err is .Some(e) {
+        fail e
+    }
+}
+
+// --- DS4 report conversion (ViGEmBus DS4_REPORT layout) ---
+
+pub const DS4_SQUARE: u16 = 1u16 << 4u16
+pub const DS4_CROSS: u16 = 1u16 << 5u16
+pub const DS4_CIRCLE: u16 = 1u16 << 6u16
+pub const DS4_TRIANGLE: u16 = 1u16 << 7u16
+pub const DS4_SHOULDER_LEFT: u16 = 1u16 << 8u16
+pub const DS4_SHOULDER_RIGHT: u16 = 1u16 << 9u16
+pub const DS4_TRIGGER_LEFT: u16 = 1u16 << 10u16
+pub const DS4_TRIGGER_RIGHT: u16 = 1u16 << 11u16
+pub const DS4_SHARE: u16 = 1u16 << 12u16
+pub const DS4_OPTIONS: u16 = 1u16 << 13u16
+pub const DS4_THUMB_LEFT: u16 = 1u16 << 14u16
+pub const DS4_THUMB_RIGHT: u16 = 1u16 << 15u16
+pub const DS4_SPECIAL_PS: u8 = 1u8
+pub const DS4_HAT_NONE: u16 = 8u16
+
+@derive(Copy, Eq, Show)
+pub struct Ds4Report {
+    pub thumb_lx: u8 = 0u8,
+    pub thumb_ly: u8 = 0u8,
+    pub thumb_rx: u8 = 0u8,
+    pub thumb_ry: u8 = 0u8,
+    pub buttons: u16 = 0u16,
+    pub special: u8 = 0u8,
+    pub trigger_l: u8 = 0u8,
+    pub trigger_r: u8 = 0u8,
+}
+
+/// DS4 hat value (0 north clockwise to 7 north-west, 8 centered); opposites cancel.
+pub fn ds4_hat(buttons: u32) -> u16 {
+    let dx: i32 = 0i32
+    let dy: i32 = 0i32
+    if (buttons & BUTTON_DPAD_RIGHT) != 0u32 { dx += 1i32 }
+    if (buttons & BUTTON_DPAD_LEFT) != 0u32 { dx -= 1i32 }
+    if (buttons & BUTTON_DPAD_UP) != 0u32 { dy += 1i32 }
+    if (buttons & BUTTON_DPAD_DOWN) != 0u32 { dy -= 1i32 }
+    let hats: [[u16; 3]; 3] = [
+        [5u16, 4u16, 3u16],
+        [6u16, DS4_HAT_NONE, 2u16],
+        [7u16, 0u16, 1u16],
+    ]
+    hats[(dy + 1i32).to_u64()][(dx + 1i32).to_u64()]
+}
+
+@inline
+pub fn ds4_axis(v: i16) -> u8 {
+    ((v.to_i32() + 32768i32) >> 8i32).to_u8()
+}
+
+pub fn to_ds4(s: State) -> Ds4Report {
+    let buttons = ds4_hat(s.buttons)
+    if (s.buttons & BUTTON_A) != 0u32 { buttons |= DS4_CROSS }
+    if (s.buttons & BUTTON_B) != 0u32 { buttons |= DS4_CIRCLE }
+    if (s.buttons & BUTTON_X) != 0u32 { buttons |= DS4_SQUARE }
+    if (s.buttons & BUTTON_Y) != 0u32 { buttons |= DS4_TRIANGLE }
+    if (s.buttons & BUTTON_LEFT_SHOULDER) != 0u32 { buttons |= DS4_SHOULDER_LEFT }
+    if (s.buttons & BUTTON_RIGHT_SHOULDER) != 0u32 { buttons |= DS4_SHOULDER_RIGHT }
+    if (s.buttons & BUTTON_BACK) != 0u32 { buttons |= DS4_SHARE }
+    if (s.buttons & BUTTON_START) != 0u32 { buttons |= DS4_OPTIONS }
+    if (s.buttons & BUTTON_LEFT_THUMB) != 0u32 { buttons |= DS4_THUMB_LEFT }
+    if (s.buttons & BUTTON_RIGHT_THUMB) != 0u32 { buttons |= DS4_THUMB_RIGHT }
+    if s.lt > 0u8 { buttons |= DS4_TRIGGER_LEFT }
+    if s.rt > 0u8 { buttons |= DS4_TRIGGER_RIGHT }
+    let special: u8 = if (s.buttons & BUTTON_GUIDE) != 0u32 { DS4_SPECIAL_PS } else { 0u8 }
+    Ds4Report {
+        thumb_lx: ds4_axis(s.lx),
+        thumb_ly: 255u8 - ds4_axis(s.ly),
+        thumb_rx: ds4_axis(s.rx),
+        thumb_ry: 255u8 - ds4_axis(s.ry),
+        buttons,
+        special,
+        trigger_l: s.lt,
+        trigger_r: s.rt,
+    }
+}
