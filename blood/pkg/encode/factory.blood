@@ -1,0 +1,352 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Hardware encoder backend registry, device selection, and Linux GPU discovery
+/// (port of `pkg/encode/factory.go` and `pkg/encode/all/all_linux.go`).
+namespace planck.encode
+
+/// Implementation wired behind a registered `Backend` or `CodecBackend`.
+@derive(Copy, Eq, Show)
+pub enum BackendKind {
+    Vaapi,
+    Nvenc,
+    /// In-memory fake backend for deterministic unit tests.
+    Fake { id: u32 },
+}
+
+/// Vendor-keyed hardware encoder backend registration.
+@derive(Eq, Show)
+pub struct Backend {
+    pub name: str,
+    pub vendor: planck.gpu.Vendor,
+    pub kind: BackendKind,
+}
+
+/// Codec-keyed encoder backend registration (preferred over vendor backends,
+/// e.g. cross-vendor compute codecs like PyroWave).
+@derive(Eq, Show)
+pub struct CodecBackend {
+    pub name: str,
+    pub codec: Codec,
+    pub kind: BackendKind,
+}
+
+/// Result of resolving which device and backend handle a given `Config`.
+@derive(Eq, Show)
+pub struct Selection {
+    pub device: planck.gpu.Device,
+    pub name: str,
+    pub kind: BackendKind,
+}
+
+/// Encoder backend registry mapping GPU vendors and cross-vendor codecs to
+/// backend implementations.
+pub struct Registry {
+    priv vendor_backends: Vec<Backend>,
+    priv codec_backends: Vec<CodecBackend>,
+}
+
+/// Creates an empty registry (primarily for unit tests).
+pub fn Registry.new() -> Registry {
+    Registry {
+        vendor_backends: [],
+        codec_backends: [],
+    }
+}
+
+/// Creates the default Linux registry wiring `NVENC` (NVIDIA) and `VA-API`
+/// (AMD and Intel).
+pub fn Registry.linux() -> Registry {
+    let r = Registry.new()
+    r.register(Backend {
+        name: "NVENC",
+        vendor: planck.gpu.Vendor.nvidia(),
+        kind: .Nvenc,
+    })
+    r.register(Backend {
+        name: "VA-API",
+        vendor: planck.gpu.Vendor.amd(),
+        kind: .Vaapi,
+    })
+    r.register(Backend {
+        name: "VA-API",
+        vendor: planck.gpu.Vendor.intel(),
+        kind: .Vaapi,
+    })
+    r
+}
+
+/// Registers (or replaces) the encoder backend for `b.vendor`.
+pub fn Registry.register(mut r: Registry, b: Backend) {
+    let i: u64 = 0u64
+    while i < r.vendor_backends.len() {
+        if r.vendor_backends[i].vendor == b.vendor {
+            r.vendor_backends[i] = Backend { name: b.name.clone(), vendor: b.vendor, kind: b.kind }
+            return
+        }
+        i += 1u64
+    }
+    r.vendor_backends.push(Backend { name: b.name.clone(), vendor: b.vendor, kind: b.kind })
+}
+
+/// Registers (or replaces) a codec-specific encoder backend; `open` prefers
+/// codec backends over vendor backends.
+pub fn Registry.register_codec(mut r: Registry, b: CodecBackend) {
+    let i: u64 = 0u64
+    while i < r.codec_backends.len() {
+        if r.codec_backends[i].codec == b.codec {
+            r.codec_backends[i] = CodecBackend { name: b.name.clone(), codec: b.codec, kind: b.kind }
+            return
+        }
+        i += 1u64
+    }
+    r.codec_backends.push(CodecBackend { name: b.name.clone(), codec: b.codec, kind: b.kind })
+}
+
+/// Returns the vendor backend registered for `vendor`, if any.
+pub fn Registry.backend_for(r: Registry, vendor: planck.gpu.Vendor) -> Option<Backend> {
+    for b in r.vendor_backends {
+        if b.vendor == vendor {
+            return .Some(Backend { name: b.name.clone(), vendor: b.vendor, kind: b.kind })
+        }
+    }
+    .None
+}
+
+/// Returns the codec backend registered for `codec`, if any.
+pub fn Registry.codec_backend(r: Registry, codec: Codec) -> Option<CodecBackend> {
+    for cb in r.codec_backends {
+        if cb.codec == codec {
+            return .Some(CodecBackend { name: cb.name.clone(), codec: cb.codec, kind: cb.kind })
+        }
+    }
+    .None
+}
+
+/// Pure device and backend selection matching Go `encode.Open`:
+/// - `devices[0]` is chosen by default (zero-copy with capture);
+/// - non-zero `cfg.adapter` picks the device matching that LUID;
+/// - codec backends (`register_codec`) take precedence over vendor backends.
+pub fn Registry.resolve(r: Registry, cfg: Config, devices: [planck.gpu.Device]) -> Selection fails { Error } {
+    if devices.len() == 0u64 {
+        fail Error { kind: .NoDevice, detail: "encode: no device to encode on" }
+    }
+    let chosen_idx: u64 = 0u64
+    if cfg.adapter.raw != 0u64 {
+        let found = false
+        let i: u64 = 0u64
+        while i < devices.len() {
+            if devices[i].adapter.luid == cfg.adapter {
+                chosen_idx = i
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        if !found {
+            fail Error { kind: .AdapterNotFound, detail: "encode: no device given for adapter LUID ${cfg.adapter.raw}" }
+        }
+    }
+    let dev = clone_device(devices[chosen_idx])
+    if r.codec_backend(cfg.codec) is .Some(cb) {
+        return Selection { device: move dev, name: cb.name, kind: cb.kind }
+    }
+    if r.backend_for(dev.adapter.vendor) is .Some(b) {
+        return Selection { device: move dev, name: b.name, kind: b.kind }
+    }
+    fail Error {
+        kind: .Unsupported,
+        detail: "encode: unsupported: no encoder backend for ${dev.adapter.vendor.label()} (${dev.adapter.name})",
+    }
+}
+
+/// Opens a hardware encoder using `r`'s registered backends.
+pub fn Registry.open(
+    r: Registry,
+    cfg: Config,
+    devices: [planck.gpu.Device],
+) -> Encoder needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native,
+} fails { Error } {
+    let sel = r.resolve(cfg, devices)?
+    cfg.validate()?
+    match sel.kind {
+        .Vaapi => open_vaapi(sel.device.adapter, cfg)?
+        .Nvenc => open_nvenc(sel.device.adapter, cfg)?
+        .Fake { id } => .Fake(FakeEncoder {
+            device: move sel.device,
+            backend_name: sel.name,
+            backend_id: id,
+            cfg,
+            bitrate_kbps: cfg.bitrate_kbps,
+            frame_count: 0i64,
+            force_next_key: false,
+            invalidated_pts: [],
+            closed: false,
+        })
+    }
+}
+
+/// Opens a hardware encoder using the default Linux backend registry.
+pub fn open(
+    cfg: Config,
+    devices: [planck.gpu.Device],
+) -> Encoder needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native,
+} fails { Error } {
+    let reg = Registry.linux()
+    reg.open(cfg, devices)?
+}
+
+/// Lists Linux GPUs an encoder backend can open on: CUDA devices driven by
+/// NVENC first (gracefully skipped when no NVIDIA driver is installed), then
+/// AMD and Intel render nodes whose VA-API driver encodes video (exact port
+/// of `pkg/encode/all/all_linux.go`).
+pub fn linux_devices() -> Vec<planck.gpu.Device> needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native,
+} {
+    let out: Vec<planck.gpu.Device> = []
+    let nv_res = try planck.encode_nvenc.adapters()
+    if nv_res is .Ok(nv_list) {
+        for a in move nv_list {
+            out.push(planck.gpu.Device { adapter: move a, handle: 0u64 })
+        }
+    }
+    let va_res = try planck.encode_vaapi.adapters()
+    if va_res is .Ok(va_list) {
+        for a in move va_list {
+            if a.vendor == planck.gpu.Vendor.amd() || a.vendor == planck.gpu.Vendor.intel() {
+                out.push(planck.gpu.Device { adapter: move a, handle: 0u64 })
+            }
+        }
+    }
+    out
+}
+
+/// Probes hardware encoder capabilities for `dev` using the matching Linux backend.
+pub fn probe_device(dev: planck.gpu.Device) -> Caps needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native,
+} fails { Error } {
+    if dev.adapter.vendor == planck.gpu.Vendor.nvidia() {
+        let caps = try {
+            planck.encode_nvenc.probe(dev.adapter)?
+        } catch {
+            err => fail error_from_nvenc(err)
+        }
+        return caps_from_nvenc(caps)
+    }
+    if dev.adapter.vendor == planck.gpu.Vendor.amd() || dev.adapter.vendor == planck.gpu.Vendor.intel() {
+        let caps = try {
+            planck.encode_vaapi.probe(dev.adapter)?
+        } catch {
+            err => fail error_from_vaapi(err)
+        }
+        return caps_from_vaapi(caps)
+    }
+    fail Error {
+        kind: .Unsupported,
+        detail: "encode: unsupported vendor ${dev.adapter.vendor.label()} (${dev.adapter.name})",
+    }
+}
+
+priv fn open_vaapi(adapter: planck.gpu.Adapter, cfg: Config) -> Encoder needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+} fails { Error } {
+    let .Some(src) = cfg.source else {
+        fail Error { kind: .InvalidConfig, detail: "encode: source format is required" }
+    }
+    if cfg.sub_frame {
+        fail Error { kind: .Unsupported, detail: "encode: VA-API does not support sub-frame readback" }
+    }
+    if cfg.intra_refresh_period > 0i32 {
+        fail Error { kind: .Unsupported, detail: "encode: VA-API does not support intra refresh" }
+    }
+    let va_codec: planck.encode_vaapi.Codec = match cfg.codec {
+        .H264 => .H264
+        .Hevc => .Hevc
+        .Av1 | .PyroWave => fail Error { kind: .Unsupported, detail: "encode: VA-API does not support ${cfg.codec.label()}" }
+    }
+    let va_chroma: planck.encode_vaapi.Chroma = match cfg.chroma {
+        .Nv12 => .Nv12
+        .P010 => .P010
+        .Yuv444 | .Yuv444P10 => fail Error { kind: .Unsupported, detail: "encode: VA-API does not support ${cfg.chroma.label()}" }
+    }
+    let slices: u32 = if cfg.slices > 1i32 { cfg.slices.to_u32() } else { 1u32 }
+    let vcfg = planck.encode_vaapi.Config {
+        codec: va_codec,
+        chroma: va_chroma,
+        source: src,
+        width: cfg.width,
+        height: cfg.height,
+        fps: cfg.fps,
+        bitrate_kbps: cfg.bitrate_kbps,
+        slices,
+    }
+    let enc = try {
+        planck.encode_vaapi.Encoder.open(adapter, vcfg)?
+    } catch {
+        err => fail error_from_vaapi(err)
+    }
+    .Vaapi(move enc)
+}
+
+priv fn open_nvenc(adapter: planck.gpu.Adapter, cfg: Config) -> Encoder needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_nvenc.Native,
+} fails { Error } {
+    let .Some(src) = cfg.source else {
+        fail Error { kind: .InvalidConfig, detail: "encode: source format is required" }
+    }
+    let nv_codec: planck.encode_nvenc.Codec = match cfg.codec {
+        .H264 => .H264
+        .Hevc => .Hevc
+        .Av1 => .Av1
+        .PyroWave => fail Error { kind: .Unsupported, detail: "encode: NVENC does not support PyroWave" }
+    }
+    let nv_chroma: planck.encode_nvenc.Chroma = match cfg.chroma {
+        .Nv12 => .Nv12
+        .P010 => .P010
+        .Yuv444 => .Yuv444
+        .Yuv444P10 => .Yuv444P10
+    }
+    let nv_split: planck.encode_nvenc.Split = match cfg.split {
+        .Auto => .Auto
+        .On => .On
+        .Off => .Off
+    }
+    let ncfg = planck.encode_nvenc.Config {
+        codec: nv_codec,
+        chroma: nv_chroma,
+        source: src,
+        width: cfg.width,
+        height: cfg.height,
+        fps: cfg.fps,
+        bitrate_kbps: cfg.bitrate_kbps,
+        intra_refresh_period: if cfg.intra_refresh_period > 0i32 { cfg.intra_refresh_period.to_u32() } else { 0u32 },
+        slices: if cfg.slices > 0i32 { cfg.slices.to_u32() } else { 0u32 },
+        sub_frame: cfg.sub_frame,
+        split: nv_split,
+        hdr10: cfg.hdr10,
+    }
+    let enc = try {
+        planck.encode_nvenc.Encoder.open(adapter, ncfg, planck.encode_nvenc.Options {})?
+    } catch {
+        err => fail error_from_nvenc(err)
+    }
+    .Nvenc(move enc)
+}
