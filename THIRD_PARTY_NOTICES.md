@@ -9,6 +9,7 @@ fetched by the Go toolchain and carry their licenses with them.
 | `drivers/audio/windows/` | [VirtualDrivers/Virtual-Audio-Driver](https://github.com/VirtualDrivers/Virtual-Audio-Driver) at `bb34fba15faf`, by MikeTheTech | MIT |
 | `drivers/audio/windows/` (files marked "Copyright (c) Microsoft Corporation") | [Microsoft Windows Driver Samples](https://github.com/microsoft/Windows-driver-samples), SysVAD simple audio sample | Microsoft Public License (MS-PL) |
 | `third_party/mygo/` | [egoist/mygo](https://github.com/egoist/mygo) | MIT |
+| `blood/` (Blood stdlib/packages & patterns adapted from Blood) | [anomalyco/blood](https://github.com/anomalyco/blood) at `v0.0.22` | MIT |
 | `assets/fonts/Archivo*` | Archivo | SIL Open Font License 1.1 |
 | `assets/fonts/MartianMono*` | Martian Mono | SIL Open Font License 1.1 |
 
