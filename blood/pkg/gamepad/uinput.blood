@@ -1,0 +1,244 @@
+/// Linux `/dev/uinput` configuration, ABI struct builders, and device wrapper.
+namespace planck.gamepad
+
+pub const UINPUT_DEVICE_PATH: str = "/dev/uinput"
+pub const UINPUT_IOCTL_TYPE: u32 = 0x55u32 // 'U'
+pub const UINPUT_SETUP_SIZE: u64 = 92u64
+pub const UINPUT_ABS_SETUP_SIZE: u64 = 28u64
+pub const UINPUT_NAME_MAX: u64 = 80u64
+
+/// Input device property: direct pointing device (touchscreen / tablet / absolute desktop).
+pub const UINPUT_PROP_DIRECT: u16 = 0x01u16
+
+/// Maximum concurrent force-feedback effects supported by one virtual device.
+pub const UINPUT_FF_EFFECTS_MAX: u32 = 16u32
+
+// Event codes uinput uses to request force-feedback uploads and erases.
+pub const UI_FF_UPLOAD: u16 = 1u16
+pub const UI_FF_ERASE: u16 = 2u16
+
+pub fn ui_dev_create() -> u64 { ioctl_io(UINPUT_IOCTL_TYPE, 1u32) }
+pub fn ui_dev_destroy() -> u64 { ioctl_io(UINPUT_IOCTL_TYPE, 2u32) }
+pub fn ui_dev_setup() -> u64 { ioctl_iow(UINPUT_IOCTL_TYPE, 3u32, UINPUT_SETUP_SIZE.to_u32()) }
+pub fn ui_abs_setup() -> u64 { ioctl_iow(UINPUT_IOCTL_TYPE, 4u32, UINPUT_ABS_SETUP_SIZE.to_u32()) }
+pub fn ui_set_evbit() -> u64 { ioctl_iow(UINPUT_IOCTL_TYPE, 100u32, 4u32) }
+pub fn ui_set_keybit() -> u64 { ioctl_iow(UINPUT_IOCTL_TYPE, 101u32, 4u32) }
+pub fn ui_set_relbit() -> u64 { ioctl_iow(UINPUT_IOCTL_TYPE, 102u32, 4u32) }
+pub fn ui_set_absbit() -> u64 { ioctl_iow(UINPUT_IOCTL_TYPE, 103u32, 4u32) }
+pub fn ui_set_ffbit() -> u64 { ioctl_iow(UINPUT_IOCTL_TYPE, 107u32, 4u32) }
+pub fn ui_set_propbit() -> u64 { ioctl_iow(UINPUT_IOCTL_TYPE, 110u32, 4u32) }
+
+/// One absolute axis of a uinput device.
+@derive(Copy, Eq, Show)
+pub struct UinputAbsAxis {
+    pub code: u16 = 0u16,
+    pub min: i32 = 0i32,
+    pub max: i32 = 0i32,
+    pub fuzz: i32 = 0i32,
+    pub flat: i32 = 0i32,
+    pub resolution: i32 = 0i32,
+}
+
+/// Configuration describing a virtual input device to create via `/dev/uinput`.
+@derive(Eq, Show)
+pub struct UinputConfig {
+    pub name: str = "",
+    pub bus: u16 = 0u16,
+    pub vendor: u16 = 0u16,
+    pub product: u16 = 0u16,
+    pub version: u16 = 0u16,
+    pub keys: Vec<u16> = [],
+    pub rels: Vec<u16> = [],
+    pub abs: Vec<UinputAbsAxis> = [],
+    pub props: Vec<u16> = [],
+    pub rumble: bool = false,
+}
+
+/// Builds `struct uinput_setup`: `input_id`, `name[80]` (always NUL-terminated), `ff_effects_max`.
+pub fn UinputConfig.setup_bytes(c: UinputConfig) -> [u8; 92] {
+    let b = [0u8; 92]
+    std.bytes.store_u16_le_slice(mut b, 0u64, c.bus)
+    std.bytes.store_u16_le_slice(mut b, 2u64, c.vendor)
+    std.bytes.store_u16_le_slice(mut b, 4u64, c.product)
+    std.bytes.store_u16_le_slice(mut b, 6u64, c.version)
+    let max_copy = UINPUT_NAME_MAX - 1u64
+    let n = if c.name.len() < max_copy { c.name.len() } else { max_copy }
+    for i in 0u64..n {
+        b[8u64 + i] = c.name.byte(i)
+    }
+    if c.rumble {
+        std.bytes.store_u32_le_slice(mut b, 8u64 + UINPUT_NAME_MAX, UINPUT_FF_EFFECTS_MAX)
+    }
+    b
+}
+
+/// Builds `struct uinput_abs_setup`: `code`, padding, `input_absinfo`.
+pub fn UinputAbsAxis.setup_bytes(a: UinputAbsAxis) -> [u8; 28] {
+    let b = [0u8; 28]
+    std.bytes.store_u16_le_slice(mut b, 0u64, a.code)
+    std.bytes.store_u32_le_slice(mut b, 4u64, 0u32)
+    std.bytes.store_u32_le_slice(mut b, 8u64, a.min.to_u32())
+    std.bytes.store_u32_le_slice(mut b, 12u64, a.max.to_u32())
+    std.bytes.store_u32_le_slice(mut b, 16u64, a.fuzz.to_u32())
+    std.bytes.store_u32_le_slice(mut b, 20u64, a.flat.to_u32())
+    std.bytes.store_u32_le_slice(mut b, 24u64, a.resolution.to_u32())
+    b
+}
+
+/// Checks whether `/dev/uinput` can be opened for writing.
+pub fn uinput_available() needs { EvdevSys } fails { Error } {
+    let path = std.bytes.of_str(UINPUT_DEVICE_PATH)
+    let fd: i32 = -1i32
+    let rc = EvdevSys.open(path.view_of(), OPEN_WRONLY, 1i32, mut fd)
+    if rc != 0i32 {
+        fail Error.Io { code: rc, msg: "uinput: open failed" }
+    }
+    let crc = EvdevSys.close(fd)
+    if crc != 0i32 {
+        fail Error.Io { code: crc, msg: "uinput: close failed" }
+    }
+}
+
+/// A live virtual device created via `/dev/uinput`.
+pub struct UinputDevice {
+    priv fd: i32,
+    priv closed: bool,
+    priv buf: std.bytes.Bytes,
+    priv ff: UinputFFState,
+}
+
+/// Creates and registers a virtual device in `/dev/uinput`.
+pub fn UinputDevice.create(cfg: UinputConfig) -> UinputDevice needs { EvdevSys } fails { Error } {
+    let path = std.bytes.of_str(UINPUT_DEVICE_PATH)
+    let fd: i32 = -1i32
+    let rc = EvdevSys.open(path.view_of(), OPEN_RDWR, 1i32, mut fd)
+    if rc != 0i32 {
+        fail Error.Io { code: rc, msg: "uinput: open failed" }
+    }
+    try {
+        uinput_configure(fd, cfg)?
+    } catch {
+        e => {
+            let _ = EvdevSys.close(fd)
+            fail e
+        }
+    }
+    UinputDevice {
+        fd,
+        closed: false,
+        buf: std.bytes.Bytes.with_capacity(512u64),
+        ff: UinputFFState.new(),
+    }
+}
+
+priv fn uinput_set_bit(fd: i32, req: u64, bit: u16, label: str) needs { EvdevSys } fails { Error } {
+    let rc = EvdevSys.ioctl_int(fd, req, bit.to_u64())
+    if rc != 0i32 {
+        fail Error.Io { code: rc, msg: label.clone() }
+    }
+}
+
+priv fn uinput_configure(fd: i32, cfg: UinputConfig) needs { EvdevSys } fails { Error } {
+    uinput_set_bit(fd, ui_set_evbit(), EV_SYN, "uinput: UI_SET_EVBIT EV_SYN")?
+    if !cfg.keys.is_empty() {
+        uinput_set_bit(fd, ui_set_evbit(), EV_KEY, "uinput: UI_SET_EVBIT EV_KEY")?
+    }
+    if !cfg.rels.is_empty() {
+        uinput_set_bit(fd, ui_set_evbit(), EV_REL, "uinput: UI_SET_EVBIT EV_REL")?
+    }
+    if !cfg.abs.is_empty() {
+        uinput_set_bit(fd, ui_set_evbit(), EV_ABS, "uinput: UI_SET_EVBIT EV_ABS")?
+    }
+    if cfg.rumble {
+        uinput_set_bit(fd, ui_set_evbit(), EV_FF, "uinput: UI_SET_EVBIT EV_FF")?
+    }
+    for k in cfg.keys.view_of() {
+        uinput_set_bit(fd, ui_set_keybit(), k, "uinput: UI_SET_KEYBIT")?
+    }
+    for r in cfg.rels.view_of() {
+        uinput_set_bit(fd, ui_set_relbit(), r, "uinput: UI_SET_RELBIT")?
+    }
+    for p in cfg.props.view_of() {
+        uinput_set_bit(fd, ui_set_propbit(), p, "uinput: UI_SET_PROPBIT")?
+    }
+    if cfg.rumble {
+        uinput_set_bit(fd, ui_set_ffbit(), FF_RUMBLE, "uinput: UI_SET_FFBIT FF_RUMBLE")?
+        uinput_set_bit(fd, ui_set_ffbit(), FF_GAIN, "uinput: UI_SET_FFBIT FF_GAIN")?
+    }
+    for a in cfg.abs.view_of() {
+        uinput_set_bit(fd, ui_set_absbit(), a.code, "uinput: UI_SET_ABSBIT")?
+        let ab = a.setup_bytes()
+        let rc = EvdevSys.ioctl_buf(fd, ui_abs_setup(), mut ab)
+        if rc != 0i32 {
+            fail Error.Io { code: rc, msg: "uinput: UI_ABS_SETUP" }
+        }
+    }
+    let sb = cfg.setup_bytes()
+    let rc_setup = EvdevSys.ioctl_buf(fd, ui_dev_setup(), mut sb)
+    if rc_setup != 0i32 {
+        fail Error.Io { code: rc_setup, msg: "uinput: UI_DEV_SETUP" }
+    }
+    let rc_create = EvdevSys.ioctl_int(fd, ui_dev_create(), 0u64)
+    if rc_create != 0i32 {
+        fail Error.Io { code: rc_create, msg: "uinput: UI_DEV_CREATE" }
+    }
+}
+
+/// Writes `evs` followed by `SYN_REPORT` in one atomic write.
+pub fn UinputDevice.emit(mut d: UinputDevice, evs: [EvdevEvent]) needs { EvdevSys } fails { Error } {
+    if d.closed {
+        fail Error.Closed
+    }
+    d.buf.clear()
+    evdev_encode(mut d.buf, evs)
+    let syn = [EvdevEvent { kind: EV_SYN, code: SYN_REPORT, value: 0i32 }]
+    evdev_encode(mut d.buf, syn)
+    let written: u64 = 0u64
+    let rc = EvdevSys.write(d.fd, d.buf.view_of(), mut written)
+    if rc != 0i32 {
+        fail Error.Io { code: rc, msg: "uinput: write failed" }
+    }
+}
+
+/// Drains non-blocking force-feedback requests from the kernel and returns any
+/// rumble updates produced by `EV_FF` play/stop events.
+pub fn UinputDevice.poll_ff(mut d: UinputDevice) -> Vec<UinputFFRumble> needs { EvdevSys } {
+    let out: Vec<UinputFFRumble> = []
+    if d.closed {
+        return out
+    }
+    let buf = [0u8; 384] // 16 * EVDEV_EVENT_SIZE
+    while true {
+        let n: u64 = 0u64
+        let rc = EvdevSys.read(d.fd, mut buf, mut n)
+        if rc != 0i32 || n == 0u64 {
+            return out
+        }
+        let off: u64 = 0u64
+        while off + EVDEV_EVENT_SIZE <= n {
+            let ev = EvdevEvent.parse(buf[off..off + EVDEV_EVENT_SIZE])
+            if d.ff.handle_event(d.fd, ev) is .Some(rumble) {
+                out.push(rumble)
+            }
+            off += EVDEV_EVENT_SIZE
+        }
+    }
+    out
+}
+
+/// Destroys and closes the uinput device. Safe to call more than once.
+pub fn UinputDevice.close(mut d: UinputDevice) needs { EvdevSys } fails { Error } {
+    if d.closed {
+        return
+    }
+    d.closed = true
+    let rc_destroy = EvdevSys.ioctl_int(d.fd, ui_dev_destroy(), 0u64)
+    let rc_close = EvdevSys.close(d.fd)
+    d.fd = -1i32
+    if rc_destroy != 0i32 {
+        fail Error.Io { code: rc_destroy, msg: "uinput: UI_DEV_DESTROY" }
+    }
+    if rc_close != 0i32 {
+        fail Error.Io { code: rc_close, msg: "uinput: close failed" }
+    }
+}

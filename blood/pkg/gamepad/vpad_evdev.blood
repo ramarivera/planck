@@ -1,0 +1,280 @@
+/// Linux `/dev/uinput` Xbox 360 virtual gamepad config, zero-allocation event
+/// builder, status check, and `UinputPadPool` backend.
+namespace planck.gamepad
+
+pub const VENDOR_MICROSOFT: u16 = 0x045Eu16
+pub const PRODUCT_XBOX360: u16 = 0x028Eu16
+pub const PRODUCT_VERSION: u16 = 0x0114u16
+
+/// Total evdev events emitted per virtual pad state update (11 keys + 8 axes).
+pub const PAD_EVENT_COUNT: u64 = 19u64
+
+priv const VIRTUAL_PAD_BUTTONS: [u16; 11] = [
+    BTN_SOUTH,
+    BTN_EAST,
+    BTN_NORTH,
+    BTN_WEST,
+    BTN_TL,
+    BTN_TR,
+    BTN_SELECT,
+    BTN_START,
+    BTN_MODE,
+    BTN_THUMBL,
+    BTN_THUMBR,
+]
+
+priv const VIRTUAL_PAD_BITS: [u32; 11] = [
+    BUTTON_A,
+    BUTTON_B,
+    BUTTON_X,
+    BUTTON_Y,
+    BUTTON_LEFT_SHOULDER,
+    BUTTON_RIGHT_SHOULDER,
+    BUTTON_BACK,
+    BUTTON_START,
+    BUTTON_GUIDE,
+    BUTTON_LEFT_THUMB,
+    BUTTON_RIGHT_THUMB,
+]
+
+/// Xbox 360 uinput configuration matching `xpad`, so SDL/Proton select standard bindings.
+pub fn virtual_pad_config(slot: u64) -> UinputConfig {
+    let name = if slot == 0u64 {
+        "${VIRTUAL_PAD_PREFIX} Xbox 360 Controller"
+    } else {
+        "${VIRTUAL_PAD_PREFIX} Xbox 360 Controller ${slot + 1u64}"
+    }
+    let keys: Vec<u16> = []
+    for k in VIRTUAL_PAD_BUTTONS {
+        keys.push(k)
+    }
+    let abs: Vec<UinputAbsAxis> = [
+        UinputAbsAxis { code: ABS_X, min: -32768i32, max: 32767i32, fuzz: 16i32, flat: 128i32 },
+        UinputAbsAxis { code: ABS_Y, min: -32768i32, max: 32767i32, fuzz: 16i32, flat: 128i32 },
+        UinputAbsAxis { code: ABS_Z, min: 0i32, max: 255i32 },
+        UinputAbsAxis { code: ABS_RX, min: -32768i32, max: 32767i32, fuzz: 16i32, flat: 128i32 },
+        UinputAbsAxis { code: ABS_RY, min: -32768i32, max: 32767i32, fuzz: 16i32, flat: 128i32 },
+        UinputAbsAxis { code: ABS_RZ, min: 0i32, max: 255i32 },
+        UinputAbsAxis { code: ABS_HAT0X, min: -1i32, max: 1i32 },
+        UinputAbsAxis { code: ABS_HAT0Y, min: -1i32, max: 1i32 },
+    ]
+    UinputConfig {
+        name,
+        bus: BUS_USB,
+        vendor: VENDOR_MICROSOFT,
+        product: PRODUCT_XBOX360,
+        version: PRODUCT_VERSION,
+        keys,
+        abs,
+        rumble: true,
+    }
+}
+
+/// Flips a stick Y axis from XInput (positive up) to evdev (positive down).
+@inline
+pub fn stick_value(v: i16) -> i32 {
+    if v == -32768i16 {
+        return 32767i32
+    }
+    -v.to_i32()
+}
+
+/// Maps opposing D-pad button bits to `-1`, `0`, or `1`.
+@inline
+pub fn hat_value(buttons: u32, minus: u32, plus: u32) -> i32 {
+    let v: i32 = 0i32
+    if (buttons & plus) != 0u32 { v += 1i32 }
+    if (buttons & minus) != 0u32 { v -= 1i32 }
+    v
+}
+
+/// Writes all 19 virtual pad evdev events for `s` into `out`. Zero heap allocations.
+@inline
+pub fn pad_events_into(s: State, mut out: [EvdevEvent]) -> u64 requires out.len >= PAD_EVENT_COUNT {
+    for i in 0u64..11u64 {
+        let v: i32 = if (s.buttons & VIRTUAL_PAD_BITS[i]) != 0u32 { 1i32 } else { 0i32 }
+        out[i] = EvdevEvent { kind: EV_KEY, code: VIRTUAL_PAD_BUTTONS[i], value: v }
+    }
+    out[11u64] = EvdevEvent { kind: EV_ABS, code: ABS_X, value: s.lx.to_i32() }
+    out[12u64] = EvdevEvent { kind: EV_ABS, code: ABS_Y, value: stick_value(s.ly) }
+    out[13u64] = EvdevEvent { kind: EV_ABS, code: ABS_RX, value: s.rx.to_i32() }
+    out[14u64] = EvdevEvent { kind: EV_ABS, code: ABS_RY, value: stick_value(s.ry) }
+    out[15u64] = EvdevEvent { kind: EV_ABS, code: ABS_Z, value: s.lt.to_i32() }
+    out[16u64] = EvdevEvent { kind: EV_ABS, code: ABS_RZ, value: s.rt.to_i32() }
+    out[17u64] = EvdevEvent { kind: EV_ABS, code: ABS_HAT0X, value: hat_value(s.buttons, BUTTON_DPAD_LEFT, BUTTON_DPAD_RIGHT) }
+    out[18u64] = EvdevEvent { kind: EV_ABS, code: ABS_HAT0Y, value: hat_value(s.buttons, BUTTON_DPAD_UP, BUTTON_DPAD_DOWN) }
+    PAD_EVENT_COUNT
+}
+
+/// Allocates and returns all 19 virtual pad evdev events for `s`.
+pub fn pad_events(s: State) -> Vec<EvdevEvent> {
+    let arr = [EvdevEvent {}; 19]
+    let _ = pad_events_into(s, mut arr)
+    let out = Vec.with_capacity<EvdevEvent>(PAD_EVENT_COUNT)
+    for e in arr {
+        out.push(e)
+    }
+    out
+}
+
+/// Converts 16-bit Linux FF rumble magnitudes into 0..255 `(large, small)` motor levels.
+@inline
+pub fn rumble_levels(strong: u16, weak: u16) -> (u8, u8) {
+    ((strong >> 8u16).to_u8(), (weak >> 8u16).to_u8())
+}
+
+/// Actionable setup hint for `/dev/uinput` open failures.
+pub fn uinput_hint(code: i32) -> str {
+    if code == ERRNO_NOENT {
+        return "Load the uinput kernel module (sudo modprobe uinput, and uinput in /etc/modules-load.d) to emulate gamepads."
+    }
+    if code == ERRNO_ACCES || code == ERRNO_PERM {
+        return "Allow your user to open /dev/uinput: install packaging/linux/60-planck-uinput.rules into /etc/udev/rules.d and log in again."
+    }
+    "Gamepad emulation needs /dev/uinput (errno $code)."
+}
+
+/// Reports whether `/dev/uinput` is usable by this user for virtual Xbox 360 pads.
+pub fn virtual_pad_status() -> PadDriverStatus needs { EvdevSys } {
+    try {
+        uinput_available()?
+        PadDriverStatus {
+            installed: true,
+            driver_name: "uinput",
+            supported_types: [.Xbox360],
+            install_hint: "",
+        }
+    } catch {
+        Error.Io { code, .. } => PadDriverStatus {
+            installed: false,
+            driver_name: "uinput",
+            supported_types: [.Xbox360],
+            install_hint: uinput_hint(code),
+        },
+        Error.Unsupported { msg }
+        | Error.BadInput { msg }
+        | Error.BadMapping { msg }
+        | Error.BadPadType { msg }
+        | Error.BadSlot { msg } => PadDriverStatus {
+            installed: false,
+            driver_name: "uinput",
+            supported_types: [.Xbox360],
+            install_hint: msg,
+        },
+        Error.NotConnected | Error.NoFreeSlot | Error.Closed => PadDriverStatus {
+            installed: false,
+            driver_name: "uinput",
+            supported_types: [.Xbox360],
+            install_hint: "Gamepad emulation needs /dev/uinput.",
+        },
+    }
+}
+
+/// One live virtual pad entry managed by `UinputPadPool`.
+priv struct LivePadEntry {
+    priv handle: u64,
+    priv plug_id: u64,
+    priv dev: UinputDevice,
+}
+
+/// Live Linux `/dev/uinput` backing store for `VirtualPads` (usable with `PadBus` or directly).
+pub struct UinputPadPool {
+    priv entries: Vec<LivePadEntry>,
+    priv next_handle: u64,
+    priv plugs: u64,
+}
+
+pub fn UinputPadPool.new() -> UinputPadPool {
+    UinputPadPool { entries: [], next_handle: 1u64, plugs: 0u64 }
+}
+
+pub fn UinputPadPool.plug(mut pool: UinputPadPool, _typ: PadType, plug_id: u64) -> u64 needs { EvdevSys } fails { Error } {
+    let dev = UinputDevice.create(virtual_pad_config(pool.plugs % MAX_VIRTUAL_PADS))?
+    pool.plugs += 1u64
+    let handle = pool.next_handle
+    pool.next_handle += 1u64
+    pool.entries.push(LivePadEntry { handle, plug_id, dev })
+    handle
+}
+
+pub fn UinputPadPool.submit(mut pool: UinputPadPool, handle: u64, state: State) needs { EvdevSys } fails { Error } {
+    let arr = [EvdevEvent {}; 19]
+    let _ = pad_events_into(state, mut arr)
+    for i in 0u64..pool.entries.len() {
+        if pool.entries[i].handle == handle {
+            pool.entries[i].dev.emit(arr)?
+            return
+        }
+    }
+    fail Error.NotConnected
+}
+
+pub fn UinputPadPool.unplug(mut pool: UinputPadPool, handle: u64) needs { EvdevSys } fails { Error } {
+    let found: Option<u64> = .None
+    for i in 0u64..pool.entries.len() {
+        if pool.entries[i].handle == handle {
+            pool.entries[i].dev.close()?
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        let old = std.mem.replace(mut pool.entries, [])
+        let rev: Vec<LivePadEntry> = []
+        let n = old.len()
+        let cur = n
+        while cur > 0u64 {
+            cur -= 1u64
+            let popped: Option<LivePadEntry> = try {
+                .Some(old.pop()?)
+            } catch {
+                NotFound => .None
+            }
+            if popped is .Some(entry) && cur != idx {
+                rev.push(move entry)
+            }
+        }
+        while !rev.is_empty() {
+            let popped: Option<LivePadEntry> = try {
+                .Some(rev.pop()?)
+            } catch {
+                NotFound => .None
+            }
+            if popped is .Some(entry) {
+                pool.entries.push(move entry)
+            }
+        }
+    }
+}
+
+/// Polls all plugged uinput devices for kernel force-feedback rumble events,
+/// returning `(plug_id, large, small)` tuples ready for `VirtualPads.route_rumble`.
+pub fn UinputPadPool.poll_rumble(mut pool: UinputPadPool) -> Vec<(u64, u8, u8)> needs { EvdevSys } {
+    let out: Vec<(u64, u8, u8)> = []
+    for entry in mut pool.entries {
+        let pid = entry.plug_id
+        let rumbles = entry.dev.poll_ff()
+        for r in rumbles.view_of() {
+            let (large, small) = rumble_levels(r.strong, r.weak)
+            out.push((pid, large, small))
+        }
+    }
+    out
+}
+
+pub fn UinputPadPool.close_all(mut pool: UinputPadPool) needs { EvdevSys } fails { Error } {
+    let first_err: Option<Error> = .None
+    for i in 0u64..pool.entries.len() {
+        try {
+            pool.entries[i].dev.close()?
+        } catch {
+            e => {
+                if first_err is .None { first_err = .Some(e) }
+            }
+        }
+    }
+    pool.entries.clear()
+    if first_err is .Some(e) {
+        fail e
+    }
+}

@@ -1,0 +1,761 @@
+/// Linux `/dev/input/event*` gamepad detection, SDL-compatible evdev layout,
+/// rumble upload helpers, and live `EvdevCapture` reader.
+namespace planck.gamepad
+
+pub const VENDOR_SONY: u16 = 0x054Cu16
+pub const VIRTUAL_PAD_PREFIX: str = "Planck Virtual"
+pub const EVDEV_SCAN_INTERVAL_NS: u64 = 500_000_000u64
+
+/// One absolute axis reported by an evdev device.
+@derive(Copy, Eq, Show)
+pub struct EvdevAxis {
+    pub code: u16 = 0u16,
+    pub min: i32 = 0i32,
+    pub max: i32 = 0i32,
+}
+
+/// Capabilities queried from a Linux evdev device.
+@derive(Eq, Show)
+pub struct EvdevCaps {
+    pub name: str = "",
+    pub bus: u16 = 0u16,
+    pub vendor: u16 = 0u16,
+    pub product: u16 = 0u16,
+    pub version: u16 = 0u16,
+    pub keys: Vec<u16> = [],
+    pub abs: Vec<EvdevAxis> = [],
+    pub rumble: bool = false,
+}
+
+pub fn EvdevCaps.has_key(c: EvdevCaps, code: u16) -> bool {
+    for k in c.keys.view_of() {
+        if k == code {
+            return true
+        }
+    }
+    false
+}
+
+pub fn EvdevCaps.has_abs(c: EvdevCaps, code: u16) -> bool {
+    for a in c.abs.view_of() {
+        if a.code == code {
+            return true
+        }
+    }
+    false
+}
+
+/// Distinguishes game controllers from mice, touchpads, tablets, and keyboards.
+pub fn EvdevCaps.is_gamepad(c: EvdevCaps) -> bool {
+    let has_pair = (c.has_abs(ABS_X) && c.has_abs(ABS_Y))
+        || (c.has_abs(ABS_HAT0X) && c.has_abs(ABS_HAT0Y))
+    let has_button = for k in c.keys.view_of() {
+        if k >= BTN_JOYSTICK && k < BTN_DIGI {
+            break true
+        }
+    } else {
+        false
+    }
+    let pointer = c.has_key(BTN_TOUCH) || c.has_key(BTN_TOOL_FINGER) || c.has_key(BTN_LEFT)
+    has_pair && has_button && !pointer
+}
+
+/// Evdev inputs ordered the way SDL indexes them for Linux `gamecontrollerdb` mappings.
+@derive(Eq, Show)
+pub struct EvdevLayout {
+    pub buttons: Vec<u16>,
+    pub axes: Vec<EvdevAxis>,
+    pub hats: Vec<u16>,
+}
+
+priv fn is_hat_axis(code: u16) -> bool {
+    code >= ABS_HAT0X && code <= ABS_HAT3Y
+}
+
+pub fn EvdevCaps.layout(c: EvdevCaps) -> EvdevLayout {
+    let buttons: Vec<u16> = []
+    let axes: Vec<EvdevAxis> = []
+    let hats: Vec<u16> = []
+    for k in c.keys.view_of() {
+        if k >= BTN_JOYSTICK && k <= KEY_MAX {
+            buttons.push(k)
+        }
+    }
+    for k in c.keys.view_of() {
+        if k < BTN_JOYSTICK {
+            buttons.push(k)
+        }
+    }
+    for a in c.abs.view_of() {
+        if !is_hat_axis(a.code) {
+            axes.push(a)
+            continue
+        }
+        let x = a.code & (~1u16)
+        if !hats.contains(x) {
+            hats.push(x)
+        }
+    }
+    EvdevLayout { buttons, axes, hats }
+}
+
+pub fn EvdevLayout.button(l: EvdevLayout, code: u16) -> Option<Binding> {
+    for i in 0u64..l.buttons.len() {
+        if l.buttons[i] == code {
+            return .Some(Binding { kind: .Button, index: i.to_u32() })
+        }
+    }
+    .None
+}
+
+pub fn EvdevLayout.axis(l: EvdevLayout, code: u16) -> Option<Binding> {
+    for i in 0u64..l.axes.len() {
+        if l.axes[i].code == code {
+            return .Some(Binding { kind: .Axis, index: i.to_u32() })
+        }
+    }
+    .None
+}
+
+/// Standard gamepad mapping for kernel gamepad drivers (`xpad`, `hid-playstation`, etc.).
+/// Swaps `BTN_NORTH`/`BTN_WEST` for Sony controllers (`VENDOR_SONY`).
+pub fn EvdevLayout.bindings(l: EvdevLayout, vendor: u16) -> [Binding; 21] {
+    let b = [Binding {}; 21]
+    let x_code = if vendor == VENDOR_SONY { BTN_WEST } else { BTN_NORTH }
+    let y_code = if vendor == VENDOR_SONY { BTN_NORTH } else { BTN_WEST }
+
+    if l.button(BTN_SOUTH) is .Some(v) { b[Input.A.index()] = v }
+    if l.button(BTN_EAST) is .Some(v) { b[Input.B.index()] = v }
+    if l.button(x_code) is .Some(v) { b[Input.X.index()] = v }
+    if l.button(y_code) is .Some(v) { b[Input.Y.index()] = v }
+    if l.button(BTN_SELECT) is .Some(v) { b[Input.Back.index()] = v }
+    if l.button(BTN_START) is .Some(v) { b[Input.Start.index()] = v }
+    if l.button(BTN_MODE) is .Some(v) { b[Input.Guide.index()] = v }
+    if l.button(BTN_THUMBL) is .Some(v) { b[Input.LeftStick.index()] = v }
+    if l.button(BTN_THUMBR) is .Some(v) { b[Input.RightStick.index()] = v }
+    if l.button(BTN_TL) is .Some(v) { b[Input.LeftShoulder.index()] = v }
+    if l.button(BTN_TR) is .Some(v) { b[Input.RightShoulder.index()] = v }
+
+    if l.axis(ABS_X) is .Some(v) { b[Input.LeftX.index()] = v }
+    if l.axis(ABS_Y) is .Some(v) { b[Input.LeftY.index()] = v }
+    if l.axis(ABS_RX) is .Some(v) { b[Input.RightX.index()] = v }
+    if l.axis(ABS_RY) is .Some(v) { b[Input.RightY.index()] = v }
+
+    if l.axis(ABS_Z) is .Some(lt) {
+        b[Input.LeftTrigger.index()] = lt
+        if l.axis(ABS_RZ) is .Some(rt) { b[Input.RightTrigger.index()] = rt }
+    } else {
+        if l.button(BTN_TL2) is .Some(lt) { b[Input.LeftTrigger.index()] = lt }
+        if l.button(BTN_TR2) is .Some(rt) { b[Input.RightTrigger.index()] = rt }
+    }
+
+    let hat_idx: Option<u32> = .None
+    for i in 0u64..l.hats.len() {
+        if l.hats[i] == ABS_HAT0X {
+            hat_idx = .Some(i.to_u32())
+            break
+        }
+    }
+    match hat_idx {
+        .Some(hi) => {
+            b[Input.DPadUp.index()] = Binding { kind: .Hat, index: hi, hat_mask: HAT_UP }
+            b[Input.DPadRight.index()] = Binding { kind: .Hat, index: hi, hat_mask: HAT_RIGHT }
+            b[Input.DPadDown.index()] = Binding { kind: .Hat, index: hi, hat_mask: HAT_DOWN }
+            b[Input.DPadLeft.index()] = Binding { kind: .Hat, index: hi, hat_mask: HAT_LEFT }
+        },
+        .None => {
+            if l.button(BTN_DPAD_UP) is .Some(v) { b[Input.DPadUp.index()] = v }
+            if l.button(BTN_DPAD_DOWN) is .Some(v) { b[Input.DPadDown.index()] = v }
+            if l.button(BTN_DPAD_LEFT) is .Some(v) { b[Input.DPadLeft.index()] = v }
+            if l.button(BTN_DPAD_RIGHT) is .Some(v) { b[Input.DPadRight.index()] = v }
+        },
+    }
+    b
+}
+
+/// Writes the device's current inputs into `raw`, reusing its buffers.
+pub fn EvdevLayout.fill(
+    l: EvdevLayout,
+    mut raw: RawState,
+    down: u16 -> bool,
+    value: u16 -> i32,
+) {
+    raw.buttons.clear()
+    raw.axes.clear()
+    raw.hats.clear()
+    for k in l.buttons.view_of() {
+        raw.buttons.push(down(k))
+    }
+    for a in l.axes.view_of() {
+        raw.axes.push(Axis { value: value(a.code), min: a.min, max: a.max })
+    }
+    for x in l.hats.view_of() {
+        let h: u8 = 0u8
+        let dx = value(x)
+        if dx < 0i32 {
+            h |= HAT_LEFT
+        } else if dx > 0i32 {
+            h |= HAT_RIGHT
+        }
+        let dy = value(x + 1u16)
+        if dy < 0i32 {
+            h |= HAT_UP
+        } else if dy > 0i32 {
+            h |= HAT_DOWN
+        }
+        raw.hats.push(h)
+    }
+}
+
+pub fn EvdevCaps.connection(c: EvdevCaps) -> Connection {
+    if c.bus == BUS_USB {
+        return .Usb
+    }
+    if c.bus == BUS_BLUETOOTH {
+        return .Bluetooth
+    }
+    .Unknown
+}
+
+pub fn EvdevCaps.info(c: EvdevCaps, id: i32) -> ControllerInfo {
+    let conn = c.connection()
+    ControllerInfo {
+        id,
+        slot: 0i32,
+        name: c.name.clone(),
+        vendor_id: c.vendor,
+        product_id: c.product,
+        guid: hid_guid(conn, c.vendor, c.product, c.version),
+        connection: conn,
+        battery_pct: -1i32,
+        connected: true,
+    }
+}
+
+/// Builds `struct ff_effect` for an endless rumble effect; pass `id = -1` to allocate one.
+pub fn ff_effect_bytes(id: i16, strong: u16, weak: u16) -> [u8; 48] {
+    let b = [0u8; 48]
+    std.bytes.store_u16_le_slice(mut b, 0u64, FF_RUMBLE)
+    std.bytes.store_u16_le_slice(mut b, 2u64, id.to_u16())
+    std.bytes.store_u16_le_slice(mut b, FF_RUMBLE_OFFSET, strong)
+    std.bytes.store_u16_le_slice(mut b, FF_RUMBLE_OFFSET + 2u64, weak)
+    b
+}
+
+/// Extracts the assigned `ff_effect.id` after `EVIOCSFF`.
+pub fn ff_effect_id(b: [u8]) -> i16 requires b.len >= 4 {
+    std.bytes.load_u16_le(b, 2u64).to_i16()
+}
+
+/// Widens a 0..255 motor strength to the 16-bit value evdev expects.
+@inline
+pub fn motor_u16(v: u8) -> u16 {
+    v.to_u16() * 257u16
+}
+
+// --- Live Linux `/dev/input/event*` capture ---
+
+priv const KEY_BITMAP_LEN: u64 = (KEY_MAX.to_u64() / 8u64) + 1u64
+
+priv struct EvdevPad {
+    priv path: str,
+    priv fd: i32,
+    priv caps: EvdevCaps,
+    priv layout: EvdevLayout,
+    priv info: ControllerInfo,
+    priv bindings: [Binding; 21],
+    priv keys: [u8; 96],
+    priv abs: [i32; 64],
+    priv can_rumble: bool,
+    priv effect_id: i16,
+    priv playing: bool,
+}
+
+/// Reads attached Linux evdev game controllers from an input directory (`/dev/input`).
+pub struct EvdevCapture {
+    priv input_dir: str,
+    priv closed: bool,
+    priv pads: Vec<EvdevPad>,
+    priv skipped: Set<str>,
+    priv next_id: i32,
+    priv last_scan_ns: u64,
+    priv has_scanned: bool,
+}
+
+/// Opens a live evdev capture rooted at `/dev/input`.
+pub fn EvdevCapture.open() -> EvdevCapture needs { EvdevSys, std.sys.Fs, std.sys.Clock } {
+    EvdevCapture.open_dir("/dev/input")
+}
+
+/// Opens an evdev capture scanning a custom directory (useful in tests).
+pub fn EvdevCapture.open_dir(input_dir: str) -> EvdevCapture needs { EvdevSys, std.sys.Fs, std.sys.Clock } {
+    let c = EvdevCapture {
+        input_dir: input_dir.clone(),
+        closed: false,
+        pads: [],
+        skipped: Set.new(),
+        next_id: 0i32,
+        last_scan_ns: 0u64,
+        has_scanned: false,
+    }
+    c.scan()
+    c
+}
+
+/// Closes all open evdev descriptors.
+pub fn EvdevCapture.close(mut c: EvdevCapture) needs { EvdevSys } {
+    if c.closed {
+        return
+    }
+    c.closed = true
+    for i in 0u64..c.pads.len() {
+        let _ = EvdevSys.close(c.pads[i].fd)
+    }
+    c.pads.clear()
+}
+
+/// Lists attached controllers in attachment order, rescanning at most every 500 ms.
+pub fn EvdevCapture.controllers(mut c: EvdevCapture) -> Vec<ControllerInfo> needs { EvdevSys, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<ControllerInfo> = []
+    if c.closed {
+        return out
+    }
+    let now = std.sys.Clock.now()
+    if !c.has_scanned || now >= c.last_scan_ns + EVDEV_SCAN_INTERVAL_NS {
+        c.scan()
+    }
+    for i in 0u64..c.pads.len() {
+        let info = ControllerInfo {
+            id: c.pads[i].info.id,
+            slot: i.to_i32(),
+            name: c.pads[i].info.name.clone(),
+            vendor_id: c.pads[i].info.vendor_id,
+            product_id: c.pads[i].info.product_id,
+            guid: c.pads[i].info.guid.clone(),
+            connection: c.pads[i].info.connection,
+            battery_pct: c.pads[i].info.battery_pct,
+            connected: c.pads[i].info.connected,
+        }
+        out.push(info)
+    }
+    out
+}
+
+/// Returns controller `id`'s standard evdev mapping.
+pub fn EvdevCapture.default_mapping(c: EvdevCapture, id: i32) -> Mapping {
+    for i in 0u64..c.pads.len() {
+        if c.pads[i].info.id == id {
+            let b = c.pads[i].bindings
+            return Mapping {
+                guid: c.pads[i].info.guid.clone(),
+                name: c.pads[i].info.name.clone(),
+                bindings: b,
+                defaults: .Some(b),
+            }
+        }
+    }
+    default_mapping("", "")
+}
+
+/// Drains queued events for controller `id` and fills `raw`.
+pub fn EvdevCapture.read(mut c: EvdevCapture, id: i32, mut raw: RawState) needs { EvdevSys } fails { Error } {
+    let idx: Option<u64> = .None
+    for i in 0u64..c.pads.len() {
+        if c.pads[i].info.id == id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pi) = idx else {
+        fail Error.NotConnected
+    }
+    try {
+        drain_evdev_pad(mut c.pads[pi])?
+    } catch {
+        Error.NotConnected => {
+            drop_pad(mut c, pi)
+            fail Error.NotConnected
+        },
+        e => fail e,
+    }
+    let keys = c.pads[pi].keys
+    let abs = c.pads[pi].abs
+    c.pads[pi].layout.fill(
+        mut raw,
+        { code => evdev_test_bit(keys, code.to_u64()) },
+        { code => if code <= ABS_MAX { abs[code.to_u64()] } else { 0i32 } },
+    )
+}
+
+/// Drives force-feedback rumble on controller `id` (`large`, `small` in 0..255).
+pub fn EvdevCapture.rumble(mut c: EvdevCapture, id: i32, large: u8, small: u8) needs { EvdevSys } fails { Error } {
+    let idx: Option<u64> = .None
+    for i in 0u64..c.pads.len() {
+        if c.pads[i].info.id == id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pi) = idx else {
+        fail Error.NotConnected
+    }
+    if !c.pads[pi].can_rumble {
+        fail Error.Unsupported { msg: "gamepad: ${c.pads[pi].info.name} has no rumble, or /dev/input is read-only" }
+    }
+    if large == 0u8 && small == 0u8 {
+        if !c.pads[pi].playing {
+            return
+        }
+        c.pads[pi].playing = false
+        play_evdev_ff(c.pads[pi].fd, c.pads[pi].effect_id, 0i32)?
+        return
+    }
+    let eff = ff_effect_bytes(c.pads[pi].effect_id, motor_u16(large), motor_u16(small))
+    let rc = EvdevSys.ioctl_buf(c.pads[pi].fd, eviocsff(), mut eff)
+    if rc != 0i32 {
+        fail Error.Io { code: rc, msg: "gamepad: upload rumble failed" }
+    }
+    c.pads[pi].effect_id = ff_effect_id(eff)
+    c.pads[pi].playing = true
+    play_evdev_ff(c.pads[pi].fd, c.pads[pi].effect_id, 1i32)?
+}
+
+priv fn play_evdev_ff(fd: i32, effect_id: i16, value: i32) needs { EvdevSys } fails { Error } {
+    let ev = EvdevEvent { kind: EV_FF, code: effect_id.to_u16(), value }
+    let buf = [0u8; 24]
+    ev.put(mut buf)
+    let written: u64 = 0u64
+    let rc = EvdevSys.write(fd, buf, mut written)
+    if rc != 0i32 {
+        fail Error.Io { code: rc, msg: "gamepad: play rumble failed" }
+    }
+}
+
+priv fn drop_pad(mut c: EvdevCapture, idx: u64) needs { EvdevSys } {
+    let _ = EvdevSys.close(c.pads[idx].fd)
+    let kept: Vec<EvdevPad> = []
+    for i in 0u64..c.pads.len() {
+        if i != idx {
+            let p = c.pads[i]
+            kept.push(EvdevPad {
+                path: p.path.clone(),
+                fd: p.fd,
+                caps: EvdevCaps {
+                    name: p.caps.name.clone(),
+                    bus: p.caps.bus,
+                    vendor: p.caps.vendor,
+                    product: p.caps.product,
+                    version: p.caps.version,
+                    keys: p.caps.keys.clone(),
+                    abs: p.caps.abs.clone(),
+                    rumble: p.caps.rumble,
+                },
+                layout: EvdevLayout {
+                    buttons: p.layout.buttons.clone(),
+                    axes: p.layout.axes.clone(),
+                    hats: p.layout.hats.clone(),
+                },
+                info: ControllerInfo {
+                    id: p.info.id,
+                    slot: p.info.slot,
+                    name: p.info.name.clone(),
+                    vendor_id: p.info.vendor_id,
+                    product_id: p.info.product_id,
+                    guid: p.info.guid.clone(),
+                    connection: p.info.connection,
+                    battery_pct: p.info.battery_pct,
+                    connected: p.info.connected,
+                },
+                bindings: p.bindings,
+                keys: p.keys,
+                abs: p.abs,
+                can_rumble: p.can_rumble,
+                effect_id: p.effect_id,
+                playing: p.playing,
+            })
+        }
+    }
+    c.pads = kept
+}
+
+priv fn EvdevCapture.scan(mut c: EvdevCapture) needs { EvdevSys, std.sys.Fs, std.sys.Clock } {
+    c.last_scan_ns = std.sys.Clock.now()
+    c.has_scanned = true
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(c.input_dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    let paths: Vec<str> = []
+    let present = Set.new<str>()
+    for e in entries.view_of() {
+        if e.name.starts_with("event") {
+            let full = std.path.join(c.input_dir, e.name)
+            paths.push(full.clone())
+            let _ = present.insert(full)
+        }
+    }
+    // Sort paths deterministically.
+    for i in 1u64..paths.len() {
+        let j = i
+        while j > 0u64 && cmp_str_bytes(paths[j - 1u64], paths[j]) is .Greater {
+            let tmp = paths[j - 1u64].clone()
+            paths[j - 1u64] = paths[j].clone()
+            paths[j] = tmp
+            j -= 1u64
+        }
+    }
+    // Prune vanished entries from skipped set.
+    let stale: Vec<str> = []
+    for sp in c.skipped.items_view() {
+        if !present.contains(sp) {
+            stale.push(sp.clone())
+        }
+    }
+    for sp in stale.view_of() {
+        let _ = c.skipped.remove(sp)
+    }
+    // Drop pads whose paths disappeared.
+    let i: u64 = 0u64
+    while i < c.pads.len() {
+        if !present.contains(c.pads[i].path) {
+            drop_pad(mut c, i)
+        } else {
+            i += 1u64
+        }
+    }
+    // Open newly discovered event nodes.
+    for path in paths.view_of() {
+        if c.skipped.contains(path) || has_pad_path(c, path) {
+            continue
+        }
+        let opened = open_evdev_pad(path)
+        match opened {
+            .Ok(pad) => {
+                if pad.caps.name.starts_with(VIRTUAL_PAD_PREFIX) {
+                    let _ = EvdevSys.close(pad.fd)
+                    let _ = c.skipped.insert(path.clone())
+                    continue
+                }
+                c.next_id += 1i32
+                let info = pad.caps.info(c.next_id)
+                c.pads.push(EvdevPad {
+                    path: pad.path,
+                    fd: pad.fd,
+                    caps: pad.caps,
+                    layout: pad.layout,
+                    info,
+                    bindings: pad.bindings,
+                    keys: pad.keys,
+                    abs: pad.abs,
+                    can_rumble: pad.can_rumble,
+                    effect_id: pad.effect_id,
+                    playing: pad.playing,
+                })
+            },
+            .Err(code) => {
+                if code != ERRNO_ACCES && code != ERRNO_PERM {
+                    let _ = c.skipped.insert(path.clone())
+                }
+            },
+        }
+    }
+}
+
+priv fn has_pad_path(c: EvdevCapture, path: str) -> bool {
+    for i in 0u64..c.pads.len() {
+        if c.pads[i].path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn open_evdev_pad(path: str) -> Result<EvdevPad, i32> needs { EvdevSys } {
+    let pb = std.bytes.of_str(path)
+    let fd: i32 = -1i32
+    let rc = EvdevSys.open(pb.view_of(), OPEN_RDWR, 1i32, mut fd)
+    let can_write = rc == 0i32
+    if rc != 0i32 {
+        rc = EvdevSys.open(pb.view_of(), OPEN_RDONLY, 1i32, mut fd)
+    }
+    if rc != 0i32 {
+        return .Err(rc)
+    }
+    let abs_vals = [0i32; 64]
+    let caps_res = read_evdev_caps(fd, mut abs_vals)
+    let caps = match caps_res {
+        .Ok(v) => v,
+        .Err(err_code) => {
+            let _ = EvdevSys.close(fd)
+            return .Err(err_code)
+        },
+    }
+    if !caps.is_gamepad() {
+        let _ = EvdevSys.close(fd)
+        return .Err(0i32)
+    }
+    let layout = caps.layout()
+    let bindings = layout.bindings(caps.vendor)
+    let keys = [0u8; 96]
+    let resync_rc = resync_evdev_pad(fd, caps.abs.view_of(), mut keys, mut abs_vals)
+    if resync_rc != 0i32 {
+        let _ = EvdevSys.close(fd)
+        return .Err(resync_rc)
+    }
+    let can_rumble = can_write && caps.rumble
+    .Ok(EvdevPad {
+        path: path.clone(),
+        fd,
+        caps,
+        layout,
+        info: ControllerInfo {},
+        bindings,
+        keys,
+        abs: abs_vals,
+        can_rumble,
+        effect_id: -1i16,
+        playing: false,
+    })
+}
+
+priv fn read_evdev_caps(fd: i32, mut abs_vals: [i32; 64]) -> Result<EvdevCaps, i32> needs { EvdevSys } {
+    let name_buf = [0u8; 256]
+    let rc_name = EvdevSys.ioctl_buf(fd, eviocgname(256u32), mut name_buf)
+    if rc_name != 0i32 {
+        return .Err(rc_name)
+    }
+    let name_len: u64 = 256u64
+    for i in 0u64..256u64 {
+        if name_buf[i] == 0u8 {
+            name_len = i
+            break
+        }
+    }
+    let name = std.text.from_utf8_lossy(name_buf[0u64..name_len])
+
+    let id_buf = [0u8; 8]
+    let rc_id = EvdevSys.ioctl_buf(fd, eviocgid(), mut id_buf)
+    if rc_id != 0i32 {
+        return .Err(rc_id)
+    }
+    let bus = std.bytes.load_u16_le(id_buf, 0u64)
+    let vendor = std.bytes.load_u16_le(id_buf, 2u64)
+    let product = std.bytes.load_u16_le(id_buf, 4u64)
+    let version = std.bytes.load_u16_le(id_buf, 6u64)
+
+    let types = [0u8; 4]
+    let rc_types = EvdevSys.ioctl_buf(fd, eviocgbit(0u32, 4u32), mut types)
+    if rc_types != 0i32 {
+        return .Err(rc_types)
+    }
+
+    let keys: Vec<u16> = []
+    if evdev_test_bit(types, EV_KEY.to_u64()) {
+        let kb = [0u8; 96]
+        let rc_k = EvdevSys.ioctl_buf(fd, eviocgbit(EV_KEY.to_u32(), 96u32), mut kb)
+        if rc_k != 0i32 {
+            return .Err(rc_k)
+        }
+        for code in 0u64..=KEY_MAX.to_u64() {
+            if evdev_test_bit(kb, code) {
+                keys.push(code.to_u16())
+            }
+        }
+    }
+
+    let abs: Vec<EvdevAxis> = []
+    if evdev_test_bit(types, EV_ABS.to_u64()) {
+        let ab = [0u8; 8]
+        let rc_a = EvdevSys.ioctl_buf(fd, eviocgbit(EV_ABS.to_u32(), 8u32), mut ab)
+        if rc_a != 0i32 {
+            return .Err(rc_a)
+        }
+        for code in 0u64..=ABS_MAX.to_u64() {
+            if !evdev_test_bit(ab, code) {
+                continue
+            }
+            let info = [0u8; 24]
+            let rc_info = EvdevSys.ioctl_buf(fd, eviocgabs(code.to_u32()), mut info)
+            if rc_info != 0i32 {
+                return .Err(rc_info)
+            }
+            let val = std.bytes.load_i32_le(info, 0u64)
+            let min = std.bytes.load_i32_le(info, 4u64)
+            let max = std.bytes.load_i32_le(info, 8u64)
+            abs.push(EvdevAxis { code: code.to_u16(), min, max })
+            abs_vals[code] = val
+        }
+    }
+
+    let rumble = false
+    if evdev_test_bit(types, EV_FF.to_u64()) {
+        let ff = [0u8; 16]
+        if EvdevSys.ioctl_buf(fd, eviocgbit(EV_FF.to_u32(), 16u32), mut ff) == 0i32 {
+            rumble = evdev_test_bit(ff, FF_RUMBLE.to_u64())
+        }
+    }
+
+    .Ok(EvdevCaps { name, bus, vendor, product, version, keys, abs, rumble })
+}
+
+priv fn resync_evdev_pad(fd: i32, abs_defs: [EvdevAxis], mut keys: [u8; 96], mut abs_vals: [i32; 64]) -> i32 needs { EvdevSys } {
+    let rc_k = EvdevSys.ioctl_buf(fd, eviocgkey(KEY_BITMAP_LEN.to_u32()), mut keys)
+    if rc_k != 0i32 {
+        return rc_k
+    }
+    for a in abs_defs {
+        let info = [0u8; 24]
+        let rc_a = EvdevSys.ioctl_buf(fd, eviocgabs(a.code.to_u32()), mut info)
+        if rc_a != 0i32 {
+            return rc_a
+        }
+        abs_vals[a.code.to_u64()] = std.bytes.load_i32_le(info, 0u64)
+    }
+    0i32
+}
+
+priv fn drain_evdev_pad(mut p: EvdevPad) needs { EvdevSys } fails { Error } {
+    let buf = [0u8; 1536] // 64 * EVDEV_EVENT_SIZE
+    while true {
+        let n: u64 = 0u64
+        let rc = EvdevSys.read(p.fd, mut buf, mut n)
+        if rc != 0i32 {
+            if rc == ERRNO_AGAIN {
+                return
+            }
+            if rc == ERRNO_NODEV {
+                fail Error.NotConnected
+            }
+            fail Error.Io { code: rc, msg: "gamepad: read ${p.path} failed" }
+        }
+        if n == 0u64 {
+            fail Error.NotConnected
+        }
+        let off: u64 = 0u64
+        while off + EVDEV_EVENT_SIZE <= n {
+            let ev = EvdevEvent.parse(buf[off..off + EVDEV_EVENT_SIZE])
+            if ev.kind == EV_KEY {
+                if ev.code <= KEY_MAX {
+                    let byte_idx = (ev.code / 8u16).to_u64()
+                    let bit = (ev.code % 8u16).to_u8()
+                    if ev.value != 0i32 {
+                        p.keys[byte_idx] |= 1u8 << bit
+                    } else {
+                        p.keys[byte_idx] &= ~(1u8 << bit)
+                    }
+                }
+            } else if ev.kind == EV_ABS {
+                if ev.code <= ABS_MAX {
+                    p.abs[ev.code.to_u64()] = ev.value
+                }
+            } else if ev.kind == EV_SYN && ev.code == SYN_DROP {
+                let rrc = resync_evdev_pad(p.fd, p.caps.abs.view_of(), mut p.keys, mut p.abs)
+                if rrc != 0i32 {
+                    fail Error.Io { code: rrc, msg: "gamepad: resync failed" }
+                }
+            }
+            off += EVDEV_EVENT_SIZE
+        }
+    }
+}
