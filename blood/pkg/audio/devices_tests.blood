@@ -1,0 +1,325 @@
+/// Unit and Linux integration tests for device selection, `/proc` app discovery,
+/// virtual audio status, PulseAudio virtual mic module args, and safe live PulseAudio
+/// device enumeration + silent virtual-mic loopback.
+namespace planck.audio
+
+test "pick_device selects exact, default, gone, and empty" {
+    let devs: Vec<Device> = [
+        Device { id: "a", name: "Speakers", is_default: false },
+        Device { id: "b", name: "Headphones", is_default: true },
+    ]
+    let p1 = pick_device(devs.view_of(), "a")
+    assert p1.device.id == "a" && !p1.gone
+
+    let p2 = pick_device(devs.view_of(), "")
+    assert p2.device.id == "b" && !p2.gone
+
+    let p3 = pick_device(devs.view_of(), "unplugged")
+    assert p3.device.id == "b" && p3.gone
+
+    let empty: Vec<Device> = []
+    let p4 = pick_device(empty.view_of(), "x")
+    assert p4.device == Device {} && p4.gone
+}
+
+test "match_apps prefix matches case-insensitively" {
+    let apps: Vec<App> = [
+        App { pid: 1i32, name: "Discord" },
+        App { pid: 2i32, name: "Discord Helper (Renderer)" },
+        App { pid: 3i32, name: "Music" },
+        App { pid: 4i32, name: "discordant" },
+        App { pid: 5i32, name: "Teams" },
+        App { pid: 6i32, name: "Finder" },
+    ]
+    let names: Vec<str> = ["discord", " Teams ", ""]
+    let got = match_apps(apps.view_of(), names.view_of())
+    assert got.len() == 4u64
+    assert got[0] == 1i32 && got[1] == 2i32 && got[2] == 4i32 && got[3] == 5i32
+
+    let empty_names: Vec<str> = []
+    assert match_apps(apps.view_of(), empty_names.view_of()).is_empty()
+}
+
+test "running_apps finds current Linux process via /proc" {
+    provide { std.sys.SystemFs } {
+        let stat_text = std.sys.Fs.read_text("/proc/self/stat")?
+        let parts = stat_text.split(" ")
+        assert !parts.is_empty()
+        let self_pid = std.num.parse_u64(parts[0])?.to_i32()
+        let self_comm = std.sys.Fs.read_text("/proc/self/comm")?.trim()
+
+        let apps = running_apps()?
+        let found_self = false
+        for a in apps {
+            if a.pid == self_pid {
+                found_self = true
+                break
+            }
+        }
+        assert found_self
+
+        let query: Vec<str> = [self_comm]
+        let pids = app_pids(query.view_of())?
+        let matched_self = false
+        for p in pids {
+            if p == self_pid {
+                matched_self = true
+                break
+            }
+        }
+        assert matched_self
+    }
+}
+
+test "virtual_audio_status matches Go table cases" {
+    let steam = "Speakers (Steam Streaming Microphone)"
+    let planck = "Speakers (Planck Virtual Audio)"
+
+    let o1: Vec<str> = ["MacBook Pro Speakers"]
+    assert virtual_audio_status(false, o1.view_of()) == VirtualAudioStatus {
+        install_hint: VDRIVER_INSTALL_HINT,
+    }
+
+    let o2: Vec<str> = ["Speakers (Realtek(R) Audio)", steam.clone()]
+    assert virtual_audio_status(false, o2.view_of()) == VirtualAudioStatus {
+        device_name: steam.clone(),
+        driver_name: "Steam Streaming Microphone",
+        install_hint: VDRIVER_INSTALL_HINT,
+    }
+
+    let o3: Vec<str> = [steam, planck.clone()]
+    assert virtual_audio_status(true, o3.view_of()) == VirtualAudioStatus {
+        installed: true,
+        active: true,
+        device_name: planck,
+        driver_name: PLANCK_VIRTUAL_AUDIO,
+        install_hint: "",
+    }
+
+    let o4: Vec<str> = [PLANCK_VIRTUAL_AUDIO]
+    assert virtual_audio_status(false, o4.view_of()) == VirtualAudioStatus {
+        installed: true,
+        active: true,
+        device_name: PLANCK_VIRTUAL_AUDIO,
+        driver_name: PLANCK_VIRTUAL_AUDIO,
+        install_hint: "",
+    }
+
+    let o5: Vec<str> = ["CABLE Input (VB-Audio Virtual Cable)"]
+    assert virtual_audio_status(true, o5.view_of()) == VirtualAudioStatus {
+        installed: true,
+        active: false,
+        device_name: "CABLE Input (VB-Audio Virtual Cable)",
+        driver_name: "CABLE Input",
+        install_hint: VDRIVER_INACTIVE_HINT,
+    }
+}
+
+test "vmic module args and quote_prop" {
+    let sink = null_sink_args()
+    assert sink.contains("sink_name=planck_virtual_mic")
+    assert sink.contains("rate=48000")
+    assert sink.contains("channels=1")
+    assert sink.contains("channel_map=mono")
+    assert sink.contains("sink_properties='device.description=\"Planck Virtual Audio\"'")
+
+    let src = virtual_source_args()
+    assert src.contains("source_name=planck_virtual_mic_source")
+    assert src.contains("master=planck_virtual_mic.monitor")
+    assert src.contains("source_properties='device.description=\"Planck Virtual Microphone\"'")
+
+    assert quote_prop("a\"b") == "\"a\\\"b\""
+}
+
+test "mic_devices appends virtual mic sink and outputs filter removes it" {
+    let sinks: Vec<Device> = [
+        Device { id: "alsa_output.pci", name: "Speakers", is_default: true },
+    ]
+    let mics = mic_devices(sinks.view_of())
+    assert mics.len() == 2u64
+    assert mics[1].id == VIRTUAL_MIC_SINK
+    assert mics[1].name == PLANCK_VIRTUAL_AUDIO
+
+    let mic_names: Vec<str> = [mics[0].name.clone(), mics[1].name.clone()]
+    assert pick_virtual_mic(mic_names.view_of(), "") == .Some(1u64)
+
+    sinks.push(Device { id: VIRTUAL_MIC_SINK, name: "Planck Virtual Audio", is_default: false })
+    let mics2 = mic_devices(sinks.view_of())
+    assert mics2.len() == 2u64
+
+    let outs = outputs_without_virtual_mic(sinks.view_of())
+    assert outs.len() == 1u64
+    assert outs[0].id == "alsa_output.pci"
+}
+
+test "inputs_without_monitors excludes sink monitors" {
+    let ids: Vec<str> = ["alsa_output.pci.monitor", "alsa_input.usb", "bluez_input.x"]
+    let names: Vec<str> = ["Monitor of Speakers", "USB Mic", "Headset"]
+    let got = inputs_without_monitors(ids.view_of(), names.view_of(), "bluez_input.x")
+    assert got.len() == 2u64
+    assert got[0] == Device { id: "alsa_input.usb", name: "USB Mic", is_default: false }
+    assert got[1] == Device { id: "bluez_input.x", name: "Headset", is_default: true }
+}
+
+priv fn pulse_server_ready() -> bool needs { Native } {
+    try {
+        probe_pulse()?
+        true
+    } catch {
+        Error.Closed
+        | Error.AlreadyStarted
+        | Error.Unsupported
+        | Error.NoVirtualMic { .. }
+        | Error.VirtualMicSetup { .. }
+        | Error.InvalidFrameDuration { .. }
+        | Error.InvalidChannels { .. }
+        | Error.InvalidBitrate { .. }
+        | Error.InvalidSampleCount { .. }
+        | Error.InvalidPacketLen { .. }
+        | Error.EmptyPacket
+        | Error.BufferTooSmall { .. }
+        | Error.Opus { .. }
+        | Error.Pulse { .. }
+        | Error.DeviceNotFound { .. }
+        | Error.Io { .. } => false
+    }
+}
+
+/// Safe read-only live Linux PulseAudio / pipewire-pulse probe: lists devices and checks
+/// `virtual_audio` invariants when a sound server is available; no-ops cleanly in headless CI.
+test "live pulse read-only device and virtual audio check" {
+    provide { Native } {
+        let t0 = mono_nanos()
+        let t1 = mono_nanos()
+        assert t0 > 0i64 && t1 >= t0
+
+        if !pulse_server_ready() {
+            return
+        }
+
+        let outs = output_devices()?
+        let out_defaults: u64 = 0u64
+        for d in outs {
+            assert !d.id.is_empty()
+            if d.is_default {
+                out_defaults += 1u64
+            }
+        }
+        assert out_defaults <= 1u64
+
+        let ins = input_devices()?
+        let in_defaults: u64 = 0u64
+        for d in ins {
+            assert !d.id.is_empty()
+            assert !is_monitor(d.id)
+            if d.is_default {
+                in_defaults += 1u64
+            }
+        }
+        assert in_defaults <= 1u64
+
+        let st = virtual_audio()?
+        if st.active {
+            assert st.installed && st.install_hint.is_empty()
+        } else {
+            assert !st.install_hint.is_empty()
+        }
+
+        let vm = find_virtual_mic("")?
+        assert !vm.id.is_empty()
+
+        let cap = PulseCapturer.open_desktop(CaptureOptions {})?
+        assert cap.mode() == MODE_PULSE_MONITOR
+        assert cap.channels() == CHANNELS
+        cap.close()
+
+        let mcap = PulseCapturer.open_mic("")?
+        assert mcap.mode() == MODE_MICROPHONE
+        assert mcap.channels() == MIC_CHANNELS
+        mcap.close()
+    }
+}
+
+/// Silent live PulseAudio / pipewire-pulse virtual-mic loopback test.
+/// Runs only when `PLANCK_LIVE_AUDIO_TEST=1` and a sound server is reachable.
+/// Routes strictly through Planck's private `module-null-sink` + `module-virtual-source`,
+/// producing zero audible output on physical speakers and unloading its modules on exit.
+test "live pulse silent virtual mic loopback" {
+    provide { std.sys.SystemEnv, Native } {
+        if std.sys.Env.var("PLANCK_LIVE_AUDIO_TEST") != .Some("1") {
+            return
+        }
+        if !pulse_server_ready() {
+            return
+        }
+
+        let vm = find_virtual_mic(VIRTUAL_MIC_SINK)?
+        assert vm.id == VIRTUAL_MIC_SINK
+
+        let sink = PulseMicSink.open(vm)?
+        defer sink.close()
+        let dev_name = sink.device()
+        assert dev_name == VIRTUAL_MIC_SOURCE || dev_name == "output.$VIRTUAL_MIC_SOURCE"
+
+        let cap = PulseCapturer.open_mic_exact(sink.device())?
+        defer cap.close()
+        cap.start()?
+
+        let n = frame_samples(DEFAULT_FRAME_DURATION_NS)
+        let tx = [0i16; 480]
+        let rx = [0i16; 2048]
+        let sr = SAMPLE_RATE.to_f64()
+
+        let total_rx: u64 = 0u64
+        let peak: i32 = 0i32
+        let prev_pts: i64 = 0i64
+        let chunks: u64 = 0u64
+
+        for f in 0..45u64 {
+            for i in 0..n {
+                let t = (f * n + i).to_f64() / sr
+                tx[i] = (12000.0 * std.f64.sin(std.f64.TAU * 440.0 * t)).to_i16()
+            }
+            sink.write(tx)?
+            if cap.read_chunk(mut rx, 25u32)? is .Some(chunk) {
+                assert chunk.pts_ns > 0i64
+                if chunks > 0u64 {
+                    assert chunk.pts_ns >= prev_pts
+                }
+                prev_pts = chunk.pts_ns
+                chunks += 1u64
+                total_rx += chunk.samples
+                for j in 0..chunk.samples {
+                    let v = rx[j].to_i32()
+                    let av = if v < 0i32 { -v } else { v }
+                    if av > peak {
+                        peak = av
+                    }
+                }
+            }
+        }
+
+        // Drain any remaining chunks for up to ~200 ms.
+        for _ in 0..10u64 {
+            if cap.read_chunk(mut rx, 20u32)? is .Some(chunk) {
+                if chunks > 0u64 {
+                    assert chunk.pts_ns >= prev_pts
+                }
+                prev_pts = chunk.pts_ns
+                chunks += 1u64
+                total_rx += chunk.samples
+                for j in 0..chunk.samples {
+                    let v = rx[j].to_i32()
+                    let av = if v < 0i32 { -v } else { v }
+                    if av > peak {
+                        peak = av
+                    }
+                }
+            }
+        }
+
+        assert total_rx >= 4800u64
+        assert peak >= 3000i32
+        assert sink.stats().dropped == 0u64
+    }
+}

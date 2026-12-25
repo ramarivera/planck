@@ -1,0 +1,189 @@
+/// Micro-benchmarks for `planck.audio` hot paths:
+/// - `bench_*` functions run directly via `blood bench -k planck.audio` (pure Blood).
+/// - Opus FFI benchmarks run via `std.perf.Bencher` inside a `test` root because
+///   Blood `0.0.22` does not allow `provide` or `needs` on `blood bench` entrypoints
+///   (see `docs/blood-port/gaps/audio-linux.md`).
+namespace planck.audio
+
+pub fn bench_jitter_push_pop(mut b: std.perf.Bencher) -> u64 {
+    let jb = JitterBuffer.new(JitterConfig { target_depth_ns: 20u64 * NS_PER_MS })
+    let pkt = [0x5au8; 160]
+    let dst = [0u8; 1275]
+    jb.push(0u16, pkt)
+    jb.push(1u16, pkt)
+    let seq: u16 = 2u16
+    let acc: u64 = 0u64
+    while b.step() {
+        let s = seq.black_box()
+        pkt[0] = (s & 0xffu16).to_u8()
+        jb.push(s, pkt)
+        let (n, st) = jb.pop(mut dst)
+        if st == .Packet {
+            acc = acc.wrapping_add(n).wrapping_add(dst[0].to_u64().black_box())
+        }
+        seq = seq.wrapping_add(1u16)
+    }
+    acc
+}
+
+pub fn bench_pcm_ring_write_read(mut b: std.perf.Bencher) -> u64 {
+    let q = PcmRing.new(3840u64)
+    let src = [1234i16; 960]
+    let dst = [0u8; 1920]
+    let step: i16 = 0i16
+    let acc: u64 = 0u64
+    while b.step() {
+        src[0] = step.black_box()
+        q.write(src)
+        let nb = q.read_bytes(mut dst)
+        acc = acc.wrapping_add(nb).wrapping_add(dst[0].to_u64().black_box())
+        step = step.wrapping_add(1i16)
+    }
+    acc
+}
+
+pub fn bench_interleave_float_10ms(mut b: std.perf.Bencher) -> u64 {
+    let left = [0.25f32; 480]
+    let right = [-0.5f32; 480]
+    let dst = [0i16; 960]
+    let acc: u64 = 0u64
+    let step: u64 = 0u64
+    while b.step() {
+        let idx = (step & 15u64).black_box()
+        left[idx] = 0.5f32
+        interleave_float(mut dst, left, right)
+        acc = acc.wrapping_add(dst[idx * 2u64].to_u64().black_box())
+        step = step.wrapping_add(1u64)
+    }
+    acc
+}
+
+pub fn bench_put_read_pcm16_le_10ms(mut b: std.perf.Bencher) -> u64 {
+    let src = [1234i16; 960]
+    let wire = [0u8; 1920]
+    let dst = [0i16; 960]
+    let acc: u64 = 0u64
+    let step: i16 = 0i16
+    while b.step() {
+        src[0] = step.black_box()
+        let nb = put_pcm16_le(mut wire, src)
+        let ns = read_pcm16_le(wire[0..nb], mut dst)
+        acc = acc.wrapping_add(ns).wrapping_add(dst[0].to_u64().black_box())
+        step = step.wrapping_add(1i16)
+    }
+    acc
+}
+
+priv fn bench_fill_sine(mut pcm: [i16], start_frame: u64) {
+    let frames = pcm.len() / CHANNELS
+    let sr = SAMPLE_RATE.to_f64()
+    for i in 0..frames {
+        let t = (start_frame + i).to_f64() / sr
+        pcm[2u64 * i] = (12000.0 * std.f64.sin(std.f64.TAU * 1000.0 * t)).to_i16()
+        pcm[2u64 * i + 1u64] = (12000.0 * std.f64.sin(std.f64.TAU * 440.0 * t)).to_i16()
+    }
+}
+
+priv fn report_bench_line(r: std.perf.BenchReport) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let st = r.stats
+    let line = "BENCH ${r.name}: median=${st.median_ns_per_iter} ns/op min=${st.min_ns_per_iter} p95=${st.p95_ns_per_iter} iters=${st.total_iters} allocs/op=${st.allocs_per_iter}\n"
+    let bytes: [u8] = line
+    std.sys.Stdio.write_out(bytes)?
+}
+
+/// Runs `std.perf.Bencher` micro-benchmarks for `libopus` 10 ms stereo encode, decode,
+/// and roundtrip inside a test root (so `Native` can be provided).
+/// Set `PLANCK_BENCH_OPUS=1` and `--show-output` (in `--release`) to print full timings.
+test "opus bencher micro-benchmarks (10ms stereo)" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, Native } {
+        let verbose = std.sys.Env.var("PLANCK_BENCH_OPUS") == .Some("1")
+        let cfg = if verbose {
+            std.perf.BenchConfig {
+                target_batch_ns: 10_000_000u64,
+                warmup_batches: 3u64,
+                samples: 15u64,
+                bytes_per_iter: .Some(1920u64),
+            }
+        } else {
+            std.perf.BenchConfig {
+                target_batch_ns: 1_000_000u64,
+                warmup_batches: 1u64,
+                samples: 3u64,
+                bytes_per_iter: .Some(1920u64),
+            }
+        }
+
+        let enc = OpusEncoder.open(EncoderConfig {})?
+        defer enc.close()
+        let dec = OpusDecoder.open(DEFAULT_FRAME_DURATION_NS)?
+        defer dec.close()
+
+        let pcm = [0i16; 960]
+        bench_fill_sine(mut pcm, 0u64)
+        let out = [0i16; 960]
+        let pkt = [0u8; 1275]
+
+        // Warm up codec state.
+        let pkt_len: u64 = 0u64
+        for f in 0..10u64 {
+            bench_fill_sine(mut pcm, f * 480u64)
+            pkt_len = enc.encode(pcm, mut pkt)?
+            let _ = dec.decode(pkt[0..pkt_len], mut out)?
+        }
+
+        // 1) Opus encode 10ms stereo 128kbps
+        let b_enc = std.perf.Bencher.with_config("opus_encode_10ms_stereo", cfg)
+        let acc_enc: u64 = 0u64
+        let step_e: i16 = 0i16
+        while b_enc.step() {
+            pcm[0] = step_e.black_box()
+            let sz = enc.encode(pcm, mut pkt)?
+            acc_enc = acc_enc.wrapping_add(sz).wrapping_add(pkt[0].to_u64().black_box())
+            step_e = step_e.wrapping_add(1i16)
+        }
+        let r_enc = b_enc.finish()
+        assert acc_enc > 0u64
+        assert r_enc.stats.median_ns_per_iter > 0.0
+        assert r_enc.stats.allocs_per_iter == 0.0
+        if verbose {
+            report_bench_line(r_enc)?
+        }
+
+        // 2) Opus decode 10ms stereo 128kbps
+        bench_fill_sine(mut pcm, 0u64)
+        pkt_len = enc.encode(pcm, mut pkt)?
+        let b_dec = std.perf.Bencher.with_config("opus_decode_10ms_stereo", cfg)
+        let acc_dec: u64 = 0u64
+        while b_dec.step() {
+            let n = pkt_len.black_box()
+            let k = dec.decode(pkt[0..n], mut out)?
+            acc_dec = acc_dec.wrapping_add(k).wrapping_add(out[0].to_u64().black_box())
+        }
+        let r_dec = b_dec.finish()
+        assert acc_dec > 0u64
+        assert r_dec.stats.median_ns_per_iter > 0.0
+        assert r_dec.stats.allocs_per_iter == 0.0
+        if verbose {
+            report_bench_line(r_dec)?
+        }
+
+        // 3) Opus encode+decode roundtrip 10ms stereo 128kbps
+        let b_rt = std.perf.Bencher.with_config("opus_roundtrip_10ms_stereo", cfg)
+        let acc_rt: u64 = 0u64
+        let step_r: i16 = 0i16
+        while b_rt.step() {
+            pcm[0] = step_r.black_box()
+            let sz = enc.encode(pcm, mut pkt)?
+            let k = dec.decode(pkt[0..sz], mut out)?
+            acc_rt = acc_rt.wrapping_add(k).wrapping_add(out[0].to_u64().black_box())
+            step_r = step_r.wrapping_add(1i16)
+        }
+        let r_rt = b_rt.finish()
+        assert acc_rt > 0u64
+        assert r_rt.stats.median_ns_per_iter > 0.0
+        assert r_rt.stats.allocs_per_iter == 0.0
+        if verbose {
+            report_bench_line(r_rt)?
+        }
+    }
+}
