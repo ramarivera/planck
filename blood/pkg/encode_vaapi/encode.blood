@@ -1,0 +1,1059 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Linux VA-API hardware video encoder for HEVC (NV12 / P010) and H.264 (NV12).
+namespace planck.encode_vaapi
+
+/// Video codec produced by a VA-API encoder.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    H264,
+    Hevc,
+}
+
+pub fn Codec.label(c: Codec) -> str {
+    match c {
+        .H264 => "H.264"
+        .Hevc => "HEVC"
+    }
+}
+
+/// Coded chroma layout of the output bitstream.
+@derive(Copy, Eq, Show)
+pub enum Chroma {
+    Nv12,
+    P010,
+}
+
+pub fn Chroma.label(c: Chroma) -> str {
+    match c {
+        .Nv12 => "NV12"
+        .P010 => "P010"
+    }
+}
+
+pub fn Chroma.is_ten_bit(c: Chroma) -> bool {
+    c is .P010
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidConfig,
+    Unsupported,
+    Vaapi,
+    Io,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub detail: str,
+}
+
+/// Encoder session configuration.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub codec: Codec,
+    pub chroma: Chroma,
+    pub source: planck.capture.Format,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub slices: u32,
+}
+
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.width == 0u32 || c.height == 0u32 || (c.width % 2u32) != 0u32 || (c.height % 2u32) != 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "encode: size ${c.width}x${c.height} must be positive and even" }
+    }
+    if c.fps == 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "encode: fps must be positive" }
+    }
+    if c.bitrate_kbps == 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "encode: bitrate must be positive" }
+    }
+    if !c.chroma.is_ten_bit() && (c.source is .P010) {
+        fail Error { kind: .InvalidConfig, detail: "encode: P010 source cannot feed 8-bit NV12 encode" }
+    }
+    if (c.codec is .H264) && c.chroma.is_ten_bit() {
+        fail Error { kind: .Unsupported, detail: "encode: 10-bit H.264 is unsupported on VA-API" }
+    }
+    if (c.source is .Rgb10A2) || (c.source is .Rgba16F) {
+        fail Error { kind: .Unsupported, detail: "encode: ${c.source.label()} input is unsupported on VA-API" }
+    }
+}
+
+/// Probed hardware capabilities of one VA-API render node.
+@derive(Show)
+pub struct Caps {
+    pub adapter: planck.gpu.Adapter,
+    pub vendor_string: str,
+    pub supports_hevc_nv12: bool,
+    pub supports_hevc_p010: bool,
+    pub supports_h264_nv12: bool,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub engines: u32,
+}
+
+/// Metadata for a picture written into a caller-owned reusable `Bytes` buffer.
+@derive(Copy, Eq, Show)
+pub struct PacketMeta {
+    pub bytes_written: u64,
+    pub keyframe: bool,
+    pub pts: i64,
+}
+
+/// Owned encoded access unit.
+pub struct Packet {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub pts: i64,
+}
+
+priv const VA_ATTRIB_NOT_SUPPORTED: u32 = 0x80000000u32
+
+// HEVC feature support bit shifts (VAConfigAttribValEncHEVCFeatures), 2 bits each.
+priv const FEAT_AMP: u32 = 4u32
+priv const FEAT_SAO: u32 = 6u32
+priv const FEAT_TEMPORAL_MVP: u32 = 10u32
+priv const FEAT_STRONG_INTRA: u32 = 12u32
+priv const FEAT_SIGN_HIDING: u32 = 16u32
+priv const FEAT_CIP: u32 = 18u32
+priv const FEAT_TSKIP: u32 = 20u32
+priv const FEAT_CU_QP_DELTA: u32 = 22u32
+priv const FEAT_REQUIRED: u32 = 2u32
+
+priv const PROBE_FLAG_HEVC_NV12: u32 = 1u32
+priv const PROBE_FLAG_HEVC_P010: u32 = 2u32
+priv const PROBE_FLAG_H264_NV12: u32 = 4u32
+
+/// Lowest HEVC level (times 30) holding `w x h @ fps` (ITU-T H.265 Table A.8).
+pub fn hevc_level(w: u32, h: u32, fps: u32) -> u32 {
+    let ps: u64 = w.to_u64() * h.to_u64()
+    let sr: u64 = ps * fps.to_u64()
+    if ps <= 983040u64 && sr <= 33177600u64 { return 93u32 }
+    if ps <= 2228224u64 && sr <= 66846720u64 { return 120u32 }
+    if ps <= 2228224u64 && sr <= 133693440u64 { return 123u32 }
+    if ps <= 8912896u64 && sr <= 267386880u64 { return 150u32 }
+    if ps <= 8912896u64 && sr <= 534773760u64 { return 153u32 }
+    if ps <= 8912896u64 && sr <= 1069547520u64 { return 156u32 }
+    if ps <= 35651584u64 && sr <= 1069547520u64 { return 180u32 }
+    if ps <= 35651584u64 && sr <= 2139095040u64 { return 183u32 }
+    186u32
+}
+
+/// Lowest H.264 level_idc (times 10) holding `w x h @ fps` (ITU-T H.264 Table A-1).
+pub fn h264_level(w: u32, h: u32, fps: u32) -> u32 {
+    let mb_w: u64 = ((w + 15u32) / 16u32).to_u64()
+    let mb_h: u64 = ((h + 15u32) / 16u32).to_u64()
+    let fs: u64 = mb_w * mb_h
+    let mbps: u64 = fs * fps.to_u64()
+    if fs <= 1620u64 && mbps <= 40500u64 { return 30u32 }
+    if fs <= 3600u64 && mbps <= 108000u64 { return 31u32 }
+    if fs <= 5120u64 && mbps <= 216000u64 { return 32u32 }
+    if fs <= 8192u64 && mbps <= 245760u64 { return 40u32 }
+    if fs <= 8704u64 && mbps <= 522240u64 { return 42u32 }
+    if fs <= 22080u64 && mbps <= 589824u64 { return 50u32 }
+    if fs <= 36864u64 && mbps <= 983040u64 { return 51u32 }
+    if fs <= 36864u64 && mbps <= 2073600u64 { return 52u32 }
+    60u32
+}
+
+/// Derives `planck.codec_hevc.Stream` parameters from `cfg` and the driver's
+/// `VAConfigAttribEncHEVCFeatures` / `VAConfigAttribEncHEVCBlockSizes` attributes.
+pub fn hevc_stream_for(cfg: Config, depth: u32, features: u32, blocks: u32) -> planck.codec_hevc.Stream {
+    let min_cb: u32 = 4u32
+    let ctb: u32 = 5u32
+    let min_tb_m2: u32 = 0u32
+    let diff_tb: u32 = 3u32
+    let th_inter: u32 = 3u32
+    let th_intra: u32 = 3u32
+    if blocks != VA_ATTRIB_NOT_SUPPORTED {
+        ctb = (blocks & 3u32) + 3u32
+        min_cb = ((blocks >> 4u32) & 3u32) + 3u32
+        let max_tb = ((blocks >> 6u32) & 3u32) + 2u32
+        let min_tb = ((blocks >> 8u32) & 3u32) + 2u32
+        min_tb_m2 = min_tb - 2u32
+        diff_tb = max_tb - min_tb
+        th_inter = (blocks >> 10u32) & 3u32
+        th_intra = (blocks >> 14u32) & 3u32
+    }
+    let align: u32 = 1u32 << min_cb
+    let mask: u32 = 0xffffffffu32 - (align - 1u32)
+    let coded_w = (cfg.width + align - 1u32) & mask
+    let coded_h = (cfg.height + align - 1u32) & mask
+    let f: u32 = if features == VA_ATTRIB_NOT_SUPPORTED { 0u32 } else { features }
+
+    planck.codec_hevc.Stream {
+        profile_idc: if depth > 0u32 { 2u32 } else { 1u32 },
+        level_idc: hevc_level(cfg.width, cfg.height, cfg.fps),
+        width: coded_w,
+        height: coded_h,
+        visible_width: cfg.width,
+        visible_height: cfg.height,
+        bit_depth_minus8: depth,
+        log2_max_poc_lsb: 16u32,
+        log2_min_cb_minus3: min_cb - 3u32,
+        log2_diff_max_min_cb: ctb - min_cb,
+        log2_min_tb_minus2: min_tb_m2,
+        log2_diff_max_min_tb: diff_tb,
+        max_th_depth_inter: th_inter,
+        max_th_depth_intra: th_intra,
+        amp: ((f >> FEAT_AMP) & 3u32) == FEAT_REQUIRED,
+        sao: ((f >> FEAT_SAO) & 3u32) == FEAT_REQUIRED,
+        temporal_mvp: ((f >> FEAT_TEMPORAL_MVP) & 3u32) == FEAT_REQUIRED,
+        strong_intra_smoothing: ((f >> FEAT_STRONG_INTRA) & 3u32) == FEAT_REQUIRED,
+        init_qp_minus26: 4i32,
+        sign_data_hiding: ((f >> FEAT_SIGN_HIDING) & 3u32) == FEAT_REQUIRED,
+        constrained_intra_pred: ((f >> FEAT_CIP) & 3u32) == FEAT_REQUIRED,
+        transform_skip: ((f >> FEAT_TSKIP) & 3u32) == FEAT_REQUIRED,
+        cu_qp_delta: features == VA_ATTRIB_NOT_SUPPORTED || (((f >> FEAT_CU_QP_DELTA) & 3u32) != 0u32),
+        loop_filter_across_slices: true,
+        five_minus_max_merge_cand: 0u32,
+        colour: .None,
+        max_dec_pic_buffering_minus1: 1u32,
+    }
+}
+
+priv fn select_nodes(adapter: planck.gpu.Adapter) -> Vec<planck.gpu.RenderNode> needs { std.sys.Fs, planck.gpu.Native } fails { Error } {
+    let nodes = try {
+        planck.gpu.render_nodes()?
+    } catch {
+        planck.gpu.Error { detail, .. } => fail Error { kind: .Io, detail }
+    }
+    if nodes.is_empty() {
+        fail Error { kind: .Unsupported, detail: "vaapi: no DRM render node found" }
+    }
+    let ordered: Vec<planck.gpu.RenderNode> = Vec.with_capacity(nodes.len())
+    let matched_idx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].adapter.luid == adapter.luid && adapter.luid.raw != 0u64 {
+            matched_idx = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if matched_idx >= 0i64 {
+        ordered.push(clone_node(nodes[matched_idx.to_u64()]))
+    }
+    let j: u64 = 0u64
+    while j < nodes.len() {
+        if j.to_i64() != matched_idx {
+            ordered.push(clone_node(nodes[j]))
+        }
+        j += 1u64
+    }
+    ordered
+}
+
+priv fn clone_adapter(a: planck.gpu.Adapter) -> planck.gpu.Adapter {
+    planck.gpu.Adapter {
+        luid: a.luid,
+        vendor: a.vendor,
+        device_id: a.device_id,
+        name: a.name.clone(),
+        vram_bytes: a.vram_bytes,
+        software: a.software,
+    }
+}
+
+priv fn clone_node(n: planck.gpu.RenderNode) -> planck.gpu.RenderNode {
+    planck.gpu.RenderNode {
+        path: n.path.clone(),
+        driver: n.driver.clone(),
+        drm_desc: n.drm_desc.clone(),
+        adapter: clone_adapter(n.adapter),
+    }
+}
+
+/// Probes the VA-API encode capabilities of `adapter`'s render node (falling
+/// back to the first working render node when `adapter.luid` is zero).
+pub fn probe(adapter: planck.gpu.Adapter) -> Caps needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    let nodes = select_nodes(adapter)?
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let path_bytes = std.bytes.of_str(nodes[i].path)
+        let flags: u32 = 0u32
+        let vbuf = std.bytes.Bytes.zeroed(256u64)
+        let vlen = std.ffi.CSize.from_u64(0u64)
+        let rc = Native.probe(path_bytes.view_of(), mut flags, mut vbuf.slice_mut(0u64, 256u64), mut vlen)
+        if rc == 0i32 && flags != 0u32 {
+            let vl = vlen.to_u64()
+            let vendor_string = if vl > 0u64 {
+                std.text.from_utf8_lossy(vbuf.view_range(0u64, vl))
+            } else {
+                ""
+            }
+            let out_adapter = clone_adapter(nodes[i].adapter)
+            if out_adapter.name.is_empty() {
+                out_adapter.name = vendor_string.clone()
+            }
+            return Caps {
+                adapter: move out_adapter,
+                vendor_string,
+                supports_hevc_nv12: (flags & PROBE_FLAG_HEVC_NV12) != 0u32,
+                supports_hevc_p010: (flags & PROBE_FLAG_HEVC_P010) != 0u32,
+                supports_h264_nv12: (flags & PROBE_FLAG_H264_NV12) != 0u32,
+                max_width: 4096u32,
+                max_height: 4096u32,
+                engines: 1u32,
+            }
+        }
+        i += 1u64
+    }
+    fail Error { kind: .Unsupported, detail: "vaapi: no DRM render node supports HEVC or H.264 encode" }
+}
+
+/// Lists all render nodes whose VA-API driver supports HEVC or H.264 encode.
+pub fn adapters() -> Vec<planck.gpu.Adapter> needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    let nodes = try {
+        planck.gpu.render_nodes()?
+    } catch {
+        planck.gpu.Error { detail, .. } => fail Error { kind: .Io, detail }
+    }
+    let out: Vec<planck.gpu.Adapter> = []
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let path_bytes = std.bytes.of_str(nodes[i].path)
+        let flags: u32 = 0u32
+        let vbuf = std.bytes.Bytes.zeroed(256u64)
+        let vlen = std.ffi.CSize.from_u64(0u64)
+        let rc = Native.probe(path_bytes.view_of(), mut flags, mut vbuf.slice_mut(0u64, 256u64), mut vlen)
+        if rc == 0i32 && flags != 0u32 {
+            let a = clone_adapter(nodes[i].adapter)
+            let vl = vlen.to_u64()
+            if vl > 0u64 {
+                a.name = std.text.from_utf8_lossy(vbuf.view_range(0u64, vl))
+            }
+            out.push(move a)
+        }
+        i += 1u64
+    }
+    if out.is_empty() {
+        fail Error { kind: .Unsupported, detail: "vaapi: no VA-API encoder adapters available" }
+    }
+    out
+}
+
+/// VA-API hardware video encoder session for one HEVC or H.264 stream.
+pub struct Encoder {
+    priv handle: u64,
+    priv cfg: Config,
+    priv caps: Caps,
+    priv coded_w: u32,
+    priv coded_h: u32,
+    priv packed: bool,
+    priv low_delay_b: bool,
+    priv hevc_stream: planck.codec_hevc.Stream,
+    priv h264_stream: H264Stream,
+    priv slice_starts: Vec<u32>,
+    priv hevc_ps_annex_b: Vec<u8>,
+    priv h264_sps_annex_b: Vec<u8>,
+    priv h264_pps_annex_b: Vec<u8>,
+    priv cached_ps: Vec<u8>,
+    priv scratch_slice_bytes: std.bytes.Bytes,
+    priv scratch_slice_offsets: Vec<u32>,
+    priv scratch_slice_byte_lens: Vec<u32>,
+    priv scratch_slice_bit_lens: Vec<u32>,
+    priv cur: u32,
+    priv have_ref: bool,
+    priv send_rc: bool,
+    priv force_idr_next: bool,
+    priv poc: u32,
+    priv ref_poc: u32,
+    priv frame_num: u32,
+    priv ref_frame_num: u32,
+    priv idr_pic_id: u32,
+    priv frame_index: i64,
+}
+
+/// Opens a VA-API encoder on `adapter`'s render node (or first capable node
+/// when `adapter.luid` is zero).
+pub fn Encoder.open(adapter: planck.gpu.Adapter, cfg: Config) -> Encoder needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    cfg.validate()?
+    let nodes = select_nodes(adapter)?
+    let codec_id: u32 = match cfg.codec {
+        .H264 => 1u32
+        .Hevc => 2u32
+    }
+    let ten_bit: u32 = if cfg.chroma.is_ten_bit() { 1u32 } else { 0u32 }
+
+    let last_err: str = "vaapi: failed to open encoder"
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let path_bytes = std.bytes.of_str(nodes[i].path)
+        let info: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        let err_buf = std.bytes.Bytes.zeroed(512u64)
+        let h = Native.open(
+            path_bytes.view_of(),
+            codec_id,
+            ten_bit,
+            cfg.width,
+            cfg.height,
+            mut info.items.slice_mut(0u64, 9u64),
+            mut err_buf.slice_mut(0u64, 512u64),
+        )
+        if h != 0u64 {
+            let vbuf = std.bytes.Bytes.zeroed(256u64)
+            let vlen = std.ffi.CSize.from_u64(0u64)
+            let _ = Native.vendor(h, mut vbuf.slice_mut(0u64, 256u64), mut vlen)
+            let vl = vlen.to_u64()
+            let vendor_string = if vl > 0u64 {
+                std.text.from_utf8_lossy(vbuf.view_range(0u64, vl))
+            } else {
+                ""
+            }
+            let enc_adapter = clone_adapter(nodes[i].adapter)
+            if enc_adapter.name.is_empty() {
+                enc_adapter.name = vendor_string.clone()
+            }
+            let coded_w = info[0u64]
+            let coded_h = info[1u64]
+            let packed = info[2u64] != 0u32
+            let low_delay_b = info[3u64] != 0u32
+            let hevc_features = info[4u64]
+            let hevc_blocks = info[5u64]
+            let max_slices_attr = info[6u64]
+            let h264_prof_idc = info[7u64]
+
+            let depth: u32 = if ten_bit != 0u32 { 2u32 } else { 0u32 }
+            let hevc_stream = hevc_stream_for(cfg, depth, hevc_features, hevc_blocks)
+            let h264_stream = H264Stream {
+                profile_idc: if h264_prof_idc != 0u32 { h264_prof_idc } else { 100u32 },
+                level_idc: h264_level(cfg.width, cfg.height, cfg.fps),
+                coded_width: coded_w,
+                coded_height: coded_h,
+                visible_width: cfg.width,
+                visible_height: cfg.height,
+                fps: cfg.fps,
+                cabac: h264_prof_idc >= 77u32,
+                transform_8x8: h264_prof_idc == 100u32,
+            }
+
+            // Compute slice boundary table (CTUs for HEVC, macroblocks for H.264).
+            let unit_size: u32 = match cfg.codec {
+                .Hevc => 1u32 << (hevc_stream.log2_min_cb_minus3 + 3u32 + hevc_stream.log2_diff_max_min_cb)
+                .H264 => 16u32
+            }
+            let unit_w: u32 = (coded_w + unit_size - 1u32) / unit_size
+            let unit_h: u32 = (coded_h + unit_size - 1u32) / unit_size
+            let total_units: u32 = unit_w * unit_h
+            let req_slices: u32 = if cfg.slices > 1u32 { cfg.slices } else { 1u32 }
+            let ns: u32 = req_slices
+            if max_slices_attr != VA_ATTRIB_NOT_SUPPORTED && max_slices_attr > 0u32 && ns > max_slices_attr {
+                ns = max_slices_attr
+            }
+            if ns > unit_h {
+                ns = unit_h
+            }
+            let slice_starts: Vec<u32> = Vec.with_capacity((ns + 1u32).to_u64())
+            for si in 0u32..ns {
+                slice_starts.push(((si * unit_h) / ns) * unit_w)
+            }
+            slice_starts.push(total_units)
+
+            let hevc_ps_annex_b: Vec<u8> = []
+            let h264_sps_annex_b: Vec<u8> = []
+            let h264_pps_annex_b: Vec<u8> = []
+            let cached_ps: Vec<u8> = []
+            match cfg.codec {
+                .Hevc => {
+                    let vps = hevc_stream.vps()
+                    let sps = hevc_stream.sps()
+                    let pps = hevc_stream.pps()
+                    append_annex_b_nal(mut hevc_ps_annex_b, vps.view_of())
+                    append_annex_b_nal(mut hevc_ps_annex_b, sps.view_of())
+                    append_annex_b_nal(mut hevc_ps_annex_b, pps.view_of())
+                    for b in hevc_ps_annex_b {
+                        cached_ps.push(b)
+                    }
+                }
+                .H264 => {
+                    h264_sps_annex_b = h264_stream.sps_annex_b()
+                    h264_pps_annex_b = h264_stream.pps_annex_b()
+                    for b in h264_sps_annex_b {
+                        cached_ps.push(b)
+                    }
+                    for b in h264_pps_annex_b {
+                        cached_ps.push(b)
+                    }
+                }
+            }
+
+            let caps = Caps {
+                adapter: move enc_adapter,
+                vendor_string,
+                supports_hevc_nv12: cfg.codec is .Hevc,
+                supports_hevc_p010: (cfg.codec is .Hevc) && cfg.chroma.is_ten_bit(),
+                supports_h264_nv12: cfg.codec is .H264,
+                max_width: 4096u32,
+                max_height: 4096u32,
+                engines: 1u32,
+            }
+
+            return Encoder {
+                handle: h,
+                cfg,
+                caps: move caps,
+                coded_w,
+                coded_h,
+                packed,
+                low_delay_b,
+                hevc_stream,
+                h264_stream,
+                slice_starts,
+                hevc_ps_annex_b,
+                h264_sps_annex_b,
+                h264_pps_annex_b,
+                cached_ps,
+                scratch_slice_bytes: std.bytes.Bytes.with_capacity(256u64),
+                scratch_slice_offsets: Vec.with_capacity(ns.to_u64()),
+                scratch_slice_byte_lens: Vec.with_capacity(ns.to_u64()),
+                scratch_slice_bit_lens: Vec.with_capacity(ns.to_u64()),
+                cur: 0u32,
+                have_ref: false,
+                send_rc: true,
+                force_idr_next: false,
+                poc: 0u32,
+                ref_poc: 0u32,
+                frame_num: 0u32,
+                ref_frame_num: 0u32,
+                idr_pic_id: 0u32,
+                frame_index: 0i64,
+            }
+        }
+        last_err = cstr_buf_to_str(err_buf.view_of())
+        i += 1u64
+    }
+    fail Error { kind: .Vaapi, detail: last_err }
+}
+
+pub fn Encoder.caps(e: Encoder) -> Caps {
+    Caps {
+        adapter: clone_adapter(e.caps.adapter),
+        vendor_string: e.caps.vendor_string.clone(),
+        supports_hevc_nv12: e.caps.supports_hevc_nv12,
+        supports_hevc_p010: e.caps.supports_hevc_p010,
+        supports_h264_nv12: e.caps.supports_h264_nv12,
+        max_width: e.caps.max_width,
+        max_height: e.caps.max_height,
+        engines: e.caps.engines,
+    }
+}
+
+pub fn Encoder.config(e: Encoder) -> Config { e.cfg }
+pub fn Encoder.packed_headers(e: Encoder) -> bool { e.packed }
+pub fn Encoder.low_delay_b(e: Encoder) -> bool { e.low_delay_b }
+pub fn Encoder.slice_count(e: Encoder) -> u64 {
+    if e.slice_starts.len() > 0u64 { e.slice_starts.len() - 1u64 } else { 0u64 }
+}
+
+/// Requests that the next encoded frame be an IDR keyframe carrying parameter sets.
+pub fn Encoder.force_idr(mut e: Encoder) {
+    e.force_idr_next = true
+}
+
+/// Updates target CBR bitrate dynamically from the next encoded picture.
+pub fn Encoder.set_bitrate(mut e: Encoder, kbps: u32) fails { Error } {
+    if kbps == 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "vaapi: bitrate must be positive" }
+    }
+    e.cfg.bitrate_kbps = kbps
+    e.send_rc = true
+}
+
+/// Encodes a host BGRA8 (or BGRX8) frame via GPU VPP conversion into `out`
+/// (reusing `out`'s existing buffer capacity with zero steady-state allocations).
+pub fn Encoder.encode_bgra_into(
+    mut e: Encoder,
+    bgra: [u8],
+    stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.ensure_open()?
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.upload_bgra(
+        e.handle,
+        planck.capture.FOURCC_XRGB8888,
+        bgra,
+        stride,
+        width,
+        height,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+    }
+    e.submit_current(force_key, mut out)?
+}
+
+/// Encodes a host NV12 frame into `out` (reusing `out`'s buffer capacity).
+pub fn Encoder.encode_nv12_into(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.ensure_open()?
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.upload_yuv(
+        e.handle,
+        0u32,
+        y_plane,
+        uv_plane,
+        y_stride,
+        uv_stride,
+        width,
+        height,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+    }
+    e.submit_current(force_key, mut out)?
+}
+
+/// Encodes a host P010 10-bit 4:2:0 frame into `out` (reusing `out`'s buffer capacity).
+pub fn Encoder.encode_p010_into(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.ensure_open()?
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.upload_yuv(
+        e.handle,
+        1u32,
+        y_plane,
+        uv_plane,
+        y_stride,
+        uv_stride,
+        width,
+        height,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+    }
+    e.submit_current(force_key, mut out)?
+}
+
+/// Imports a Linux DMA-BUF surface via `DRM_PRIME_2`, converts/copies on GPU
+/// via VPP, and encodes into `out`.
+pub fn Encoder.encode_dmabuf_into(
+    mut e: Encoder,
+    dmabuf: planck.capture.DmaBuf,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.ensure_open()?
+    if !dmabuf.has_fds() {
+        fail Error { kind: .InvalidConfig, detail: "vaapi: DmaBuf has no live file descriptors" }
+    }
+    let fds: Vec<i32> = [dmabuf.fds[0u64], dmabuf.fds[1u64], dmabuf.fds[2u64], dmabuf.fds[3u64]]
+    let offsets: Vec<u32> = [dmabuf.offsets[0u64], dmabuf.offsets[1u64], dmabuf.offsets[2u64], dmabuf.offsets[3u64]]
+    let pitches: Vec<u32> = [dmabuf.pitches[0u64], dmabuf.pitches[1u64], dmabuf.pitches[2u64], dmabuf.pitches[3u64]]
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.import_dmabuf(
+        e.handle,
+        dmabuf.fourcc,
+        dmabuf.modifier,
+        dmabuf.width,
+        dmabuf.height,
+        dmabuf.planes,
+        fds.view_of(),
+        offsets.view_of(),
+        pitches.view_of(),
+        dmabuf.serial,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+    }
+    e.submit_current(force_key, mut out)?
+}
+
+/// Convenience wrapper returning an owned `Packet` for BGRA8 input.
+pub fn Encoder.encode_bgra(
+    mut e: Encoder,
+    bgra: [u8],
+    stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+) -> Packet needs { Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let meta = e.encode_bgra_into(bgra, stride, width, height, force_key, mut out)?
+    Packet { data: std.bytes.Bytes.into_vec(move out), keyframe: meta.keyframe, pts: meta.pts }
+}
+
+/// Convenience wrapper returning an owned `Packet` for NV12 input.
+pub fn Encoder.encode_nv12(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+) -> Packet needs { Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let meta = e.encode_nv12_into(y_plane, uv_plane, y_stride, uv_stride, width, height, force_key, mut out)?
+    Packet { data: std.bytes.Bytes.into_vec(move out), keyframe: meta.keyframe, pts: meta.pts }
+}
+
+/// Convenience wrapper returning an owned `Packet` for P010 input.
+pub fn Encoder.encode_p010(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+) -> Packet needs { Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let meta = e.encode_p010_into(y_plane, uv_plane, y_stride, uv_stride, width, height, force_key, mut out)?
+    Packet { data: std.bytes.Bytes.into_vec(move out), keyframe: meta.keyframe, pts: meta.pts }
+}
+
+/// Releases all VA-API surfaces, contexts, buffers, and the DRM file descriptor.
+pub fn Encoder.close(mut e: Encoder) needs { Native } {
+    if e.handle != 0u64 {
+        Native.close(e.handle)
+        e.handle = 0u64
+    }
+}
+
+priv fn Encoder.ensure_open(e: Encoder) fails { Error } {
+    if e.handle == 0u64 {
+        fail Error { kind: .Vaapi, detail: "vaapi: encoder is closed" }
+    }
+}
+
+@overflow(wrap)
+priv fn i32_bits_to_u32(v: i32) -> u32 {
+    if v >= 0i32 {
+        v.to_u32()
+    } else {
+        0u32 - (0i32 - v).to_u32()
+    }
+}
+
+priv fn Encoder.submit_current(mut e: Encoder, force_key: bool, mut out: std.bytes.Bytes) -> PacketMeta needs { Native } fails { Error } {
+    let key = force_key || e.force_idr_next || !e.have_ref
+    e.force_idr_next = false
+
+    let coded_len = std.ffi.CSize.from_u64(0u64)
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+
+    match e.cfg.codec {
+        .Hevc => {
+            if key {
+                e.poc = 0u32
+            } else {
+                e.poc += 1u32
+            }
+            let coding_type: u32 = if key {
+                1u32
+            } else if e.low_delay_b {
+                3u32
+            } else {
+                2u32
+            }
+            let slice_type: u8 = if key {
+                planck.codec_hevc.SLICE_I
+            } else if e.low_delay_b {
+                planck.codec_hevc.SLICE_B
+            } else {
+                planck.codec_hevc.SLICE_P
+            }
+
+            e.scratch_slice_bytes.clear()
+            e.scratch_slice_offsets.clear()
+            e.scratch_slice_byte_lens.clear()
+            if e.packed {
+                let ns = e.slice_starts.len() - 1u64
+                for si in 0u64..ns {
+                    let sl = planck.codec_hevc.Slice {
+                        idr: key,
+                        slice_type,
+                        address: e.slice_starts[si],
+                        poc_lsb: e.poc & 0xffffu32,
+                        qp_delta: 0i32,
+                        sao_luma: e.hevc_stream.sao,
+                        sao_chroma: e.hevc_stream.sao,
+                        temporal_mvp: e.hevc_stream.temporal_mvp,
+                    }
+                    let hdr = e.hevc_stream.slice_header(sl)
+                    let off = e.scratch_slice_bytes.len().to_u32()
+                    e.scratch_slice_bytes.push_byte(0u8)
+                    e.scratch_slice_bytes.push_byte(0u8)
+                    e.scratch_slice_bytes.push_byte(0u8)
+                    e.scratch_slice_bytes.push_byte(1u8)
+                    e.scratch_slice_bytes.push_bytes(hdr.view_of())
+                    e.scratch_slice_offsets.push(off)
+                    e.scratch_slice_byte_lens.push((4u64 + hdr.len()).to_u32())
+                }
+            }
+
+            let ff: u32 = 0u32
+            if e.hevc_stream.strong_intra_smoothing { ff = ff | (1u32 << 0u32) }
+            if e.hevc_stream.amp { ff = ff | (1u32 << 1u32) }
+            if e.hevc_stream.sao { ff = ff | (1u32 << 2u32) }
+            if e.hevc_stream.temporal_mvp { ff = ff | (1u32 << 3u32) }
+            if e.hevc_stream.sign_data_hiding { ff = ff | (1u32 << 4u32) }
+            if e.hevc_stream.constrained_intra_pred { ff = ff | (1u32 << 5u32) }
+            if e.hevc_stream.transform_skip { ff = ff | (1u32 << 6u32) }
+            if e.hevc_stream.cu_qp_delta { ff = ff | (1u32 << 7u32) }
+            if e.hevc_stream.loop_filter_across_slices { ff = ff | (1u32 << 8u32) }
+
+            let params: Vec<u32> = [
+                if key { 1u32 } else { 0u32 },
+                if e.send_rc { 1u32 } else { 0u32 },
+                if e.have_ref { 1u32 } else { 0u32 },
+                e.cur,
+                e.poc,
+                e.cfg.fps,
+                e.cfg.bitrate_kbps * 1000u32,
+                e.hevc_stream.profile_idc,
+                e.hevc_stream.level_idc,
+                e.hevc_stream.bit_depth_minus8,
+                e.hevc_stream.log2_min_cb_minus3,
+                e.hevc_stream.log2_diff_max_min_cb,
+                e.hevc_stream.log2_min_tb_minus2,
+                e.hevc_stream.log2_diff_max_min_tb,
+                e.hevc_stream.max_th_depth_inter,
+                e.hevc_stream.max_th_depth_intra,
+                i32_bits_to_u32(e.hevc_stream.init_qp_minus26),
+                e.hevc_stream.five_minus_max_merge_cand,
+                ff,
+                coding_type,
+                slice_type.to_u32(),
+            ]
+
+            let rc = Native.submit_hevc(
+                e.handle,
+                params.view_of(),
+                e.slice_starts.view_of(),
+                e.hevc_ps_annex_b.view_of(),
+                e.scratch_slice_bytes.view_of(),
+                e.scratch_slice_offsets.view_of(),
+                e.scratch_slice_byte_lens.view_of(),
+                mut coded_len,
+                mut err_buf.slice_mut(0u64, 512u64),
+            )
+            if rc != 0i32 {
+                fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+            }
+        }
+        .H264 => {
+            if key {
+                e.poc = 0u32
+                e.frame_num = 0u32
+                if e.have_ref {
+                    e.idr_pic_id = (e.idr_pic_id + 1u32) & 0xffffu32
+                }
+            } else {
+                e.poc += 1u32
+                e.frame_num = (e.frame_num + 1u32) & 0xffu32
+            }
+
+            e.scratch_slice_bytes.clear()
+            e.scratch_slice_offsets.clear()
+            e.scratch_slice_byte_lens.clear()
+            e.scratch_slice_bit_lens.clear()
+            if e.packed {
+                let ns = e.slice_starts.len() - 1u64
+                for si in 0u64..ns {
+                    let ps = e.h264_stream.packed_slice_header(
+                        key,
+                        e.slice_starts[si],
+                        e.frame_num,
+                        e.poc,
+                        e.idr_pic_id,
+                    )
+                    let off = e.scratch_slice_bytes.len().to_u32()
+                    e.scratch_slice_bytes.push_bytes(ps.bytes.view_of())
+                    e.scratch_slice_offsets.push(off)
+                    e.scratch_slice_byte_lens.push(ps.bytes.len().to_u32())
+                    e.scratch_slice_bit_lens.push(ps.bit_length)
+                }
+            }
+
+            let params: Vec<u32> = [
+                if key { 1u32 } else { 0u32 },
+                if e.send_rc { 1u32 } else { 0u32 },
+                if e.have_ref { 1u32 } else { 0u32 },
+                e.cur,
+                e.frame_num,
+                e.ref_frame_num,
+                e.poc,
+                e.ref_poc,
+                e.idr_pic_id,
+                e.cfg.fps,
+                e.cfg.bitrate_kbps * 1000u32,
+                e.h264_stream.level_idc,
+            ]
+
+            let rc = Native.submit_h264(
+                e.handle,
+                params.view_of(),
+                e.slice_starts.view_of(),
+                e.h264_sps_annex_b.view_of(),
+                e.h264_pps_annex_b.view_of(),
+                e.scratch_slice_bytes.view_of(),
+                e.scratch_slice_offsets.view_of(),
+                e.scratch_slice_byte_lens.view_of(),
+                e.scratch_slice_bit_lens.view_of(),
+                mut coded_len,
+                mut err_buf.slice_mut(0u64, 512u64),
+            )
+            if rc != 0i32 {
+                fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+            }
+            e.ref_frame_num = e.frame_num
+            e.ref_poc = e.poc
+        }
+    }
+
+    e.send_rc = false
+
+    let clen = coded_len.to_u64()
+    out.clear()
+    out.resize(clen, 0u8)
+    if clen > 0u64 {
+        let crc = Native.copy_coded(e.handle, mut out.slice_mut(0u64, clen))
+        if crc != 0i32 {
+            fail Error { kind: .Vaapi, detail: "vaapi: failed to copy coded buffer" }
+        }
+    }
+
+    if key {
+        e.ensure_keyframe_parameter_sets(mut out)
+    }
+
+    e.cur = 1u32 - e.cur
+    e.have_ref = true
+    let pts = e.frame_index
+    e.frame_index += 1i64
+    PacketMeta {
+        bytes_written: out.len(),
+        keyframe: key,
+        pts,
+    }
+}
+
+/// Ensures every keyframe carries parameter sets at the front, recording the
+/// driver's parameter sets when present or prepending cached ones if omitted.
+priv fn Encoder.ensure_keyframe_parameter_sets(mut e: Encoder, mut out: std.bytes.Bytes) {
+    match e.cfg.codec {
+        .Hevc => {
+            let ps: Vec<u8> = []
+            let view = out.view_of()
+            for sp in planck.codec_hevc.nal_spans(view) {
+                let nal = view[sp.start..sp.end]
+                let t = planck.codec_hevc.nal_type(nal)
+                if t == planck.codec_hevc.NAL_VPS || t == planck.codec_hevc.NAL_SPS || t == planck.codec_hevc.NAL_PPS {
+                    append_annex_b_nal(mut ps, nal)
+                }
+            }
+            if !ps.is_empty() {
+                e.cached_ps = ps
+                return
+            }
+            if !e.cached_ps.is_empty() {
+                prepend_bytes(mut out, e.cached_ps.view_of())
+            }
+        }
+        .H264 => {
+            let view = out.view_of()
+            if h264_has_parameter_sets(view) {
+                let ps: Vec<u8> = []
+                for sp in planck.codec_hevc.nal_spans(view) {
+                    if sp.end > sp.start {
+                        let t = view[sp.start] & 0x1fu8
+                        if t == 7u8 || t == 8u8 {
+                            append_annex_b_nal(mut ps, view[sp.start..sp.end])
+                        }
+                    }
+                }
+                if !ps.is_empty() {
+                    e.cached_ps = ps
+                }
+                return
+            }
+            if !e.cached_ps.is_empty() {
+                prepend_bytes(mut out, e.cached_ps.view_of())
+            }
+        }
+    }
+}
+
+/// Ensures a keyframe carries parameter sets (exported helper for unit tests).
+pub fn ensure_hevc_parameter_sets(mut cached_ps: Vec<u8>, au: [u8]) -> Vec<u8> {
+    let ps: Vec<u8> = []
+    for sp in planck.codec_hevc.nal_spans(au) {
+        let nal = au[sp.start..sp.end]
+        let t = planck.codec_hevc.nal_type(nal)
+        if t == planck.codec_hevc.NAL_VPS || t == planck.codec_hevc.NAL_SPS || t == planck.codec_hevc.NAL_PPS {
+            append_annex_b_nal(mut ps, nal)
+        }
+    }
+    if !ps.is_empty() {
+        cached_ps.clear()
+        for b in ps {
+            cached_ps.push(b)
+        }
+        let copy: Vec<u8> = Vec.with_capacity(au.len())
+        for b in au {
+            copy.push(b)
+        }
+        return copy
+    }
+    let out: Vec<u8> = Vec.with_capacity(cached_ps.len() + au.len())
+    for b in cached_ps {
+        out.push(b)
+    }
+    for b in au {
+        out.push(b)
+    }
+    out
+}
+
+priv fn append_annex_b_nal(mut dst: Vec<u8>, nal: [u8]) {
+    dst.push(0u8)
+    dst.push(0u8)
+    dst.push(0u8)
+    dst.push(1u8)
+    for b in nal {
+        dst.push(b)
+    }
+}
+
+priv fn prepend_bytes(mut dst: std.bytes.Bytes, prefix: [u8]) {
+    let old_len = dst.len()
+    let p_len = prefix.len()
+    dst.resize(old_len + p_len, 0u8)
+    dst.copy_within(p_len, 0u64, old_len)
+    dst.copy_from_slice(0u64, prefix, 0u64, p_len)
+}

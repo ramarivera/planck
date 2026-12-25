@@ -1,0 +1,1252 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Linux VA-API hardware video decoder for HEVC (Main / Main 10) and H.264
+/// (Baseline / Main / High), with DMA-BUF export and host YUV / BGRA readback.
+namespace planck.decode_vaapi
+
+/// Video codec accepted by a VA-API decoder.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    H264,
+    Hevc,
+}
+
+pub fn Codec.label(c: Codec) -> str {
+    match c {
+        .H264 => "H.264"
+        .Hevc => "HEVC"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidConfig,
+    Unsupported,
+    Syntax,
+    PoolExhausted,
+    Vaapi,
+    Io,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub detail: str,
+}
+
+/// Probed hardware decode capabilities of one VA-API render node.
+@derive(Show)
+pub struct Caps {
+    pub adapter: planck.gpu.Adapter,
+    pub vendor_string: str,
+    pub supports_hevc_main: bool,
+    pub supports_hevc_main10: bool,
+    pub supports_h264: bool,
+}
+
+/// Decoder session configuration.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub codec: Codec,
+}
+
+/// One decoded frame resident in a VA-API GPU surface slot.
+///
+/// The caller may export a DMA-BUF (`Decoder.export_dmabuf`) or copy pixels
+/// to host memory (`Decoder.readback_yuv`, `Decoder.readback_bgra`), and MUST
+/// call `Decoder.release(frame)` when done so the surface slot returns to the
+/// decoder pool.
+@derive(Copy, Eq, Show)
+pub struct DecodedFrame {
+    pub surface_id: u32,
+    pub slot: u32,
+    pub format: planck.capture.Format,
+    pub width: u32,
+    pub height: u32,
+    pub pts: i64,
+    pub latency_ns: u64,
+}
+
+priv const DEC_PROFILE_HEVC_MAIN: u32 = 1u32
+priv const DEC_PROFILE_HEVC_MAIN10: u32 = 2u32
+priv const DEC_PROFILE_H264_CONSTRAINED_BASELINE: u32 = 3u32
+priv const DEC_PROFILE_H264_MAIN: u32 = 4u32
+priv const DEC_PROFILE_H264_HIGH: u32 = 5u32
+
+priv const DEC_PROBE_HEVC_MAIN: u32 = 1u32
+priv const DEC_PROBE_HEVC_MAIN10: u32 = 2u32
+priv const DEC_PROBE_H264: u32 = 4u32
+
+priv const H264_SLICE_STRIDE: u64 = 723u64
+
+@derive(Copy, Eq, Show)
+priv struct SurfaceSlot {
+    pub id: u32,
+    pub slot: u32,
+    pub poc: i32,
+    pub bot_poc: i32,
+    pub frame_num: u32,
+    pub long_term: bool,
+    pub long_term_frame_idx: u32,
+    pub dpb: bool,
+    pub out_count: u32,
+}
+
+priv fn clone_adapter(a: planck.gpu.Adapter) -> planck.gpu.Adapter {
+    planck.gpu.Adapter {
+        luid: a.luid,
+        vendor: a.vendor,
+        device_id: a.device_id,
+        name: a.name.clone(),
+        vram_bytes: a.vram_bytes,
+        software: a.software,
+    }
+}
+
+priv fn clone_node(n: planck.gpu.RenderNode) -> planck.gpu.RenderNode {
+    planck.gpu.RenderNode {
+        path: n.path.clone(),
+        driver: n.driver.clone(),
+        drm_desc: n.drm_desc.clone(),
+        adapter: clone_adapter(n.adapter),
+    }
+}
+
+priv fn select_nodes(adapter: planck.gpu.Adapter) -> Vec<planck.gpu.RenderNode> needs { std.sys.Fs, planck.gpu.Native } fails { Error } {
+    let nodes = try {
+        planck.gpu.render_nodes()?
+    } catch {
+        planck.gpu.Error { detail, .. } => fail Error { kind: .Io, detail }
+    }
+    if nodes.is_empty() {
+        fail Error { kind: .Unsupported, detail: "vaapi-dec: no DRM render node found" }
+    }
+    let ordered: Vec<planck.gpu.RenderNode> = Vec.with_capacity(nodes.len())
+    let matched_idx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].adapter.luid == adapter.luid && adapter.luid.raw != 0u64 {
+            matched_idx = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if matched_idx >= 0i64 {
+        ordered.push(clone_node(nodes[matched_idx.to_u64()]))
+    }
+    let j: u64 = 0u64
+    while j < nodes.len() {
+        if j.to_i64() != matched_idx {
+            ordered.push(clone_node(nodes[j]))
+        }
+        j += 1u64
+    }
+    ordered
+}
+
+/// Probes VA-API decode capabilities of `adapter`'s render node (falling back
+/// to the first working render node when `adapter.luid` is zero).
+pub fn probe(adapter: planck.gpu.Adapter) -> Caps needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    let nodes = select_nodes(adapter)?
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let path_bytes = std.bytes.of_str(nodes[i].path)
+        let flags: u32 = 0u32
+        let vbuf = std.bytes.Bytes.zeroed(256u64)
+        let vlen = std.ffi.CSize.from_u64(0u64)
+        let rc = Native.probe(path_bytes.view_of(), mut flags, mut vbuf.slice_mut(0u64, 256u64), mut vlen)
+        if rc == 0i32 && flags != 0u32 {
+            let vl = vlen.to_u64()
+            let vendor_string = if vl > 0u64 {
+                std.text.from_utf8_lossy(vbuf.view_range(0u64, vl))
+            } else {
+                ""
+            }
+            let out_adapter = clone_adapter(nodes[i].adapter)
+            if out_adapter.name.is_empty() {
+                out_adapter.name = vendor_string.clone()
+            }
+            return Caps {
+                adapter: move out_adapter,
+                vendor_string,
+                supports_hevc_main: (flags & DEC_PROBE_HEVC_MAIN) != 0u32,
+                supports_hevc_main10: (flags & DEC_PROBE_HEVC_MAIN10) != 0u32,
+                supports_h264: (flags & DEC_PROBE_H264) != 0u32,
+            }
+        }
+        i += 1u64
+    }
+    fail Error { kind: .Unsupported, detail: "vaapi-dec: no DRM render node supports HEVC or H.264 decode" }
+}
+
+/// Lists all render nodes whose VA-API driver supports HEVC or H.264 decode.
+pub fn adapters() -> Vec<planck.gpu.Adapter> needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    let nodes = try {
+        planck.gpu.render_nodes()?
+    } catch {
+        planck.gpu.Error { detail, .. } => fail Error { kind: .Io, detail }
+    }
+    let out: Vec<planck.gpu.Adapter> = []
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let path_bytes = std.bytes.of_str(nodes[i].path)
+        let flags: u32 = 0u32
+        let vbuf = std.bytes.Bytes.zeroed(256u64)
+        let vlen = std.ffi.CSize.from_u64(0u64)
+        let rc = Native.probe(path_bytes.view_of(), mut flags, mut vbuf.slice_mut(0u64, 256u64), mut vlen)
+        if rc == 0i32 && flags != 0u32 {
+            let a = clone_adapter(nodes[i].adapter)
+            if a.name.is_empty() && vlen.to_u64() > 0u64 {
+                a.name = std.text.from_utf8_lossy(vbuf.view_range(0u64, vlen.to_u64()))
+            }
+            out.push(move a)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Live VA-API hardware video decoder session.
+pub struct Decoder {
+    priv handle: u64,
+    priv vendor_string: str,
+    priv cfg: Config,
+    priv caps_flags: u32,
+
+    priv configured: bool,
+    priv active_profile: u32,
+    priv coded_w: u32,
+    priv coded_h: u32,
+    priv ten_bit: bool,
+    priv surfaces: Vec<SurfaceSlot>,
+
+    // HEVC state
+    priv hevc_sps: Map<u32, planck.codec_hevc.Sps>,
+    priv hevc_pps: Map<u32, planck.codec_hevc.Pps>,
+    priv hevc_poc: planck.codec_hevc.PocTracker,
+    priv hevc_after_eos: bool,
+
+    // H.264 state
+    priv h264_sps: Map<u32, H264Sps>,
+    priv h264_pps: Map<u32, H264Pps>,
+    priv h264_poc: H264PocState,
+
+    // Reusable per-frame FFI scratch buffers
+    priv pic_i32: Vec<i32>,
+    priv tile_u16: Vec<u16>,
+    priv iq_bytes: Vec<u8>,
+    priv slice_i32: Vec<i32>,
+    priv slice_blob: std.bytes.Bytes,
+}
+
+/// Opens a hardware VA-API decoder for `cfg.codec` on `adapter`'s render node.
+pub fn Decoder.open(adapter: planck.gpu.Adapter, cfg: Config) -> Decoder needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    let nodes = select_nodes(adapter)?
+    let last_err = "vaapi-dec: no render node opened"
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let path_bytes = std.bytes.of_str(nodes[i].path)
+        let flags: u32 = 0u32
+        let err_buf = std.bytes.Bytes.zeroed(512u64)
+        let handle = Native.open(path_bytes.view_of(), mut flags, mut err_buf.slice_mut(0u64, 512u64))
+        if handle == 0u64 {
+            last_err = cstr_buf_to_str(err_buf.view_of())
+            i += 1u64
+            continue
+        }
+        let ok = match cfg.codec {
+            .Hevc => (flags & DEC_PROBE_HEVC_MAIN) != 0u32
+            .H264 => (flags & DEC_PROBE_H264) != 0u32
+        }
+        if !ok {
+            Native.close(handle)
+            last_err = "vaapi-dec: ${nodes[i].path} does not support ${cfg.codec.label()} decode"
+            i += 1u64
+            continue
+        }
+        let vbuf = std.bytes.Bytes.zeroed(256u64)
+        let vlen = std.ffi.CSize.from_u64(0u64)
+        let _ = Native.vendor(handle, mut vbuf.slice_mut(0u64, 256u64), mut vlen)
+        let vl = vlen.to_u64()
+        let vendor_string = if vl > 0u64 {
+            std.text.from_utf8_lossy(vbuf.view_range(0u64, vl))
+        } else {
+            ""
+        }
+        return Decoder {
+            handle,
+            vendor_string,
+            cfg,
+            caps_flags: flags,
+            configured: false,
+            active_profile: 0u32,
+            coded_w: 0u32,
+            coded_h: 0u32,
+            ten_bit: false,
+            surfaces: Vec.with_capacity(24u64),
+            hevc_sps: Map.new(),
+            hevc_pps: Map.new(),
+            hevc_poc: planck.codec_hevc.PocTracker.new(),
+            hevc_after_eos: true,
+            h264_sps: Map.new(),
+            h264_pps: Map.new(),
+            h264_poc: H264PocState.new(),
+            pic_i32: Vec.with_capacity(128u64),
+            tile_u16: Vec.with_capacity(40u64),
+            iq_bytes: Vec.with_capacity(1024u64),
+            slice_i32: Vec.with_capacity(2048u64),
+            slice_blob: std.bytes.Bytes.with_capacity(262144u64),
+        }
+    }
+    fail Error { kind: .Unsupported, detail: last_err }
+}
+
+pub fn Decoder.vendor(d: Decoder) -> str {
+    d.vendor_string.clone()
+}
+
+pub fn Decoder.codec(d: Decoder) -> Codec {
+    d.cfg.codec
+}
+
+/// Decodes one Annex B access unit (HEVC or H.264).
+///
+/// Returns `.None` if the access unit contains no decodable picture (e.g.
+/// parameter sets only, leading RASL after CRA, or non-keyframe before the
+/// first random access point). Returns `.Some(DecodedFrame)` on decode; the
+/// caller MUST call `Decoder.release(frame)` once done with the surface.
+pub fn Decoder.decode(mut d: Decoder, au: [u8], pts: i64) -> Option<DecodedFrame> needs { Native } fails { Error } {
+    d.ensure_open()?
+    match d.cfg.codec {
+        .Hevc => d.decode_hevc(au, pts)?
+        .H264 => d.decode_h264(au, pts)?
+    }
+}
+
+/// Returns a previously decoded surface slot to the decoder pool.
+pub fn Decoder.release(mut d: Decoder, f: DecodedFrame) {
+    let idx = f.slot.to_u64()
+    if idx < d.surfaces.len() && d.surfaces[idx].id == f.surface_id && d.surfaces[idx].out_count > 0u32 {
+        d.surfaces[idx].out_count -= 1u32
+    }
+}
+
+/// Exports the decoded GPU surface as a read-only Linux DMA-BUF descriptor
+/// (`DRM_PRIME_2`), cached per surface slot for the lifetime of the decoder
+/// context.
+pub fn Decoder.export_dmabuf(mut d: Decoder, f: DecodedFrame) -> planck.capture.DmaBuf needs { Native } fails { Error } {
+    d.ensure_open()?
+    let fourcc: u32 = 0u32
+    let modifier: u64 = 0u64
+    let planes: u32 = 0u32
+    let serial: u64 = 0u64
+    let fds: Vec<i32> = [-1i32, -1i32, -1i32, -1i32]
+    let offsets: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+    let pitches: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.export_dmabuf(
+        d.handle,
+        f.slot,
+        mut fourcc,
+        mut modifier,
+        mut planes,
+        mut fds.items.slice_mut(0u64, 4u64),
+        mut offsets.items.slice_mut(0u64, 4u64),
+        mut pitches.items.slice_mut(0u64, 4u64),
+        mut serial,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+    }
+    planck.capture.DmaBuf {
+        fourcc,
+        modifier,
+        width: f.width,
+        height: f.height,
+        planes,
+        fds: [fds[0u64], fds[1u64], fds[2u64], fds[3u64]],
+        offsets: [offsets[0u64], offsets[1u64], offsets[2u64], offsets[3u64]],
+        pitches: [pitches[0u64], pitches[1u64], pitches[2u64], pitches[3u64]],
+        memory: false,
+        serial,
+    }
+}
+
+/// Copies the decoded picture's visible NV12 or P010 planes into `out`,
+/// resizing `out` to the tightly packed Y+UV byte size.
+pub fn Decoder.readback_yuv(mut d: Decoder, f: DecodedFrame, mut out: std.bytes.Bytes) needs { Native } fails { Error } {
+    d.ensure_open()?
+    let bpp: u64 = if f.format is .P010 { 2u64 } else { 1u64 }
+    let row_y = f.width.to_u64() * bpp
+    let row_c = ((f.width.to_u64() + 1u64) / 2u64) * 2u64 * bpp
+    let rows_c = (f.height.to_u64() + 1u64) / 2u64
+    let need = row_y * f.height.to_u64() + row_c * rows_c
+    out.resize(need, 0u8)
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.readback_yuv(
+        d.handle,
+        f.slot,
+        f.width,
+        f.height,
+        mut out.slice_mut(0u64, need),
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+    }
+}
+
+/// Converts the decoded YUV surface to BGRA8 on GPU via VA-API VPP and copies
+/// the visible `width * height * 4` bytes into `out`.
+pub fn Decoder.readback_bgra(mut d: Decoder, f: DecodedFrame, mut out: std.bytes.Bytes) needs { Native } fails { Error } {
+    d.ensure_open()?
+    let need = f.width.to_u64() * f.height.to_u64() * 4u64
+    out.resize(need, 0u8)
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.readback_bgra(
+        d.handle,
+        f.slot,
+        f.width,
+        f.height,
+        mut out.slice_mut(0u64, need),
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+    }
+}
+
+/// Destroys all VA-API surfaces, contexts, exported DMA-BUF fds, and DRM fd.
+pub fn Decoder.close(mut d: Decoder) needs { Native } {
+    if d.handle != 0u64 {
+        Native.close(d.handle)
+        d.handle = 0u64
+        d.configured = false
+        d.surfaces.clear()
+    }
+}
+
+priv fn Decoder.ensure_open(d: Decoder) fails { Error } {
+    if d.handle == 0u64 {
+        fail Error { kind: .Vaapi, detail: "vaapi-dec: decoder is closed" }
+    }
+}
+
+priv fn Decoder.ensure_context(
+    mut d: Decoder,
+    profile_code: u32,
+    coded_w: u32,
+    coded_h: u32,
+    ten_bit: bool,
+    want_surfaces: u32,
+) needs { Native } fails { Error } {
+    if d.configured && d.active_profile == profile_code && d.coded_w == coded_w && d.coded_h == coded_h && d.ten_bit == ten_bit {
+        return
+    }
+    let count = if want_surfaces < 6u32 {
+        6u32
+    } else if want_surfaces > 24u32 {
+        24u32
+    } else {
+        want_surfaces
+    }
+    let ids: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for _ in 0u32..count {
+        ids.push(0u32)
+    }
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.configure(
+        d.handle,
+        profile_code,
+        coded_w,
+        coded_h,
+        if ten_bit { 1u32 } else { 0u32 },
+        count,
+        mut ids.items.slice_mut(0u64, count.to_u64()),
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+    }
+    d.surfaces.clear()
+    for i in 0u32..count {
+        d.surfaces.push(SurfaceSlot {
+            id: ids[i.to_u64()],
+            slot: i,
+            poc: 0i32,
+            bot_poc: 0i32,
+            frame_num: 0u32,
+            long_term: false,
+            long_term_frame_idx: 0u32,
+            dpb: false,
+            out_count: 0u32,
+        })
+    }
+    d.configured = true
+    d.active_profile = profile_code
+    d.coded_w = coded_w
+    d.coded_h = coded_h
+    d.ten_bit = ten_bit
+}
+
+priv fn Decoder.alloc_surface(d: Decoder) -> u32 fails { Error } {
+    for i in 0u64..d.surfaces.len() {
+        if !d.surfaces[i].dpb && d.surfaces[i].out_count == 0u32 {
+            return i.to_u32()
+        }
+    }
+    fail Error { kind: .PoolExhausted, detail: "vaapi-dec: all decode surfaces are referenced or unreleased" }
+}
+
+// ============================================================================
+// HEVC Decode Pipeline
+// ============================================================================
+
+priv struct HevcSliceSpan {
+    pub nal_off: u32,
+    pub nal_len: u32,
+    pub header: planck.codec_hevc.SliceHeader,
+}
+
+priv fn Decoder.decode_hevc(mut d: Decoder, au: [u8], pts: i64) -> Option<DecodedFrame> needs { Native } fails { Error } {
+    let start_ns = std.perf.now_ns()
+    d.slice_blob.clear()
+    let slices: Vec<HevcSliceSpan> = []
+    let prev: Option<planck.codec_hevc.SliceHeader> = .None
+
+    for sp in planck.codec_hevc.nal_spans(au) {
+        let nal = au[sp.start..sp.end]
+        if nal.len() < 2u64 {
+            continue
+        }
+        let t = planck.codec_hevc.nal_type(nal)
+        if t == planck.codec_hevc.NAL_SPS {
+            let sps = try {
+                planck.codec_hevc.parse_sps(nal)?
+            } catch {
+                planck.codec_hevc.Error { detail, .. } => fail Error { kind: .Syntax, detail }
+            }
+            let id = sps.id
+            d.hevc_sps.insert(id, move sps)
+        } else if t == planck.codec_hevc.NAL_PPS {
+            let pps = try {
+                planck.codec_hevc.parse_pps(nal)?
+            } catch {
+                planck.codec_hevc.Error { detail, .. } => fail Error { kind: .Syntax, detail }
+            }
+            let id = pps.id
+            d.hevc_pps.insert(id, move pps)
+        } else if t == planck.codec_hevc.NAL_EOS || t == planck.codec_hevc.NAL_EOB {
+            d.hevc_after_eos = true
+        } else if t < planck.codec_hevc.NAL_VPS && (t <= planck.codec_hevc.NAL_RASL_R || planck.codec_hevc.is_irap(t)) {
+            let h = try {
+                planck.codec_hevc.parse_slice_header(nal, d.hevc_sps, d.hevc_pps, prev)?
+            } catch {
+                planck.codec_hevc.Error { detail, .. } => fail Error { kind: .Syntax, detail }
+            }
+            if slices.is_empty() && !h.first_slice_segment_in_pic {
+                fail Error { kind: .Syntax, detail: "vaapi-dec: HEVC access unit starts mid-picture" }
+            }
+            if !h.dependent {
+                prev = .Some(h.clone())
+            }
+            let off = d.slice_blob.len().to_u32()
+            d.slice_blob.push_bytes(nal)
+            slices.push(HevcSliceSpan { nal_off: off, nal_len: nal.len().to_u32(), header: move h })
+        }
+    }
+
+    if slices.is_empty() {
+        return .None
+    }
+
+    let first_pps_id = slices[0u64].header.pps_id
+    let .Some(p_view) = d.hevc_pps.get_view(first_pps_id) else {
+        fail Error { kind: .Syntax, detail: "vaapi-dec: HEVC slice refers to unseen PPS ${first_pps_id}" }
+    }
+    let sps_id = p_view.sps_id
+    let .Some(s_view) = d.hevc_sps.get_view(sps_id) else {
+        fail Error { kind: .Syntax, detail: "vaapi-dec: HEVC PPS refers to unseen SPS ${sps_id}" }
+    }
+
+    let ten_bit = s_view.bit_depth_luma > 0u32
+    if ten_bit && (d.caps_flags & DEC_PROBE_HEVC_MAIN10) == 0u32 {
+        fail Error { kind: .Unsupported, detail: "vaapi-dec: ${d.vendor_string} decodes no HEVC Main 10" }
+    }
+    let prof = if ten_bit { DEC_PROFILE_HEVC_MAIN10 } else { DEC_PROFILE_HEVC_MAIN }
+    let coded_w = s_view.width
+    let coded_h = s_view.height
+    let (vis_w, vis_h) = s_view.visible_size()
+    let want_surfs = s_view.max_dec_pic_buffering_minus1 + 6u32
+
+    d.ensure_context(prof, coded_w, coded_h, ten_bit, want_surfs)?
+
+    let first = slices[0u64].header
+    let is_irap = planck.codec_hevc.is_irap(first.nal_type)
+    let is_bla = first.nal_type >= planck.codec_hevc.NAL_BLA_W_LP && first.nal_type <= planck.codec_hevc.NAL_BLA_W_LP + 2u8
+    let no_rasl = planck.codec_hevc.is_idr(first.nal_type) || is_bla || d.hevc_after_eos
+    if first.nal_type >= planck.codec_hevc.NAL_RASL_N && first.nal_type <= planck.codec_hevc.NAL_RASL_R && d.hevc_after_eos {
+        return .None
+    }
+    if !is_irap && !d.hevc_poc.seen() {
+        return .None
+    }
+    d.hevc_after_eos = false
+
+    let .Some(s_cur) = d.hevc_sps.get_view(sps_id) else {
+        fail Error { kind: .Syntax, detail: "vaapi-dec: missing SPS" }
+    }
+    let .Some(p_cur) = d.hevc_pps.get_view(first_pps_id) else {
+        fail Error { kind: .Syntax, detail: "vaapi-dec: missing PPS" }
+    }
+
+    let poc = d.hevc_poc.next(first, s_cur, is_irap && no_rasl)
+    let n_surfs = d.surfaces.len()
+    let rs = apply_hevc_rps(mut d.surfaces.items.slice_mut(0u64, n_surfs), first, s_cur, poc, is_irap && no_rasl)?
+
+    let cur_slot = d.alloc_surface()?
+    let all_intra = true
+    for sl in slices {
+        if sl.header.slice_type != planck.codec_hevc.SLICE_I {
+            all_intra = false
+        }
+    }
+
+    let ref_slots = pack_hevc_picture(
+        d.surfaces.view_of(),
+        s_cur,
+        p_cur,
+        first,
+        all_intra,
+        cur_slot,
+        poc,
+        rs,
+        mut d.pic_i32,
+        mut d.tile_u16,
+        mut d.iq_bytes,
+    )
+
+    let list0: Vec<u8> = []
+    for sl in rs.st_before { list0.push(find_hevc_ref_index(ref_slots, sl)) }
+    for sl in rs.st_after { list0.push(find_hevc_ref_index(ref_slots, sl)) }
+    for sl in rs.lt_curr { list0.push(find_hevc_ref_index(ref_slots, sl)) }
+
+    let list1: Vec<u8> = []
+    for sl in rs.st_after { list1.push(find_hevc_ref_index(ref_slots, sl)) }
+    for sl in rs.st_before { list1.push(find_hevc_ref_index(ref_slots, sl)) }
+    for sl in rs.lt_curr { list1.push(find_hevc_ref_index(ref_slots, sl)) }
+
+    d.slice_i32.clear()
+    let n_slices = slices.len()
+    for si in 0u64..n_slices {
+        pack_hevc_slice(
+            slices[si].header,
+            slices[si].nal_off,
+            slices[si].nal_len,
+            si + 1u64 == n_slices,
+            list0.view_of(),
+            list1.view_of(),
+            mut d.slice_i32,
+        )
+    }
+
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.render_hevc(
+        d.handle,
+        d.pic_i32.view_of(),
+        d.tile_u16.view_of(),
+        d.iq_bytes.view_of(),
+        d.slice_i32.view_of(),
+        n_slices.to_u32(),
+        d.slice_blob.view_of(),
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+    }
+
+    let cidx = cur_slot.to_u64()
+    d.surfaces[cidx].poc = poc
+    d.surfaces[cidx].long_term = false
+    d.surfaces[cidx].dpb = true
+    d.surfaces[cidx].out_count += 1u32
+    let sid = d.surfaces[cidx].id
+
+    let fmt: planck.capture.Format = if ten_bit { .P010 } else { .Nv12 }
+    .Some(DecodedFrame {
+        surface_id: sid,
+        slot: cur_slot,
+        format: fmt,
+        width: vis_w,
+        height: vis_h,
+        pts,
+        latency_ns: std.perf.now_ns() - start_ns,
+    })
+}
+
+// ============================================================================
+// H.264 Decode Pipeline
+// ============================================================================
+
+priv struct H264SliceSpan {
+    pub nal_off: u32,
+    pub nal_len: u32,
+    pub header: H264SliceHeader,
+}
+
+priv fn h264_profile_code(profile_idc: u32) -> u32 {
+    if profile_idc == 66u32 {
+        DEC_PROFILE_H264_CONSTRAINED_BASELINE
+    } else if profile_idc == 77u32 {
+        DEC_PROFILE_H264_MAIN
+    } else {
+        DEC_PROFILE_H264_HIGH
+    }
+}
+
+priv fn push_h264_pic(mut dst: Vec<i32>, sf: SurfaceSlot, is_ref: bool) {
+    dst.push(sf.slot.to_i32())
+    if sf.long_term {
+        dst.push(sf.long_term_frame_idx.to_i32())
+        dst.push(u32_bits_to_i32(VA_PIC_H264_LONG_TERM_REF))
+    } else {
+        dst.push(sf.frame_num.to_i32())
+        dst.push(if is_ref { u32_bits_to_i32(VA_PIC_H264_SHORT_TERM_REF) } else { 0i32 })
+    }
+    dst.push(sf.poc)
+    dst.push(sf.bot_poc)
+}
+
+priv fn push_h264_invalid_pic(mut dst: Vec<i32>) {
+    dst.push(-1i32)
+    dst.push(0i32)
+    dst.push(u32_bits_to_i32(VA_PIC_H264_INVALID))
+    dst.push(0i32)
+    dst.push(0i32)
+}
+
+priv fn h264_frame_num_wrap(sf_fn: u32, cur_fn: u32, max_fn: i32) -> i32 {
+    if sf_fn > cur_fn {
+        sf_fn.to_i32() - max_fn
+    } else {
+        sf_fn.to_i32()
+    }
+}
+
+priv fn sort_h264_st_desc(mut slots: Vec<u32>, surfaces: [SurfaceSlot], cur_fn: u32, max_fn: i32) {
+    let n = slots.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = slots[i]
+        let key_v = h264_frame_num_wrap(surfaces[key.to_u64()].frame_num, cur_fn, max_fn)
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && h264_frame_num_wrap(surfaces[slots[j.to_u64()].to_u64()].frame_num, cur_fn, max_fn) < key_v {
+            slots[(j + 1i64).to_u64()] = slots[j.to_u64()]
+            j -= 1i64
+        }
+        slots[(j + 1i64).to_u64()] = key
+        i += 1u64
+    }
+}
+
+priv fn sort_h264_poc(mut slots: Vec<u32>, surfaces: [SurfaceSlot], ascending: bool) {
+    let n = slots.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = slots[i]
+        let key_v = surfaces[key.to_u64()].poc
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 {
+            let cur_v = surfaces[slots[j.to_u64()].to_u64()].poc
+            let move_right = if ascending { cur_v > key_v } else { cur_v < key_v }
+            if !move_right {
+                break
+            }
+            slots[(j + 1i64).to_u64()] = slots[j.to_u64()]
+            j -= 1i64
+        }
+        slots[(j + 1i64).to_u64()] = key
+        i += 1u64
+    }
+}
+
+priv fn sort_h264_lt_asc(mut slots: Vec<u32>, surfaces: [SurfaceSlot]) {
+    let n = slots.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = slots[i]
+        let key_v = surfaces[key.to_u64()].long_term_frame_idx
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && surfaces[slots[j.to_u64()].to_u64()].long_term_frame_idx > key_v {
+            slots[(j + 1i64).to_u64()] = slots[j.to_u64()]
+            j -= 1i64
+        }
+        slots[(j + 1i64).to_u64()] = key
+        i += 1u64
+    }
+}
+
+priv fn apply_h264_list_mods(
+    mut list: Vec<u32>,
+    surfaces: [SurfaceSlot],
+    mods: [H264ListMod],
+    cur_fn: u32,
+    max_fn: i32,
+    active_count: u64,
+) {
+    if mods.len() == 0u64 {
+        return
+    }
+    let pic_num_pred: i32 = cur_fn.to_i32()
+    let ref_idx: u64 = 0u64
+    for m in mods {
+        let found: i32 = -1i32
+        if m.op == 0u32 || m.op == 1u32 {
+            let diff = m.val.to_i32() + 1i32
+            let pic_num_no_wrap: i32 = if m.op == 0u32 {
+                if pic_num_pred - diff < 0i32 { pic_num_pred - diff + max_fn } else { pic_num_pred - diff }
+            } else {
+                if pic_num_pred + diff >= max_fn { pic_num_pred + diff - max_fn } else { pic_num_pred + diff }
+            }
+            pic_num_pred = pic_num_no_wrap
+            let want_fn = pic_num_no_wrap.to_u32()
+            for i in 0u64..surfaces.len() {
+                if surfaces[i].dpb && !surfaces[i].long_term && surfaces[i].frame_num == want_fn {
+                    found = i.to_i32()
+                    break
+                }
+            }
+        } else if m.op == 2u32 {
+            for i in 0u64..surfaces.len() {
+                if surfaces[i].dpb && surfaces[i].long_term && surfaces[i].long_term_frame_idx == m.val {
+                    found = i.to_i32()
+                    break
+                }
+            }
+        }
+        if found >= 0i32 {
+            let fslot = found.to_u32()
+            // Remove duplicate if already present at or after ref_idx
+            let rebuilt: Vec<u32> = Vec.with_capacity(active_count + 1u64)
+            let k: u64 = 0u64
+            while k < ref_idx && k < list.len() {
+                rebuilt.push(list[k])
+                k += 1u64
+            }
+            rebuilt.push(fslot)
+            while k < list.len() && rebuilt.len() < active_count {
+                if list[k] != fslot {
+                    rebuilt.push(list[k])
+                }
+                k += 1u64
+            }
+            list = move rebuilt
+            ref_idx += 1u64
+        }
+    }
+}
+
+priv fn build_h264_ref_lists(
+    surfaces: [SurfaceSlot],
+    h: H264SliceHeader,
+    cur_poc: i32,
+    max_fn: i32,
+) -> (Vec<u32>, Vec<u32>) {
+    let l0: Vec<u32> = []
+    let l1: Vec<u32> = []
+    if h.slice_type == H264_SLICE_I || h.slice_type == H264_SLICE_SI {
+        return (l0, l1)
+    }
+
+    let st_slots: Vec<u32> = []
+    let lt_slots: Vec<u32> = []
+    for i in 0u64..surfaces.len() {
+        if surfaces[i].dpb {
+            if surfaces[i].long_term {
+                lt_slots.push(i.to_u32())
+            } else {
+                st_slots.push(i.to_u32())
+            }
+        }
+    }
+    sort_h264_lt_asc(mut lt_slots, surfaces)
+
+    if h.slice_type == H264_SLICE_P || h.slice_type == H264_SLICE_SP {
+        sort_h264_st_desc(mut st_slots, surfaces, h.frame_num, max_fn)
+        for s in st_slots { l0.push(s) }
+        for s in lt_slots { l0.push(s) }
+        apply_h264_list_mods(mut l0, surfaces, h.mods_l0.view_of(), h.frame_num, max_fn, h.num_ref_idx_l0_active_minus1.to_u64() + 1u64)
+        return (l0, l1)
+    }
+
+    // B slice
+    let before: Vec<u32> = []
+    let after: Vec<u32> = []
+    for s in st_slots {
+        if surfaces[s.to_u64()].poc < cur_poc {
+            before.push(s)
+        } else {
+            after.push(s)
+        }
+    }
+    let before_desc = before.clone()
+    let after_asc = after.clone()
+    sort_h264_poc(mut before_desc, surfaces, false)
+    sort_h264_poc(mut after_asc, surfaces, true)
+    for s in before_desc { l0.push(s) }
+    for s in after_asc { l0.push(s) }
+    for s in lt_slots { l0.push(s) }
+
+    let after_l1: Vec<u32> = []
+    let before_l1: Vec<u32> = []
+    for s in st_slots {
+        if surfaces[s.to_u64()].poc > cur_poc {
+            after_l1.push(s)
+        } else {
+            before_l1.push(s)
+        }
+    }
+    sort_h264_poc(mut after_l1, surfaces, true)
+    sort_h264_poc(mut before_l1, surfaces, false)
+    for s in after_l1 { l1.push(s) }
+    for s in before_l1 { l1.push(s) }
+    for s in lt_slots { l1.push(s) }
+
+    if l1.len() > 1u64 && l1 == l0 {
+        let tmp = l1[0u64]
+        l1[0u64] = l1[1u64]
+        l1[1u64] = tmp
+    }
+    apply_h264_list_mods(mut l0, surfaces, h.mods_l0.view_of(), h.frame_num, max_fn, h.num_ref_idx_l0_active_minus1.to_u64() + 1u64)
+    apply_h264_list_mods(mut l1, surfaces, h.mods_l1.view_of(), h.frame_num, max_fn, h.num_ref_idx_l1_active_minus1.to_u64() + 1u64)
+    (l0, l1)
+}
+
+priv fn Decoder.decode_h264(mut d: Decoder, au: [u8], pts: i64) -> Option<DecodedFrame> needs { Native } fails { Error } {
+    let start_ns = std.perf.now_ns()
+    d.slice_blob.clear()
+    let slices: Vec<H264SliceSpan> = []
+
+    for sp in planck.codec_hevc.nal_spans(au) {
+        let nal = au[sp.start..sp.end]
+        if nal.len() < 1u64 {
+            continue
+        }
+        let nt = nal[0u64] & 0x1fu8
+        if nt == H264_NAL_SPS {
+            let sps = parse_h264_sps(nal)?
+            let id = sps.id
+            d.h264_sps.insert(id, move sps)
+        } else if nt == H264_NAL_PPS {
+            let pps = parse_h264_pps(nal, d.h264_sps)?
+            let id = pps.id
+            d.h264_pps.insert(id, move pps)
+        } else if nt == H264_NAL_SLICE || nt == H264_NAL_IDR {
+            let h = parse_h264_slice_header(nal, d.h264_sps, d.h264_pps)?
+            let off = d.slice_blob.len().to_u32()
+            d.slice_blob.push_bytes(nal)
+            slices.push(H264SliceSpan { nal_off: off, nal_len: nal.len().to_u32(), header: move h })
+        }
+    }
+
+    if slices.is_empty() {
+        return .None
+    }
+
+    let first = slices[0u64].header
+    let is_idr = first.nal_type == H264_NAL_IDR
+    if !is_idr && !d.h264_poc.seen_idr {
+        return .None
+    }
+    if is_idr {
+        d.h264_poc.seen_idr = true
+    }
+
+    let pps_id = first.pps_id
+    let .Some(p_view) = d.h264_pps.get_view(pps_id) else {
+        fail Error { kind: .Syntax, detail: "vaapi-dec: H.264 missing PPS ${pps_id}" }
+    }
+    let sps_id = p_view.sps_id
+    let .Some(s_view) = d.h264_sps.get_view(sps_id) else {
+        fail Error { kind: .Syntax, detail: "vaapi-dec: H.264 missing SPS ${sps_id}" }
+    }
+    if s_view.bit_depth_luma_minus8 > 0u32 {
+        fail Error { kind: .Unsupported, detail: "vaapi-dec: 10-bit H.264 unsupported on VA-API" }
+    }
+
+    let (coded_w, coded_h) = s_view.coded_size()
+    let (vis_w, vis_h) = s_view.visible_size()
+    let prof = h264_profile_code(s_view.profile_idc)
+    let want_surfs = s_view.max_num_ref_frames + 5u32
+
+    d.ensure_context(prof, coded_w, coded_h, false, want_surfs)?
+
+    if is_idr {
+        for sf in mut d.surfaces {
+            sf.dpb = false
+            sf.long_term = false
+        }
+    }
+
+    let .Some(s_cur) = d.h264_sps.get_view(sps_id) else {
+        fail Error { kind: .Syntax, detail: "vaapi-dec: missing SPS" }
+    }
+    let .Some(p_cur) = d.h264_pps.get_view(pps_id) else {
+        fail Error { kind: .Syntax, detail: "vaapi-dec: missing PPS" }
+    }
+
+    let (top_poc, bot_poc) = d.h264_poc.compute(first, s_cur)
+    let cur_slot = d.alloc_surface()?
+    let max_fn: i32 = 1i32 << (s_cur.log2_max_frame_num_minus4 + 4u32).to_i32()
+
+    // Pack VAPictureParameterBufferH264 (97 i32s)
+    d.pic_i32.clear()
+    // CurrPic (5 i32s)
+    d.pic_i32.push(cur_slot.to_i32())
+    d.pic_i32.push(first.frame_num.to_i32())
+    d.pic_i32.push(0i32)
+    d.pic_i32.push(top_poc)
+    d.pic_i32.push(bot_poc)
+
+    // ReferenceFrames[16] (16 * 5 = 80 i32s)
+    let ref_count: u64 = 0u64
+    for i in 0u64..d.surfaces.len() {
+        if d.surfaces[i].dpb && ref_count < 16u64 {
+            push_h264_pic(mut d.pic_i32, d.surfaces[i], true)
+            ref_count += 1u64
+        }
+    }
+    while ref_count < 16u64 {
+        push_h264_invalid_pic(mut d.pic_i32)
+        ref_count += 1u64
+    }
+
+    let height_in_mbs_minus1 = (coded_h / 16u32) - 1u32
+    let seq_fields: u32 = (s_cur.chroma_format_idc & 3u32)
+        | bit_flag(s_cur.separate_colour_plane, 2u32)
+        | bit_flag(s_cur.gaps_in_frame_num_allowed, 3u32)
+        | bit_flag(s_cur.frame_mbs_only, 4u32)
+        | bit_flag(s_cur.mb_adaptive_frame_field, 5u32)
+        | bit_flag(s_cur.direct_8x8_inference, 6u32)
+        | bit_flag(s_cur.level_idc >= 31u32, 7u32)
+        | ((s_cur.log2_max_frame_num_minus4 & 0xfu32) << 8u32)
+        | ((s_cur.pic_order_cnt_type & 3u32) << 12u32)
+        | ((s_cur.log2_max_pic_order_cnt_lsb_minus4 & 0xfu32) << 14u32)
+        | bit_flag(s_cur.delta_pic_order_always_zero, 18u32)
+
+    let pic_fields: u32 = bit_flag(p_cur.entropy_coding_mode, 0u32)
+        | bit_flag(p_cur.weighted_pred, 1u32)
+        | ((p_cur.weighted_bipred_idc & 3u32) << 2u32)
+        | bit_flag(p_cur.transform_8x8_mode, 4u32)
+        | bit_flag(first.field_pic, 5u32)
+        | bit_flag(p_cur.constrained_intra_pred, 6u32)
+        | bit_flag(p_cur.bottom_field_pic_order_present, 7u32)
+        | bit_flag(p_cur.deblocking_filter_control_present, 8u32)
+        | bit_flag(p_cur.redundant_pic_cnt_present, 9u32)
+        | bit_flag(first.nal_ref_idc != 0u8, 10u32)
+
+    d.pic_i32.push(s_cur.pic_width_in_mbs_minus1.to_i32())
+    d.pic_i32.push(height_in_mbs_minus1.to_i32())
+    d.pic_i32.push(s_cur.bit_depth_luma_minus8.to_i32())
+    d.pic_i32.push(s_cur.bit_depth_chroma_minus8.to_i32())
+    d.pic_i32.push(s_cur.max_num_ref_frames.to_i32())
+    d.pic_i32.push(u32_bits_to_i32(seq_fields))
+    d.pic_i32.push(p_cur.pic_init_qp_minus26)
+    d.pic_i32.push(p_cur.pic_init_qs_minus26)
+    d.pic_i32.push(p_cur.chroma_qp_index_offset)
+    d.pic_i32.push(p_cur.second_chroma_qp_index_offset)
+    d.pic_i32.push(u32_bits_to_i32(pic_fields))
+    d.pic_i32.push(first.frame_num.to_i32())
+
+    let iq = build_h264_iq_bytes(s_cur, p_cur)
+
+    // Pack per-slice parameters (stride 723 i32s)
+    d.slice_i32.clear()
+    let n_slices = slices.len()
+    for si in 0u64..n_slices {
+        let h = slices[si].header
+        let (rpl0, rpl1) = build_h264_ref_lists(d.surfaces.view_of(), h, top_poc, max_fn)
+        let active_l0 = if h.slice_type == H264_SLICE_I || h.slice_type == H264_SLICE_SI {
+            0u64
+        } else {
+            h.num_ref_idx_l0_active_minus1.to_u64() + 1u64
+        }
+        let active_l1 = if h.slice_type == H264_SLICE_B {
+            h.num_ref_idx_l1_active_minus1.to_u64() + 1u64
+        } else {
+            0u64
+        }
+
+        d.slice_i32.push(slices[si].nal_off.to_i32())
+        d.slice_i32.push(slices[si].nal_len.to_i32())
+        d.slice_i32.push(h.data_bit_offset.to_i32())
+        d.slice_i32.push(h.first_mb_in_slice.to_i32())
+        d.slice_i32.push(h.slice_type.to_i32())
+        d.slice_i32.push(if h.direct_spatial_mv_pred { 1i32 } else { 0i32 })
+        d.slice_i32.push(h.num_ref_idx_l0_active_minus1.to_i32())
+        d.slice_i32.push(h.num_ref_idx_l1_active_minus1.to_i32())
+        d.slice_i32.push(h.cabac_init_idc.to_i32())
+        d.slice_i32.push(h.slice_qp_delta)
+        d.slice_i32.push(h.disable_deblocking_filter_idc.to_i32())
+        d.slice_i32.push(h.slice_alpha_c0_offset_div2)
+        d.slice_i32.push(h.slice_beta_offset_div2)
+        d.slice_i32.push(h.luma_log2_weight_denom.to_i32())
+        d.slice_i32.push(h.chroma_log2_weight_denom.to_i32())
+        d.slice_i32.push(if h.luma_weight_l0_flag { 1i32 } else { 0i32 })
+        d.slice_i32.push(if h.chroma_weight_l0_flag { 1i32 } else { 0i32 })
+        d.slice_i32.push(if h.luma_weight_l1_flag { 1i32 } else { 0i32 })
+        d.slice_i32.push(if h.chroma_weight_l1_flag { 1i32 } else { 0i32 })
+
+        for k in 0u64..32u64 {
+            if k < active_l0 && k < rpl0.len() {
+                push_h264_pic(mut d.slice_i32, d.surfaces[rpl0[k].to_u64()], true)
+            } else {
+                push_h264_invalid_pic(mut d.slice_i32)
+            }
+        }
+        for k in 0u64..32u64 {
+            if k < active_l1 && k < rpl1.len() {
+                push_h264_pic(mut d.slice_i32, d.surfaces[rpl1[k].to_u64()], true)
+            } else {
+                push_h264_invalid_pic(mut d.slice_i32)
+            }
+        }
+        for k in 0u64..32u64 { d.slice_i32.push(h.luma_weight_l0[k]) }
+        for k in 0u64..32u64 { d.slice_i32.push(h.luma_offset_l0[k]) }
+        for k in 0u64..64u64 { d.slice_i32.push(h.chroma_weight_l0[k]) }
+        for k in 0u64..64u64 { d.slice_i32.push(h.chroma_offset_l0[k]) }
+        for k in 0u64..32u64 { d.slice_i32.push(h.luma_weight_l1[k]) }
+        for k in 0u64..32u64 { d.slice_i32.push(h.luma_offset_l1[k]) }
+        for k in 0u64..64u64 { d.slice_i32.push(h.chroma_weight_l1[k]) }
+        for k in 0u64..64u64 { d.slice_i32.push(h.chroma_offset_l1[k]) }
+    }
+
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.render_h264(
+        d.handle,
+        d.pic_i32.view_of(),
+        iq.view_of(),
+        d.slice_i32.view_of(),
+        n_slices.to_u32(),
+        d.slice_blob.view_of(),
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+    }
+
+    // Update H.264 DPB (ITU-T H.264 8.2.5)
+    let cidx = cur_slot.to_u64()
+    d.surfaces[cidx].poc = top_poc
+    d.surfaces[cidx].bot_poc = bot_poc
+    d.surfaces[cidx].frame_num = first.frame_num
+    d.surfaces[cidx].long_term = false
+    d.surfaces[cidx].long_term_frame_idx = 0u32
+
+    if first.nal_ref_idc != 0u8 {
+        if is_idr {
+            d.surfaces[cidx].dpb = true
+            d.surfaces[cidx].long_term = first.long_term_reference_flag
+        } else if first.adaptive_ref_pic_marking {
+            let cur_marked_lt = false
+            for m in first.mmcos {
+                if m.op == 1u32 {
+                    let target = ((first.frame_num.to_i32() - (m.v1.to_i32() + 1i32)) % max_fn + max_fn) % max_fn
+                    for i in 0u64..d.surfaces.len() {
+                        if d.surfaces[i].dpb && !d.surfaces[i].long_term && d.surfaces[i].frame_num == target.to_u32() {
+                            d.surfaces[i].dpb = false
+                        }
+                    }
+                } else if m.op == 2u32 {
+                    for i in 0u64..d.surfaces.len() {
+                        if d.surfaces[i].dpb && d.surfaces[i].long_term && d.surfaces[i].long_term_frame_idx == m.v1 {
+                            d.surfaces[i].dpb = false
+                        }
+                    }
+                } else if m.op == 3u32 {
+                    let target = ((first.frame_num.to_i32() - (m.v1.to_i32() + 1i32)) % max_fn + max_fn) % max_fn
+                    for i in 0u64..d.surfaces.len() {
+                        if d.surfaces[i].dpb && d.surfaces[i].long_term && d.surfaces[i].long_term_frame_idx == m.v2 {
+                            d.surfaces[i].dpb = false
+                        }
+                    }
+                    for i in 0u64..d.surfaces.len() {
+                        if d.surfaces[i].dpb && !d.surfaces[i].long_term && d.surfaces[i].frame_num == target.to_u32() {
+                            d.surfaces[i].long_term = true
+                            d.surfaces[i].long_term_frame_idx = m.v2
+                        }
+                    }
+                } else if m.op == 4u32 {
+                    for i in 0u64..d.surfaces.len() {
+                        if d.surfaces[i].dpb && d.surfaces[i].long_term && (m.v1 == 0u32 || d.surfaces[i].long_term_frame_idx >= m.v1) {
+                            d.surfaces[i].dpb = false
+                        }
+                    }
+                } else if m.op == 5u32 {
+                    for sf in mut d.surfaces {
+                        sf.dpb = false
+                        sf.long_term = false
+                    }
+                    d.surfaces[cidx].poc = 0i32
+                    d.surfaces[cidx].bot_poc = 0i32
+                    d.surfaces[cidx].frame_num = 0u32
+                } else if m.op == 6u32 {
+                    for i in 0u64..d.surfaces.len() {
+                        if d.surfaces[i].dpb && d.surfaces[i].long_term && d.surfaces[i].long_term_frame_idx == m.v1 {
+                            d.surfaces[i].dpb = false
+                        }
+                    }
+                    d.surfaces[cidx].long_term = true
+                    d.surfaces[cidx].long_term_frame_idx = m.v1
+                    cur_marked_lt = true
+                }
+            }
+            d.surfaces[cidx].dpb = true
+            if !cur_marked_lt {
+                d.surfaces[cidx].long_term = false
+            }
+        } else {
+            // Sliding window (8.2.5.3)
+            let max_refs: u32 = if s_cur.max_num_ref_frames > 0u32 { s_cur.max_num_ref_frames } else { 1u32 }
+            loop {
+                let n_refs: u32 = 0u32
+                let oldest_idx: i32 = -1i32
+                let oldest_wrap: i32 = 0i32
+                for i in 0u64..d.surfaces.len() {
+                    if d.surfaces[i].dpb {
+                        n_refs += 1u32
+                        if !d.surfaces[i].long_term {
+                            let w = h264_frame_num_wrap(d.surfaces[i].frame_num, first.frame_num, max_fn)
+                            if oldest_idx < 0i32 || w < oldest_wrap {
+                                oldest_idx = i.to_i32()
+                                oldest_wrap = w
+                            }
+                        }
+                    }
+                }
+                if n_refs < max_refs || oldest_idx < 0i32 {
+                    break
+                }
+                d.surfaces[oldest_idx.to_u64()].dpb = false
+            }
+            d.surfaces[cidx].dpb = true
+        }
+    } else {
+        d.surfaces[cidx].dpb = false
+    }
+
+    d.surfaces[cidx].out_count += 1u32
+    let sid = d.surfaces[cidx].id
+
+    .Some(DecodedFrame {
+        surface_id: sid,
+        slot: cur_slot,
+        format: .Nv12,
+        width: vis_w,
+        height: vis_h,
+        pts,
+        latency_ns: std.perf.now_ns() - start_ns,
+    })
+}

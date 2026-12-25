@@ -1,0 +1,313 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GPU adapter identity and Linux DRM render node enumeration.
+namespace planck.gpu
+
+/// PCI vendor IDs, plus Apple's ID for Apple silicon.
+pub const VENDOR_UNKNOWN: u32 = 0u32
+pub const VENDOR_NVIDIA: u32 = 0x10deu32
+pub const VENDOR_AMD: u32 = 0x1002u32
+pub const VENDOR_INTEL: u32 = 0x8086u32
+pub const VENDOR_APPLE: u32 = 0x106bu32
+/// Marks Windows' own software adapters (WARP, Basic Render Driver, etc.).
+pub const VENDOR_MICROSOFT: u32 = 0x1414u32
+
+@derive(Copy, Eq, Show)
+pub struct Vendor {
+    pub id: u32,
+}
+
+pub fn Vendor.new(id: u32) -> Vendor { Vendor { id } }
+pub fn Vendor.unknown() -> Vendor { Vendor { id: VENDOR_UNKNOWN } }
+pub fn Vendor.nvidia() -> Vendor { Vendor { id: VENDOR_NVIDIA } }
+pub fn Vendor.amd() -> Vendor { Vendor { id: VENDOR_AMD } }
+pub fn Vendor.intel() -> Vendor { Vendor { id: VENDOR_INTEL } }
+pub fn Vendor.apple() -> Vendor { Vendor { id: VENDOR_APPLE } }
+pub fn Vendor.microsoft() -> Vendor { Vendor { id: VENDOR_MICROSOFT } }
+
+pub fn Vendor.label(v: Vendor) -> str {
+    match v.id {
+        0x10deu32 => "NVIDIA"
+        0x1002u32 => "AMD"
+        0x8086u32 => "Intel"
+        0x106bu32 => "Apple"
+        0x1414u32 => "Microsoft"
+        _ => "vendor(0x${hex_u32_4(v.id)})"
+    }
+}
+
+/// Locally unique adapter identifier: DXGI LUID on Windows, Metal registry ID
+/// on macOS, and DRM render node `st_rdev` on Linux.
+@derive(Copy, Eq, Show)
+pub struct Luid {
+    pub raw: u64,
+}
+
+pub fn Luid.new(raw: u64) -> Luid { Luid { raw } }
+pub fn Luid.zero() -> Luid { Luid { raw: 0u64 } }
+
+/// Graphics adapter metadata shared across capture, encode, and decode.
+@derive(Eq, Show)
+pub struct Adapter {
+    pub luid: Luid,
+    pub vendor: Vendor,
+    pub device_id: u32,
+    pub name: str,
+    pub vram_bytes: u64,
+    pub software: bool,
+}
+
+pub fn Adapter.empty() -> Adapter {
+    Adapter {
+        luid: Luid.zero(),
+        vendor: Vendor.unknown(),
+        device_id: 0u32,
+        name: "",
+        vram_bytes: 0u64,
+        software: false,
+    }
+}
+
+/// GPU device owning frames shared across capture, encode, decode, and present.
+@derive(Eq, Show)
+pub struct Device {
+    pub adapter: Adapter,
+    pub handle: u64,
+}
+
+/// Linux DRM render node (`/dev/dri/renderD*`).
+@derive(Eq, Show)
+pub struct RenderNode {
+    pub path: str,
+    pub driver: str,
+    pub drm_desc: str,
+    pub adapter: Adapter,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Io,
+    NotFound,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub detail: str,
+}
+
+/// Narrow C11 FFI bindings to `drm_shim.c` (`stat` `st_rdev` + `libdrm` `drmGetVersion`).
+pub shareable extern service Native {
+    priv fn stat_rdev(path: [u8], mut rdev_out: u64) -> i32 = "planck_gpu_stat_rdev"
+
+    priv fn drm_driver_info(
+        path: [u8],
+        mut name_out: [u8],
+        mut name_len_out: std.ffi.CSize,
+        mut desc_out: [u8],
+        mut desc_len_out: std.ffi.CSize,
+    ) -> i32 = "planck_gpu_drm_driver_info"
+}
+
+/// Lists Linux DRM render nodes (`/dev/dri/renderD*`) in numeric order.
+pub fn render_nodes() -> Vec<RenderNode> needs { std.sys.Fs, Native } fails { Error } {
+    render_nodes_in("/dev/dri", "/sys/class/drm")?
+}
+
+/// Lists DRM render nodes using explicit `dev_dir` and `sys_dir` roots (useful for tests).
+pub fn render_nodes_in(dev_dir: str, sys_dir: str) -> Vec<RenderNode> needs { std.sys.Fs, Native } fails { Error } {
+    let entries = try {
+        std.sys.Fs.list(dev_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound {
+                return []
+            }
+            fail Error { kind: .Io, detail: "gpu: list $path: $kind" }
+        }
+    }
+
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with("renderD") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort_by { a, b => node_number(a).cmp(node_number(b)) }
+
+    let out: Vec<RenderNode> = []
+    for name in names {
+        let node_path = std.path.join(dev_dir, name)
+        let rdev: u64 = 0u64
+        if Native.stat_rdev(node_path, mut rdev) != 0i32 {
+            continue
+        }
+
+        let dev_sys = std.path.join(std.path.join(sys_dir, name), "device")
+        let vendor_id = read_hex_u32(std.path.join(dev_sys, "vendor"))
+        let device_id = read_hex_u32(std.path.join(dev_sys, "device"))
+        let vram_bytes = read_dec_u64(std.path.join(dev_sys, "mem_info_vram_total"))
+
+        let driver = read_driver_symlink(std.path.join(dev_sys, "driver"))
+        let drm_desc = ""
+
+        // Query libdrm for kernel driver name/description when opening a real DRM node.
+        let name_buf = std.bytes.Bytes.zeroed(64u64)
+        let desc_buf = std.bytes.Bytes.zeroed(128u64)
+        let name_len = std.ffi.CSize.from_u64(0u64)
+        let desc_len = std.ffi.CSize.from_u64(0u64)
+        if Native.drm_driver_info(
+            node_path,
+            mut name_buf.slice_mut(0u64, 64u64),
+            mut name_len,
+            mut desc_buf.slice_mut(0u64, 128u64),
+            mut desc_len,
+        ) == 0i32 {
+            let nl = name_len.to_u64()
+            let dl = desc_len.to_u64()
+            if driver.is_empty() && nl > 0u64 {
+                driver = std.text.from_utf8_lossy(name_buf.view_range(0u64, nl))
+            }
+            if dl > 0u64 {
+                drm_desc = std.text.from_utf8_lossy(desc_buf.view_range(0u64, dl))
+            }
+        }
+
+        let vendor = Vendor.new(vendor_id)
+        let software = driver == "vgem" || driver == "vkms"
+        let adapter_name = format_adapter_name(vendor, device_id, driver)
+        let adapter = Adapter {
+            luid: Luid.new(rdev),
+            vendor,
+            device_id,
+            name: adapter_name,
+            vram_bytes,
+            software,
+        }
+        out.push(RenderNode {
+            path: node_path,
+            driver,
+            drm_desc,
+            adapter,
+        })
+    }
+    out
+}
+
+/// Returns the first render node matching `vendor`, or the first render node
+/// of any vendor when `vendor.id == VENDOR_UNKNOWN`.
+pub fn render_node_for(vendor: Vendor) -> RenderNode needs { std.sys.Fs, Native } fails { Error } {
+    let nodes = render_nodes()?
+    for node in move nodes {
+        if vendor.id == VENDOR_UNKNOWN || node.adapter.vendor == vendor {
+            return node
+        }
+    }
+    fail Error { kind: .NotFound, detail: "gpu: no render node for ${vendor.label()}" }
+}
+
+priv fn node_number(name: str) -> u64 {
+    if !name.starts_with("renderD") {
+        return 0u64
+    }
+    let tail: view str = name[7u64..name.len()]
+    std.num.parse_u64(tail) ?? 0u64
+}
+
+priv fn read_driver_symlink(path: str) -> str needs { std.sys.Fs } {
+    let target = try {
+        std.sys.Fs.read_link(path)?
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    basename(target)
+}
+
+priv fn basename(path: str) -> str {
+    let b: [u8] = path
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let start = end
+    while start > 0u64 && b[start - 1u64] != '/' {
+        start -= 1u64
+    }
+    path[start..end].clone()
+}
+
+priv fn read_hex_u32(path: str) -> u32 needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return 0u32
+    }
+    parse_hex_u32(text.trim())
+}
+
+priv fn read_dec_u64(path: str) -> u64 needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return 0u64
+    }
+    std.num.parse_u64(text.trim()) ?? 0u64
+}
+
+pub fn parse_hex_u32(s: str) -> u32 {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    if b.len() >= 2u64 && b[0u64] == '0' && (b[1u64] == 'x' || b[1u64] == 'X') {
+        i = 2u64
+    }
+    if i >= b.len() {
+        return 0u32
+    }
+    let acc: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        let digit: u64 = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u64()
+        } else if ch >= 'a' && ch <= 'f' {
+            (ch - 'a' + 10u8).to_u64()
+        } else if ch >= 'A' && ch <= 'F' {
+            (ch - 'A' + 10u8).to_u64()
+        } else {
+            return 0u32
+        }
+        acc = (acc << 4u64) | digit
+        if acc > 0xffffffffu64 {
+            return 0u32
+        }
+        i += 1u64
+    }
+    acc.to_u32()
+}
+
+priv fn hex_u32_4(v: u32) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    let started = false
+    let shift: i32 = 28i32
+    while shift >= 0i32 {
+        let nib = ((v >> shift.to_u32()) & 0xfu32).to_u64()
+        if nib != 0u64 || started || shift <= 12i32 {
+            started = true
+            out.push_byte(digits[nib])
+        }
+        shift -= 4i32
+    }
+    out.into_str() ?? "0000"
+}
+
+pub fn format_adapter_name(vendor: Vendor, device_id: u32, driver: str) -> str {
+    let name = if vendor.id == VENDOR_UNKNOWN { "GPU" } else { vendor.label() }
+    if device_id != 0u32 {
+        name.push(" 0x${hex_u32_4(device_id)}")
+    }
+    if !driver.is_empty() {
+        name.push(" ($driver)")
+    }
+    name
+}

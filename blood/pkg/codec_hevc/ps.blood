@@ -1,0 +1,813 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// HEVC VPS, SPS, PPS, Short-Term RPS, and ScalingList parsers (ITU-T H.265 7.3).
+namespace planck.codec_hevc
+
+/// Short-term reference picture set (7.4.8).
+@derive(Eq, Show)
+pub struct ShortTermRps {
+    pub num_negative: u32,
+    pub num_positive: u32,
+    pub delta_poc_s0: [i32; 16],
+    pub delta_poc_s1: [i32; 16],
+    pub used_s0: [bool; 16],
+    pub used_s1: [bool; 16],
+}
+
+pub fn ShortTermRps.empty() -> ShortTermRps {
+    ShortTermRps {
+        num_negative: 0u32,
+        num_positive: 0u32,
+        delta_poc_s0: [0i32; 16],
+        delta_poc_s1: [0i32; 16],
+        used_s0: [false; 16],
+        used_s1: [false; 16],
+    }
+}
+
+pub fn ShortTermRps.num_delta(s: ShortTermRps) -> u32 {
+    s.num_negative + s.num_positive
+}
+
+/// Scaling factors in coded (up-right diagonal) order (7.4.5).
+/// Indexed as `list4[m * 16 + i]`, `list8[m * 64 + i]`, `list16[m * 64 + i]`,
+/// `list32[m * 64 + i]` (`m` in 0..6; for 32x32 matrixId 0 and 3 are used).
+@derive(Eq)
+pub struct ScalingList {
+    pub list4: [u8; 96],
+    pub list8: [u8; 384],
+    pub list16: [u8; 384],
+    pub list32: [u8; 384],
+    pub dc16: [u8; 6],
+    pub dc32: [u8; 6],
+}
+
+priv const DEFAULT_INTRA_8: [u8; 64] = [
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 17u8, 16u8, 17u8, 16u8, 17u8, 18u8,
+    17u8, 18u8, 18u8, 17u8, 18u8, 21u8, 19u8, 20u8,
+    21u8, 20u8, 19u8, 21u8, 24u8, 22u8, 22u8, 24u8,
+    24u8, 22u8, 22u8, 24u8, 25u8, 25u8, 27u8, 30u8,
+    27u8, 25u8, 25u8, 29u8, 31u8, 35u8, 35u8, 31u8,
+    29u8, 36u8, 41u8, 44u8, 41u8, 36u8, 47u8, 54u8,
+    54u8, 47u8, 65u8, 70u8, 65u8, 88u8, 88u8, 115u8,
+]
+
+priv const DEFAULT_INTER_8: [u8; 64] = [
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 17u8, 17u8, 17u8, 17u8, 17u8, 18u8,
+    18u8, 18u8, 18u8, 18u8, 18u8, 20u8, 20u8, 20u8,
+    20u8, 20u8, 20u8, 20u8, 24u8, 24u8, 24u8, 24u8,
+    24u8, 24u8, 24u8, 24u8, 25u8, 25u8, 25u8, 25u8,
+    25u8, 25u8, 25u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    28u8, 33u8, 33u8, 33u8, 33u8, 33u8, 41u8, 41u8,
+    41u8, 41u8, 54u8, 54u8, 54u8, 71u8, 71u8, 91u8,
+]
+
+/// Default HEVC scaling list (Tables 7-5 and 7-6, in coded order).
+pub fn default_scaling_list() -> ScalingList {
+    let l = ScalingList {
+        list4: [16u8; 96],
+        list8: [16u8; 384],
+        list16: [16u8; 384],
+        list32: [16u8; 384],
+        dc16: [16u8; 6],
+        dc32: [16u8; 6],
+    }
+    for m in 0u64..6u64 {
+        let base = m * 64u64
+        for i in 0u64..64u64 {
+            let v = if m < 3u64 { DEFAULT_INTRA_8[i] } else { DEFAULT_INTER_8[i] }
+            l.list8[base + i] = v
+            l.list16[base + i] = v
+            l.list32[base + i] = v
+        }
+    }
+    l
+}
+
+/// Video Parameter Set (VPS, 7.3.2.1).
+@derive(Copy, Eq, Show)
+pub struct Vps {
+    pub id: u32,
+    pub max_layers_minus1: u32,
+    pub max_sub_layers_minus1: u32,
+    pub temporal_id_nesting: bool,
+    pub profile_idc: u32,
+    pub tier_flag: bool,
+    pub level_idc: u32,
+    pub max_dec_pic_buffering_minus1: u32,
+    pub max_num_reorder_pics: u32,
+}
+
+/// Parses a VPS NAL unit (2-byte header included).
+pub fn parse_vps(nal: [u8]) -> Vps fails { Error } {
+    let unescaped = rbsp(nal)
+    if unescaped.bytes.len() < 4u64 {
+        fail syntax_error("hevc: VPS too short")
+    }
+    let r = BitReader.new(move unescaped.bytes, 16u64)
+    let id = r.u(4u32)
+    let _ = r.u(2u32) // base_layer_internal, base_layer_available
+    let max_layers_minus1 = r.u(6u32)
+    let max_sub_layers_minus1 = r.u(3u32)
+    let temporal_id_nesting = r.flag()
+    let _ = r.u(16u32) // reserved_0xffff
+    let ptl = parse_profile_tier_level(mut r, max_sub_layers_minus1)
+    let all_layers = r.flag()
+    let first = if all_layers { 0u32 } else { max_sub_layers_minus1 }
+    let max_dpb: u32 = 0u32
+    let max_reorder: u32 = 0u32
+    let i = first
+    while i <= max_sub_layers_minus1 {
+        max_dpb = r.ue_max(15u32)
+        max_reorder = r.ue()
+        let _ = r.ue() // vps_max_latency_increase_plus1
+        i += 1u32
+    }
+    if r.failed {
+        fail syntax_error("hevc: malformed VPS syntax")
+    }
+    Vps {
+        id,
+        max_layers_minus1,
+        max_sub_layers_minus1,
+        temporal_id_nesting,
+        profile_idc: ptl.0,
+        tier_flag: ptl.1,
+        level_idc: ptl.2,
+        max_dec_pic_buffering_minus1: max_dpb,
+        max_num_reorder_pics: max_reorder,
+    }
+}
+
+/// Sequence Parameter Set (SPS, 7.3.2.2).
+pub struct Sps {
+    pub vps_id: u32,
+    pub id: u32,
+    pub profile_idc: u32,
+    pub level_idc: u32,
+    pub max_sub_layers_minus1: u32,
+    pub chroma_format_idc: u32,
+    pub separate_colour_plane: bool,
+    pub width: u32,
+    pub height: u32,
+    pub conf_left: u32,
+    pub conf_right: u32,
+    pub conf_top: u32,
+    pub conf_bot: u32,
+    pub bit_depth_luma: u32,
+    pub bit_depth_chroma: u32,
+    pub log2_max_poc_lsb: u32,
+    pub max_dec_pic_buffering_minus1: u32,
+    pub max_num_reorder: u32,
+    pub log2_min_cb_minus3: u32,
+    pub log2_diff_max_min_cb: u32,
+    pub log2_min_tb_minus2: u32,
+    pub log2_diff_max_min_tb: u32,
+    pub max_th_depth_inter: u32,
+    pub max_th_depth_intra: u32,
+    pub scaling_list_enabled: bool,
+    pub scaling_list: ScalingList,
+    pub amp: bool,
+    pub sao: bool,
+    pub pcm: bool,
+    pub pcm_bit_depth_luma: u32,
+    pub pcm_bit_depth_chroma: u32,
+    pub log2_min_pcm_minus3: u32,
+    pub log2_diff_max_min_pcm: u32,
+    pub pcm_loop_filter_disabled: bool,
+    pub short_term_rps: Vec<ShortTermRps>,
+    pub long_term_refs_present: bool,
+    pub lt_ref_pic_poc_lsb: Vec<u32>,
+    pub lt_used_by_curr: Vec<bool>,
+    pub temporal_mvp: bool,
+    pub strong_intra_smoothing: bool,
+}
+
+pub fn Sps.ctb_log2(s: Sps) -> u32 {
+    s.log2_min_cb_minus3 + 3u32 + s.log2_diff_max_min_cb
+}
+
+pub fn Sps.pic_width_in_ctbs(s: Sps) -> u32 {
+    let c = 1u32 << s.ctb_log2()
+    (s.width + c - 1u32) / c
+}
+
+pub fn Sps.pic_height_in_ctbs(s: Sps) -> u32 {
+    let c = 1u32 << s.ctb_log2()
+    (s.height + c - 1u32) / c
+}
+
+/// Visible dimensions inside the conformance cropping window.
+pub fn Sps.visible_size(s: Sps) -> (u32, u32) {
+    let sub_w: u32 = if s.chroma_format_idc == 1u32 || s.chroma_format_idc == 2u32 { 2u32 } else { 1u32 }
+    let sub_h: u32 = if s.chroma_format_idc == 1u32 { 2u32 } else { 1u32 }
+    let w = s.width - sub_w * (s.conf_left + s.conf_right)
+    let h = s.height - sub_h * (s.conf_top + s.conf_bot)
+    (w, h)
+}
+
+/// Parses an SPS NAL unit (2-byte header included).
+pub fn parse_sps(nal: [u8]) -> Sps fails { Error } {
+    let unescaped = rbsp(nal)
+    if unescaped.bytes.len() < 3u64 {
+        fail syntax_error("hevc: SPS too short")
+    }
+    let r = BitReader.new(move unescaped.bytes, 16u64)
+    let vps_id = r.u(4u32)
+    let max_sub_layers_minus1 = r.u(3u32)
+    let _ = r.u(1u32) // sps_temporal_id_nesting_flag
+    let ptl = parse_profile_tier_level(mut r, max_sub_layers_minus1)
+
+    let id = r.ue_max(15u32)
+    let chroma_format_idc = r.ue_max(3u32)
+    let separate_colour_plane = if chroma_format_idc == 3u32 { r.flag() } else { false }
+    let width = r.ue()
+    let height = r.ue()
+    let conf_left: u32 = 0u32
+    let conf_right: u32 = 0u32
+    let conf_top: u32 = 0u32
+    let conf_bot: u32 = 0u32
+    if r.flag() {
+        conf_left = r.ue()
+        conf_right = r.ue()
+        conf_top = r.ue()
+        conf_bot = r.ue()
+    }
+    let bit_depth_luma = r.ue_max(8u32)
+    let bit_depth_chroma = r.ue_max(8u32)
+    let log2_max_poc_lsb = r.ue_max(12u32) + 4u32
+    let all_layers = r.flag()
+    let first = if all_layers { 0u32 } else { max_sub_layers_minus1 }
+    let max_dpb: u32 = 0u32
+    let max_reorder: u32 = 0u32
+    let i = first
+    while i <= max_sub_layers_minus1 {
+        max_dpb = r.ue_max(15u32)
+        max_reorder = r.ue()
+        let _ = r.ue()
+        i += 1u32
+    }
+    let log2_min_cb_minus3 = r.ue_max(3u32)
+    let log2_diff_max_min_cb = r.ue_max(3u32)
+    let log2_min_tb_minus2 = r.ue_max(3u32)
+    let log2_diff_max_min_tb = r.ue_max(3u32)
+    let max_th_depth_inter = r.ue_max(4u32)
+    let max_th_depth_intra = r.ue_max(4u32)
+    let scaling_list_enabled = r.flag()
+    let scaling_list = default_scaling_list()
+    if scaling_list_enabled {
+        if r.flag() {
+            parse_scaling_list_data(mut r, mut scaling_list)
+        }
+    }
+    let amp = r.flag()
+    let sao = r.flag()
+    let pcm = r.flag()
+    let pcm_bit_depth_luma: u32 = 0u32
+    let pcm_bit_depth_chroma: u32 = 0u32
+    let log2_min_pcm_minus3: u32 = 0u32
+    let log2_diff_max_min_pcm: u32 = 0u32
+    let pcm_loop_filter_disabled = false
+    if pcm {
+        pcm_bit_depth_luma = r.u(4u32)
+        pcm_bit_depth_chroma = r.u(4u32)
+        log2_min_pcm_minus3 = r.ue()
+        log2_diff_max_min_pcm = r.ue()
+        pcm_loop_filter_disabled = r.flag()
+    }
+    let num_st = r.ue_max(64u32)
+    let short_term_rps: Vec<ShortTermRps> = Vec.with_capacity(num_st.to_u64())
+    for idx in 0u32..num_st {
+        let parsed = parse_short_term_rps(mut r, short_term_rps.view_of(), idx, num_st)?
+        short_term_rps.push(parsed.0)
+    }
+    let long_term_refs_present = r.flag()
+    let lt_ref_pic_poc_lsb: Vec<u32> = []
+    let lt_used_by_curr: Vec<bool> = []
+    if long_term_refs_present {
+        let num_lt = r.ue_max(32u32)
+        for _ in 0u32..num_lt {
+            lt_ref_pic_poc_lsb.push(r.u(log2_max_poc_lsb))
+            lt_used_by_curr.push(r.flag())
+        }
+    }
+    let temporal_mvp = r.flag()
+    let strong_intra_smoothing = r.flag()
+    if r.failed {
+        fail syntax_error("hevc: malformed SPS syntax")
+    }
+    if chroma_format_idc != 1u32 {
+        fail Error {
+            kind: .Unsupported,
+            detail: "hevc: SPS chroma_format_idc $chroma_format_idc: only 4:2:0 is supported",
+        }
+    }
+    Sps {
+        vps_id,
+        id,
+        profile_idc: ptl.0,
+        level_idc: ptl.2,
+        max_sub_layers_minus1,
+        chroma_format_idc,
+        separate_colour_plane,
+        width,
+        height,
+        conf_left,
+        conf_right,
+        conf_top,
+        conf_bot,
+        bit_depth_luma,
+        bit_depth_chroma,
+        log2_max_poc_lsb,
+        max_dec_pic_buffering_minus1: max_dpb,
+        max_num_reorder: max_reorder,
+        log2_min_cb_minus3,
+        log2_diff_max_min_cb,
+        log2_min_tb_minus2,
+        log2_diff_max_min_tb,
+        max_th_depth_inter,
+        max_th_depth_intra,
+        scaling_list_enabled,
+        scaling_list,
+        amp,
+        sao,
+        pcm,
+        pcm_bit_depth_luma,
+        pcm_bit_depth_chroma,
+        log2_min_pcm_minus3,
+        log2_diff_max_min_pcm,
+        pcm_loop_filter_disabled,
+        short_term_rps,
+        long_term_refs_present,
+        lt_ref_pic_poc_lsb,
+        lt_used_by_curr,
+        temporal_mvp,
+        strong_intra_smoothing,
+    }
+}
+
+priv fn parse_profile_tier_level(mut r: BitReader, max_sub_layers_minus1: u32) -> (u32, bool, u32) {
+    let _ = r.u(2u32) // general_profile_space
+    let tier_flag = r.flag()
+    let profile_idc = r.u(5u32)
+    r.skip(80u64) // compatibility flags (32) + constraint flags (48)
+    let level_idc = r.u(8u32)
+    let prof: [bool; 8] = [false; 8]
+    let lvl: [bool; 8] = [false; 8]
+    for i in 0u32..max_sub_layers_minus1 {
+        if i < 8u32 {
+            prof[i.to_u64()] = r.flag()
+            lvl[i.to_u64()] = r.flag()
+        }
+    }
+    if max_sub_layers_minus1 > 0u32 && max_sub_layers_minus1 <= 8u32 {
+        r.skip(2u64 * (8u64 - max_sub_layers_minus1.to_u64()))
+    }
+    for i in 0u32..max_sub_layers_minus1 {
+        if i < 8u32 {
+            if prof[i.to_u64()] {
+                r.skip(88u64)
+            }
+            if lvl[i.to_u64()] {
+                r.skip(8u64)
+            }
+        }
+    }
+    (profile_idc, tier_flag, level_idc)
+}
+
+/// Parses `st_ref_pic_set(idx)` and returns `(ShortTermRps, bits_consumed)`.
+pub fn parse_short_term_rps(
+    mut r: BitReader,
+    sets: [ShortTermRps],
+    idx: u32,
+    num: u32,
+) -> (ShortTermRps, u32) fails { Error } {
+    let start = r.pos
+    let out = ShortTermRps.empty()
+    let inter = idx != 0u32 && r.flag()
+    if inter {
+        let delta: u32 = 1u32
+        if idx == num {
+            delta = r.ue_max(idx - 1u32) + 1u32
+        }
+        if delta > idx || (idx - delta).to_u64() >= sets.len() {
+            fail syntax_error("hevc: invalid inter_ref_pic_set delta")
+        }
+        let ref_set = sets[(idx - delta).to_u64()]
+        let sign = r.flag()
+        let abs_val = r.ue_max(32767u32).to_i32() + 1i32
+        let delta_rps = if sign { 0i32 - abs_val } else { abs_val }
+        let n = ref_set.num_delta()
+        if n > 32u32 {
+            fail syntax_error("hevc: short term RPS reference too large")
+        }
+        let used: [bool; 33] = [false; 33]
+        let use_delta: [bool; 33] = [false; 33]
+        for j in 0u32..=n {
+            let ju = j.to_u64()
+            used[ju] = r.flag()
+            use_delta[ju] = if used[ju] { true } else { r.flag() }
+        }
+
+        // 7.4.8 equations 7-61 and 7-62.
+        let i: u64 = 0u64
+        let j: i32 = ref_set.num_positive.to_i32() - 1i32
+        while j >= 0i32 {
+            let ju = j.to_u64()
+            let d = ref_set.delta_poc_s1[ju] + delta_rps
+            let u_idx = ref_set.num_negative.to_u64() + ju
+            if d < 0i32 && use_delta[u_idx] {
+                if i >= 16u64 {
+                    fail syntax_error("hevc: RPS S0 overflow")
+                }
+                out.delta_poc_s0[i] = d
+                out.used_s0[i] = used[u_idx]
+                i += 1u64
+            }
+            j -= 1i32
+        }
+        if delta_rps < 0i32 && use_delta[n.to_u64()] {
+            if i >= 16u64 {
+                fail syntax_error("hevc: RPS S0 overflow")
+            }
+            out.delta_poc_s0[i] = delta_rps
+            out.used_s0[i] = used[n.to_u64()]
+            i += 1u64
+        }
+        for k in 0u32..ref_set.num_negative {
+            let ku = k.to_u64()
+            let d = ref_set.delta_poc_s0[ku] + delta_rps
+            if d < 0i32 && use_delta[ku] {
+                if i >= 16u64 {
+                    fail syntax_error("hevc: RPS S0 overflow")
+                }
+                out.delta_poc_s0[i] = d
+                out.used_s0[i] = used[ku]
+                i += 1u64
+            }
+        }
+        out.num_negative = i.to_u32()
+
+        let ip: u64 = 0u64
+        let jp: i32 = ref_set.num_negative.to_i32() - 1i32
+        while jp >= 0i32 {
+            let ju = jp.to_u64()
+            let d = ref_set.delta_poc_s0[ju] + delta_rps
+            if d > 0i32 && use_delta[ju] {
+                if ip >= 16u64 {
+                    fail syntax_error("hevc: RPS S1 overflow")
+                }
+                out.delta_poc_s1[ip] = d
+                out.used_s1[ip] = used[ju]
+                ip += 1u64
+            }
+            jp -= 1i32
+        }
+        if delta_rps > 0i32 && use_delta[n.to_u64()] {
+            if ip >= 16u64 {
+                fail syntax_error("hevc: RPS S1 overflow")
+            }
+            out.delta_poc_s1[ip] = delta_rps
+            out.used_s1[ip] = used[n.to_u64()]
+            ip += 1u64
+        }
+        for k in 0u32..ref_set.num_positive {
+            let ku = k.to_u64()
+            let d = ref_set.delta_poc_s1[ku] + delta_rps
+            let u_idx = ref_set.num_negative.to_u64() + ku
+            if d > 0i32 && use_delta[u_idx] {
+                if ip >= 16u64 {
+                    fail syntax_error("hevc: RPS S1 overflow")
+                }
+                out.delta_poc_s1[ip] = d
+                out.used_s1[ip] = used[u_idx]
+                ip += 1u64
+            }
+        }
+        out.num_positive = ip.to_u32()
+        if r.failed {
+            fail syntax_error("hevc: malformed inter short-term RPS")
+        }
+        return (out, (r.pos - start).to_u32())
+    }
+
+    out.num_negative = r.ue_max(16u32)
+    out.num_positive = r.ue_max(16u32)
+    if out.num_negative + out.num_positive > 16u32 {
+        fail syntax_error("hevc: short-term RPS exceeds 16 entries")
+    }
+    let poc: i32 = 0i32
+    for i in 0u32..out.num_negative {
+        poc -= r.ue_max(32767u32).to_i32() + 1i32
+        out.delta_poc_s0[i.to_u64()] = poc
+        out.used_s0[i.to_u64()] = r.flag()
+    }
+    poc = 0i32
+    for i in 0u32..out.num_positive {
+        poc += r.ue_max(32767u32).to_i32() + 1i32
+        out.delta_poc_s1[i.to_u64()] = poc
+        out.used_s1[i.to_u64()] = r.flag()
+    }
+    if r.failed {
+        fail syntax_error("hevc: malformed short-term RPS")
+    }
+    (out, (r.pos - start).to_u32())
+}
+
+/// Picture Parameter Set (PPS, 7.3.2.3).
+pub struct Pps {
+    pub id: u32,
+    pub sps_id: u32,
+    pub dependent_slice_segments: bool,
+    pub output_flag_present: bool,
+    pub num_extra_slice_header_bits: u32,
+    pub sign_data_hiding: bool,
+    pub cabac_init_present: bool,
+    pub num_ref_idx_l0_default_minus1: u32,
+    pub num_ref_idx_l1_default_minus1: u32,
+    pub init_qp_minus26: i32,
+    pub constrained_intra_pred: bool,
+    pub transform_skip: bool,
+    pub cu_qp_delta_enabled: bool,
+    pub diff_cu_qp_delta_depth: u32,
+    pub cb_qp_offset: i32,
+    pub cr_qp_offset: i32,
+    pub slice_chroma_qp_offsets_present: bool,
+    pub weighted_pred: bool,
+    pub weighted_bipred: bool,
+    pub transquant_bypass: bool,
+    pub tiles: bool,
+    pub entropy_coding_sync: bool,
+    pub num_tile_columns_minus1: u32,
+    pub num_tile_rows_minus1: u32,
+    pub uniform_spacing: bool,
+    pub column_width_minus1: Vec<u32>,
+    pub row_height_minus1: Vec<u32>,
+    pub loop_filter_across_tiles: bool,
+    pub loop_filter_across_slices: bool,
+    pub deblocking_override_enabled: bool,
+    pub deblocking_disabled: bool,
+    pub beta_offset_div2: i32,
+    pub tc_offset_div2: i32,
+    pub scaling_list_present: bool,
+    pub scaling_list: ScalingList,
+    pub lists_modification_present: bool,
+    pub log2_parallel_merge_level_minus2: u32,
+    pub slice_segment_header_extension_present: bool,
+}
+
+/// Parses a PPS NAL unit (2-byte header included).
+pub fn parse_pps(nal: [u8]) -> Pps fails { Error } {
+    let unescaped = rbsp(nal)
+    if unescaped.bytes.len() < 3u64 {
+        fail syntax_error("hevc: PPS too short")
+    }
+    let r = BitReader.new(move unescaped.bytes, 16u64)
+    let id = r.ue_max(63u32)
+    let sps_id = r.ue_max(15u32)
+    let dependent_slice_segments = r.flag()
+    let output_flag_present = r.flag()
+    let num_extra_slice_header_bits = r.u(3u32)
+    let sign_data_hiding = r.flag()
+    let cabac_init_present = r.flag()
+    let num_ref_idx_l0_default_minus1 = r.ue_max(14u32)
+    let num_ref_idx_l1_default_minus1 = r.ue_max(14u32)
+    let init_qp_minus26 = r.se()
+    let constrained_intra_pred = r.flag()
+    let transform_skip = r.flag()
+    let cu_qp_delta_enabled = r.flag()
+    let diff_cu_qp_delta_depth = if cu_qp_delta_enabled { r.ue() } else { 0u32 }
+    let cb_qp_offset = r.se()
+    let cr_qp_offset = r.se()
+    let slice_chroma_qp_offsets_present = r.flag()
+    let weighted_pred = r.flag()
+    let weighted_bipred = r.flag()
+    let transquant_bypass = r.flag()
+    let tiles = r.flag()
+    let entropy_coding_sync = r.flag()
+    let num_tile_columns_minus1: u32 = 0u32
+    let num_tile_rows_minus1: u32 = 0u32
+    let uniform_spacing = false
+    let column_width_minus1: Vec<u32> = []
+    let row_height_minus1: Vec<u32> = []
+    let loop_filter_across_tiles = false
+    if tiles {
+        num_tile_columns_minus1 = r.ue_max(18u32)
+        num_tile_rows_minus1 = r.ue_max(20u32)
+        uniform_spacing = r.flag()
+        if !uniform_spacing {
+            for _ in 0u32..num_tile_columns_minus1 {
+                column_width_minus1.push(r.ue())
+            }
+            for _ in 0u32..num_tile_rows_minus1 {
+                row_height_minus1.push(r.ue())
+            }
+        }
+        loop_filter_across_tiles = r.flag()
+    }
+    let loop_filter_across_slices = r.flag()
+    let deblocking_override_enabled = false
+    let deblocking_disabled = false
+    let beta_offset_div2: i32 = 0i32
+    let tc_offset_div2: i32 = 0i32
+    if r.flag() {
+        deblocking_override_enabled = r.flag()
+        deblocking_disabled = r.flag()
+        if !deblocking_disabled {
+            beta_offset_div2 = r.se()
+            tc_offset_div2 = r.se()
+        }
+    }
+    let scaling_list_present = r.flag()
+    let scaling_list = default_scaling_list()
+    if scaling_list_present {
+        parse_scaling_list_data(mut r, mut scaling_list)
+    }
+    let lists_modification_present = r.flag()
+    let log2_parallel_merge_level_minus2 = r.ue()
+    let slice_segment_header_extension_present = r.flag()
+    if r.failed {
+        fail syntax_error("hevc: malformed PPS syntax")
+    }
+    Pps {
+        id,
+        sps_id,
+        dependent_slice_segments,
+        output_flag_present,
+        num_extra_slice_header_bits,
+        sign_data_hiding,
+        cabac_init_present,
+        num_ref_idx_l0_default_minus1,
+        num_ref_idx_l1_default_minus1,
+        init_qp_minus26,
+        constrained_intra_pred,
+        transform_skip,
+        cu_qp_delta_enabled,
+        diff_cu_qp_delta_depth,
+        cb_qp_offset,
+        cr_qp_offset,
+        slice_chroma_qp_offsets_present,
+        weighted_pred,
+        weighted_bipred,
+        transquant_bypass,
+        tiles,
+        entropy_coding_sync,
+        num_tile_columns_minus1,
+        num_tile_rows_minus1,
+        uniform_spacing,
+        column_width_minus1,
+        row_height_minus1,
+        loop_filter_across_tiles,
+        loop_filter_across_slices,
+        deblocking_override_enabled,
+        deblocking_disabled,
+        beta_offset_div2,
+        tc_offset_div2,
+        scaling_list_present,
+        scaling_list,
+        lists_modification_present,
+        log2_parallel_merge_level_minus2,
+        slice_segment_header_extension_present,
+    }
+}
+
+/// Computes tile column widths and row heights in CTBs minus 1 (6.5.1),
+/// including the trailing column/row for VA-API.
+pub fn Pps.tile_sizes(p: Pps, s: Sps) -> (Vec<u32>, Vec<u32>) {
+    let cols: Vec<u32> = []
+    let rows: Vec<u32> = []
+    let w = s.pic_width_in_ctbs()
+    let h = s.pic_height_in_ctbs()
+    if !p.uniform_spacing {
+        let rem_w = w
+        for c in p.column_width_minus1 {
+            cols.push(c)
+            if rem_w > c + 1u32 {
+                rem_w -= c + 1u32
+            } else {
+                rem_w = 1u32
+            }
+        }
+        cols.push(rem_w - 1u32)
+
+        let rem_h = h
+        for row in p.row_height_minus1 {
+            rows.push(row)
+            if rem_h > row + 1u32 {
+                rem_h -= row + 1u32
+            } else {
+                rem_h = 1u32
+            }
+        }
+        rows.push(rem_h - 1u32)
+        return (cols, rows)
+    }
+    let nc = p.num_tile_columns_minus1 + 1u32
+    let nr = p.num_tile_rows_minus1 + 1u32
+    for i in 0u32..nc {
+        cols.push(((i + 1u32) * w / nc) - (i * w / nc) - 1u32)
+    }
+    for j in 0u32..nr {
+        rows.push(((j + 1u32) * h / nr) - (j * h / nr) - 1u32)
+    }
+    (cols, rows)
+}
+
+priv fn parse_scaling_list_data(mut r: BitReader, mut l: ScalingList) {
+    let def = default_scaling_list()
+    for size in 0u32..4u32 {
+        let step: u32 = if size == 3u32 { 3u32 } else { 1u32 }
+        let m: u32 = 0u32
+        while m < 6u32 {
+            let mu = m.to_u64()
+            if !r.flag() {
+                let delta = r.ue() * step
+                if delta > m {
+                    r.failed = true
+                    return
+                }
+                if delta == 0u32 {
+                    copy_scaling_from(mut l, def, size, mu, mu)
+                    if size == 2u32 {
+                        l.dc16[mu] = 16u8
+                    } else if size == 3u32 {
+                        l.dc32[mu] = 16u8
+                    }
+                } else {
+                    let ref_m = (m - delta).to_u64()
+                    copy_scaling_self(mut l, size, mu, ref_m)
+                    if size == 2u32 {
+                        l.dc16[mu] = l.dc16[ref_m]
+                    } else if size == 3u32 {
+                        l.dc32[mu] = l.dc32[ref_m]
+                    }
+                }
+                m += step
+                continue
+            }
+            let next: i32 = 8i32
+            let n: u64 = if size == 0u32 { 16u64 } else { 64u64 }
+            if size >= 2u32 {
+                next = r.se() + 8i32
+                let dc_val = (next & 255i32).to_u8()
+                if size == 2u32 {
+                    l.dc16[mu] = dc_val
+                } else {
+                    l.dc32[mu] = dc_val
+                }
+            }
+            for i in 0u64..n {
+                next = ((next + r.se()) % 256i32 + 256i32) % 256i32
+                set_scaling_elem(mut l, size, mu, i, next.to_u8())
+            }
+            m += step
+        }
+    }
+}
+
+priv fn copy_scaling_from(mut dst: ScalingList, src: ScalingList, size: u32, dst_m: u64, src_m: u64) {
+    match size {
+        0u32 => {
+            for i in 0u64..16u64 { dst.list4[dst_m * 16u64 + i] = src.list4[src_m * 16u64 + i] }
+        }
+        1u32 => {
+            for i in 0u64..64u64 { dst.list8[dst_m * 64u64 + i] = src.list8[src_m * 64u64 + i] }
+        }
+        2u32 => {
+            for i in 0u64..64u64 { dst.list16[dst_m * 64u64 + i] = src.list16[src_m * 64u64 + i] }
+        }
+        _ => {
+            for i in 0u64..64u64 { dst.list32[dst_m * 64u64 + i] = src.list32[src_m * 64u64 + i] }
+        }
+    }
+}
+
+priv fn copy_scaling_self(mut l: ScalingList, size: u32, dst_m: u64, src_m: u64) {
+    match size {
+        0u32 => {
+            for i in 0u64..16u64 { l.list4[dst_m * 16u64 + i] = l.list4[src_m * 16u64 + i] }
+        }
+        1u32 => {
+            for i in 0u64..64u64 { l.list8[dst_m * 64u64 + i] = l.list8[src_m * 64u64 + i] }
+        }
+        2u32 => {
+            for i in 0u64..64u64 { l.list16[dst_m * 64u64 + i] = l.list16[src_m * 64u64 + i] }
+        }
+        _ => {
+            for i in 0u64..64u64 { l.list32[dst_m * 64u64 + i] = l.list32[src_m * 64u64 + i] }
+        }
+    }
+}
+
+priv fn set_scaling_elem(mut l: ScalingList, size: u32, m: u64, i: u64, val: u8) {
+    match size {
+        0u32 => { l.list4[m * 16u64 + i] = val }
+        1u32 => { l.list8[m * 64u64 + i] = val }
+        2u32 => { l.list16[m * 64u64 + i] = val }
+        _ => { l.list32[m * 64u64 + i] = val }
+    }
+}
