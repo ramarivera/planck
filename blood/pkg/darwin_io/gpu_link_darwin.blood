@@ -1,0 +1,257 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// macOS Metal GPU enumeration (`MTLCopyAllDevices`) and BSD/SystemConfiguration
+/// network link classification (`SIOCGIFMEDIA`, `NET_RT_IFLIST2`, `SCNetworkInterface`).
+namespace planck.darwin_io
+
+// `<net/if_media.h>` constants matching `pkg/linkinfo/link_darwin.go`.
+pub const IFM_TYPE_MASK: i32 = 0x000000E0i32
+pub const IFM_ETHER: i32 = 0x00000020i32
+pub const IFM_IEEE80211: i32 = 0x00000080i32
+
+// Bit flags in `CGpuInfo.flags`.
+pub const MTL_GPU_FLAG_UNIFIED: u32 = 1u32 << 0u32
+pub const MTL_GPU_FLAG_LOW_POWER: u32 = 1u32 << 1u32
+pub const MTL_GPU_FLAG_REMOVABLE: u32 = 1u32 << 2u32
+pub const MTL_GPU_FLAG_HEADLESS: u32 = 1u32 << 3u32
+
+/// macOS Metal GPU descriptor paired with Planck's canonical `planck.gpu.Adapter`.
+@derive(Eq, Show)
+pub struct MetalGpu {
+    pub adapter: planck.gpu.Adapter,
+    pub unified_memory: bool = false,
+    pub low_power: bool = false,
+    pub removable: bool = false,
+    pub headless: bool = false,
+}
+
+/// Classifies a Metal GPU name into a canonical `planck.gpu.Vendor`.
+pub fn classify_metal_vendor(name: str, unified_memory: bool) -> planck.gpu.Vendor {
+    let low = std.text.lower(name)
+    if low.contains("apple") || (unified_memory && !low.contains("intel") && !low.contains("amd") && !low.contains("nvidia")) {
+        return planck.gpu.Vendor.apple()
+    }
+    if low.contains("amd") || low.contains("radeon") {
+        return planck.gpu.Vendor.amd()
+    }
+    if low.contains("intel") {
+        return planck.gpu.Vendor.intel()
+    }
+    if low.contains("nvidia") || low.contains("geforce") {
+        return planck.gpu.Vendor.nvidia()
+    }
+    planck.gpu.Vendor.unknown()
+}
+
+/// Converts a C-ABI `CGpuInfo` record into a `MetalGpu` + `planck.gpu.Adapter`.
+pub fn metal_gpu_from_c(info: CGpuInfo) -> MetalGpu {
+    let name = fixed_cstr(info.name, info.name_len.to_u64())
+    let unified = (info.flags & MTL_GPU_FLAG_UNIFIED) != 0u32
+    let low_power = (info.flags & MTL_GPU_FLAG_LOW_POWER) != 0u32
+    let removable = (info.flags & MTL_GPU_FLAG_REMOVABLE) != 0u32
+    let headless = (info.flags & MTL_GPU_FLAG_HEADLESS) != 0u32
+    let vendor = classify_metal_vendor(name, unified)
+    let adapter = planck.gpu.Adapter {
+        luid: planck.gpu.Luid.new(info.registry_id),
+        vendor,
+        device_id: 0u32,
+        name: if name.is_empty() { vendor.label() } else { name },
+        vram_bytes: info.vram_bytes,
+        software: false,
+    }
+    MetalGpu {
+        adapter,
+        unified_memory: unified,
+        low_power,
+        removable,
+        headless,
+    }
+}
+
+/// Converts a `MetalGpu` into `planck.defaults.Adapter` for wire negotiation.
+pub fn MetalGpu.to_defaults_adapter(g: MetalGpu) -> planck.defaults.Adapter {
+    planck.defaults.Adapter {
+        luid: g.adapter.luid.raw,
+        vendor: g.adapter.vendor.id,
+        device_id: g.adapter.device_id,
+        name: g.adapter.name.clone(),
+        vram_bytes: g.adapter.vram_bytes,
+        software: g.adapter.software,
+    }
+}
+
+/// Enumerates all Metal GPUs on macOS via `MTLCopyAllDevices`.
+pub fn list_metal_gpus() -> Vec<MetalGpu> needs { Native } fails { Error } {
+    let raw: Vec<CGpuInfo> = Vec.with_capacity(16u64)
+    for _ in 0u64..16u64 {
+        raw.push(CGpuInfo {})
+    }
+    let count = std.ffi.CSize.from_u64(0u64)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.metal_list_gpus(mut raw.view_of_mut(), mut count, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_rc(rc, "metal_list_gpus", err_buf.view_of())
+    }
+    let n = count.to_u64()
+    let lim = if n <= 16u64 { n } else { 16u64 }
+    let out: Vec<MetalGpu> = Vec.with_capacity(lim)
+    for i in 0u64..lim {
+        out.push(metal_gpu_from_c(raw[i]))
+    }
+    out
+}
+
+/// Returns the preferred Metal GPU (non-headless primary adapter first).
+pub fn default_metal_gpu() -> MetalGpu needs { Native } fails { Error } {
+    let gpus = list_metal_gpus()?
+    if gpus.is_empty() {
+        fail Error.NotFound { detail: "gpu: no Metal devices available" }
+    }
+    for g in gpus {
+        if !g.headless && !g.low_power {
+            return g.clone()
+        }
+    }
+    gpus[0u64].clone()
+}
+
+// --- macOS BSD / SystemConfiguration LinkInfo ---
+
+/// Reports whether `SIOCGIFMEDIA` active/current media flags indicate wired
+/// Ethernet (`IFM_ETHER`), matching `pkg/linkinfo/link_darwin.go`.
+pub fn media_is_wired(media_active: i32, media_current: i32, media_valid: bool) -> bool {
+    if !media_valid {
+        return false
+    }
+    let media = if media_active != 0i32 { media_active } else { media_current }
+    (media & IFM_TYPE_MASK) == IFM_ETHER
+}
+
+/// Reports whether `SIOCGIFMEDIA` active/current flags indicate Wi-Fi (`IFM_IEEE80211`).
+pub fn media_is_wifi(media_active: i32, media_current: i32, media_valid: bool) -> bool {
+    if !media_valid {
+        return false
+    }
+    let media = if media_active != 0i32 { media_active } else { media_current }
+    (media & IFM_TYPE_MASK) == IFM_IEEE80211
+}
+
+/// Classifies an `SCNetworkInterface` type string (e.g. `"Ethernet"`, `"IEEE80211"`,
+/// `"Thunderbolt"`, `"Bridge"`, `"FireWire"`) when `SIOCGIFMEDIA` is unavailable.
+pub fn sc_type_is_wired(sc_type: str) -> bool {
+    let low = std.text.lower(sc_type.trim())
+    if low == "ieee80211" || low == "wi-fi" || low == "wifi" || low == "wwan" || low == "bluetooth" {
+        return false
+    }
+    low == "ethernet" || low == "thunderbolt" || low == "firewire" || low == "usb"
+}
+
+/// Converts `if_data64.ifi_baudrate` (bits/second) into integer Mbps.
+@inline
+pub fn baudrate_to_mbps(baudrate_bps: u64) -> i64 {
+    (baudrate_bps / 1_000_000u64).to_i64()
+}
+
+/// Builds a canonical `planck.linkinfo.InterfaceInfo` from a macOS `CLinkInfo`
+/// probe (`SIOCGIFMEDIA` + `NET_RT_IFLIST2` baudrate + MTU + `SCNetworkInterface` type).
+pub fn classify_darwin_link(name: str, info: CLinkInfo) -> planck.linkinfo.InterfaceInfo {
+    let sc_type = fixed_cstr(info.sc_type, info.sc_type_len.to_u64())
+    let valid = info.media_valid != 0u32
+    let wired = if valid {
+        media_is_wired(info.media_active, info.media_current, true)
+    } else {
+        sc_type_is_wired(sc_type)
+    }
+    let speed_mbps = baudrate_to_mbps(info.baudrate_bps)
+    planck.linkinfo.InterfaceInfo {
+        name: name.clone(),
+        link: planck.defaults.Link { wired, speed_mbps },
+        mtu: info.mtu,
+        lan_datagram: info.mtu >= planck.linkinfo.LAN_DATAGRAM_MIN_MTU,
+    }
+}
+
+/// Parses tab-separated macOS interface records:
+/// `<name>\t<if_index>\t<media_valid>\t<media_active>\t<media_current>\t<baudrate_bps>\t<mtu>\t<sc_type>\n`
+pub fn parse_darwin_iface_lines(raw: str) -> Vec<planck.linkinfo.InterfaceInfo> {
+    let out: Vec<planck.linkinfo.InterfaceInfo> = []
+    let lines = raw.lines()
+    for line in lines {
+        if line.is_empty() {
+            continue
+        }
+        let f = line.split("\t")
+        if f.len() < 7u64 {
+            continue
+        }
+        let name = f[0u64].trim()
+        if name.is_empty() {
+            continue
+        }
+        let if_index = ((try std.num.parse_u64(f[1u64].trim())).ok() ?? 0u64).to_u32()
+        let media_valid = ((try std.num.parse_u64(f[2u64].trim())).ok() ?? 0u64).to_u32()
+        let media_active = ((try std.num.parse_i64(f[3u64].trim())).ok() ?? 0i64).to_i32()
+        let media_current = ((try std.num.parse_i64(f[4u64].trim())).ok() ?? 0i64).to_i32()
+        let baudrate_bps = (try std.num.parse_u64(f[5u64].trim())).ok() ?? 0u64
+        let mtu = (try std.num.parse_i64(f[6u64].trim())).ok() ?? 0i64
+        let sc_str = if f.len() >= 8u64 { f[7u64].trim() } else { "" }
+        let sc_bytes: [u8] = sc_str
+        let sc_buf = [0u8; 64]
+        let sc_len = if sc_bytes.len() < 64u64 { sc_bytes.len() } else { 64u64 }
+        for i in 0u64..sc_len {
+            sc_buf[i] = sc_bytes[i]
+        }
+        let info = CLinkInfo {
+            if_index,
+            media_active,
+            media_current,
+            media_valid,
+            baudrate_bps,
+            mtu,
+            sc_type_len: sc_len.to_u32(),
+            pad0: 0u32,
+            sc_type: sc_buf,
+        }
+        out.push(classify_darwin_link(name, info))
+    }
+    out
+}
+
+/// Probes a macOS network interface by BSD name (e.g. `"en0"`, `"utun3"`) via
+/// `SIOCGIFMEDIA`, `NET_RT_IFLIST2`, and `SCNetworkInterface`.
+pub fn probe_darwin_interface(name: str) -> planck.linkinfo.InterfaceInfo needs { Native } fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidArg { detail: "linkinfo: empty interface name" }
+    }
+    let name_bytes: [u8] = name
+    let info = CLinkInfo {}
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.link_probe_iface(name_bytes, mut info, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_rc(rc, "link_probe_iface", err_buf.view_of())
+    }
+    classify_darwin_link(name, info)
+}
+
+/// Lists all active macOS BSD network interfaces with classified link metadata.
+pub fn list_darwin_interfaces() -> Vec<planck.linkinfo.InterfaceInfo> needs { Native } fails { Error } {
+    let cap: u64 = 16384u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let needed = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.link_list_ifaces(
+        mut buf.slice_mut(0u64, cap),
+        mut needed,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "link_list_ifaces", err_buf.view_of())
+    }
+    let n = needed.to_u64()
+    if n == 0u64 {
+        return []
+    }
+    let lim = if n <= cap { n } else { cap }
+    let raw = std.text.from_utf8_lossy(buf.view_range(0u64, lim))
+    parse_darwin_iface_lines(raw)
+}

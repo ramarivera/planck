@@ -1,0 +1,162 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// Unit tests for `planck.darwin_io` covering pure-Blood Darwin protocols,
+/// state machines, math, and Linux C11 FFI stub verification.
+namespace planck.darwin_io
+
+test "audio ASBD validation and planar/interleaved float32 to stereo i16 conversion" {
+    let ok_interleaved = CoreAudioAsbd {
+        sample_rate: 48_000.0,
+        format_id: COREAUDIO_FORMAT_LPCM,
+        format_flags: COREAUDIO_FLAG_FLOAT,
+        channels_per_frame: 2u32,
+        bits_per_channel: 32u32,
+    }
+    let _ = validate_capture_asbd(ok_interleaved) ?? fail Error.Closed
+
+    let src_inter: [f32; 4] = [0.5f32, -0.5f32, 1.0f32, -1.0f32]
+    let dst = [0i16; 4]
+    let n = convert_capture_float32_to_stereo_i16(ok_interleaved, src_inter, [], mut dst) ?? 0u64
+    assert(n == 4u64)
+    assert(dst[0u64] > 16000i16 && dst[1u64] < -16000i16)
+    assert(dst[2u64] == 32767i16 && dst[3u64] == -32768i16)
+
+    let ok_planar = CoreAudioAsbd {
+        sample_rate: 48_000.0,
+        format_id: COREAUDIO_FORMAT_LPCM,
+        format_flags: COREAUDIO_FLAG_FLOAT | COREAUDIO_FLAG_NON_INTERLEAVED,
+        channels_per_frame: 2u32,
+        bits_per_channel: 32u32,
+    }
+    assert(ok_planar.is_planar())
+    let left: [f32; 2] = [0.25f32, -0.25f32]
+    let right: [f32; 2] = [-0.75f32, 0.75f32]
+    let dst_p = [0i16; 4]
+    let np = convert_capture_float32_to_stereo_i16(ok_planar, left, right, mut dst_p) ?? 0u64
+    assert(np == 4u64)
+    assert(dst_p[0u64] > 8000i16 && dst_p[1u64] < -24000i16)
+    assert(dst_p[2u64] < -8000i16 && dst_p[3u64] > 24000i16)
+
+    let bad_rate = CoreAudioAsbd { sample_rate: 44_100.0 }
+    let r = try validate_capture_asbd(bad_rate)
+    assert(r is .Err(Error.InvalidFormat { .. }))
+}
+
+test "audio HAL device/app parsers, virtual audio driver status, and capture fallback" {
+    let raw_devs = "0\tBuiltInSpeaker\tMacBook Pro Speakers\n1\tPlanckAudioUID\tPlanck Virtual Audio\n0\tBlackHole2ch_UID\tBlackHole 2ch\n"
+    let devs = parse_device_lines(raw_devs)
+    assert(devs.len() == 3u64)
+    assert(!devs[0u64].is_default && devs[0u64].id == "BuiltInSpeaker")
+    assert(devs[1u64].is_default && devs[1u64].name == "Planck Virtual Audio")
+
+    let st_active = darwin_virtual_audio_status(false, ["MacBook Pro Speakers", "Planck Virtual Audio"])
+    assert(st_active.installed && st_active.active && st_active.install_hint.is_empty())
+    assert(st_active.driver_name == planck.audio.PLANCK_VIRTUAL_AUDIO)
+
+    let st_inactive = darwin_virtual_audio_status(true, ["MacBook Pro Speakers", "BlackHole 2ch"])
+    assert(st_inactive.installed && !st_inactive.active)
+    assert(st_inactive.device_name == "BlackHole 2ch")
+    assert(st_inactive.driver_name == "BlackHole")
+    assert(st_inactive.install_hint == VDRIVER_INACTIVE_HINT)
+
+    let st_missing = darwin_virtual_audio_status(false, ["MacBook Pro Speakers"])
+    assert(!st_missing.installed && !st_missing.active)
+    assert(st_missing.install_hint == VDRIVER_INSTALL_HINT)
+
+    let inputs = [
+        planck.audio.Device { id: "in1", name: "MacBook Pro Microphone", is_default: true },
+        planck.audio.Device { id: "in2", name: "Planck Virtual Audio", is_default: false },
+    ]
+    let vm = find_virtual_mic_in(devs.view_of(), inputs, "") ?? planck.audio.VirtualMic {}
+    assert(vm.id == "PlanckAudioUID" && vm.input == "Planck Virtual Audio")
+
+    let raw_apps = "101\tDiscord\n202\tplanck\nbad\tignored\n303\tDiscord Helper\n"
+    let apps = parse_app_lines(raw_apps)
+    assert(apps.len() == 3u64)
+    let pids = planck.audio.match_apps(apps.view_of(), ["discord"])
+    assert(pids.len() == 2u64 && pids[0u64] == 101i32 && pids[1u64] == 303i32)
+
+    let ok1: Result<(), Error> = .Ok(())
+    let ok2: Result<(), Error> = .Ok(())
+    let c1 = select_capture_backend(move ok1, move ok2) ?? CaptureBackendChoice { backend: .ScreenCaptureKit, tap_error: .None }
+    assert(c1.backend == .ProcessTap && c1.tap_error is .None)
+    let err_tap: Result<(), Error> = .Err(Error.Backend { code: -1i32, detail: "macOS 14.1" })
+    let ok3: Result<(), Error> = .Ok(())
+    let c2 = select_capture_backend(move err_tap, move ok3)
+        ?? CaptureBackendChoice { backend: .ProcessTap, tap_error: .None }
+    assert(c2.backend == .ScreenCaptureKit && c2.tap_error is .Some(_))
+}
+
+test "Metal GPU adapter classification and macOS linkinfo media/baudrate/MTU parsing" {
+    let raw_name = [0u8; 128]
+    let label: [u8] = "Apple M4 Max"
+    for i in 0u64..label.len() { raw_name[i] = label[i] }
+    let cgpu = CGpuInfo {
+        registry_id: 0x100000488u64,
+        vram_bytes: 36u64 * 1024u64 * 1024u64 * 1024u64,
+        flags: MTL_GPU_FLAG_UNIFIED,
+        name_len: label.len().to_u32(),
+        name: raw_name,
+    }
+    let mg = metal_gpu_from_c(cgpu)
+    assert(mg.adapter.vendor == planck.gpu.Vendor.apple())
+    assert(mg.adapter.luid.raw == 0x100000488u64)
+    assert(mg.unified_memory && !mg.low_power && !mg.headless)
+    assert(mg.to_defaults_adapter().vendor == planck.defaults.VENDOR_APPLE)
+    assert(classify_metal_vendor("AMD Radeon Pro 5500M", false) == planck.gpu.Vendor.amd())
+    assert(classify_metal_vendor("Intel UHD Graphics 630", true) == planck.gpu.Vendor.intel())
+
+    let raw_ifaces = "en0\t4\t1\t128\t128\t866000000\t1500\tIEEE80211\nen7\t12\t1\t32\t32\t2500000000\t1500\tEthernet\nutun3\t18\t0\t0\t0\t0\t1280\tVPN\n"
+    let ifaces = parse_darwin_iface_lines(raw_ifaces)
+    assert(ifaces.len() == 3u64)
+    assert(ifaces[0u64].name == "en0" && !ifaces[0u64].link.wired && ifaces[0u64].link.speed_mbps == 866i64 && ifaces[0u64].lan_datagram)
+    assert(ifaces[1u64].name == "en7" && ifaces[1u64].link.wired && ifaces[1u64].link.speed_mbps == 2500i64 && ifaces[1u64].lan_datagram)
+    assert(ifaces[2u64].name == "utun3" && !ifaces[2u64].link.wired && ifaces[2u64].mtu == 1280i64 && !ifaces[2u64].lan_datagram)
+}
+
+test "Linux C11 FFI stubs return UnsupportedPlatform cleanly for audio, GPU, and linkinfo" {
+    provide { Native } {
+        assert((try output_devices()) is .Err(Error.UnsupportedPlatform { .. }))
+        assert((try input_devices()) is .Err(Error.UnsupportedPlatform { .. }))
+        assert((try running_apps()) is .Err(Error.UnsupportedPlatform { .. }))
+        match try mute_output() {
+            .Ok(g) => {
+                let _ = try g.restore()
+                assert(false)
+            },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
+        match try SystemCapturer.open(planck.audio.CaptureOptions {}) {
+            .Ok(c) => {
+                c.close()
+                assert(false)
+            },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
+        match try MicCapturer.open("") {
+            .Ok(m) => {
+                m.close()
+                assert(false)
+            },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
+        match try AudioQueueSink.open_output("", planck.audio.PlayerConfig {}) {
+            .Ok(s) => {
+                s.close()
+                assert(false)
+            },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
+        match try AudioQueueSink.open_mic_sink("") {
+            .Ok(s) => {
+                s.close()
+                assert(false)
+            },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
+        assert((try list_metal_gpus()) is .Err(Error.UnsupportedPlatform { .. }))
+        assert((try probe_darwin_interface("en0")) is .Err(Error.UnsupportedPlatform { .. }))
+        assert((try list_darwin_interfaces()) is .Err(Error.UnsupportedPlatform { .. }))
+        assert((try mach_now_ns()) is .Err(Error.UnsupportedPlatform { .. }))
+    }
+}

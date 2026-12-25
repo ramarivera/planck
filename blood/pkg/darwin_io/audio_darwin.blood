@@ -1,0 +1,672 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// macOS audio capture, playback, device enumeration, virtual driver detection,
+/// running-app discovery, and output muting (`pkg/audio/*_darwin.go`).
+namespace planck.darwin_io
+
+/// macOS CoreAudio Process Tap supports excluding Planck and voice-chat PIDs.
+pub const CAN_EXCLUDE_PROCESSES: bool = true
+
+/// Default CoreAudio HAL plug-in bundle path installed by `drivers/audio/darwin`.
+pub const PLANCK_DRIVER_BUNDLE: str = "/Library/Audio/Plug-Ins/HAL/PlanckAudio.driver"
+
+/// Guidance shown on macOS when Planck Virtual Audio is not installed.
+pub const VDRIVER_INSTALL_HINT: str = "Install Planck Virtual Audio (drivers/audio/darwin) so apps here hear a client's microphone."
+
+/// Guidance shown on macOS when Planck Virtual Audio is installed on disk but
+/// CoreAudio has not loaded the HAL plug-in yet.
+pub const VDRIVER_INACTIVE_HINT: str = "Planck Virtual Audio is installed but Core Audio has not loaded it. Restart Core Audio (sudo killall coreaudiod) or restart this Mac."
+
+/// CoreAudio linear PCM format fourCC (`'lpcm'`).
+pub const COREAUDIO_FORMAT_LPCM: u32 = 0x6C70636Du32
+/// `kAudioFormatFlagIsFloat`
+pub const COREAUDIO_FLAG_FLOAT: u32 = 1u32 << 0u32
+/// `kAudioFormatFlagIsNonInterleaved`
+pub const COREAUDIO_FLAG_NON_INTERLEAVED: u32 = 1u32 << 5u32
+
+/// Default AudioQueue playback queue bound (60 ms) and stall detector (500 ms).
+pub const SINK_DEFAULT_QUEUE_MS: u32 = 60u32
+pub const SINK_DEFAULT_DEVICE_BUF_MS: u32 = 20u32
+pub const SINK_STALL_MS: u64 = 500u64
+
+/// CoreAudio `AudioStreamBasicDescription` subset validated for Process Tap
+/// and ScreenCaptureKit audio capture.
+@derive(Copy, Eq, Show)
+pub struct CoreAudioAsbd {
+    pub sample_rate: f64 = 48_000.0,
+    pub format_id: u32 = COREAUDIO_FORMAT_LPCM,
+    pub format_flags: u32 = COREAUDIO_FLAG_FLOAT,
+    pub channels_per_frame: u32 = 2u32,
+    pub bits_per_channel: u32 = 32u32,
+}
+
+/// Validates that `asbd` delivers 48 kHz 32-bit float linear PCM with at least
+/// 1 channel, matching `pkg/audio/tap_darwin.go` and `sck_darwin.go`.
+pub fn validate_capture_asbd(asbd: CoreAudioAsbd) fails { Error } {
+    if asbd.format_id != COREAUDIO_FORMAT_LPCM {
+        fail Error.InvalidFormat { detail: "audio: expected LPCM format, got ${asbd.format_id}" }
+    }
+    if (asbd.format_flags & COREAUDIO_FLAG_FLOAT) == 0u32 {
+        fail Error.InvalidFormat { detail: "audio: expected float PCM flags, got ${asbd.format_flags}" }
+    }
+    if asbd.bits_per_channel != 32u32 {
+        fail Error.InvalidFormat { detail: "audio: expected 32-bit float PCM, got ${asbd.bits_per_channel}-bit" }
+    }
+    if asbd.channels_per_frame == 0u32 {
+        fail Error.InvalidFormat { detail: "audio: zero channels in CoreAudio ASBD" }
+    }
+    let diff = std.f64.abs(asbd.sample_rate - planck.audio.SAMPLE_RATE.to_f64())
+    if diff > 1.0 {
+        fail Error.InvalidFormat { detail: "audio: expected 48000 Hz sample rate, got ${asbd.sample_rate}" }
+    }
+}
+
+/// Reports whether `asbd` uses planar (non-interleaved) channel buffers.
+@inline
+pub fn CoreAudioAsbd.is_planar(asbd: CoreAudioAsbd) -> bool {
+    (asbd.format_flags & COREAUDIO_FLAG_NON_INTERLEAVED) != 0u32
+}
+
+/// Converts a captured CoreAudio float32 buffer (either stereo interleaved or
+/// mono/stereo planar) into interleaved stereo `i16` samples in `dst`.
+/// Returns the number of stereo `i16` samples written (`frames * 2`).
+pub fn convert_capture_float32_to_stereo_i16(
+    asbd: CoreAudioAsbd,
+    ch0: [f32],
+    ch1: [f32],
+    mut dst: [i16],
+) -> u64 fails { Error } {
+    validate_capture_asbd(asbd)?
+    if asbd.is_planar() {
+        let frames = ch0.len()
+        let need = frames * 2u64
+        if dst.len() < need {
+            fail Error.InvalidArg { detail: "audio: stereo dst buffer too small ($need needed)" }
+        }
+        if asbd.channels_per_frame == 1u32 || ch1.is_empty() {
+            for i in 0u64..frames {
+                let s = planck.audio.float_to_int16(ch0[i])
+                dst[i * 2u64] = s
+                dst[i * 2u64 + 1u64] = s
+            }
+        } else {
+            let n = if ch1.len() < frames { ch1.len() } else { frames }
+            for i in 0u64..n {
+                dst[i * 2u64] = planck.audio.float_to_int16(ch0[i])
+                dst[i * 2u64 + 1u64] = planck.audio.float_to_int16(ch1[i])
+            }
+            return n * 2u64
+        }
+        return need
+    }
+    let ch = asbd.channels_per_frame.to_u64()
+    let frames = ch0.len() / ch
+    let need = frames * 2u64
+    if dst.len() < need {
+        fail Error.InvalidArg { detail: "audio: stereo dst buffer too small ($need needed)" }
+    }
+    for i in 0u64..frames {
+        let base = i * ch
+        let l = ch0[base]
+        let r = if ch >= 2u64 { ch0[base + 1u64] } else { l }
+        dst[i * 2u64] = planck.audio.float_to_int16(l)
+        dst[i * 2u64 + 1u64] = planck.audio.float_to_int16(r)
+    }
+    need
+}
+
+/// Parses tab-separated HAL device lines (`<0|1>\t<uid>\t<name>\n`) into
+/// `Vec<planck.audio.Device>`.
+pub fn parse_device_lines(raw: str) -> Vec<planck.audio.Device> {
+    let out: Vec<planck.audio.Device> = []
+    let lines = raw.lines()
+    for line in lines {
+        if line.is_empty() {
+            continue
+        }
+        let parts = line.split("\t")
+        if parts.len() < 3u64 {
+            continue
+        }
+        let is_default = parts[0u64] == "1"
+        let id = parts[1u64].clone()
+        let name = parts[2u64].clone()
+        if !id.is_empty() {
+            out.push(planck.audio.Device { id, name, is_default })
+        }
+    }
+    out
+}
+
+/// Parses tab-separated `sysctl` process lines (`<pid>\t<comm>\n`) into
+/// `Vec<planck.audio.App>`.
+pub fn parse_app_lines(raw: str) -> Vec<planck.audio.App> {
+    let out: Vec<planck.audio.App> = []
+    let lines = raw.lines()
+    for line in lines {
+        if line.is_empty() {
+            continue
+        }
+        let parts = line.split("\t")
+        if parts.len() < 2u64 {
+            continue
+        }
+        let pid_opt: Option<i64> = (try std.num.parse_i64(parts[0u64].trim())).ok()
+        let .Some(pid_i64) = pid_opt else {
+            continue
+        }
+        if pid_i64 <= 0i64 || pid_i64 > 2_147_483_647i64 {
+            continue
+        }
+        let name = parts[1u64].trim()
+        if !name.is_empty() {
+            out.push(planck.audio.App { pid: pid_i64.to_i32(), name })
+        }
+    }
+    out
+}
+
+/// Lists macOS CoreAudio output devices via HAL (`kAudioHardwarePropertyDevices`).
+pub fn output_devices() -> Vec<planck.audio.Device> needs { Native } fails { Error } {
+    list_hal_devices(0u32)?
+}
+
+/// Lists macOS CoreAudio input devices via HAL (`kAudioHardwarePropertyDevices`).
+pub fn input_devices() -> Vec<planck.audio.Device> needs { Native } fails { Error } {
+    list_hal_devices(1u32)?
+}
+
+priv fn list_hal_devices(is_input: u32) -> Vec<planck.audio.Device> needs { Native } fails { Error } {
+    let cap: u64 = 16384u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let needed = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.audio_list_devices(
+        is_input,
+        mut buf.slice_mut(0u64, cap),
+        mut needed,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "audio_list_devices", err_buf.view_of())
+    }
+    let n = needed.to_u64()
+    if n == 0u64 {
+        return []
+    }
+    let lim = if n <= cap { n } else { cap }
+    let raw = std.text.from_utf8_lossy(buf.view_range(0u64, lim))
+    parse_device_lines(raw)
+}
+
+/// Lists running macOS processes owned by the current UID via `KERN_PROC_UID`.
+pub fn running_apps() -> Vec<planck.audio.App> needs { Native } fails { Error } {
+    let cap: u64 = 32768u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let needed = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.audio_running_apps(
+        mut buf.slice_mut(0u64, cap),
+        mut needed,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "audio_running_apps", err_buf.view_of())
+    }
+    let n = needed.to_u64()
+    if n == 0u64 {
+        return []
+    }
+    let lim = if n <= cap { n } else { cap }
+    let raw = std.text.from_utf8_lossy(buf.view_range(0u64, lim))
+    parse_app_lines(raw)
+}
+
+/// Resolves running macOS PIDs matching `names` via `running_apps` + `planck.audio.match_apps`.
+pub fn app_pids(names: [str]) -> Vec<i32> needs { Native } fails { Error } {
+    if names.is_empty() {
+        return []
+    }
+    let apps = running_apps()?
+    planck.audio.match_apps(apps.view_of(), names)
+}
+
+/// Checks whether the Planck Virtual Audio CoreAudio HAL bundle exists at `bundle_path`.
+pub fn planck_driver_installed_at(bundle_path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(bundle_path)
+    match st {
+        .Ok(meta) => meta.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// Checks whether `/Library/Audio/Plug-Ins/HAL/PlanckAudio.driver` is installed.
+pub fn planck_driver_installed() -> bool needs { std.sys.Fs } {
+    planck_driver_installed_at(PLANCK_DRIVER_BUNDLE)
+}
+
+/// Computes macOS `planck.audio.VirtualAudioStatus` using macOS-specific
+/// `VDRIVER_INSTALL_HINT` and `VDRIVER_INACTIVE_HINT` (including BlackHole and
+/// Planck Virtual Audio detection via `planck.audio.pick_virtual_mic`).
+pub fn darwin_virtual_audio_status(installed: bool, outputs: [str]) -> planck.audio.VirtualAudioStatus {
+    let device_name = ""
+    let driver_name = ""
+    if planck.audio.pick_virtual_mic(outputs, "") is .Some(idx) {
+        device_name = outputs[idx].clone()
+        let known = planck.audio.known_virtual_mics()
+        for k in known {
+            if outputs[idx].contains(k) {
+                driver_name = k.clone()
+                break
+            }
+        }
+    }
+    let active = driver_name == planck.audio.PLANCK_VIRTUAL_AUDIO
+    let is_installed = installed || active
+    let install_hint = if active {
+        ""
+    } else if is_installed {
+        VDRIVER_INACTIVE_HINT
+    } else {
+        VDRIVER_INSTALL_HINT
+    }
+    planck.audio.VirtualAudioStatus {
+        installed: is_installed,
+        active,
+        device_name,
+        driver_name,
+        install_hint,
+    }
+}
+
+/// Queries macOS HAL output devices + driver bundle presence and returns `VirtualAudioStatus`.
+pub fn virtual_audio() -> planck.audio.VirtualAudioStatus needs { std.sys.Fs, Native } fails { Error } {
+    let devs = output_devices()?
+    let names: Vec<str> = Vec.with_capacity(devs.len())
+    for d in devs {
+        names.push(d.name.clone())
+    }
+    darwin_virtual_audio_status(planck_driver_installed(), names.view_of())
+}
+
+/// Selects a macOS virtual microphone (`Planck Virtual Audio`, `BlackHole`, etc.)
+/// from `outputs` and pairs it with its matching input device in `inputs`.
+pub fn find_virtual_mic_in(
+    outputs: [planck.audio.Device],
+    inputs: [planck.audio.Device],
+    want: str,
+) -> planck.audio.VirtualMic fails { Error } {
+    let out_names: Vec<str> = Vec.with_capacity(outputs.len())
+    for d in outputs {
+        out_names.push(d.name.clone())
+    }
+    let .Some(idx) = planck.audio.pick_virtual_mic(out_names.view_of(), want) else {
+        fail Error.NotFound { detail: planck.audio.VIRTUAL_MIC_HINT }
+    }
+    let chosen = outputs[idx].clone()
+    let in_names: Vec<str> = Vec.with_capacity(inputs.len())
+    for d in inputs {
+        in_names.push(d.name.clone())
+    }
+    let paired = match planck.audio.paired_input(chosen.name, in_names.view_of()) {
+        .Some(i) => inputs[i].name.clone(),
+        .None => "",
+    }
+    planck.audio.VirtualMic {
+        id: chosen.id,
+        name: chosen.name,
+        input: paired,
+        input_gain_db: 0.0f32,
+    }
+}
+
+/// Linear guard restoring the macOS default output device's prior mute state
+/// across main element `0` or stereo channels `[1, 2]`.
+pub linear struct MuteGuard {
+    pub device_id: u32,
+    pub channel_mask: u32,
+    pub previous_mask: u32,
+    priv restored: bool,
+}
+
+/// Mutes the macOS default output device and returns a linear `MuteGuard`.
+pub fn mute_output() -> MuteGuard needs { Native } fails { Error } {
+    let dev_id: u32 = 0u32
+    let ch_mask: u32 = 0u32
+    let prev_mask: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.audio_mute_default_output(
+        mut dev_id,
+        mut ch_mask,
+        mut prev_mask,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "mute_output", err_buf.view_of())
+    }
+    MuteGuard {
+        device_id: dev_id,
+        channel_mask: ch_mask,
+        previous_mask: prev_mask,
+        restored: false,
+    }
+}
+
+/// Restores the saved CoreAudio mute state and consumes the guard.
+pub fn MuteGuard.restore(move g: MuteGuard) needs { Native } fails { Error } {
+    let MuteGuard { device_id, channel_mask, previous_mask, restored } = move g
+    if restored {
+        return
+    }
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.audio_restore_output_mute(
+        device_id,
+        channel_mask,
+        previous_mask,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "restore_output_mute", err_buf.view_of())
+    }
+}
+
+/// Selected macOS system-audio capture path.
+@derive(Copy, Eq, Show)
+pub enum CaptureBackend {
+    ProcessTap,
+    ScreenCaptureKit,
+}
+
+/// Returns the Planck mode label for `b` (`"process-tap"` or `"screencapturekit"`).
+pub fn CaptureBackend.mode_name(b: CaptureBackend) -> str {
+    match b {
+        .ProcessTap => planck.audio.MODE_PROCESS_TAP,
+        .ScreenCaptureKit => planck.audio.MODE_SCREEN_CAPTURE_KIT,
+    }
+}
+
+/// Pure-Blood fallback decision mirroring `pkg/audio/coreaudio_darwin.go`:
+/// prefers CoreAudio Process Tap (macOS 14.2+) and falls back to
+/// ScreenCaptureKit when Process Tap fails, recording `tap_error`.
+@derive(Eq, Show)
+pub struct CaptureBackendChoice {
+    pub backend: CaptureBackend,
+    pub tap_error: Option<str>,
+}
+
+pub fn select_capture_backend(
+    move tap_result: Result<(), Error>,
+    move sck_result: Result<(), Error>,
+) -> CaptureBackendChoice fails { Error } {
+    if tap_result.is_ok() {
+        return CaptureBackendChoice { backend: .ProcessTap, tap_error: .None }
+    }
+    let tap_err = match move tap_result {
+        .Err(e) => e,
+        .Ok(_) => Error.Closed,
+    }
+    if sck_result.is_ok() {
+        return CaptureBackendChoice {
+            backend: .ScreenCaptureKit,
+            tap_error: .Some("$tap_err"),
+        }
+    }
+    let sck_err = match move sck_result {
+        .Err(e) => e,
+        .Ok(_) => Error.Closed,
+    }
+    // Preserve UnsupportedPlatform cleanly when both fail due to platform.
+    if tap_err is .UnsupportedPlatform { .. } && sck_err is .UnsupportedPlatform { .. } {
+        fail move tap_err
+    }
+    fail Error.Backend {
+        code: RC_ERR_BACKEND,
+        detail: "process tap: $tap_err; screencapturekit: $sck_err",
+    }
+}
+
+/// Linear handle for macOS system audio capture (CoreAudio Process Tap with
+/// automatic ScreenCaptureKit fallback).
+pub linear struct SystemCapturer {
+    priv ptr: std.ffi.MutPtr<u8>,
+    pub backend: CaptureBackend,
+    pub tap_error: Option<str>,
+    pub rejected_buffers: u64,
+}
+
+/// Opens macOS desktop audio capture: tries CoreAudio Process Tap first (with
+/// `opts.exclude_pids`), falling back to ScreenCaptureKit if Process Tap is
+/// unavailable or rejected.
+pub fn SystemCapturer.open(opts: planck.audio.CaptureOptions) -> SystemCapturer needs { Native } fails { Error } {
+    let err_code: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let tap = Native.audio_tap_open(
+        opts.exclude_pids.view_of(),
+        mut err_code,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if tap is .Some(ptr) {
+        return SystemCapturer {
+            ptr,
+            backend: .ProcessTap,
+            tap_error: .None,
+            rejected_buffers: 0u64,
+        }
+    }
+    let tap_err = error_from_rc(err_code, "audio_tap_open", err_buf.view_of())
+
+    let sck_code: i32 = 0i32
+    let sck_buf = std.bytes.Bytes.zeroed(256u64)
+    let sck = Native.audio_sck_open(mut sck_code, mut sck_buf.slice_mut(0u64, 256u64))
+    if sck is .Some(ptr) {
+        return SystemCapturer {
+            ptr,
+            backend: .ScreenCaptureKit,
+            tap_error: .Some("$tap_err"),
+            rejected_buffers: 0u64,
+        }
+    }
+    let sck_err = error_from_rc(sck_code, "audio_sck_open", sck_buf.view_of())
+    let r_tap: Result<(), Error> = .Err(move tap_err)
+    let r_sck: Result<(), Error> = .Err(move sck_err)
+    let _ = select_capture_backend(move r_tap, move r_sck)?
+    fail Error.Closed
+}
+
+pub fn SystemCapturer.mode(c: SystemCapturer) -> str {
+    c.backend.mode_name()
+}
+
+/// Reads interleaved 48 kHz stereo `i16` samples into `pcm_out`, returning
+/// `(samples_read, pts_ns)`.
+pub fn SystemCapturer.read(
+    mut c: SystemCapturer,
+    mut pcm_out: [i16],
+    timeout_ms: u32,
+) -> (u64, i64) needs { Native } fails { Error } {
+    let pts_ns: i64 = 0i64
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = match c.backend {
+        .ProcessTap => Native.audio_tap_read(
+            c.ptr,
+            mut pcm_out,
+            mut pts_ns,
+            timeout_ms,
+            mut err_buf.slice_mut(0u64, 256u64),
+        ),
+        .ScreenCaptureKit => {
+            let rej: u64 = 0u64
+            let r = Native.audio_sck_read(
+                c.ptr,
+                mut pcm_out,
+                mut pts_ns,
+                mut rej,
+                timeout_ms,
+                mut err_buf.slice_mut(0u64, 256u64),
+            )
+            c.rejected_buffers = rej
+            r
+        },
+    }
+    if rc < 0i32 {
+        fail error_from_rc(rc, "system_capturer_read", err_buf.view_of())
+    }
+    (rc.to_u64(), pts_ns)
+}
+
+pub fn SystemCapturer.stop(c: SystemCapturer) needs { Native } {
+    match c.backend {
+        .ProcessTap => Native.audio_tap_stop(c.ptr),
+        .ScreenCaptureKit => Native.audio_sck_stop(c.ptr),
+    }
+}
+
+pub fn SystemCapturer.close(move c: SystemCapturer) needs { Native } {
+    let SystemCapturer { ptr, backend, .. } = move c
+    match backend {
+        .ProcessTap => Native.audio_tap_close(ptr),
+        .ScreenCaptureKit => Native.audio_sck_close(ptr),
+    }
+}
+
+/// Linear handle for 48 kHz mono `AudioQueue` microphone capture.
+pub linear struct MicCapturer {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// Opens macOS microphone capture on `device_uid` (empty uses default input).
+pub fn MicCapturer.open(device_uid: str) -> MicCapturer needs { Native } fails { Error } {
+    let uid_bytes: [u8] = device_uid
+    let err_code: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let .Some(ptr) = Native.audio_mic_open(
+        uid_bytes,
+        mut err_code,
+        mut err_buf.slice_mut(0u64, 256u64),
+    ) else {
+        fail error_from_rc(err_code, "audio_mic_open", err_buf.view_of())
+    }
+    MicCapturer { ptr }
+}
+
+pub fn MicCapturer.mode(_c: MicCapturer) -> str {
+    planck.audio.MODE_MICROPHONE
+}
+
+/// Reads 48 kHz mono `i16` samples into `pcm_out`, returning `(samples_read, pts_ns)`.
+pub fn MicCapturer.read(
+    c: MicCapturer,
+    mut pcm_out: [i16],
+    timeout_ms: u32,
+) -> (u64, i64) needs { Native } fails { Error } {
+    let pts_ns: i64 = 0i64
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.audio_mic_read(
+        c.ptr,
+        mut pcm_out,
+        mut pts_ns,
+        timeout_ms,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc < 0i32 {
+        fail error_from_rc(rc, "audio_mic_read", err_buf.view_of())
+    }
+    (rc.to_u64(), pts_ns)
+}
+
+pub fn MicCapturer.stop(c: MicCapturer) needs { Native } {
+    Native.audio_mic_stop(c.ptr)
+}
+
+pub fn MicCapturer.close(move c: MicCapturer) needs { Native } {
+    let MicCapturer { ptr } = move c
+    Native.audio_mic_close(ptr)
+}
+
+/// Runtime stats of an `AudioQueueSink`.
+@derive(Copy, Eq, Show)
+pub struct SinkStats {
+    pub queued_samples: u64 = 0u64,
+    pub dropped_samples: u64 = 0u64,
+    pub stalled: bool = false,
+}
+
+/// Linear handle for 48 kHz `AudioQueue` output playback (stereo desktop audio
+/// or mono virtual microphone sink).
+pub linear struct AudioQueueSink {
+    priv ptr: std.ffi.MutPtr<u8>,
+    pub channels: u32,
+}
+
+/// Opens a stereo `AudioQueue` playback sink on `device_uid` (empty = default output).
+pub fn AudioQueueSink.open_output(
+    device_uid: str,
+    cfg: planck.audio.PlayerConfig,
+) -> AudioQueueSink needs { Native } fails { Error } {
+    let dev_ms: u32 = if cfg.device_buffer_ns > 0u64 {
+        (cfg.device_buffer_ns / planck.audio.NS_PER_MS).to_u32()
+    } else {
+        SINK_DEFAULT_DEVICE_BUF_MS
+    }
+    let max_ms: u32 = if cfg.max_queue_ns > 0u64 {
+        (cfg.max_queue_ns / planck.audio.NS_PER_MS).to_u32()
+    } else {
+        SINK_DEFAULT_QUEUE_MS
+    }
+    open_sink_raw(device_uid, 2u32, dev_ms, max_ms)?
+}
+
+/// Opens a mono `AudioQueue` playback sink feeding a virtual microphone output device.
+pub fn AudioQueueSink.open_mic_sink(device_uid: str) -> AudioQueueSink needs { Native } fails { Error } {
+    open_sink_raw(device_uid, 1u32, SINK_DEFAULT_DEVICE_BUF_MS, SINK_DEFAULT_QUEUE_MS)?
+}
+
+priv fn open_sink_raw(
+    device_uid: str,
+    channels: u32,
+    device_buf_ms: u32,
+    max_queue_ms: u32,
+) -> AudioQueueSink needs { Native } fails { Error } {
+    let uid_bytes: [u8] = device_uid
+    let err_code: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let .Some(ptr) = Native.audio_sink_open(
+        uid_bytes,
+        channels,
+        device_buf_ms,
+        max_queue_ms,
+        mut err_code,
+        mut err_buf.slice_mut(0u64, 256u64),
+    ) else {
+        fail error_from_rc(err_code, "audio_sink_open", err_buf.view_of())
+    }
+    AudioQueueSink { ptr, channels }
+}
+
+pub fn AudioQueueSink.write(s: AudioQueueSink, pcm: [i16]) needs { Native } fails { Error } {
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.audio_sink_write(s.ptr, pcm, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_rc(rc, "audio_sink_write", err_buf.view_of())
+    }
+}
+
+pub fn AudioQueueSink.stats(s: AudioQueueSink) -> SinkStats needs { Native } fails { Error } {
+    let queued: u64 = 0u64
+    let dropped: u64 = 0u64
+    let stalled: u32 = 0u32
+    let rc = Native.audio_sink_stats(s.ptr, mut queued, mut dropped, mut stalled)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "audio_sink_stats", [])
+    }
+    SinkStats {
+        queued_samples: queued,
+        dropped_samples: dropped,
+        stalled: stalled != 0u32,
+    }
+}
+
+pub fn AudioQueueSink.close(move s: AudioQueueSink) needs { Native } {
+    let AudioQueueSink { ptr, .. } = move s
+    Native.audio_sink_close(ptr)
+}
