@@ -1,0 +1,244 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Intel oneVPL (Quick Sync) hardware HEVC encoder session driving `libvpl.dll`
+/// / `libmfx-gen.dll` on Windows (`pkg/encode/vpl/encode_windows.go`).
+namespace planck.encode_vpl
+
+/// Reports whether this package was compiled and linked with the Windows oneVPL shim.
+pub fn is_windows() -> bool needs { Native } {
+    Native.is_windows() != 0i32
+}
+
+/// Reports whether a oneVPL runtime DLL (`libvpl.dll` or `libmfx-gen.dll`) is
+/// loadable on this host.
+pub fn runtime_available() -> bool needs { Native } {
+    Native.runtime_available() != 0i32
+}
+
+/// Probes every oneVPL implementation registered on Windows and returns a
+/// human-readable summary string.
+pub fn probe_summary() -> str needs { Native } fails { Error } {
+    let out_buf = std.bytes.Bytes.zeroed(4096u64)
+    let out_len = std.ffi.CSize.from_u64(0u64)
+    let status: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.probe_summary(
+        mut out_buf.slice_mut(0u64, 4096u64),
+        mut out_len,
+        mut status,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, status, err_buf.view_of(), "probe")
+    }
+    let n = out_len.to_u64()
+    if n == 0u64 {
+        return ""
+    }
+    let clamped = if n > 4096u64 { 4096u64 } else { n }
+    std.text.from_utf8_lossy(out_buf.view_range(0u64, clamped))
+}
+
+/// Live Intel oneVPL (Quick Sync) HEVC encoder bound to an Intel D3D11 device.
+pub linear struct Encoder {
+    priv handle: u64,
+    priv cfg: planck.encode.Config,
+    priv adapter: planck.gpu.Adapter,
+    priv brc_mult: u16,
+    priv frame_index: i64,
+    priv force_idr_next: bool,
+}
+
+/// Opens a low-power VDEnc CBR HEVC encoder on `d3d11_device` (`ID3D11Device*`).
+pub fn Encoder.open(
+    d3d11_device: u64,
+    adapter: planck.gpu.Adapter,
+    cfg: planck.encode.Config,
+) -> Encoder needs { Native } fails { Error } {
+    validate_config(adapter, cfg)?
+    if d3d11_device == 0u64 {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vpl: null ID3D11Device handle",
+        }
+    }
+    let bufs = build_param_buffers(cfg)?
+    let brc_mult_u32: u32 = bufs.brc.multiplier.to_u32()
+    let handle: u64 = 0u64
+    let status: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+
+    let rc = Native.open(
+        d3d11_device,
+        bufs.video_param.view_of(),
+        bufs.ext_co.view_of(),
+        bufs.ext_co3.view_of(),
+        bufs.ext_vsi.view_of(),
+        cfg.width,
+        cfg.height,
+        mut brc_mult_u32,
+        mut handle,
+        mut status,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, status, err_buf.view_of(), "open")
+    }
+    let eff_mult: u16 = if brc_mult_u32 > 0u32 { brc_mult_u32.to_u16() } else { bufs.brc.multiplier }
+    Encoder {
+        handle,
+        cfg,
+        adapter: clone_adapter(adapter),
+        brc_mult: eff_mult,
+        frame_index: 0i64,
+        force_idr_next: false,
+    }
+}
+
+pub fn Encoder.config(e: Encoder) -> planck.encode.Config { e.cfg }
+pub fn Encoder.brc_multiplier(e: Encoder) -> u16 { e.brc_mult }
+
+/// Reports oneVPL encoder capabilities (`Encoder.Caps` in `encode_windows.go`).
+pub fn Encoder.caps(e: Encoder) -> planck.encode.Caps {
+    planck.encode.Caps {
+        adapter: clone_adapter(e.adapter),
+        codecs: [.Hevc],
+        chroma: [
+            planck.encode.CodecChroma {
+                codec: .Hevc,
+                chromas: [.Nv12, .P010, .Yuv444, .Yuv444P10],
+            },
+        ],
+        max_width: 8192u32,
+        max_height: 4320u32,
+        intra_refresh: false,
+        sub_frame: false,
+        ref_invalidation: false,
+        engines: 1u32,
+    }
+}
+
+/// Schedules the next encoded picture to be an IDR keyframe.
+pub fn Encoder.force_idr(mut e: Encoder) {
+    e.force_idr_next = true
+}
+
+/// GPU-copies `frame.surface` into a oneVPL encode surface and encodes into `out`.
+pub fn Encoder.encode_into(
+    mut e: Encoder,
+    frame: planck.capture.Frame,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> planck.encode.PacketMeta needs { Native } fails { Error } {
+    if frame.surface == 0u64 {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vpl: null D3D11 input surface handle",
+        }
+    }
+    let pts = e.frame_index
+    e.frame_index += 1i64
+    let want_key = force_key || e.force_idr_next
+    e.force_idr_next = false
+
+    let keyframe_u32: u32 = 0u32
+    let out_pts: i64 = 0i64
+    let coded_len = std.ffi.CSize.from_u64(0u64)
+    let status: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+
+    let rc = Native.encode_surface(
+        e.handle,
+        frame.surface,
+        pts,
+        if want_key { 1u32 } else { 0u32 },
+        mut keyframe_u32,
+        mut out_pts,
+        mut coded_len,
+        mut status,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, status, err_buf.view_of(), "encode")
+    }
+
+    let n = coded_len.to_u64()
+    out.resize(n, 0u8)
+    let crc = Native.copy_output(e.handle, mut out.slice_mut(0u64, n))
+    if crc != SHIM_OK {
+        let empty: [u8; 0] = []
+        fail shim_error(crc, 0i32, empty, "copy_output")
+    }
+
+    planck.encode.PacketMeta {
+        bytes_written: n,
+        keyframe: keyframe_u32 != 0u32,
+        slice_ends: [],
+        pts: out_pts,
+        critical: 0u32,
+    }
+}
+
+/// Convenience wrapper returning an owned `planck.encode.Packet`.
+pub fn Encoder.encode(
+    mut e: Encoder,
+    frame: planck.capture.Frame,
+    force_key: bool,
+) -> planck.encode.Packet needs { Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let meta = e.encode_into(frame, force_key, mut out)?
+    planck.encode.Packet {
+        data: std.bytes.Bytes.into_vec(move out),
+        keyframe: meta.keyframe,
+        slice_ends: meta.slice_ends,
+        pts: meta.pts,
+        critical: meta.critical,
+    }
+}
+
+/// Dynamically updates CBR target/max bitrate via `MFXVideoENCODE_Reset`.
+pub fn Encoder.set_bitrate(mut e: Encoder, kbps: u32) needs { Native } fails { Error } {
+    let scaled = scale_dynamic_bitrate(kbps, e.brc_mult)?
+    let status: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.set_bitrate(
+        e.handle,
+        scaled.to_u32(),
+        mut status,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, status, err_buf.view_of(), "MFXVideoENCODE_Reset")
+    }
+    e.cfg.bitrate_kbps = kbps
+}
+
+/// Closes the oneVPL encoder, session, D3D11 immediate context, and loader.
+pub fn Encoder.close(move e: Encoder) needs { Native } {
+    let Encoder {
+        handle,
+        cfg: _,
+        adapter,
+        brc_mult: _,
+        frame_index: _,
+        force_idr_next: _,
+    } = move e
+    let _ = adapter.name.len()
+    if handle != 0u64 {
+        Native.close(handle)
+    }
+}
+
+priv fn clone_adapter(a: planck.gpu.Adapter) -> planck.gpu.Adapter {
+    planck.gpu.Adapter {
+        luid: a.luid,
+        vendor: a.vendor,
+        device_id: a.device_id,
+        name: a.name.clone(),
+        vram_bytes: a.vram_bytes,
+        software: a.software,
+    }
+}

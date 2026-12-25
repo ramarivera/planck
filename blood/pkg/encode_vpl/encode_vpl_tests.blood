@@ -1,0 +1,296 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for `planck.encode_vpl` covering VUI/HDR10 `mfxExtVideoSignalInfo`,
+/// codec profile / low-power / CBR rate-control / slice / alignment mapping,
+/// MSVC-x64 `mfxVideoParam` + `mfxExtCodingOption*` layout parity, and
+/// non-Windows FFI stub behavior.
+namespace planck.encode_vpl
+
+priv fn intel_adapter() -> planck.gpu.Adapter {
+    planck.gpu.Adapter {
+        luid: planck.gpu.Luid.new(1u64),
+        vendor: planck.gpu.Vendor.intel(),
+        device_id: 0x4680u32,
+        name: "Intel(R) UHD Graphics 770",
+        vram_bytes: 0u64,
+        software: false,
+    }
+}
+
+priv fn hevc_cfg(chroma: planck.encode.Chroma, src: planck.capture.Format) -> planck.encode.Config {
+    planck.encode.Config {
+        codec: .Hevc,
+        chroma,
+        source: .Some(src),
+        width: 1920u32,
+        height: 1080u32,
+        fps: 120u32,
+        bitrate_kbps: 30000u32,
+    }
+}
+
+priv fn test_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn test_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+test "video_signal_info matches pkg/encode/vpl/color_test.go byte for byte" {
+    let b = video_signal_info(planck.encode.hdr10_color())
+    assert b.len() == 20u64
+    let v = b.view_of()
+
+    // 'V'|'S'<<8|'I'<<16|'N'<<24
+    let ch_v: u32 = 'V'
+    let ch_s: u32 = 'S'
+    let ch_i: u32 = 'I'
+    let ch_n: u32 = 'N'
+    let want_id: u32 = ch_v | (ch_s << 8u32) | (ch_i << 16u32) | (ch_n << 24u32)
+    assert test_u32_le(v, 0u64) == want_id
+    assert test_u32_le(v, 4u64) == 20u32
+    assert test_u16_le(v, 8u64) == 5u16   // VideoFormat unspecified
+    assert test_u16_le(v, 10u64) == 0u16  // VideoFullRange limited
+    assert test_u16_le(v, 12u64) == 1u16  // ColourDescriptionPresent
+    assert test_u16_le(v, 14u64) == 9u16  // BT.2020 primaries
+    assert test_u16_le(v, 16u64) == 16u16 // SMPTE ST 2084 PQ transfer
+    assert test_u16_le(v, 18u64) == 9u16  // BT.2020 NCL matrix
+
+    let parsed = parse_video_signal_info(v)?
+    assert parsed.buffer_id == EXT_VSI
+    assert parsed.buffer_sz == 20u32
+    assert parsed.video_format == 5u16
+    assert parsed.full_range == 0u16
+    assert parsed.colour_desc_present == 1u16
+    assert parsed.primaries == 9u16
+    assert parsed.transfer == 16u16
+    assert parsed.matrix == 9u16
+
+    // Full-range variant round-trip
+    let full = video_signal_info_with_range(planck.encode.hdr10_color(), true)
+    let pfull = parse_video_signal_info(full.view_of())?
+    assert pfull.full_range == 1u16
+}
+
+test "profile selection, fourcc mapping, alignment, and BRCParamMultiplier scaling" {
+    assert fourcc_to_str(FOURCC_NV12) == "NV12"
+    assert fourcc_to_str(FOURCC_P010) == "P010"
+    assert fourcc_to_str(FOURCC_RGB4) == "RGB4"
+    assert fourcc_to_str(CODEC_HEVC) == "HEVC"
+
+    assert align_up(1920u32, 32u32) == 1920u32
+    assert align_up(1080u32, 32u32) == 1088u32
+    assert align_up(1440u32, 32u32) == 1440u32
+    assert align_up(360u32, 32u32) == 384u32
+
+    assert is_keyframe_type(FRAME_I)
+    assert is_keyframe_type(FRAME_IDR)
+    assert is_keyframe_type(FRAME_I | FRAME_IDR | FRAME_REF)
+    assert !is_keyframe_type(FRAME_REF)
+    assert !is_keyframe_type(0u16)
+
+    // All 6 chroma/source combinations tested in encode_windows_test.go:
+    let p1 = select_profile(.Nv12, .Nv12)?
+    assert p1.codec_profile == PROFILE_MAIN && p1.target_chroma == CHROMA_420 && p1.input_chroma == CHROMA_420 && p1.input_bit_depth == 8u16 && p1.shift == 0u16 && !p1.is_rgb_input
+
+    let p2 = select_profile(.Nv12, .Bgra8)?
+    assert p2.codec_profile == PROFILE_MAIN && p2.target_chroma == CHROMA_420 && p2.input_chroma == CHROMA_444 && p2.input_bit_depth == 8u16 && p2.is_rgb_input
+
+    let p3 = select_profile(.P010, .P010)?
+    assert p3.codec_profile == PROFILE_MAIN10 && p3.target_chroma == CHROMA_420 && p3.input_bit_depth == 10u16 && p3.shift == 1u16 && !p3.is_rgb_input
+
+    let p4 = select_profile(.P010, .Rgb10A2)?
+    assert p4.codec_profile == PROFILE_MAIN10 && p4.target_chroma == CHROMA_420 && p4.input_chroma == CHROMA_444 && p4.input_bit_depth == 10u16 && p4.is_rgb_input
+
+    let p5 = select_profile(.Yuv444, .Bgra8)?
+    assert p5.codec_profile == PROFILE_REXT && p5.target_chroma == CHROMA_444 && p5.target_bit_depth == 8u16 && p5.is_rgb_input
+
+    let p6 = select_profile(.Yuv444P10, .Rgb10A2)?
+    assert p6.codec_profile == PROFILE_REXT && p6.target_chroma == CHROMA_444 && p6.target_bit_depth == 10u16 && p6.input_bit_depth == 10u16 && p6.is_rgb_input
+
+    // Normal bitrate (<= 65535 kbps): multiplier = 1.
+    let brc_30m = compute_brc(30000u32, 120u32)?
+    assert brc_30m.multiplier == 1u16
+    assert brc_30m.target_kbps == 30000u16
+    assert brc_30m.max_kbps == 30000u16
+    assert brc_30m.buffer_size_kb == 32u16  // 30000/8/120 = 31, +1 = 32
+    assert brc_30m.initial_delay_kb == 16u16 // 31/2 + 1 = 16
+
+    // High bitrate (> 65535 kbps): uses BRCParamMultiplier = 3 for 150000 kbps.
+    let brc_150m = compute_brc(150000u32, 120u32)?
+    assert brc_150m.multiplier == 3u16
+    assert brc_150m.target_kbps == 50000u16
+    assert brc_150m.max_kbps == 50000u16
+
+    // Dynamic SetBitrate scaling and ceiling enforcement.
+    assert scale_dynamic_bitrate(8000u32, 1u16)? == 8000u16
+    assert scale_dynamic_bitrate(150000u32, 3u16)? == 50000u16
+    let too_high = try {
+        let _ = scale_dynamic_bitrate(70000u32, 1u16)?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert too_high
+}
+
+test "build_param_buffers writes exact oneVPL 2.x mfxVideoParam and ext buffers" {
+    let cfg = hevc_cfg(.P010, .Rgb10A2)
+    cfg.slices = 4i32
+    cfg.hdr10 = true
+    let bufs = build_param_buffers(cfg)?
+
+    assert bufs.video_param.len() == SIZE_VIDEO_PARAM
+    assert bufs.ext_co.len() == SIZE_EXT_CO
+    assert bufs.ext_co3.len() == SIZE_EXT_CO3
+    assert bufs.has_vsi
+    assert bufs.ext_vsi.len() == SIZE_EXT_VSI
+    assert bufs.aligned_width == 1920u32
+    assert bufs.aligned_height == 1088u32
+    assert bufs.low_power
+    assert bufs.low_delay_brc
+
+    let vp = bufs.video_param.view_of()
+    assert test_u16_le(vp, VP_ASYNC_DEPTH) == 1u16
+    assert test_u16_le(vp, VP_IO_PATTERN) == IO_IN_VIDEO_MEMORY
+    assert test_u16_le(vp, VP_MFX + MFX_LOW_POWER) == CODING_OPTION_ON
+    assert test_u16_le(vp, VP_MFX + MFX_BRC_MULT) == 1u16
+    assert test_u32_le(vp, VP_MFX + MFX_CODEC_ID) == CODEC_HEVC
+    assert test_u16_le(vp, VP_MFX + MFX_CODEC_PROFILE) == PROFILE_MAIN10
+    assert test_u16_le(vp, VP_MFX + MFX_TARGET_USAGE) == TARGET_BEST_SPEED
+    assert test_u16_le(vp, VP_MFX + MFX_GOP_PIC_SIZE) == 0xffffu16
+    assert test_u16_le(vp, VP_MFX + MFX_GOP_REF_DIST) == 1u16
+    assert test_u16_le(vp, VP_MFX + MFX_RATE_CONTROL) == RC_CBR
+    assert test_u16_le(vp, VP_MFX + MFX_TARGET_KBPS) == 30000u16
+    assert test_u16_le(vp, VP_MFX + MFX_NUM_SLICE) == 4u16
+    assert test_u16_le(vp, VP_MFX + MFX_NUM_REF_FRAME) == 1u16
+
+    let fi = VP_MFX + MFX_FRAME_INFO
+    assert test_u16_le(vp, fi + FI_BIT_DEPTH_LUMA) == 10u16
+    assert test_u16_le(vp, fi + FI_BIT_DEPTH_CHROMA) == 10u16
+    assert test_u16_le(vp, fi + FI_SHIFT) == 0u16
+    assert test_u32_le(vp, fi + FI_FOURCC) == FOURCC_A2RGB10
+    assert test_u16_le(vp, fi + FI_WIDTH) == 1920u16
+    assert test_u16_le(vp, fi + FI_HEIGHT) == 1088u16
+    assert test_u16_le(vp, fi + FI_CROP_W) == 1920u16
+    assert test_u16_le(vp, fi + FI_CROP_H) == 1080u16
+    assert test_u32_le(vp, fi + FI_FRAME_RATE_N) == 120u32
+    assert test_u32_le(vp, fi + FI_FRAME_RATE_D) == 1u32
+    assert test_u16_le(vp, fi + FI_PIC_STRUCT) == PIC_PROGRESSIVE
+    assert test_u16_le(vp, fi + FI_CHROMA_FORMAT) == CHROMA_444
+
+    let co3 = bufs.ext_co3.view_of()
+    assert test_u32_le(co3, 0u64) == EXT_CO3
+    assert test_u32_le(co3, 4u64) == 512u32
+    assert test_u16_le(co3, CO3_TARGET_CHROMA_PLUS1) == CHROMA_420 + 1u16
+    assert test_u16_le(co3, CO3_TARGET_DEPTH_LUMA) == 10u16
+    assert test_u16_le(co3, CO3_TARGET_DEPTH_CHROMA) == 10u16
+    assert test_u16_le(co3, CO3_LOW_DELAY_BRC) == CODING_OPTION_ON
+
+    let co = bufs.ext_co.view_of()
+    assert test_u32_le(co, 0u64) == EXT_CO
+    assert test_u32_le(co, 4u64) == 64u32
+    assert test_u16_le(co, CO_NAL_HRD_CONFORMANCE) == CODING_OPTION_OFF
+
+    // P010 input sets fiShift = 1 and omits RGB target override in CO3.
+    let p010_bufs = build_param_buffers(hevc_cfg(.P010, .P010))?
+    assert !p010_bufs.has_vsi && p010_bufs.ext_vsi.len() == 0u64
+    assert test_u16_le(p010_bufs.video_param.view_of(), fi + FI_SHIFT) == 1u16
+    assert test_u16_le(p010_bufs.ext_co3.view_of(), CO3_TARGET_CHROMA_PLUS1) == 0u16
+}
+
+test "config validation enforces Intel adapter and HEVC constraints" {
+    let intel = intel_adapter()
+    validate_config(intel, hevc_cfg(.Nv12, .Nv12))?
+    validate_config(intel, hevc_cfg(.Yuv444, .Bgra8))?
+    validate_config(intel, hevc_cfg(.Yuv444P10, .Rgb10A2))?
+
+    // Non-Intel adapter rejected.
+    let amd = planck.gpu.Adapter {
+        luid: planck.gpu.Luid.new(2u64),
+        vendor: planck.gpu.Vendor.amd(),
+        device_id: 0x73dfu32,
+        name: "AMD Radeon RX 6700 XT",
+        vram_bytes: 0u64,
+        software: false,
+    }
+    let bad_vendor = try {
+        validate_config(amd, hevc_cfg(.Nv12, .Nv12))?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert bad_vendor
+
+    // Non-HEVC rejected.
+    let av1_cfg = hevc_cfg(.Nv12, .Nv12)
+    av1_cfg.codec = .Av1
+    let bad_codec = try {
+        validate_config(intel, av1_cfg)?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert bad_codec
+
+    // Intra refresh & sub-frame rejected.
+    let ir_cfg = hevc_cfg(.Nv12, .Nv12)
+    ir_cfg.intra_refresh_period = 30i32
+    let bad_ir = try {
+        validate_config(intel, ir_cfg)?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert bad_ir
+
+    let info = backend_info()
+    assert info.name == "oneVPL"
+    assert info.vendor == planck.gpu.Vendor.intel()
+}
+
+test "platform behavior returns UnsupportedPlatform on non-Windows hosts" {
+    provide { Native } {
+        let null_open = try {
+            let e = Encoder.open(0u64, intel_adapter(), hevc_cfg(.Nv12, .Nv12))?
+            e.close()
+            false
+        } catch {
+            Error { kind: .InvalidConfig, .. } => true
+            Error { .. } => false
+        }
+        assert null_open
+
+        if !is_windows() {
+            assert !runtime_available()
+
+            let probe_unsup = try {
+                let _ = probe_summary()?
+                false
+            } catch {
+                Error { kind: .UnsupportedPlatform, .. } => true
+                Error { .. } => false
+            }
+            assert probe_unsup
+
+            let open_unsup = try {
+                let e = Encoder.open(0x2000u64, intel_adapter(), hevc_cfg(.Nv12, .Nv12))?
+                e.close()
+                false
+            } catch {
+                Error { kind: .UnsupportedPlatform, .. } => true
+                Error { .. } => false
+            }
+            assert open_unsup
+        }
+    }
+}

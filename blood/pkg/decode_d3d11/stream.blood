@@ -1,0 +1,480 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood bitstream preflight, HEVC reference-invalidation validation
+/// (reusing `planck.decode_vt` and `planck.codec_hevc`), AV1 sequence inspection,
+/// D3D11 surface-pool tracking, latency statistics, and luma PSNR math.
+namespace planck.decode_d3d11
+
+// ============================================================================
+// Bitstream Preflight & Reference-Invalidation Validation
+// ============================================================================
+
+/// Summary produced by preflighting one HEVC Annex B access unit or AV1
+/// temporal unit before submitting it to Media Foundation.
+@derive(Copy, Eq, Show)
+pub struct AccessUnitInfo {
+    pub codec: planck.encode.Codec,
+    pub is_keyframe: bool,
+    pub has_config: bool,
+    pub ten_bit: bool,
+    pub width: u32,
+    pub height: u32,
+    pub unit_count: u32,
+}
+
+/// Validates one access unit before passing it to Media Foundation:
+/// - Rejects empty payloads (`d3d11: empty access unit`)
+/// - For HEVC: scans Annex B NALs, validates any VPS/SPS/PPS headers via
+///   `planck.codec_hevc` (rejecting truncated garbage such as
+///   `{0,0,0,1,0x40,0x01,0xff,0xff}` from `TestRejectsGarbage`), and extracts
+///   visible dimensions + 8/10-bit profile.
+/// - For AV1: parses OBUs via `planck.decode_vt.split_obu_spans`, validates any
+///   Sequence Header via `planck.decode_vt.parse_av1_sequence`, and detects
+///   8-bit vs 10-bit output.
+pub fn preflight_access_unit(codec: planck.encode.Codec, au: [u8]) -> AccessUnitInfo fails { Error } {
+    if au.len() == 0u64 {
+        fail Error {
+            kind: .Bitstream,
+            hresult: 0u32,
+            detail: "d3d11: empty access unit",
+        }
+    }
+    match codec {
+        .Hevc => preflight_hevc(au)?
+        .Av1 => preflight_av1(au)?
+        .H264 | .PyroWave => fail Error {
+            kind: .Unsupported,
+            hresult: 0u32,
+            detail: "d3d11: unsupported codec ${codec.label()}",
+        }
+    }
+}
+
+priv fn preflight_hevc(au: [u8]) -> AccessUnitInfo fails { Error } {
+    let spans = planck.codec_hevc.nal_spans(au)
+    if spans.len() == 0u64 {
+        fail Error {
+            kind: .Bitstream,
+            hresult: 0u32,
+            detail: "d3d11: HEVC access unit contains no Annex B NAL units",
+        }
+    }
+    let has_vps = false
+    let has_sps = false
+    let has_pps = false
+    let has_vcl = false
+    let is_key = false
+    let ten_bit = false
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+
+    for sp in spans {
+        let nal = au[sp.start..sp.end]
+        if nal.len() < 2u64 {
+            fail Error {
+                kind: .Bitstream,
+                hresult: 0u32,
+                detail: "d3d11: truncated HEVC NAL header",
+            }
+        }
+        let typ = planck.codec_hevc.nal_type(nal)
+        if typ == planck.codec_hevc.NAL_VPS {
+            let _ = try {
+                planck.codec_hevc.parse_vps(nal)?
+            } catch {
+                planck.codec_hevc.Error { detail, .. } => fail Error {
+                    kind: .Bitstream,
+                    hresult: 0u32,
+                    detail: "d3d11: malformed HEVC VPS: $detail",
+                }
+            }
+            has_vps = true
+        } else if typ == planck.codec_hevc.NAL_SPS {
+            let sps = try {
+                planck.codec_hevc.parse_sps(nal)?
+            } catch {
+                planck.codec_hevc.Error { detail, .. } => fail Error {
+                    kind: .Bitstream,
+                    hresult: 0u32,
+                    detail: "d3d11: malformed HEVC SPS: $detail",
+                }
+            }
+            let vis = sps.visible_size()
+            width = vis.0
+            height = vis.1
+            ten_bit = sps.bit_depth_luma > 8u32
+            has_sps = true
+        } else if typ == planck.codec_hevc.NAL_PPS {
+            let _ = try {
+                planck.codec_hevc.parse_pps(nal)?
+            } catch {
+                planck.codec_hevc.Error { detail, .. } => fail Error {
+                    kind: .Bitstream,
+                    hresult: 0u32,
+                    detail: "d3d11: malformed HEVC PPS: $detail",
+                }
+            }
+            has_pps = true
+        } else if typ < planck.codec_hevc.NAL_VPS {
+            has_vcl = true
+            if planck.codec_hevc.is_irap(typ) {
+                is_key = true
+            }
+        }
+    }
+
+    if !has_vcl {
+        fail Error {
+            kind: .Bitstream,
+            hresult: 0u32,
+            detail: "d3d11: HEVC access unit has no VCL slice NALs",
+        }
+    }
+
+    AccessUnitInfo {
+        codec: .Hevc,
+        is_keyframe: is_key,
+        has_config: has_vps && has_sps && has_pps,
+        ten_bit,
+        width,
+        height,
+        unit_count: spans.len().to_u32(),
+    }
+}
+
+priv fn preflight_av1(tu: [u8]) -> AccessUnitInfo fails { Error } {
+    let obus = try {
+        planck.decode_vt.split_obu_spans(tu)?
+    } catch {
+        planck.decode_vt.Error { detail, .. } => fail Error {
+            kind: .Bitstream,
+            hresult: 0u32,
+            detail: "d3d11: malformed AV1 temporal unit: $detail",
+        }
+    }
+    if obus.len() == 0u64 {
+        fail Error {
+            kind: .Bitstream,
+            hresult: 0u32,
+            detail: "d3d11: AV1 temporal unit has no OBUs",
+        }
+    }
+
+    let has_seq = false
+    let has_frame = false
+    let ten_bit = false
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+
+    for o in obus {
+        if o.typ == planck.decode_vt.OBU_SEQUENCE_HEADER {
+            let seq = try {
+                planck.decode_vt.parse_av1_sequence(tu[o.payload_start..o.payload_end])?
+            } catch {
+                planck.decode_vt.Error { detail, .. } => fail Error {
+                    kind: .Bitstream,
+                    hresult: 0u32,
+                    detail: "d3d11: malformed AV1 sequence header: $detail",
+                }
+            }
+            has_seq = true
+            ten_bit = seq.high_bit_depth
+            width = seq.width
+            height = seq.height
+        } else if o.typ == planck.decode_vt.OBU_FRAME || o.typ == planck.decode_vt.OBU_FRAME_HEADER {
+            has_frame = true
+        }
+    }
+
+    if !has_frame {
+        fail Error {
+            kind: .Bitstream,
+            hresult: 0u32,
+            detail: "d3d11: AV1 temporal unit has no frame OBU",
+        }
+    }
+
+    AccessUnitInfo {
+        codec: .Av1,
+        is_keyframe: has_seq,
+        has_config: has_seq,
+        ten_bit,
+        width,
+        height,
+        unit_count: obus.len().to_u32(),
+    }
+}
+
+/// Stateful HEVC reference-invalidation stream validator reusing
+/// `planck.decode_vt.HevcRefTracker`. Tracks total frames, IDRs, recovered
+/// reference-invalidated pictures after packet loss, and missing-reference hits.
+pub struct HevcRefValidator {
+    priv inner: planck.decode_vt.HevcRefTracker,
+    pub total_frames: u32,
+    pub idr_frames: u32,
+    pub ref_invalidated_frames: u32,
+    pub missing_ref_frames: u32,
+    pub last_poc: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn HevcRefValidator.new() -> HevcRefValidator {
+    HevcRefValidator {
+        inner: planck.decode_vt.HevcRefTracker.new(),
+        total_frames: 0u32,
+        idr_frames: 0u32,
+        ref_invalidated_frames: 0u32,
+        missing_ref_frames: 0u32,
+        last_poc: 0i32,
+        width: 0u32,
+        height: 0u32,
+    }
+}
+
+/// Inspects one HEVC Annex B access unit and updates reference-invalidation stats.
+pub fn HevcRefValidator.inspect(
+    mut v: HevcRefValidator,
+    au: [u8],
+) -> planck.decode_vt.HevcPictureInfo fails { Error } {
+    let info = try {
+        v.inner.inspect_au(au)?
+    } catch {
+        planck.decode_vt.Error { detail, .. } => fail Error {
+            kind: .Bitstream,
+            hresult: 0u32,
+            detail: "d3d11: $detail",
+        }
+    }
+    v.total_frames += 1u32
+    if info.is_idr {
+        v.idr_frames += 1u32
+    }
+    if info.ref_invalidated {
+        v.ref_invalidated_frames += 1u32
+    }
+    if info.missing_refs.len() > 0u64 {
+        v.missing_ref_frames += 1u32
+    }
+    v.last_poc = info.poc
+    v.width = info.width
+    v.height = info.height
+    info
+}
+
+// ============================================================================
+// Surface Pool Tracker (Checked-out D3D11 Texture Slices / IMFSample Refs)
+// ============================================================================
+
+/// One checked-out D3D11 decoded picture tracked by `SurfacePool`.
+@derive(Copy, Eq, Show)
+pub struct Lease {
+    pub sample_ref: u64,
+    pub texture: u64,
+    pub slice: u32,
+    pub pts: i64,
+}
+
+/// Tracks live checked-out Media Foundation `IMFSample` / D3D11 texture array
+/// slice leases so callers cannot silently exhaust the decoder's DPB pool.
+pub struct SurfacePool {
+    priv capacity: u32,
+    priv active: Vec<Lease>,
+    priv peak_in_flight: u32,
+    priv total_acquired: u64,
+    priv total_released: u64,
+    priv dropped_late: u64,
+}
+
+pub fn SurfacePool.new(capacity: u32) -> SurfacePool {
+    let cap = if capacity == 0u32 { 16u32 } else { capacity }
+    SurfacePool {
+        capacity: cap,
+        active: Vec.with_capacity(cap.to_u64()),
+        peak_in_flight: 0u32,
+        total_acquired: 0u64,
+        total_released: 0u64,
+        dropped_late: 0u64,
+    }
+}
+
+pub fn SurfacePool.capacity(p: SurfacePool) -> u32 { p.capacity }
+pub fn SurfacePool.in_flight(p: SurfacePool) -> u32 { p.active.len().to_u32() }
+pub fn SurfacePool.peak_in_flight(p: SurfacePool) -> u32 { p.peak_in_flight }
+pub fn SurfacePool.total_acquired(p: SurfacePool) -> u64 { p.total_acquired }
+pub fn SurfacePool.total_released(p: SurfacePool) -> u64 { p.total_released }
+pub fn SurfacePool.dropped_late(p: SurfacePool) -> u64 { p.dropped_late }
+pub fn SurfacePool.is_exhausted(p: SurfacePool) -> bool { p.active.len().to_u32() >= p.capacity }
+
+/// Records a newly acquired `IMFSample` / texture slice lease.
+pub fn SurfacePool.acquire(
+    mut p: SurfacePool,
+    sample_ref: u64,
+    texture: u64,
+    slice: u32,
+    pts: i64,
+) fails { Error } {
+    if p.is_exhausted() {
+        fail Error {
+            kind: .PoolExhausted,
+            hresult: HR_MF_E_NOTACCEPTING,
+            detail: "d3d11: decoder surface pool exhausted (${p.active.len()}/${p.capacity} checked out)",
+        }
+    }
+    p.active.push(Lease { sample_ref, texture, slice, pts })
+    p.total_acquired += 1u64
+    let cur = p.active.len().to_u32()
+    if cur > p.peak_in_flight {
+        p.peak_in_flight = cur
+    }
+}
+
+/// Records `delta` superseded late pictures dropped inside `Decode`.
+pub fn SurfacePool.record_dropped(mut p: SurfacePool, delta: u64) {
+    p.dropped_late += delta
+}
+
+/// Releases the lease matching `sample_ref`. Returns true if it was active.
+pub fn SurfacePool.release(mut p: SurfacePool, sample_ref: u64) -> bool {
+    if sample_ref == 0u64 {
+        return false
+    }
+    let kept: Vec<Lease> = Vec.with_capacity(p.active.len())
+    let found = false
+    for lease in p.active {
+        if !found && lease.sample_ref == sample_ref {
+            found = true
+        } else {
+            kept.push(lease)
+        }
+    }
+    if found {
+        p.active = move kept
+        p.total_released += 1u64
+    }
+    found
+}
+
+/// Drains all remaining active `sample_ref`s (used on `Decoder.close`).
+pub fn SurfacePool.drain_refs(mut p: SurfacePool) -> Vec<u64> {
+    let refs: Vec<u64> = Vec.with_capacity(p.active.len())
+    for lease in p.active {
+        refs.push(lease.sample_ref)
+    }
+    p.active.clear()
+    refs
+}
+
+// ============================================================================
+// Decode Latency Statistics & Luma PSNR Helper
+// ============================================================================
+
+/// Summary snapshot of decode latency samples in nanoseconds.
+@derive(Copy, Eq, Show)
+pub struct LatencySummary {
+    pub count: u64,
+    pub min_ns: u64,
+    pub max_ns: u64,
+    pub mean_ns: u64,
+    pub p50_ns: u64,
+    pub p95_ns: u64,
+    pub p99_ns: u64,
+}
+
+/// Bounded ring/buffer of per-frame decode latencies (matching `bench.Samples`
+/// usage in `pkg/decode/d3d11/d3d11_windows_test.go`).
+pub struct LatencyStats {
+    priv samples: Vec<u64>,
+    priv sum_ns: u64,
+    priv min_ns: u64,
+    priv max_ns: u64,
+    priv count: u64,
+}
+
+pub fn LatencyStats.new() -> LatencyStats {
+    LatencyStats {
+        samples: [],
+        sum_ns: 0u64,
+        min_ns: 0u64,
+        max_ns: 0u64,
+        count: 0u64,
+    }
+}
+
+pub fn LatencyStats.record(mut s: LatencyStats, latency_ns: u64) {
+    if s.count == 0u64 {
+        s.min_ns = latency_ns
+        s.max_ns = latency_ns
+    } else {
+        if latency_ns < s.min_ns { s.min_ns = latency_ns }
+        if latency_ns > s.max_ns { s.max_ns = latency_ns }
+    }
+    s.count += 1u64
+    s.sum_ns += latency_ns
+    s.samples.push(latency_ns)
+}
+
+pub fn LatencyStats.summarize(s: LatencyStats) -> LatencySummary {
+    if s.count == 0u64 {
+        return LatencySummary {
+            count: 0u64,
+            min_ns: 0u64,
+            max_ns: 0u64,
+            mean_ns: 0u64,
+            p50_ns: 0u64,
+            p95_ns: 0u64,
+            p99_ns: 0u64,
+        }
+    }
+    let sorted: Vec<u64> = s.samples.view_of().to_vec()
+    sorted.sort()
+    let n = sorted.len()
+    LatencySummary {
+        count: s.count,
+        min_ns: s.min_ns,
+        max_ns: s.max_ns,
+        mean_ns: s.sum_ns / s.count,
+        p50_ns: percentile_sorted(sorted.view_of(), 50u64, n),
+        p95_ns: percentile_sorted(sorted.view_of(), 95u64, n),
+        p99_ns: percentile_sorted(sorted.view_of(), 99u64, n),
+    }
+}
+
+priv fn percentile_sorted(sorted: [u64], pct: u64, n: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    let idx = ((n - 1u64) * pct) / 100u64
+    sorted[idx]
+}
+
+/// Computes luma PSNR in dB against an 8-bit reference luma plane (`ref_y`).
+/// When `p010` is true, `got_y` is MSB-aligned 16-bit LE P010 luma scaled by
+/// `/ 256.0` (exact parity with `lumaPSNR` in `d3d11_windows_test.go`).
+pub fn luma_psnr_db(got_y: [u8], ref_y: [u8], p010: bool) -> f64 fails { Error } {
+    let pixels = ref_y.len()
+    let needed = if p010 { pixels * 2u64 } else { pixels }
+    if pixels == 0u64 || got_y.len() < needed {
+        fail Error {
+            kind: .InvalidConfig,
+            hresult: 0u32,
+            detail: "d3d11: luma_psnr_db plane size mismatch",
+        }
+    }
+    let se: f64 = 0.0
+    for i in 0u64..pixels {
+        let got: f64 = if p010 {
+            let lo = got_y[i * 2u64].to_u32()
+            let hi = got_y[i * 2u64 + 1u64].to_u32()
+            ((lo | (hi << 8u32)).to_f64()) / 256.0
+        } else {
+            got_y[i].to_f64()
+        }
+        let diff = got - ref_y[i].to_f64()
+        se += diff * diff
+    }
+    let mse = se / pixels.to_f64()
+    let clamped = if mse > 1e-9 { mse } else { 1e-9 }
+    10.0 * std.f64.log10((255.0 * 255.0) / clamped)
+}
