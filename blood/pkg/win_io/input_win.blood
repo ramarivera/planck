@@ -1,0 +1,548 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// Windows input injection (`SendInput`), Secure Attention Sequence (`SendSAS`),
+/// low-level keyboard hook (`WH_KEYBOARD_LL`) decoding, and raw mouse/pointer grab.
+///
+/// Ported from `pkg/input/inject_windows.go`, `pkg/input/sas_windows.go`,
+/// `cmd/planck-client/syskeys_windows.go`, and `cmd/planck-client/pointer_windows.go`.
+namespace planck.win_io
+
+// --- Win32 SendInput constants (`pkg/input/inject_windows.go`) ---
+pub const INPUT_MOUSE: u32 = 0u32
+pub const INPUT_KEYBOARD: u32 = 1u32
+
+pub const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001u32
+pub const KEYEVENTF_KEYUP: u32 = 0x0002u32
+pub const KEYEVENTF_SCANCODE: u32 = 0x0008u32
+
+pub const MOUSEEVENTF_MOVE: u32 = 0x0001u32
+pub const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002u32
+pub const MOUSEEVENTF_LEFTUP: u32 = 0x0004u32
+pub const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008u32
+pub const MOUSEEVENTF_RIGHTUP: u32 = 0x0010u32
+pub const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020u32
+pub const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040u32
+pub const MOUSEEVENTF_XDOWN: u32 = 0x0080u32
+pub const MOUSEEVENTF_XUP: u32 = 0x0100u32
+pub const MOUSEEVENTF_WHEEL: u32 = 0x0800u32
+pub const MOUSEEVENTF_HWHEEL: u32 = 0x1000u32
+pub const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000u32
+pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000u32
+
+pub const XBUTTON1: u32 = 1u32
+pub const XBUTTON2: u32 = 2u32
+
+// --- WH_KEYBOARD_LL and RAWMOUSE flags ---
+pub const LLKHF_EXTENDED: u32 = 0x01u32
+pub const LLKHF_INJECTED: u32 = 0x10u32
+pub const LLKHF_UP: u32 = 0x80u32
+
+pub const RI_MOUSE_MOVE_ABSOLUTE: u16 = 0x0001u16
+pub const RI_MOUSE_BUTTON_4_DOWN: u16 = 0x0040u16
+pub const RI_MOUSE_BUTTON_4_UP: u16 = 0x0080u16
+pub const RI_MOUSE_BUTTON_5_DOWN: u16 = 0x0100u16
+pub const RI_MOUSE_BUTTON_5_UP: u16 = 0x0200u16
+
+/// Encoded Win32 `KEYBDINPUT` payload ready for `SendInput`.
+@derive(Copy, Eq, Show)
+pub struct WinKeyRecord {
+    pub vk: u16 = 0u16,
+    pub scan: u16 = 0u16,
+    pub flags: u32 = 0u32,
+    pub extra_info: u64 = 0u64,
+}
+
+/// Encoded Win32 `MOUSEINPUT` payload ready for `SendInput`.
+@derive(Copy, Eq, Show)
+pub struct WinMouseRecord {
+    pub dx: i32 = 0i32,
+    pub dy: i32 = 0i32,
+    pub mouse_data: u32 = 0u32,
+    pub flags: u32 = 0u32,
+    pub extra_info: u64 = 0u64,
+}
+
+/// Builds a Win32 `KEYBDINPUT` record from a Planck `KeyEvent`, preferring
+/// Set-1 scan codes when `windows_scan` has one and falling back to VK-only
+/// (e.g. Pause, Lang1, Lang2). Tags `extra_info` with `INJECT_MARKER`.
+pub fn build_win_key_record(ev: planck.input.KeyEvent) -> WinKeyRecord fails { Error } {
+    let .Some((scan, ext, vk)) = planck.input.windows_scan(ev.usage) else {
+        fail Error.Unsupported { detail: "input: unsupported HID usage ${ev.usage}" }
+    }
+    let out_vk: u16 = 0u16
+    let out_scan: u16 = 0u16
+    let flags: u32 = 0u32
+    if scan != 0u8 {
+        out_scan = scan.to_u16()
+        flags = KEYEVENTF_SCANCODE
+    } else {
+        out_vk = vk.to_u16()
+    }
+    if ext {
+        flags |= KEYEVENTF_EXTENDEDKEY
+    }
+    if !ev.pressed {
+        flags |= KEYEVENTF_KEYUP
+    }
+    WinKeyRecord {
+        vk: out_vk,
+        scan: out_scan,
+        flags,
+        extra_info: planck.input.INJECT_MARKER.to_u64(),
+    }
+}
+
+/// Maps a Planck `MouseButton` transition to `(flags, mouse_data)`.
+pub fn win_button_flags(b: planck.input.MouseButton) -> (u32, u32) fails { Error } {
+    let down = b.pressed
+    match b.button {
+        .Left => (if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }, 0u32),
+        .Right => (if down { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_RIGHTUP }, 0u32),
+        .Middle => (if down { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP }, 0u32),
+        .X1 => (if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON1),
+        .X2 => (if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON2),
+        .Unknown(_) => fail Error.InvalidArg { detail: "input: invalid mouse button" },
+    }
+}
+
+/// Builds a `WinMouseRecord` for an absolute move targeting `display` within
+/// `desktop` (`MOUSEEVENTF_VIRTUALDESK` when both rects are positive, else primary).
+pub fn build_win_abs_move(
+    m: planck.input.MouseMoveAbs,
+    display: planck.input.Rect,
+    desktop: planck.input.Rect,
+) -> WinMouseRecord {
+    if display.w <= 0i32 || display.h <= 0i32 || desktop.w <= 0i32 || desktop.h <= 0i32 {
+        return WinMouseRecord {
+            dx: m.x.to_i32(),
+            dy: m.y.to_i32(),
+            mouse_data: 0u32,
+            flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+            extra_info: planck.input.INJECT_MARKER.to_u64(),
+        }
+    }
+    let dx = planck.input.virtual_desk_abs(m.x, display.x, display.w, desktop.x, desktop.w)
+    let dy = planck.input.virtual_desk_abs(m.y, display.y, display.h, desktop.y, desktop.h)
+    WinMouseRecord {
+        dx,
+        dy,
+        mouse_data: 0u32,
+        flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        extra_info: planck.input.INJECT_MARKER.to_u64(),
+    }
+}
+
+/// Builds a `WinMouseRecord` for a relative pointer move.
+pub fn build_win_rel_move(m: planck.input.MouseMoveRel) -> WinMouseRecord {
+    WinMouseRecord {
+        dx: m.dx.to_i32(),
+        dy: m.dy.to_i32(),
+        mouse_data: 0u32,
+        flags: MOUSEEVENTF_MOVE,
+        extra_info: planck.input.INJECT_MARKER.to_u64(),
+    }
+}
+
+/// Builds a `WinMouseRecord` for a button press/release.
+pub fn build_win_button(b: planck.input.MouseButton) -> WinMouseRecord fails { Error } {
+    let (flags, data) = win_button_flags(b)?
+    WinMouseRecord {
+        dx: 0i32,
+        dy: 0i32,
+        mouse_data: data,
+        flags,
+        extra_info: planck.input.INJECT_MARKER.to_u64(),
+    }
+}
+
+/// Builds 0, 1, or 2 `WinMouseRecord`s for vertical (`dy`) and horizontal (`dx`) wheel deltas.
+pub fn build_win_wheel(w: planck.input.MouseWheel) -> Vec<WinMouseRecord> {
+    let out: Vec<WinMouseRecord> = []
+    if w.dy != 0i16 {
+        out.push(WinMouseRecord {
+            dx: 0i32,
+            dy: 0i32,
+            mouse_data: w.dy.to_i32().to_u32(),
+            flags: MOUSEEVENTF_WHEEL,
+            extra_info: planck.input.INJECT_MARKER.to_u64(),
+        })
+    }
+    if w.dx != 0i16 {
+        out.push(WinMouseRecord {
+            dx: 0i32,
+            dy: 0i32,
+            mouse_data: w.dx.to_i32().to_u32(),
+            flags: MOUSEEVENTF_HWHEEL,
+            extra_info: planck.input.INJECT_MARKER.to_u64(),
+        })
+    }
+    out
+}
+
+/// Converts Windows `SPI_GETKEYBOARDDELAY` (`0..=3`) and `SPI_GETKEYBOARDSPEED`
+/// (`0..=31`, mapping ~2.5..30 chars/sec) into `(delay_ns, interval_ns)`.
+pub fn keyboard_repeat_from_spi(delay_val: u32, speed_val: u32) -> (u64, u64) {
+    let delay_ns = if delay_val <= 3u32 {
+        (delay_val.to_u64() + 1u64) * 250_000_000u64
+    } else {
+        planck.input.DEFAULT_REPEAT_DELAY_NS
+    }
+    let interval_ns = if speed_val <= 31u32 {
+        let rate = 2.5 + 27.5 * (speed_val.to_f64() / 31.0)
+        (1_000_000_000.0 / rate).to_u64()
+    } else {
+        planck.input.DEFAULT_REPEAT_INTERVAL_NS
+    }
+    (delay_ns, interval_ns)
+}
+
+/// Returns `SendSAS`'s `AsUser` argument: `0` (FALSE) for LocalSystem service
+/// hosts, `1` (TRUE) for normal user processes (`pkg/input/sas_windows.go`).
+@inline
+pub fn sas_as_user_flag(running_as_system: bool) -> u32 {
+    if running_as_system { 0u32 } else { 1u32 }
+}
+
+/// Triggers the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) via `sas.dll!SendSAS`.
+pub fn send_sas() needs { Native } fails { Error } {
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.input_send_sas(mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "input_send_sas", err_buf.view_of())
+    }
+}
+
+/// Windows `SendInput` host injector tracking key repeat, multi-monitor target
+/// rects, optional mouse trace diagnostics, and automatic desktop resync retry.
+pub struct SendInputInjector {
+    pub repeat: planck.input.KeyRepeat,
+    pub display: planck.input.Rect,
+    pub desktop: planck.input.Rect,
+    pub resync_on_fail: bool,
+    pub trace_enabled: bool,
+    pub trace_log: Vec<planck.input.SentMouse>,
+    pub closed: bool,
+}
+
+/// Creates a `SendInputInjector`, querying Windows keyboard repeat settings
+/// via `SystemParametersInfoW` when running on Windows (defaulting cleanly otherwise).
+pub fn SendInputInjector.new() -> SendInputInjector needs { Native } {
+    let d_val: u32 = 1u32
+    let s_val: u32 = 31u32
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(128u64)
+    let rc = Native.input_get_repeat_params(
+        mut d_val,
+        mut s_val,
+        mut win32_err,
+        mut err_buf.slice_mut(0u64, 128u64),
+    )
+    let (delay_ns, interval_ns) = if rc == RC_OK {
+        keyboard_repeat_from_spi(d_val, s_val)
+    } else {
+        (planck.input.DEFAULT_REPEAT_DELAY_NS, planck.input.DEFAULT_REPEAT_INTERVAL_NS)
+    }
+    SendInputInjector {
+        repeat: planck.input.KeyRepeat.new(delay_ns, interval_ns),
+        display: planck.input.Rect {},
+        desktop: planck.input.Rect {},
+        resync_on_fail: true,
+        trace_enabled: false,
+        trace_log: [],
+        closed: false,
+    }
+}
+
+pub fn SendInputInjector.set_target(
+    mut s: SendInputInjector,
+    display: planck.input.Rect,
+    desktop: planck.input.Rect,
+) {
+    s.display = display
+    s.desktop = desktop
+}
+
+pub fn SendInputInjector.close(mut s: SendInputInjector) {
+    s.closed = true
+    s.repeat.stop()
+}
+
+priv fn post_key_native(rec: WinKeyRecord, resync: bool) needs { Native } fails { Error } {
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.input_send_key(
+        rec.vk, rec.scan, rec.flags, rec.extra_info,
+        mut win32_err, mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc == RC_OK {
+        return
+    }
+    if resync && rc != RC_ERR_UNSUPPORTED {
+        let sync_res = try sync_thread_desktop()
+        if sync_res.is_ok() {
+            let rc2 = Native.input_send_key(
+                rec.vk, rec.scan, rec.flags, rec.extra_info,
+                mut win32_err, mut err_buf.slice_mut(0u64, 256u64),
+            )
+            if rc2 == RC_OK {
+                return
+            }
+            fail error_from_sys(rc2, win32_err, "input_send_key", err_buf.view_of())
+        }
+    }
+    fail error_from_sys(rc, win32_err, "input_send_key", err_buf.view_of())
+}
+
+priv fn post_mouse_native(rec: WinMouseRecord, resync: bool) needs { Native } fails { Error } {
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.input_send_mouse(
+        rec.dx, rec.dy, rec.mouse_data, rec.flags, rec.extra_info,
+        mut win32_err, mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc == RC_OK {
+        return
+    }
+    if resync && rc != RC_ERR_UNSUPPORTED {
+        let sync_res = try sync_thread_desktop()
+        if sync_res.is_ok() {
+            let rc2 = Native.input_send_mouse(
+                rec.dx, rec.dy, rec.mouse_data, rec.flags, rec.extra_info,
+                mut win32_err, mut err_buf.slice_mut(0u64, 256u64),
+            )
+            if rc2 == RC_OK {
+                return
+            }
+            fail error_from_sys(rc2, win32_err, "input_send_mouse", err_buf.view_of())
+        }
+    }
+    fail error_from_sys(rc, win32_err, "input_send_mouse", err_buf.view_of())
+}
+
+priv fn SendInputInjector.send_mouse(mut s: SendInputInjector, rec: WinMouseRecord) needs { Native } fails { Error } {
+    let res = try post_mouse_native(rec, s.resync_on_fail)
+    if s.trace_enabled {
+        let err_msg = match res {
+            .Ok(()) => ""
+            .Err(e) => "$e"
+        }
+        s.trace_log.push(planck.input.SentMouse {
+            flags: rec.flags,
+            dx: rec.dx,
+            dy: rec.dy,
+            mouse_data: rec.mouse_data,
+            err: err_msg,
+        })
+    }
+    match res {
+        .Ok(()) => {}
+        .Err(e) => fail e
+    }
+}
+
+/// Injects one validated keyboard/mouse `planck.input.Event` via Win32 `SendInput`.
+/// Gamepad events should be routed through `VigemBus`; `Rumble` returns `.Unsupported`.
+pub fn SendInputInjector.inject(
+    mut s: SendInputInjector,
+    ev: planck.input.Event,
+    now_ns: u64,
+) needs { Native } fails { Error } {
+    if s.closed {
+        fail Error.Closed
+    }
+    let val_res = try ev.validate()
+    if val_res is .Err(e) {
+        fail Error.InvalidArg { detail: "$e" }
+    }
+    match ev.kind {
+        .Key => {
+            let rec = build_win_key_record(ev.key)?
+            let post_res = try post_key_native(rec, s.resync_on_fail)
+            let ok = post_res.is_ok()
+            s.repeat.on_event(ev.key, now_ns, ok)
+            if post_res is .Err(e) {
+                fail e
+            }
+        }
+        .MouseMoveAbs => {
+            let rec = build_win_abs_move(ev.mouse_abs, s.display, s.desktop)
+            s.send_mouse(rec)?
+        }
+        .MouseMoveRel => {
+            s.send_mouse(build_win_rel_move(ev.mouse_rel))?
+        }
+        .MouseButton => {
+            let rec = build_win_button(ev.button)?
+            s.send_mouse(rec)?
+        }
+        .MouseWheel => {
+            let recs = build_win_wheel(ev.wheel)
+            for rec in recs {
+                s.send_mouse(rec)?
+            }
+        }
+        .Gamepad | .Rumble => {
+            fail Error.Unsupported { detail: "input: use VigemBus for gamepad/rumble events" }
+        }
+        .Unknown(_) => {
+            fail Error.InvalidArg { detail: "input: unknown event type" }
+        }
+    }
+}
+
+// --- Client-side WH_KEYBOARD_LL decoding & RAWMOUSE parsing ---
+
+/// Decoded client system-key tap event from `WH_KEYBOARD_LL` (`syskeys_windows.go`).
+@derive(Copy, Eq, Show)
+pub struct WinTapEvent {
+    pub usage: u16 = 0u16,
+    pub down: bool = false,
+    pub chord: u8 = 0u8,
+    pub alt_gr: bool = false,
+}
+
+/// Decodes a `CWinLlHookEvent` into a `WinTapEvent`, rejecting Planck's own
+/// injected keys (`LLKHF_INJECTED` + `INJECT_MARKER`) and Windows' synthetic
+/// E0-prefixed left Shift (`scan == 0x2A && extended`).
+pub fn decode_llhook_event(ev: CWinLlHookEvent) -> Option<WinTapEvent> {
+    if (ev.flags & LLKHF_INJECTED) != 0u32 && ev.extra_info == planck.input.INJECT_MARKER.to_u64() {
+        return .None
+    }
+    let ext = (ev.flags & LLKHF_EXTENDED) != 0u32
+    if ev.scan == 0x2Au32 && ext {
+        return .None
+    }
+    if ev.vk > 0xFFFFu32 {
+        return .None
+    }
+    let .Some(usage) = planck.input.hid_from_windows(ev.vk.to_u16(), ext) else {
+        return .None
+    }
+    .Some(WinTapEvent {
+        usage,
+        down: (ev.flags & LLKHF_UP) == 0u32,
+        chord: (ev.chord & 0xFFu32).to_u8(),
+        alt_gr: ev.alt_gr != 0u32,
+    })
+}
+
+/// Decoded `RAWMOUSE` motion and side-button events (`pointer_windows.go`).
+@derive(Eq, Show)
+pub struct RawMouseParsed {
+    pub has_rel_motion: bool = false,
+    pub dx: i32 = 0i32,
+    pub dy: i32 = 0i32,
+    pub buttons: Vec<planck.input.MouseButton> = [],
+}
+
+/// Parses `RAWMOUSE` fields (`usFlags`, `usButtonFlags`, `lLastX`, `lLastY`).
+pub fn parse_raw_mouse(us_flags: u16, us_button_flags: u16, last_x: i32, last_y: i32) -> RawMouseParsed {
+    let is_abs = (us_flags & RI_MOUSE_MOVE_ABSOLUTE) != 0u16
+    let has_rel_motion = !is_abs && (last_x != 0i32 || last_y != 0i32)
+    let btns: Vec<planck.input.MouseButton> = []
+    if (us_button_flags & RI_MOUSE_BUTTON_4_DOWN) != 0u16 {
+        btns.push(planck.input.MouseButton { button: .X1, pressed: true })
+    }
+    if (us_button_flags & RI_MOUSE_BUTTON_4_UP) != 0u16 {
+        btns.push(planck.input.MouseButton { button: .X1, pressed: false })
+    }
+    if (us_button_flags & RI_MOUSE_BUTTON_5_DOWN) != 0u16 {
+        btns.push(planck.input.MouseButton { button: .X2, pressed: true })
+    }
+    if (us_button_flags & RI_MOUSE_BUTTON_5_UP) != 0u16 {
+        btns.push(planck.input.MouseButton { button: .X2, pressed: false })
+    }
+    RawMouseParsed {
+        has_rel_motion,
+        dx: if has_rel_motion { last_x } else { 0i32 },
+        dy: if has_rel_motion { last_y } else { 0i32 },
+        buttons: btns,
+    }
+}
+
+/// Linear handle owning a `WH_KEYBOARD_LL` thread hook for `target_hwnd`.
+pub linear struct WinKeyHook {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+pub fn WinKeyHook.open(target_hwnd: u64) -> WinKeyHook needs { Native } fails { Error } {
+    if target_hwnd == 0u64 {
+        fail Error.InvalidArg { detail: "input: hook requires non-zero target HWND" }
+    }
+    let err_code: i32 = 0i32
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let opt = Native.input_hook_open(
+        target_hwnd, mut err_code, mut win32_err, mut err_buf.slice_mut(0u64, 256u64),
+    )
+    let .Some(ptr) = opt else {
+        fail error_from_sys(err_code, win32_err, "input_hook_open", err_buf.view_of())
+    }
+    WinKeyHook { ptr }
+}
+
+pub fn WinKeyHook.poll(h: WinKeyHook, timeout_ms: u32) -> Vec<WinTapEvent> needs { Native } fails { Error } {
+    let raw: Vec<CWinLlHookEvent> = Vec.with_capacity(32u64)
+    for _ in 0u64..32u64 {
+        raw.push(CWinLlHookEvent {})
+    }
+    let count = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.input_hook_poll(h.ptr, mut raw.view_of_mut(), mut count, timeout_ms)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "input_hook_poll", [])
+    }
+    let n = count.to_u64()
+    let lim = if n <= 32u64 { n } else { 32u64 }
+    let out: Vec<WinTapEvent> = []
+    for i in 0u64..lim {
+        if decode_llhook_event(raw[i]) is .Some(ev) {
+            out.push(ev)
+        }
+    }
+    out
+}
+
+pub fn WinKeyHook.close(move h: WinKeyHook) needs { Native } {
+    let WinKeyHook { ptr } = move h
+    Native.input_hook_close(ptr)
+}
+
+/// Clips the cursor to `rect` on Windows, or releases clip when `.None`.
+pub fn clip_cursor(rect: Option<planck.input.Rect>) needs { Native } fails { Error } {
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = match rect {
+        .Some(r) => Native.input_clip_cursor(
+            1u32, r.x, r.y, r.x + r.w, r.y + r.h,
+            mut win32_err, mut err_buf.slice_mut(0u64, 256u64),
+        )
+        .None => Native.input_clip_cursor(
+            0u32, 0i32, 0i32, 0i32, 0i32,
+            mut win32_err, mut err_buf.slice_mut(0u64, 256u64),
+        )
+    }
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "input_clip_cursor", err_buf.view_of())
+    }
+}
+
+/// Moves the Windows cursor to screen coordinates `(x, y)`.
+pub fn set_cursor_pos(x: i32, y: i32) needs { Native } fails { Error } {
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.input_set_cursor_pos(x, y, mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "input_set_cursor_pos", err_buf.view_of())
+    }
+}
+
+/// Calls Win32 `ShowCursor` and returns the resulting display counter.
+pub fn show_cursor(show: bool) -> i32 needs { Native } fails { Error } {
+    let cnt: i32 = 0i32
+    let rc = Native.input_show_cursor(if show { 1u32 } else { 0u32 }, mut cnt)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "input_show_cursor", [])
+    }
+    cnt
+}

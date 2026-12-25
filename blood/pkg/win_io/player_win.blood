@@ -1,0 +1,198 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// Windows D3D11/DXGI video player surface, DirectComposition swapchain hooks,
+/// decoder routing, DPI pixel scaling, and hardware encoder API naming.
+///
+/// Ported from `pkg/player/present_windows.go`, `cmd/planck-client/surface_windows.go`,
+/// and `third_party/mygo/gpusurface/gpusurface_windows.go`.
+namespace planck.win_io
+
+/// Windows composes video under UI via DirectComposition (`surface_windows.go`).
+pub const COMPOSE_UNDER_UI: bool = true
+
+/// Triple-buffered DXGI flip-discard swapchain (one on screen, one queued for
+/// DWM, one being rendered).
+pub const WIN_SWAP_CHAIN_BUFFERS: u32 = 3u32
+
+// DXGI format and swapchain constants (`gpusurface_windows.go`).
+pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87u32
+pub const DXGI_FORMAT_NV12: u32 = 103u32
+pub const DXGI_FORMAT_P010: u32 = 104u32
+pub const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4u32
+pub const DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING: u32 = 0x800u32
+pub const DXGI_PRESENT_ALLOW_TEARING: u32 = 0x200u32
+pub const DXGI_MWA_NO_ALT_ENTER: u32 = 2u32
+
+/// Windows hardware decoder route matching `pkg/player/present_windows.go:openDecoder`.
+@derive(Copy, Eq, Show)
+pub enum WinDecoderRoute {
+    MediaFoundationD3D11,
+    PyroWaveD3D11,
+}
+
+/// Selects the Windows video decoder backend for `codec`:
+/// PyroWave uses the D3D11 compute decoder, while HEVC/AV1/H264 use Media Foundation DXVA.
+pub fn select_win_decoder_route(codec: planck.wire.Codec) -> WinDecoderRoute {
+    match codec {
+        .PyroWave => .PyroWaveD3D11,
+        .H264 | .Hevc | .Av1 | .Unknown(_) => .MediaFoundationD3D11,
+    }
+}
+
+/// Returns the human-readable Windows hardware encoder API name for `vendor`
+/// (`cmd/planck-client/surface_windows.go:encoderAPI`).
+pub fn win_encoder_api_name(vendor: planck.gpu.Vendor) -> Option<str> {
+    if vendor.id == planck.gpu.VENDOR_NVIDIA {
+        return .Some("NVENC")
+    }
+    if vendor.id == planck.gpu.VENDOR_AMD {
+        return .Some("AMF")
+    }
+    if vendor.id == planck.gpu.VENDOR_INTEL {
+        return .Some("Quick Sync")
+    }
+    .None
+}
+
+/// Converts window content DIPs to physical pixels at `dpi` (defaulting `0 -> 96`),
+/// matching `cmd/planck-client/surface_windows.go:windowPixels`: `(v * dpi + 48) / 96`.
+pub fn window_pixels_from_dpi(content_w: i32, content_h: i32, dpi: u32) -> (i32, i32) {
+    let eff_dpi = if dpi == 0u32 { 96i32 } else { dpi.to_i32() }
+    let pw = (content_w * eff_dpi + 48i32) / 96i32
+    let ph = (content_h * eff_dpi + 48i32) / 96i32
+    (pw, ph)
+}
+
+/// Configuration for DXGI swapchain tearing and DirectComposition presentation.
+@derive(Copy, Eq, Show)
+pub struct WinPresentMode {
+    pub allow_tearing: bool = false,
+    pub composite: bool = true,
+}
+
+/// Computes `(swap_chain_flags, present_flags)` for a DXGI flip-discard swapchain:
+/// `DXGI_PRESENT_ALLOW_TEARING` is enabled only for non-DirectComposition HWND
+/// swapchains when the adapter supports `DXGI_FEATURE_PRESENT_ALLOW_TEARING`.
+pub fn win_present_flags(mode: WinPresentMode) -> (u32, u32) {
+    if mode.allow_tearing && !mode.composite {
+        return (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_PRESENT_ALLOW_TEARING)
+    }
+    (0u32, 0u32)
+}
+
+/// Surface descriptor returned when opening a Windows D3D11/DXGI player surface.
+@derive(Eq, Show)
+pub struct WinPlayerInfo {
+    pub d3d_device: u64 = 0u64,
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub allow_tearing: bool = false,
+    pub composite: bool = false,
+    pub adapter_name: str = "",
+}
+
+pub fn win_player_info_from_c(c: CWinPlayerInfo) -> WinPlayerInfo {
+    WinPlayerInfo {
+        d3d_device: c.d3d_device,
+        width: c.width,
+        height: c.height,
+        allow_tearing: c.allow_tearing != 0u32,
+        composite: c.composite != 0u32,
+        adapter_name: fixed_cstr(c.adapter_name, c.adapter_name_len.to_u64()),
+    }
+}
+
+/// Linear handle owning a Windows D3D11/DXGI swapchain (+ optional DirectComposition
+/// visual/target) bound to an `HWND`.
+pub linear struct WinPlayerSurface {
+    priv ptr: std.ffi.MutPtr<u8>,
+    pub info: WinPlayerInfo,
+}
+
+pub fn WinPlayerSurface.open(hwnd: u64, composite: bool) -> WinPlayerSurface needs { Native } fails { Error } {
+    if hwnd == 0u64 {
+        fail Error.InvalidArg { detail: "player: non-zero HWND required" }
+    }
+    let c_info = CWinPlayerInfo {}
+    let err_code: i32 = 0i32
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let opt = Native.player_open(
+        hwnd,
+        if composite { 1u32 } else { 0u32 },
+        mut c_info,
+        mut err_code,
+        mut hr,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    let .Some(ptr) = opt else {
+        fail error_from_sys(err_code, hr, "player_open", err_buf.view_of())
+    }
+    WinPlayerSurface { ptr, info: win_player_info_from_c(c_info) }
+}
+
+/// Presents a decoded D3D11 `ID3D11Texture2D` slice (`NV12`, `P010`, or `BGRA8`)
+/// onto the swapchain, matching `pkg/player/present_windows.go:present`.
+pub fn WinPlayerSurface.present_slice(
+    s: WinPlayerSurface,
+    texture_ptr: u64,
+    subresource_slice: u32,
+    width: u32,
+    height: u32,
+) needs { Native } fails { Error } {
+    if texture_ptr == 0u64 || width == 0u32 || height == 0u32 {
+        fail Error.InvalidArg { detail: "player: invalid texture handle or dimensions" }
+    }
+    let (_, p_flags) = win_present_flags(WinPresentMode {
+        allow_tearing: s.info.allow_tearing,
+        composite: s.info.composite,
+    })
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.player_present_slice(
+        s.ptr, texture_ptr, subresource_slice, width, height, 0u32, p_flags,
+        mut hr, mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_sys(rc, hr, "player_present_slice", err_buf.view_of())
+    }
+}
+
+/// Resizes the DXGI swapchain buffers (`width == 0 || height == 0` queries client rect).
+pub fn WinPlayerSurface.resize(mut s: WinPlayerSurface, width: u32, height: u32) needs { Native } fails { Error } {
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.player_resize(s.ptr, width, height, mut hr, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_sys(rc, hr, "player_resize", err_buf.view_of())
+    }
+    if width > 0u32 && height > 0u32 {
+        s.info.width = width
+        s.info.height = height
+    }
+}
+
+/// Queries the DPI of `hwnd` via `user32.dll!GetDpiForWindow`.
+pub fn window_dpi(hwnd: u64) -> u32 needs { Native } fails { Error } {
+    if hwnd == 0u64 {
+        fail Error.InvalidArg { detail: "player: non-zero HWND required" }
+    }
+    let dpi: u32 = 96u32
+    let rc = Native.player_window_dpi(hwnd, mut dpi)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "player_window_dpi", [])
+    }
+    dpi
+}
+
+/// On Windows `gpusurface` does not report display scanout timestamps, so
+/// `nominal_period_ns` returns `0` (`PaceSmooth` falls back to `PaceLowestLatency`).
+@inline
+pub fn win_nominal_period_ns() -> i64 {
+    0i64
+}
+
+pub fn WinPlayerSurface.close(move s: WinPlayerSurface) needs { Native } {
+    let WinPlayerSurface { ptr, info: _ } = move s
+    Native.player_close(ptr)
+}

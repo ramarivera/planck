@@ -1,0 +1,412 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// Windows ViGEmBus virtual gamepad (Xbox 360 / DualShock 4) report packing,
+/// IOCTL encoding, retry state machine, and XInput physical controller capture.
+///
+/// Ported from `pkg/gamepad/vpad_windows.go` and `pkg/gamepad/capture_windows.go`.
+namespace planck.win_io
+
+pub const VIGEM_DRIVER_NAME: str = "Nefarius Virtual Gamepad Emulation Bus"
+pub const VIGEM_INSTALL_HINT: str = "Install ViGEmBus (github.com/nefarius/ViGEmBus/releases) to let clients use gamepads on this machine."
+
+pub const VIGEM_FILE_DEVICE_BUS_EXTENDER: u32 = 0x2Au32
+pub const VIGEM_FILE_READ_DATA: u32 = 1u32
+pub const VIGEM_FILE_WRITE_DATA: u32 = 2u32
+pub const VIGEM_BASE: u32 = 0x801u32
+
+pub const VIGEM_TARGET_XBOX360: u32 = 0u32
+pub const VIGEM_TARGET_DS4: u32 = 2u32
+pub const VIGEM_COMMON_VERSION: u32 = 1u32
+pub const VIGEM_MAX_SERIAL: u32 = 255u32
+
+pub const XBOX360_VID: u16 = 0x045Eu16
+pub const XBOX360_PID: u16 = 0x028Eu16
+pub const DS4_VID: u16 = 0x054Cu16
+pub const DS4_PID: u16 = 0x05C4u16
+
+/// Computes a Windows `CTL_CODE(FILE_DEVICE_BUS_EXTENDER, index, METHOD_BUFFERED, access)`
+/// matching `pkg/gamepad/vpad_windows.go:vigemIoctl`.
+@inline
+pub fn vigem_ioctl(index: u32, access: u32) -> u32 {
+    (VIGEM_FILE_DEVICE_BUS_EXTENDER << 16u32) | (access << 14u32) | (index << 2u32)
+}
+
+pub const IOCTL_VIGEM_PLUGIN_TARGET: u32 = (0x2Au32 << 16u32) | (2u32 << 14u32) | ((0x801u32 + 0x000u32) << 2u32)
+pub const IOCTL_VIGEM_UNPLUG_TARGET: u32 = (0x2Au32 << 16u32) | (2u32 << 14u32) | ((0x801u32 + 0x001u32) << 2u32)
+pub const IOCTL_VIGEM_CHECK_VERSION: u32 = (0x2Au32 << 16u32) | (2u32 << 14u32) | ((0x801u32 + 0x002u32) << 2u32)
+pub const IOCTL_VIGEM_WAIT_DEVICE_READY: u32 = (0x2Au32 << 16u32) | (2u32 << 14u32) | ((0x801u32 + 0x003u32) << 2u32)
+pub const IOCTL_VIGEM_XUSB_NOTIFICATION: u32 = (0x2Au32 << 16u32) | (3u32 << 14u32) | ((0x801u32 + 0x200u32) << 2u32)
+pub const IOCTL_VIGEM_XUSB_SUBMIT_REPORT: u32 = (0x2Au32 << 16u32) | (2u32 << 14u32) | ((0x801u32 + 0x201u32) << 2u32)
+pub const IOCTL_VIGEM_DS4_SUBMIT_REPORT: u32 = (0x2Au32 << 16u32) | (2u32 << 14u32) | ((0x801u32 + 0x202u32) << 2u32)
+pub const IOCTL_VIGEM_DS4_NOTIFICATION: u32 = (0x2Au32 << 16u32) | (2u32 << 14u32) | ((0x801u32 + 0x203u32) << 2u32)
+
+/// Maps a requested `PadType` onto ViGEmBus `(target_type, vid, pid)`.
+/// DualSense maps to DualShock 4 on ViGEmBus, matching `vpad_windows.go`.
+pub fn vigem_target_ids(typ: planck.gamepad.PadType) -> (u32, u16, u16) {
+    match typ {
+        .Xbox360 => (VIGEM_TARGET_XBOX360, XBOX360_VID, XBOX360_PID),
+        .Ds4 | .DualSense => (VIGEM_TARGET_DS4, DS4_VID, DS4_PID),
+    }
+}
+
+/// Packs a 20-byte ViGEmBus `XUSB_SUBMIT_REPORT` little-endian binary payload.
+pub fn pack_xusb_submit_report(serial: u32, s: planck.gamepad.State) -> [u8; 20] {
+    let buf: [u8; 20] = [0u8; 20]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, 20u32)
+    std.bytes.store_u32_le_slice(mut buf, 4u64, serial)
+    std.bytes.store_u16_le_slice(mut buf, 8u64, (s.buttons & 0xFFFFu32).to_u16())
+    buf[10u64] = s.lt
+    buf[11u64] = s.rt
+    std.bytes.store_u16_le_slice(mut buf, 12u64, s.lx.to_u16())
+    std.bytes.store_u16_le_slice(mut buf, 14u64, s.ly.to_u16())
+    std.bytes.store_u16_le_slice(mut buf, 16u64, s.rx.to_u16())
+    std.bytes.store_u16_le_slice(mut buf, 18u64, s.ry.to_u16())
+    buf
+}
+
+/// Packs a 20-byte ViGEmBus `DS4_SUBMIT_REPORT` little-endian binary payload
+/// using `planck.gamepad.to_ds4(s)`.
+pub fn pack_ds4_submit_report(serial: u32, s: planck.gamepad.State) -> [u8; 20] {
+    let r = planck.gamepad.to_ds4(s)
+    let buf: [u8; 20] = [0u8; 20]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, 20u32)
+    std.bytes.store_u32_le_slice(mut buf, 4u64, serial)
+    buf[8u64] = r.thumb_lx
+    buf[9u64] = r.thumb_ly
+    buf[10u64] = r.thumb_rx
+    buf[11u64] = r.thumb_ry
+    std.bytes.store_u16_le_slice(mut buf, 12u64, r.buttons)
+    buf[14u64] = r.special
+    buf[15u64] = r.trigger_l
+    buf[16u64] = r.trigger_r
+    buf
+}
+
+/// Returns `planck.gamepad.PadDriverStatus` for Windows given whether ViGEmBus is present.
+pub fn virtual_pad_status_win(installed: bool) -> planck.gamepad.PadDriverStatus {
+    if !installed {
+        return planck.gamepad.PadDriverStatus {
+            installed: false,
+            driver_name: VIGEM_DRIVER_NAME,
+            supported_types: [],
+            install_hint: VIGEM_INSTALL_HINT,
+        }
+    }
+    planck.gamepad.PadDriverStatus {
+        installed: true,
+        driver_name: VIGEM_DRIVER_NAME,
+        supported_types: [.Xbox360, .Ds4],
+        install_hint: "",
+    }
+}
+
+/// Pure-Blood retry state machine matching `vigemTarget.submit/retry/waitDelivered`:
+/// when ViGEmBus rejects a report with `ERROR_NO_MORE_ITEMS` (no interrupt read
+/// pending), retain the newest state for up to `resubmit_for_ns` (1 s) so button
+/// releases are never dropped.
+pub const VIGEM_RESUBMIT_EVERY_NS: u64 = 1_000_000u64
+pub const VIGEM_RESUBMIT_FOR_NS: u64 = 1_000_000_000u64
+
+@derive(Copy, Eq, Show)
+pub struct VigemResubmitState {
+    pub plugged: bool = true,
+    pub has_pending: bool = false,
+    pub pending: planck.gamepad.State = planck.gamepad.State {},
+    pub retry_until_ns: u64 = 0u64,
+    pub lost: bool = false,
+}
+
+pub fn VigemResubmitState.on_no_more_items(
+    mut st: VigemResubmitState,
+    s: planck.gamepad.State,
+    now_ns: u64,
+) {
+    st.pending = s
+    st.has_pending = true
+    st.lost = false
+    st.retry_until_ns = now_ns + VIGEM_RESUBMIT_FOR_NS
+}
+
+pub fn VigemResubmitState.on_delivered(mut st: VigemResubmitState) {
+    st.has_pending = false
+    st.lost = false
+}
+
+pub fn VigemResubmitState.on_hard_error(mut st: VigemResubmitState) {
+    st.has_pending = false
+    st.lost = true
+}
+
+/// Evaluates whether a pending state is eligible for retry at `now_ns`.
+/// Marks it `lost` and clears `has_pending` once expired or unplugged.
+pub fn VigemResubmitState.take_retry(
+    mut st: VigemResubmitState,
+    now_ns: u64,
+) -> Option<planck.gamepad.State> {
+    if !st.has_pending {
+        return .None
+    }
+    if !st.plugged || now_ns >= st.retry_until_ns {
+        st.has_pending = false
+        st.lost = true
+        return .None
+    }
+    .Some(st.pending)
+}
+
+pub fn VigemResubmitState.is_settled(st: VigemResubmitState) -> bool {
+    !st.has_pending && !st.lost
+}
+
+// --- XInput conversion helpers (`pkg/gamepad/capture_windows.go`) ---
+pub const XINPUT_SLOTS: u32 = 4u32
+pub const XINPUT_GUIDE_BIT: u16 = 0x0400u16
+pub const XINPUT_BATTERY_DISCONNECTED: u8 = 0u8
+pub const XINPUT_BATTERY_WIRED: u8 = 1u8
+pub const XINPUT_BATTERY_UNKNOWN: u8 = 0xFFu8
+
+priv fn xinput_stick(v: i16) -> planck.gamepad.Axis {
+    planck.gamepad.Axis { value: v.to_i32(), min: -32768i32, max: 32767i32 }
+}
+
+priv fn xinput_flip(v: i16) -> planck.gamepad.Axis {
+    planck.gamepad.Axis { value: -(v.to_i32()) - 1i32, min: -32768i32, max: 32767i32 }
+}
+
+priv fn xinput_trig(v: u8) -> planck.gamepad.Axis {
+    planck.gamepad.Axis { value: v.to_i32(), min: 0i32, max: 255i32 }
+}
+
+/// Converts an XInput `CXInputState` into SDL-ordered `planck.gamepad.RawState`
+/// (11 buttons including Guide, 6 axes with downward-growing Y flipped via `-y - 1`,
+/// and 1 D-Pad hat), matching `pkg/gamepad/capture_windows.go:Capture.Read`.
+pub fn xinput_state_to_raw(st: CXInputState) -> planck.gamepad.RawState {
+    let b = st.buttons
+    let buttons: Vec<bool> = [
+        (b & planck.gamepad.BUTTON_A.to_u16()) != 0u16,
+        (b & planck.gamepad.BUTTON_B.to_u16()) != 0u16,
+        (b & planck.gamepad.BUTTON_X.to_u16()) != 0u16,
+        (b & planck.gamepad.BUTTON_Y.to_u16()) != 0u16,
+        (b & planck.gamepad.BUTTON_LEFT_SHOULDER.to_u16()) != 0u16,
+        (b & planck.gamepad.BUTTON_RIGHT_SHOULDER.to_u16()) != 0u16,
+        (b & planck.gamepad.BUTTON_BACK.to_u16()) != 0u16,
+        (b & planck.gamepad.BUTTON_START.to_u16()) != 0u16,
+        (b & planck.gamepad.BUTTON_LEFT_THUMB.to_u16()) != 0u16,
+        (b & planck.gamepad.BUTTON_RIGHT_THUMB.to_u16()) != 0u16,
+        (b & XINPUT_GUIDE_BIT) != 0u16,
+    ]
+    let axes: Vec<planck.gamepad.Axis> = [
+        xinput_stick(st.lx),
+        xinput_flip(st.ly),
+        xinput_stick(st.rx),
+        xinput_flip(st.ry),
+        xinput_trig(st.lt),
+        xinput_trig(st.rt),
+    ]
+    let hat: u8 = 0u8
+    let b32 = b.to_u32()
+    if (b32 & planck.gamepad.BUTTON_DPAD_UP) != 0u32 { hat |= planck.gamepad.HAT_UP }
+    if (b32 & planck.gamepad.BUTTON_DPAD_RIGHT) != 0u32 { hat |= planck.gamepad.HAT_RIGHT }
+    if (b32 & planck.gamepad.BUTTON_DPAD_DOWN) != 0u32 { hat |= planck.gamepad.HAT_DOWN }
+    if (b32 & planck.gamepad.BUTTON_DPAD_LEFT) != 0u32 { hat |= planck.gamepad.HAT_LEFT }
+    planck.gamepad.RawState { buttons, axes, hats: [hat] }
+}
+
+/// Scales 0..255 rumble strengths to XInput's 0..65535 `XINPUT_VIBRATION` values (`v * 257`).
+@inline
+pub fn xinput_rumble_motors(large: u8, small: u8) -> (u16, u16) {
+    (large.to_u16() * 257u16, small.to_u16() * 257u16)
+}
+
+/// Converts a `CXInputInfo` capability/battery record into `planck.gamepad.ControllerInfo`.
+pub fn xinput_info_to_controller(c: CXInputInfo) -> planck.gamepad.ControllerInfo {
+    let subtype = if c.subtype == 0u8 { 1u8 } else { c.subtype }
+    let conn: planck.gamepad.Connection = .Unknown
+    let batt_pct: i32 = -1i32
+    if c.battery_type == XINPUT_BATTERY_WIRED {
+        conn = .Usb
+    } else if c.battery_type != XINPUT_BATTERY_DISCONNECTED && c.battery_type != XINPUT_BATTERY_UNKNOWN {
+        conn = .Wireless
+        batt_pct = (c.battery_level.to_i32() * 100i32) / 3i32
+    }
+    planck.gamepad.ControllerInfo {
+        id: c.slot.to_i32(),
+        slot: c.slot.to_i32(),
+        name: "XInput Controller",
+        vendor_id: 0u16,
+        product_id: 0u16,
+        guid: planck.gamepad.xinput_guid(subtype),
+        connection: conn,
+        battery_pct: batt_pct,
+        connected: c.connected != 0u8,
+    }
+}
+
+// --- Live FFI handles ---
+
+/// Checks whether ViGEmBus is installed and returns `PadDriverStatus`.
+pub fn virtual_pad_status() -> planck.gamepad.PadDriverStatus needs { Native } fails { Error } {
+    let installed: u32 = 0u32
+    let rc = Native.vigem_is_installed(mut installed)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "vigem_is_installed", [])
+    }
+    virtual_pad_status_win(installed != 0u32)
+}
+
+/// Linear handle owning an open ViGEmBus driver handle (`HANDLE`).
+pub linear struct VigemBus {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+pub fn VigemBus.open() -> VigemBus needs { Native } fails { Error } {
+    let err_code: i32 = 0i32
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let opt = Native.vigem_open(mut err_code, mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+    let .Some(ptr) = opt else {
+        fail error_from_sys(err_code, win32_err, "vigem_open", err_buf.view_of())
+    }
+    VigemBus { ptr }
+}
+
+/// Plugs in a virtual Xbox 360 or DualShock 4 pad on `bus` and returns its serial number.
+pub fn VigemBus.plug(bus: VigemBus, typ: planck.gamepad.PadType) -> u32 needs { Native } fails { Error } {
+    let (target_type, vid, pid) = vigem_target_ids(typ)
+    let serial: u32 = 0u32
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.vigem_plug(
+        bus.ptr, target_type, vid, pid, mut serial,
+        mut win32_err, mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "vigem_plug", err_buf.view_of())
+    }
+    serial
+}
+
+/// Submits a `State` to an already plugged virtual pad (`serial`).
+pub fn VigemBus.submit(
+    bus: VigemBus,
+    serial: u32,
+    typ: planck.gamepad.PadType,
+    state: planck.gamepad.State,
+) needs { Native } fails { Error } {
+    let is_ds4 = !(typ is .Xbox360)
+    let ioctl = if is_ds4 { IOCTL_VIGEM_DS4_SUBMIT_REPORT } else { IOCTL_VIGEM_XUSB_SUBMIT_REPORT }
+    let report = if is_ds4 {
+        pack_ds4_submit_report(serial, state)
+    } else {
+        pack_xusb_submit_report(serial, state)
+    }
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.vigem_submit_raw(
+        bus.ptr, ioctl, report, mut win32_err, mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "vigem_submit_raw", err_buf.view_of())
+    }
+}
+
+/// Polls for a game rumble notification on `serial`, returning `.Some((large, small))`.
+pub fn VigemBus.poll_rumble(
+    bus: VigemBus,
+    serial: u32,
+    is_ds4: bool,
+    timeout_ms: u32,
+) -> Option<(u8, u8)> needs { Native } fails { Error } {
+    let large: u8 = 0u8
+    let small: u8 = 0u8
+    let has_ev: u32 = 0u32
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.vigem_poll_rumble(
+        bus.ptr, serial, if is_ds4 { 1u32 } else { 0u32 },
+        mut large, mut small, mut has_ev, timeout_ms,
+        mut win32_err, mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "vigem_poll_rumble", err_buf.view_of())
+    }
+    if has_ev != 0u32 { .Some((large, small)) } else { .None }
+}
+
+pub fn VigemBus.unplug(bus: VigemBus, serial: u32) needs { Native } fails { Error } {
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.vigem_unplug(bus.ptr, serial, mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "vigem_unplug", err_buf.view_of())
+    }
+}
+
+pub fn VigemBus.close(move bus: VigemBus) needs { Native } {
+    let VigemBus { ptr } = move bus
+    Native.vigem_close(ptr)
+}
+
+/// Linear handle owning the runtime-loaded XInput capture backend (`xinput1_4.dll` -> `1_3` -> `9_1_0`).
+pub linear struct XInputCapture {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+pub fn XInputCapture.open() -> XInputCapture needs { Native } fails { Error } {
+    let err_code: i32 = 0i32
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let opt = Native.xinput_open(mut err_code, mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+    let .Some(ptr) = opt else {
+        fail error_from_sys(err_code, win32_err, "xinput_open", err_buf.view_of())
+    }
+    XInputCapture { ptr }
+}
+
+pub fn XInputCapture.controllers(c: XInputCapture) -> Vec<planck.gamepad.ControllerInfo> needs { Native } fails { Error } {
+    let raw: Vec<CXInputInfo> = [CXInputInfo {}, CXInputInfo {}, CXInputInfo {}, CXInputInfo {}]
+    let count = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.xinput_controllers(c.ptr, mut raw.view_of_mut(), mut count)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "xinput_controllers", [])
+    }
+    let n = count.to_u64()
+    let lim = if n <= 4u64 { n } else { 4u64 }
+    let out: Vec<planck.gamepad.ControllerInfo> = Vec.with_capacity(lim)
+    for i in 0u64..lim {
+        out.push(xinput_info_to_controller(raw[i]))
+    }
+    out
+}
+
+pub fn XInputCapture.read(c: XInputCapture, slot: u32) -> planck.gamepad.RawState needs { Native } fails { Error } {
+    if slot >= XINPUT_SLOTS {
+        fail Error.NotConnected
+    }
+    let st = CXInputState {}
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.xinput_read(c.ptr, slot, mut st, mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "xinput_read", err_buf.view_of())
+    }
+    xinput_state_to_raw(st)
+}
+
+pub fn XInputCapture.rumble(c: XInputCapture, slot: u32, large: u8, small: u8) needs { Native } fails { Error } {
+    if slot >= XINPUT_SLOTS {
+        fail Error.NotConnected
+    }
+    let (lm, rm) = xinput_rumble_motors(large, small)
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.xinput_rumble(c.ptr, slot, lm, rm, mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "xinput_rumble", err_buf.view_of())
+    }
+}
+
+pub fn XInputCapture.close(move c: XInputCapture) needs { Native } {
+    let XInputCapture { ptr } = move c
+    Native.xinput_close(ptr)
+}
