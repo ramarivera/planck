@@ -1,0 +1,568 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// CLI argument parser, Go-style duration parser, target address parser, and user
+/// override validator for `planck_client`. Port of Go `cmd/planck-client/main.go`.
+namespace planck.client_cli
+
+/// Top-level execution mode for `planck_client`.
+@derive(Copy, Eq, Show)
+pub enum ClientMode {
+    Desktop,
+    Headless,
+    Calibrate,
+    ShowVersion,
+    ShowHelp,
+}
+
+/// Path selection mode (`auto`, `lan`, `tailscale`).
+@derive(Copy, Eq, Show)
+pub enum PathMode {
+    Auto,
+    Lan,
+    Tailscale,
+}
+
+pub fn PathMode.as_str(m: PathMode) -> str {
+    match m {
+        .Auto => "auto",
+        .Lan => "lan",
+        .Tailscale => "tailscale",
+    }
+}
+
+/// CLI error raised on invalid flags or arguments.
+@derive(Eq, Show)
+pub struct CliError {
+    pub message: str,
+}
+
+/// Fully parsed `planck_client` CLI options.
+pub struct ClientCliOptions {
+    pub mode: ClientMode = .Desktop,
+    pub config_dir: str = "",
+    pub name: str = "",
+    pub adapter: str = "",
+    pub headless: bool = false,
+    pub calibrate: bool = false,
+    pub apply: bool = false,
+    pub reset: bool = false,
+    pub json_out: bool = false,
+    pub connect: str = "",
+    pub discover: str = "",
+    pub discovery_port: u16 = planck.discovery.DEFAULT_PORT,
+    pub discovery_addrs: Vec<std.sys.SocketAddr> = [],
+    pub pin: str = "",
+    pub duration_ms: u64 = 10_000u64,
+    pub timeout_ms: u64 = 15_000u64,
+    pub quality: planck.session.Quality = planck.session.Quality {
+        codec: .Hevc,
+        chroma: .Nv12,
+        width: 1920u32,
+        height: 1080u32,
+        fps: 60u32,
+        bitrate_kbps: 0u32,
+        slices: 1u32,
+    },
+    pub overrides: planck.defaults.UserOverrides = planck.defaults.UserOverrides {},
+    pub no_audio: bool = false,
+    pub silent_audio: bool = false,
+    pub input_probe: bool = false,
+    pub input_probe_every_ms: u64 = 1_000u64,
+    pub mic_tone: bool = false,
+    pub input_trace: bool = false,
+    pub disable_files: bool = false,
+    pub path_mode: PathMode = .Auto,
+}
+
+pub fn usage_text() -> str {
+    "Usage: planck-client [flags]\n\nFlags:\n  -headless             connect without a window, decode for -duration and print summary\n  -json                 emit summary or calibration result as JSON on stdout\n  -connect addr         host address host[:port] (default port 41001)\n  -discover query       find host by name or host ID via LAN discovery\n  -pin string           6-digit host pairing PIN\n  -codec string         video codec: auto, pyrowave, hevc, av1, h264\n  -chroma string        chroma: auto, 420, 444, nv12, p010, yuv444, yuv444p10\n  -bit-depth string     bit depth: auto, 8, 10\n  -res string           stream size: auto, 1080p, 1440p, 4k, WxH\n  -fps string           frame rate: auto, 60, 120, 144, 240\n  -bitrate int          maximum video bitrate in kbps\n  -bitrate-mbps int     video bitrate override in Mbps (0: auto)\n  -slices string        codec slices: auto, 1, 4, 8\n  -duration dur         headless stream duration (default 10s)\n  -timeout dur          discovery and handshake timeout (default 15s)\n  -no-audio             do not request audio\n  -silent-audio         decode audio without playback\n  -config dir           config directory\n  -name string          client device name\n  -adapter string       VA-API decoder GPU match\n  -calibrate            calibrate route and codecs for -connect or -discover\n  -apply                save calibration result to client.json\n  -reset                forget stored calibration for host on -path routes\n  -path / -path-mode m  auto, lan, tailscale (default auto)\n  -discovery-port int   UDP discovery port (default 41000)\n  -discovery-addrs str  comma-separated host:port discovery targets\n  -vdd string           host virtual display: auto, on, off\n  -vdd-gpu string       host virtual display GPU match\n  -nvenc-split string   NVENC 2-engine split: auto, on, off\n  -direct-display str   macOS direct display: auto, on, off\n  -vsync string         vsync mode: auto, on, off\n  -phase-lock string    phase lock: auto, on, off\n  -display string       host display ID\n  -hdr10 string         HDR10 output: auto, off\n  -input-trace          enable input tracing\n  -disable-files        disable incoming file transfers\n  -version              print version and exit\n  -help / -h            show this help\n"
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for ch in b {
+        if ch >= 'A' && ch <= 'Z' {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn split_flag_token(tok: str) -> (str, Option<str>) {
+    let start: u64 = if tok.starts_with("--") { 2u64 } else { 1u64 }
+    let body: view str = tok[start..tok.len()]
+    let eq = try { body.find("=")? } catch { NotFound => body.len() }
+    if eq < body.len() {
+        let name: view str = body[0u64..eq]
+        let val: view str = body[eq + 1u64..body.len()]
+        (name.to_owned(), .Some(val.to_owned()))
+    } else {
+        (body.to_owned(), .None)
+    }
+}
+
+priv fn parse_bool_opt(flag: str, inline: Option<str>) -> bool fails { CliError } {
+    match inline {
+        .None => true,
+        .Some(v) => {
+            let lv = ascii_lower(v)
+            if lv == "1" || lv == "t" || lv == "true" || lv == "yes" { return true }
+            if lv == "0" || lv == "f" || lv == "false" || lv == "no" { return false }
+            fail CliError { message: "invalid boolean value \"$v\" for -$flag" }
+        }
+    }
+}
+
+priv fn parse_i64_flag(flag: str, val: str) -> i64 fails { CliError } {
+    try { std.num.parse_i64(val)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail CliError { message: "invalid value \"$val\" for flag -$flag" }
+        }
+    }
+}
+
+/// Parses Go duration strings (`"12s"`, `"500ms"`, `"1m30s"`, `"250us"`, `"0"`) into ms.
+pub fn parse_duration_ms(raw: str) -> u64 fails { CliError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail CliError { message: "empty duration" }
+    }
+    if s == "0" {
+        return 0u64
+    }
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0u64
+    let total_ns: f64 = 0.0
+    if bytes[0] == '-' {
+        fail CliError { message: "negative duration \"$raw\"" }
+    }
+    while i < n {
+        let num_start = i
+        let seen_dot = false
+        while i < n {
+            let c = bytes[i]
+            if c >= '0' && c <= '9' {
+                i += 1u64
+            } else if c == '.' && !seen_dot {
+                seen_dot = true
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i == num_start {
+            fail CliError { message: "invalid duration \"$raw\"" }
+        }
+        let num_str: view str = s[num_start..i]
+        let val = try { std.num.parse_f64(num_str)? } catch {
+            std.Malformed { .. } => {
+                fail CliError { message: "invalid duration number in \"$raw\"" }
+            }
+        }
+        let unit_start = i
+        while i < n {
+            let c = bytes[i]
+            if (c >= '0' && c <= '9') || c == '.' {
+                break
+            }
+            i += 1u64
+        }
+        let unit: view str = s[unit_start..i]
+        let mult: f64 = if unit == "ns" {
+            1.0
+        } else if unit == "us" || unit == "µs" || unit == "μs" {
+            1_000.0
+        } else if unit == "ms" {
+            1_000_000.0
+        } else if unit == "s" {
+            1_000_000_000.0
+        } else if unit == "m" {
+            60_000_000_000.0
+        } else if unit == "h" {
+            3_600_000_000_000.0
+        } else {
+            fail CliError { message: "unknown duration unit in \"$raw\"" }
+        }
+        total_ns += val * mult
+    }
+    if total_ns <= 0.0 {
+        return 0u64
+    }
+    let ms = std.f64.round(total_ns / 1_000_000.0).to_i64()
+    if ms <= 0i64 { 1u64 } else { ms.to_u64() }
+}
+
+/// Parses a target address (`"127.0.0.1:41310"`, `"127.0.0.1"`, `"localhost:41001"`, `"[::1]:41001"`),
+/// appending `DEFAULT_CONTROL_PORT` when no port is specified.
+pub fn parse_connect_addr(raw: str) -> std.sys.SocketAddr fails { CliError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail CliError { message: "empty -connect address" }
+    }
+    if (try std.sys.SocketAddr.parse(s)) is .Ok(sa) {
+        return sa
+    }
+    if s.starts_with("localhost:") {
+        let port_str: view str = s[10u64..s.len()]
+        let port_i = parse_i64_flag("connect", port_str.to_owned())?
+        if port_i <= 0i64 || port_i > 65535i64 {
+            fail CliError { message: "-connect \"$raw\": port out of range" }
+        }
+        return std.sys.SocketAddr.localhost(port_i.to_u16())
+    }
+    if s == "localhost" {
+        return std.sys.SocketAddr.localhost(planck.config.DEFAULT_CONTROL_PORT)
+    }
+    // Try bare IPv4 / IPv6 with default control port
+    let with_port = if s.contains(":") && !s.starts_with("[") {
+        "[${s}]:${planck.config.DEFAULT_CONTROL_PORT}"
+    } else {
+        "${s}:${planck.config.DEFAULT_CONTROL_PORT}"
+    }
+    if (try std.sys.SocketAddr.parse(with_port)) is .Ok(sa) {
+        return sa
+    }
+    fail CliError { message: "invalid -connect address \"$raw\"" }
+}
+
+priv fn parse_codec(raw: str) -> planck.encode.Codec fails { CliError } {
+    let s = ascii_lower(raw.trim())
+    if s == "h264" || s == "h.264" || s == "avc" { return .H264 }
+    if s == "hevc" || s == "h265" || s == "h.265" { return .Hevc }
+    if s == "av1" { return .Av1 }
+    if s == "pyrowave" { return .PyroWave }
+    fail CliError { message: "unknown codec \"$raw\": want auto, pyrowave, hevc, av1 or h264" }
+}
+
+priv fn parse_chroma(raw: str) -> planck.encode.Chroma fails { CliError } {
+    let s = ascii_lower(raw.trim())
+    if s == "nv12" || s == "420" { return .Nv12 }
+    if s == "p010" { return .P010 }
+    if s == "yuv444" || s == "444" { return .Yuv444 }
+    if s == "yuv444p10" { return .Yuv444P10 }
+    fail CliError { message: "unknown chroma \"$raw\": want auto, 420, 444, nv12, p010, yuv444 or yuv444p10" }
+}
+
+priv fn is_six_digits(s: str) -> bool {
+    if s.len() != 6u64 { return false }
+    for i in 0u64..6u64 {
+        let ch = s.byte(i)
+        if ch < '0' || ch > '9' { return false }
+    }
+    true
+}
+
+priv fn is_bool_flag(name: str) -> bool {
+    name == "version"
+        || name == "h"
+        || name == "help"
+        || name == "headless"
+        || name == "json"
+        || name == "no-audio"
+        || name == "silent-audio"
+        || name == "calibrate"
+        || name == "apply"
+        || name == "reset"
+        || name == "input-probe"
+        || name == "mic-tone"
+        || name == "input-trace"
+        || name == "disable-files"
+}
+
+priv fn parse_resolution_override(res: str, mut o: planck.defaults.UserOverrides) fails { CliError } {
+    let r = ascii_lower(res.trim())
+    if r.is_empty() || r == "auto" {
+        return
+    }
+    if r == "1080p" || r == "1440p" || r == "4k" {
+        o.resolution = move r
+        return
+    }
+    let sep = try { r.find("x")? } catch { NotFound => r.len() }
+    if sep == 0u64 || sep + 1u64 >= r.len() {
+        fail CliError { message: "-res \"$res\": want auto, 1080p, 1440p, 4k or WxH" }
+    }
+    let ws: view str = r[0u64..sep]
+    let hs: view str = r[sep + 1u64..r.len()]
+    let w = parse_i64_flag("res", ws.to_owned())?
+    let h = parse_i64_flag("res", hs.to_owned())?
+    o.resolution = "custom"
+    o.custom_width = w
+    o.custom_height = h
+}
+
+/// Parses `planck_client` argv (excluding argv[0]).
+pub fn parse_args(args: [str]) -> ClientCliOptions fails { CliError } {
+    let o = ClientCliOptions {}
+    let codec_str = "auto"
+    let chroma_str = "auto"
+    let bit_depth_str = "auto"
+    let res_str = "auto"
+    let fps_str = "auto"
+    let slices_str = "auto"
+    let bitrate_mbps: i64 = 0i64
+    let vdd_str = "auto"
+    let vdd_gpu_str = ""
+    let split_str = "auto"
+    let direct_str = "auto"
+    let vsync_str = "auto"
+    let phase_str = "auto"
+    let display_str = ""
+    let hdr10_str = "auto"
+    let path_str = "auto"
+    let probe_str = ""
+
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let tok = args[idx]
+        if tok == "--" {
+            idx += 1u64
+            break
+        }
+        if !tok.starts_with("-") || tok == "-" {
+            fail CliError { message: "unexpected argument \"$tok\"" }
+        }
+        let (name, inline_val) = split_flag_token(tok)
+        if name == "h" || name == "help" {
+            o.mode = .ShowHelp
+            return o
+        }
+        if name == "version" {
+            if parse_bool_opt("version", inline_val)? {
+                o.mode = .ShowVersion
+                return o
+            }
+            idx += 1u64
+            continue
+        }
+        if is_bool_flag(name) {
+            let bv = parse_bool_opt(name, inline_val)?
+            if name == "headless" {
+                o.headless = bv
+            } else if name == "json" {
+                o.json_out = bv
+            } else if name == "no-audio" {
+                o.no_audio = bv
+            } else if name == "silent-audio" {
+                o.silent_audio = bv
+            } else if name == "calibrate" {
+                o.calibrate = bv
+            } else if name == "apply" {
+                o.apply = bv
+            } else if name == "reset" {
+                o.reset = bv
+            } else if name == "input-probe" {
+                o.input_probe = bv
+            } else if name == "mic-tone" {
+                o.mic_tone = bv
+            } else if name == "input-trace" {
+                o.input_trace = bv
+            } else if name == "disable-files" {
+                o.disable_files = bv
+            }
+            idx += 1u64
+            continue
+        }
+
+        let val = match move inline_val {
+            .Some(v) => move v,
+            .None => {
+                if idx + 1u64 >= args.len() {
+                    fail CliError { message: "flag needs an argument: -$name" }
+                }
+                idx += 1u64
+                args[idx].clone()
+            }
+        }
+
+        if name == "config" {
+            o.config_dir = move val
+        } else if name == "name" {
+            o.name = move val
+        } else if name == "adapter" {
+            o.adapter = move val
+        } else if name == "connect" {
+            o.connect = move val
+        } else if name == "discover" {
+            o.discover = move val
+        } else if name == "pin" {
+            o.pin = move val
+        } else if name == "codec" {
+            codec_str = move val
+        } else if name == "chroma" {
+            chroma_str = move val
+        } else if name == "bit-depth" {
+            bit_depth_str = move val
+        } else if name == "res" {
+            res_str = move val
+        } else if name == "fps" {
+            fps_str = move val
+        } else if name == "bitrate" {
+            let b = parse_i64_flag("bitrate", val)?
+            if b < 0i64 { fail CliError { message: "-bitrate must not be negative" } }
+            o.quality.bitrate_kbps = b.to_u32()
+        } else if name == "bitrate-mbps" {
+            bitrate_mbps = parse_i64_flag("bitrate-mbps", val)?
+        } else if name == "slices" {
+            slices_str = move val
+        } else if name == "duration" {
+            o.duration_ms = parse_duration_ms(val)?
+        } else if name == "timeout" {
+            o.timeout_ms = parse_duration_ms(val)?
+        } else if name == "input-probe-every" {
+            o.input_probe_every_ms = parse_duration_ms(val)?
+        } else if name == "path" || name == "path-mode" {
+            path_str = move val
+        } else if name == "discovery-port" {
+            let dp = parse_i64_flag("discovery-port", val)?
+            if dp <= 0i64 || dp > 65535i64 {
+                fail CliError { message: "-discovery-port $dp out of range" }
+            }
+            o.discovery_port = dp.to_u16()
+        } else if name == "discovery-addrs" {
+            probe_str = move val
+        } else if name == "vdd" {
+            vdd_str = move val
+        } else if name == "vdd-gpu" {
+            vdd_gpu_str = move val
+        } else if name == "nvenc-split" {
+            split_str = move val
+        } else if name == "direct-display" {
+            direct_str = move val
+        } else if name == "vsync" {
+            vsync_str = move val
+        } else if name == "phase-lock" {
+            phase_str = move val
+        } else if name == "display" {
+            display_str = move val
+        } else if name == "hdr10" {
+            hdr10_str = move val
+        } else {
+            fail CliError { message: "flag provided but not defined: -$name" }
+        }
+        idx += 1u64
+    }
+
+    if idx < args.len() {
+        fail CliError { message: "unexpected argument \"${args[idx]}\"" }
+    }
+
+    // Build UserOverrides + legacy Quality
+    let ov = planck.defaults.UserOverrides {}
+    if !codec_str.is_empty() && ascii_lower(codec_str) != "auto" {
+        o.quality.codec = parse_codec(codec_str)?
+        ov.codec = ascii_lower(codec_str)
+    }
+    if !chroma_str.is_empty() && ascii_lower(chroma_str) != "auto" {
+        o.quality.chroma = parse_chroma(chroma_str)?
+        let ch = ascii_lower(chroma_str)
+        if ch == "nv12" || ch == "420" {
+            ov.chroma = "420"
+        } else if ch == "p010" {
+            ov.chroma = "420"
+            if bit_depth_str == "auto" { ov.bit_depth = "10" }
+        } else if ch == "yuv444" || ch == "444" {
+            ov.chroma = "444"
+        } else if ch == "yuv444p10" {
+            ov.chroma = "444"
+            if bit_depth_str == "auto" { ov.bit_depth = "10" }
+        }
+    }
+    if bit_depth_str != "auto" {
+        ov.bit_depth = bit_depth_str.clone()
+    }
+    parse_resolution_override(res_str, mut ov)?
+    if ascii_lower(fps_str) != "auto" {
+        let f = parse_i64_flag("fps", fps_str)?
+        if f < 0i64 { fail CliError { message: "-fps must not be negative" } }
+        o.quality.fps = f.to_u32()
+        ov.fps = "${f}"
+    }
+    if ascii_lower(slices_str) != "auto" {
+        let sl = parse_i64_flag("slices", slices_str)?
+        if sl < 0i64 || sl > 16i64 { fail CliError { message: "-slices $sl: want 0 to 16" } }
+        o.quality.slices = sl.to_u32()
+        ov.sub_frame_slices = "${sl}"
+    }
+    if bitrate_mbps > 0i64 {
+        ov.bitrate_mbps = bitrate_mbps
+        if o.quality.bitrate_kbps == 0u32 {
+            o.quality.bitrate_kbps = (bitrate_mbps * 1000i64).to_u32()
+        }
+    }
+    if vdd_str != "auto" { ov.virtual_display = vdd_str.clone() }
+    if !vdd_gpu_str.is_empty() { ov.virtual_display_gpu = vdd_gpu_str.clone() }
+    if split_str != "auto" { ov.nvenc_2engine_split = split_str.clone() }
+    if direct_str != "auto" { ov.metal_direct_display = direct_str.clone() }
+    if vsync_str != "auto" { ov.vsync_mode = vsync_str.clone() }
+    if phase_str != "auto" { ov.phase_lock = phase_str.clone() }
+    if !display_str.is_empty() { ov.display = display_str.clone() }
+    if hdr10_str != "auto" { ov.hdr10 = hdr10_str.clone() }
+
+    let pm = ascii_lower(path_str)
+    if pm == "auto" {
+        o.path_mode = .Auto
+    } else if pm == "lan" {
+        o.path_mode = .Lan
+        ov.route_policy = "lan"
+    } else if pm == "tailscale" {
+        o.path_mode = .Tailscale
+        ov.route_policy = "tailscale"
+    } else {
+        fail CliError { message: "-path-mode \"$path_str\": want auto, lan or tailscale" }
+    }
+
+    ov.validate() catch {
+        planck.defaults.ValidationError { message } => fail CliError { message: "overrides: $message" }
+    }
+    o.overrides = move ov
+
+    if !probe_str.trim().is_empty() {
+        for item in probe_str.split(",") {
+            let trimmed = item.trim()
+            if trimmed.is_empty() { continue }
+            let ap = std.sys.SocketAddr.parse(trimmed) catch {
+                _ => fail CliError { message: "-discovery-addrs: invalid address \"$trimmed\"" }
+            }
+            o.discovery_addrs.push(ap)
+        }
+    }
+
+    // Validate option combinations
+    if !o.pin.is_empty() && !is_six_digits(o.pin) {
+        fail CliError { message: "-pin \"${o.pin}\": want 6 digits" }
+    }
+    if o.no_audio && o.silent_audio {
+        fail CliError { message: "-no-audio and -silent-audio exclude each other" }
+    }
+    if o.apply && !o.calibrate {
+        fail CliError { message: "-apply needs -calibrate" }
+    }
+    let has_connect = !o.connect.is_empty()
+    let has_discover = !o.discover.is_empty()
+    if o.calibrate || o.reset {
+        if has_connect == has_discover {
+            fail CliError { message: "-calibrate and -reset need one of -connect or -discover" }
+        }
+        o.mode = .Calibrate
+    } else if o.headless {
+        if has_connect == has_discover {
+            fail CliError { message: "-headless needs one of -connect or -discover" }
+        }
+        if o.duration_ms == 0u64 {
+            fail CliError { message: "-duration must be positive" }
+        }
+        o.mode = .Headless
+    } else {
+        if has_connect || has_discover {
+            fail CliError { message: "-connect and -discover need -headless" }
+        }
+        o.mode = .Desktop
+    }
+
+    o
+}

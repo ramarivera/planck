@@ -1,0 +1,567 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// CLI argument parser, Go-style duration parser, listen-address parser, and host
+/// policy builder for `planck_host`. Port of Go `cmd/planck-host/main.go`.
+namespace planck.host_cli
+
+/// Subcommand mode parsed from argv.
+@derive(Copy, Eq, Show)
+pub enum CommandMode {
+    Run,
+    MigrateConfig,
+    ShowVersion,
+    ShowHelp,
+}
+
+/// CLI error raised on invalid flags or arguments.
+@derive(Eq, Show)
+pub struct CliError {
+    pub message: str,
+}
+
+/// Fully parsed `planck_host` CLI options.
+pub struct HostCliOptions {
+    pub mode: CommandMode = .Run,
+    pub cfg: planck.session.HostConfig = planck.session.HostConfig {
+        listen_addr: std.sys.SocketAddr.unspecified(planck.config.DEFAULT_CONTROL_PORT),
+        media_port: planck.config.DEFAULT_MEDIA_PORT,
+        codec: .Hevc,
+        chroma: .Nv12,
+        width: 1920u32,
+        height: 1080u32,
+        fps: 0u32,
+        bitrate_kbps: 20_000u32,
+        slices: 1u32,
+        no_audio: false,
+        inject_input: true,
+        file_transfer: true,
+    },
+    pub discovery_port: u16 = planck.discovery.DEFAULT_PORT,
+    pub stats_every_ms: u64 = 2_000u64,
+    pub set_name: Option<str> = .None,
+    pub no_telemetry: bool = false,
+    pub log_file: str = "",
+    pub subframe: bool = false,
+    pub split_mode: str = "auto",
+    pub vdd_primary: bool = false,
+    pub input_trace: bool = false,
+    pub mic_device: str = "",
+    pub audio_exclude_pids: Vec<i64> = [],
+    pub migrate_dry_run: bool = false,
+}
+
+pub fn usage_text() -> str {
+    "Usage: planck-host [run | migrate-config] [flags]\n\nFlags:\n  -listen addr          QUIC control listen address (default :41001)\n  -media-port int       UDP media port, 0 picks a free port (default 41002)\n  -discovery-port int   LAN discovery port, 0 disables (default 41000)\n  -synth                stream a generated test pattern (-width x -height @ -fps)\n  -width int            synthetic frame width (default 1920)\n  -height int           synthetic frame height (default 1080)\n  -fps int              frame rate (default 60 with -synth)\n  -codec string         video codec: auto, pyrowave, hevc, av1, h264 (default hevc)\n  -chroma string        coded chroma: auto, nv12, p010, yuv444, yuv444p10, 420, 444 (default nv12)\n  -bitrate int          maximum video bitrate in kbps (default 20000)\n  -slices int           FEC slices per frame, 1-16 (default 1)\n  -subframe             send slices as the encoder finishes them\n  -subframe-slices str  policy: auto, 1, 4, 8\n  -split string         policy: auto, on, off\n  -bit-depth string     policy: auto, 8, 10\n  -res string           policy: auto, 1080p, 1440p, 4k, WxH\n  -bitrate-mbps int     policy: bitrate in Mbps (0: auto)\n  -vdd string           policy: virtual display auto, on, off\n  -vdd-gpu string       policy: virtual display GPU match\n  -vdd-primary          make virtual display primary\n  -no-audio             disable audio capture\n  -no-input             ignore client input\n  -no-telemetry         disable usage telemetry\n  -pin string           fixed 6-digit pairing PIN\n  -allow-all            accept any client without PIN/pairing\n  -config dir           config directory\n  -name string          temporary host display name\n  -set-name string      persist host display name in host.json\n  -display string       display ID to capture\n  -adapter string       encoding GPU name/vendor match\n  -stats duration       stats print interval (default 2s, 0 disables)\n  -file-transfer        enable incoming file transfers (default true)\n  -file-transfer-dir d  destination directory for incoming files\n  -clipboard string     both, host-to-client, client-to-host, off (default both)\n  -log / -log-file path append output to log file\n  -version              print version and exit\n  -help / -h            show this help\n"
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for ch in b {
+        if ch >= 'A' && ch <= 'Z' {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn split_flag_token(tok: str) -> (str, Option<str>) {
+    let start: u64 = if tok.starts_with("--") { 2u64 } else { 1u64 }
+    let body: view str = tok[start..tok.len()]
+    let eq = try { body.find("=")? } catch { NotFound => body.len() }
+    if eq < body.len() {
+        let name: view str = body[0u64..eq]
+        let val: view str = body[eq + 1u64..body.len()]
+        (name.to_owned(), .Some(val.to_owned()))
+    } else {
+        (body.to_owned(), .None)
+    }
+}
+
+priv fn parse_bool_opt(flag: str, inline: Option<str>) -> bool fails { CliError } {
+    match inline {
+        .None => true,
+        .Some(v) => {
+            let lv = ascii_lower(v)
+            if lv == "1" || lv == "t" || lv == "true" || lv == "yes" { return true }
+            if lv == "0" || lv == "f" || lv == "false" || lv == "no" { return false }
+            fail CliError { message: "invalid boolean value \"$v\" for -$flag" }
+        }
+    }
+}
+
+priv fn parse_i64_flag(flag: str, val: str) -> i64 fails { CliError } {
+    try { std.num.parse_i64(val)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail CliError { message: "invalid value \"$val\" for flag -$flag" }
+        }
+    }
+}
+
+/// Parses a Go-style duration string (`"12s"`, `"500ms"`, `"1m30s"`, `"250us"`, `"0"`)
+/// into milliseconds.
+pub fn parse_duration_ms(raw: str) -> u64 fails { CliError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail CliError { message: "empty duration" }
+    }
+    if s == "0" {
+        return 0u64
+    }
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0u64
+    let total_ns: f64 = 0.0
+    if bytes[0] == '-' {
+        fail CliError { message: "negative duration \"$raw\"" }
+    }
+    while i < n {
+        let num_start = i
+        let seen_dot = false
+        while i < n {
+            let c = bytes[i]
+            if c >= '0' && c <= '9' {
+                i += 1u64
+            } else if c == '.' && !seen_dot {
+                seen_dot = true
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i == num_start {
+            fail CliError { message: "invalid duration \"$raw\"" }
+        }
+        let num_str: view str = s[num_start..i]
+        let val = try { std.num.parse_f64(num_str)? } catch {
+            std.Malformed { .. } => {
+                fail CliError { message: "invalid duration number in \"$raw\"" }
+            }
+        }
+        let unit_start = i
+        while i < n {
+            let c = bytes[i]
+            if (c >= '0' && c <= '9') || c == '.' {
+                break
+            }
+            i += 1u64
+        }
+        let unit: view str = s[unit_start..i]
+        let mult: f64 = if unit == "ns" {
+            1.0
+        } else if unit == "us" || unit == "µs" || unit == "μs" {
+            1_000.0
+        } else if unit == "ms" {
+            1_000_000.0
+        } else if unit == "s" {
+            1_000_000_000.0
+        } else if unit == "m" {
+            60_000_000_000.0
+        } else if unit == "h" {
+            3_600_000_000_000.0
+        } else {
+            fail CliError { message: "unknown duration unit in \"$raw\"" }
+        }
+        total_ns += val * mult
+    }
+    if total_ns <= 0.0 {
+        return 0u64
+    }
+    let ms = std.f64.round(total_ns / 1_000_000.0).to_i64()
+    if ms <= 0i64 { 1u64 } else { ms.to_u64() }
+}
+
+/// Parses a listen address such as `":41001"`, `"0.0.0.0:41001"`, `"127.0.0.1:41310"`,
+/// `"[::1]:41001"`, or `"[::]:41001"`.
+pub fn parse_listen_addr(raw: str) -> std.sys.SocketAddr fails { CliError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        return std.sys.SocketAddr.unspecified(planck.config.DEFAULT_CONTROL_PORT)
+    }
+    if s.starts_with(":") {
+        let port_str: view str = s[1u64..s.len()]
+        let port_i = parse_i64_flag("listen", port_str.to_owned())?
+        if port_i < 0i64 || port_i > 65535i64 {
+            fail CliError { message: "-listen \"$raw\": port out of range" }
+        }
+        return std.sys.SocketAddr.unspecified(port_i.to_u16())
+    }
+    if (try std.sys.SocketAddr.parse(s)) is .Ok(sa) {
+        return sa
+    }
+    // Support localhost:port
+    if s.starts_with("localhost:") {
+        let port_str: view str = s[10u64..s.len()]
+        let port_i = parse_i64_flag("listen", port_str.to_owned())?
+        if port_i < 0i64 || port_i > 65535i64 {
+            fail CliError { message: "-listen \"$raw\": port out of range" }
+        }
+        return std.sys.SocketAddr.localhost(port_i.to_u16())
+    }
+    fail CliError { message: "invalid -listen address \"$raw\"" }
+}
+
+pub fn parse_codec(raw: str) -> planck.encode.Codec fails { CliError } {
+    let s = ascii_lower(raw.trim())
+    if s == "h264" || s == "h.264" || s == "avc" { return .H264 }
+    if s == "hevc" || s == "h265" || s == "h.265" { return .Hevc }
+    if s == "av1" { return .Av1 }
+    if s == "pyrowave" { return .PyroWave }
+    fail CliError { message: "unknown codec \"$raw\": want auto, pyrowave, hevc, av1 or h264" }
+}
+
+pub fn parse_chroma(raw: str) -> planck.encode.Chroma fails { CliError } {
+    let s = ascii_lower(raw.trim())
+    if s == "nv12" || s == "420" { return .Nv12 }
+    if s == "p010" { return .P010 }
+    if s == "yuv444" || s == "444" { return .Yuv444 }
+    if s == "yuv444p10" { return .Yuv444P10 }
+    fail CliError { message: "unknown chroma \"$raw\": want auto, nv12, p010, yuv444, yuv444p10, 420 or 444" }
+}
+
+priv fn is_six_digits(s: str) -> bool {
+    if s.len() != 6u64 { return false }
+    for i in 0u64..6u64 {
+        let ch = s.byte(i)
+        if ch < '0' || ch > '9' { return false }
+    }
+    true
+}
+
+priv fn is_bool_flag(name: str) -> bool {
+    name == "version"
+        || name == "h"
+        || name == "help"
+        || name == "synth"
+        || name == "subframe"
+        || name == "no-audio"
+        || name == "no-input"
+        || name == "no-telemetry"
+        || name == "allow-all"
+        || name == "vdd-primary"
+        || name == "input-trace"
+        || name == "file-transfer"
+        || name == "dry-run"
+}
+
+priv fn parse_resolution_override(res: str, mut o: planck.defaults.UserOverrides) fails { CliError } {
+    let r = ascii_lower(res.trim())
+    if r.is_empty() || r == "auto" {
+        return
+    }
+    if r == "1080p" || r == "1440p" || r == "4k" {
+        o.resolution = move r
+        return
+    }
+    let sep = try { r.find("x")? } catch { NotFound => r.len() }
+    if sep == 0u64 || sep + 1u64 >= r.len() {
+        fail CliError { message: "-res \"$res\": want auto, 1080p, 1440p, 4k or WxH" }
+    }
+    let ws: view str = r[0u64..sep]
+    let hs: view str = r[sep + 1u64..r.len()]
+    let w = parse_i64_flag("res", ws.to_owned())?
+    let h = parse_i64_flag("res", hs.to_owned())?
+    o.resolution = "custom"
+    o.custom_width = w
+    o.custom_height = h
+}
+
+/// Parses `planck_host` argv (excluding argv[0]), supporting `run` and `migrate-config`.
+pub fn parse_args(args: [str]) -> HostCliOptions fails { CliError } {
+    let o = HostCliOptions {}
+    let idx: u64 = 0u64
+    if args.len() > 0u64 {
+        if args[0] == "run" {
+            idx = 1u64
+        } else if args[0] == "migrate-config" {
+            o.mode = .MigrateConfig
+            idx = 1u64
+        }
+    }
+
+    let listen_str = ":${planck.config.DEFAULT_CONTROL_PORT}"
+    let codec_str = "hevc"
+    let chroma_str = "nv12"
+    let split_str = "auto"
+    let bit_depth_str = "auto"
+    let res_str = "auto"
+    let bitrate_mbps: i64 = 0i64
+    let vdd_str = "auto"
+    let vdd_gpu_str = ""
+    let sub_slices_str = "auto"
+    let clip_str = "both"
+    let exclude_pids_str = ""
+    let set_flags: Map<str, bool> = Map.new()
+
+    while idx < args.len() {
+        let tok = args[idx]
+        if tok == "--" {
+            idx += 1u64
+            break
+        }
+        if !tok.starts_with("-") || tok == "-" {
+            fail CliError { message: "unexpected argument \"$tok\"" }
+        }
+        let (name, inline_val) = split_flag_token(tok)
+        if name == "h" || name == "help" {
+            o.mode = .ShowHelp
+            return o
+        }
+        if name == "version" {
+            if parse_bool_opt("version", inline_val)? {
+                o.mode = .ShowVersion
+                return o
+            }
+            idx += 1u64
+            continue
+        }
+
+        set_flags.insert(name.clone(), true)
+
+        if is_bool_flag(name) {
+            let bv = parse_bool_opt(name, inline_val)?
+            if name == "synth" {
+                o.cfg.synth = bv
+            } else if name == "subframe" {
+                o.subframe = bv
+            } else if name == "no-audio" {
+                o.cfg.no_audio = bv
+            } else if name == "no-input" {
+                o.cfg.inject_input = !bv
+            } else if name == "no-telemetry" {
+                o.no_telemetry = bv
+            } else if name == "allow-all" {
+                o.cfg.allow_all = bv
+            } else if name == "vdd-primary" {
+                o.vdd_primary = bv
+            } else if name == "input-trace" {
+                o.input_trace = bv
+            } else if name == "file-transfer" {
+                o.cfg.file_transfer = bv
+            } else if name == "dry-run" {
+                o.migrate_dry_run = bv
+            }
+            idx += 1u64
+            continue
+        }
+
+        let val = match move inline_val {
+            .Some(v) => move v,
+            .None => {
+                if idx + 1u64 >= args.len() {
+                    fail CliError { message: "flag needs an argument: -$name" }
+                }
+                idx += 1u64
+                args[idx].clone()
+            }
+        }
+
+        if name == "listen" {
+            listen_str = move val
+        } else if name == "media-port" {
+            let mp = parse_i64_flag("media-port", val)?
+            if mp < 0i64 || mp > 65535i64 {
+                fail CliError { message: "-media-port $mp out of range" }
+            }
+            o.cfg.media_port = mp.to_u16()
+        } else if name == "discovery-port" {
+            let dp = parse_i64_flag("discovery-port", val)?
+            if dp < 0i64 || dp > 65535i64 {
+                fail CliError { message: "-discovery-port $dp out of range" }
+            }
+            o.discovery_port = dp.to_u16()
+        } else if name == "width" {
+            let w = parse_i64_flag("width", val)?
+            if w <= 0i64 { fail CliError { message: "-width must be positive" } }
+            o.cfg.width = w.to_u32()
+        } else if name == "height" {
+            let h = parse_i64_flag("height", val)?
+            if h <= 0i64 { fail CliError { message: "-height must be positive" } }
+            o.cfg.height = h.to_u32()
+        } else if name == "fps" {
+            let f = parse_i64_flag("fps", val)?
+            if f < 0i64 { fail CliError { message: "-fps must not be negative" } }
+            o.cfg.fps = f.to_u32()
+        } else if name == "bitrate" {
+            let b = parse_i64_flag("bitrate", val)?
+            if b <= 0i64 { fail CliError { message: "-bitrate must be positive" } }
+            o.cfg.bitrate_kbps = b.to_u32()
+        } else if name == "slices" {
+            let s = parse_i64_flag("slices", val)?
+            if s < 1i64 || s > 16i64 { fail CliError { message: "-slices $s: want 1 to 16" } }
+            o.cfg.slices = s.to_u32()
+        } else if name == "codec" {
+            codec_str = move val
+        } else if name == "chroma" {
+            chroma_str = move val
+        } else if name == "pin" {
+            o.cfg.pin = move val
+            o.cfg.fixed_pin = !o.cfg.pin.is_empty()
+        } else if name == "config" {
+            o.cfg.config_dir = move val
+        } else if name == "name" {
+            o.cfg.name = move val
+        } else if name == "set-name" {
+            o.set_name = .Some(move val)
+        } else if name == "display" {
+            o.cfg.display = move val
+        } else if name == "adapter" {
+            o.cfg.adapter = move val
+        } else if name == "stats" {
+            o.stats_every_ms = parse_duration_ms(val)?
+        } else if name == "split" {
+            split_str = move val
+        } else if name == "bit-depth" {
+            bit_depth_str = move val
+        } else if name == "res" {
+            res_str = move val
+        } else if name == "bitrate-mbps" {
+            bitrate_mbps = parse_i64_flag("bitrate-mbps", val)?
+        } else if name == "vdd" {
+            vdd_str = move val
+        } else if name == "vdd-gpu" {
+            vdd_gpu_str = move val
+        } else if name == "subframe-slices" {
+            sub_slices_str = move val
+        } else if name == "log" || name == "log-file" {
+            o.log_file = move val
+        } else if name == "file-transfer-dir" {
+            o.cfg.file_transfer_dir = move val
+        } else if name == "clipboard" {
+            clip_str = move val
+        } else if name == "mic-device" {
+            o.mic_device = move val
+        } else if name == "audio-exclude-pids" {
+            exclude_pids_str = move val
+        } else {
+            fail CliError { message: "flag provided but not defined: -$name" }
+        }
+        idx += 1u64
+    }
+
+    if idx < args.len() {
+        fail CliError { message: "unexpected argument \"${args[idx]}\"" }
+    }
+
+    if o.mode is .MigrateConfig {
+        return o
+    }
+
+    if o.set_name is .Some(_) && set_flags.lookup("name") is .Some(true) && !o.cfg.name.is_empty() {
+        fail CliError { message: "-name and -set-name exclude each other" }
+    }
+
+    if ascii_lower(codec_str) != "auto" {
+        o.cfg.codec = parse_codec(codec_str)?
+    }
+    if ascii_lower(chroma_str) != "auto" {
+        o.cfg.chroma = parse_chroma(chroma_str)?
+    }
+
+    let ls = ascii_lower(split_str)
+    if ls != "auto" && ls != "on" && ls != "off" {
+        fail CliError { message: "-split \"$split_str\": want auto, on or off" }
+    }
+    o.split_mode = move ls
+
+    o.cfg.listen_addr = parse_listen_addr(listen_str)?
+
+    // Clipboard policy
+    let lc = ascii_lower(clip_str)
+    if lc == "both" {
+        o.cfg.clipboard = planck.clipboard.ClipboardConfig { send: true, receive: true }
+    } else if lc == "host-to-client" {
+        o.cfg.clipboard = planck.clipboard.ClipboardConfig { send: true, receive: false }
+    } else if lc == "client-to-host" {
+        o.cfg.clipboard = planck.clipboard.ClipboardConfig { send: false, receive: true }
+    } else if lc == "off" {
+        o.cfg.clipboard = planck.clipboard.ClipboardConfig { send: false, receive: false }
+    } else {
+        fail CliError { message: "-clipboard \"$clip_str\": want both, host-to-client, client-to-host or off" }
+    }
+
+    // Parse audio-exclude-pids
+    if !exclude_pids_str.trim().is_empty() {
+        for part in exclude_pids_str.split(",") {
+            let p = part.trim()
+            if p.is_empty() { continue }
+            let pid = parse_i64_flag("audio-exclude-pids", p)?
+            if pid <= 0i64 {
+                fail CliError { message: "-audio-exclude-pids: \"$p\" is not a valid PID" }
+            }
+            o.audio_exclude_pids.push(pid)
+        }
+    }
+
+    // Build host policy overrides for flags explicitly set on CLI
+    let pol = planck.defaults.UserOverrides {}
+    if set_flags.lookup("codec") is .Some(true) && ascii_lower(codec_str) != "auto" {
+        pol.codec = ascii_lower(codec_str)
+    }
+    if set_flags.lookup("chroma") is .Some(true) && ascii_lower(chroma_str) != "auto" {
+        let ch = ascii_lower(chroma_str)
+        if ch == "nv12" || ch == "420" {
+            pol.chroma = "420"
+        } else if ch == "p010" {
+            pol.chroma = "420"
+            if bit_depth_str == "auto" { pol.bit_depth = "10" }
+        } else if ch == "yuv444" || ch == "444" {
+            pol.chroma = "444"
+        } else if ch == "yuv444p10" {
+            pol.chroma = "444"
+            if bit_depth_str == "auto" { pol.bit_depth = "10" }
+        }
+    }
+    if bit_depth_str != "auto" {
+        pol.bit_depth = bit_depth_str.clone()
+    }
+    parse_resolution_override(res_str, mut pol)?
+    if set_flags.lookup("fps") is .Some(true) {
+        if o.cfg.fps == 60u32 || o.cfg.fps == 120u32 || o.cfg.fps == 144u32 || o.cfg.fps == 240u32 {
+            pol.fps = "${o.cfg.fps}"
+        }
+    }
+    if bitrate_mbps > 0i64 {
+        pol.bitrate_mbps = bitrate_mbps
+    } else if set_flags.lookup("bitrate") is .Some(true) {
+        pol.bitrate_mbps = std.num.max(1i64, (o.cfg.bitrate_kbps / 1000u32).to_i64())
+    }
+    if vdd_str != "auto" {
+        pol.virtual_display = vdd_str.clone()
+    }
+    if !vdd_gpu_str.is_empty() {
+        pol.virtual_display_gpu = vdd_gpu_str.clone()
+    } else if !o.cfg.adapter.is_empty() {
+        pol.virtual_display_gpu = o.cfg.adapter.clone()
+    }
+    if sub_slices_str != "auto" {
+        pol.sub_frame_slices = sub_slices_str.clone()
+    } else if set_flags.lookup("slices") is .Some(true) {
+        if o.cfg.slices == 1u32 || o.cfg.slices == 4u32 || o.cfg.slices == 8u32 {
+            pol.sub_frame_slices = "${o.cfg.slices}"
+        }
+    }
+    if set_flags.lookup("split") is .Some(true) && o.split_mode != "auto" {
+        pol.nvenc_2engine_split = o.split_mode.clone()
+    }
+
+    pol.validate() catch {
+        planck.defaults.ValidationError { message } => fail CliError { message: "policy: $message" }
+    }
+    o.cfg.policy = move pol
+
+    // Final validation
+    if !o.cfg.pin.is_empty() && !is_six_digits(o.cfg.pin) {
+        fail CliError { message: "-pin \"${o.cfg.pin}\": want 6 digits" }
+    }
+    if o.subframe && o.cfg.slices < 2u32 {
+        fail CliError { message: "-subframe needs -slices 2 or more" }
+    }
+    if o.cfg.synth && o.cfg.fps == 0u32 {
+        o.cfg.fps = 60u32
+    }
+
+    o
+}
