@@ -1,0 +1,811 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ScreenCaptureKit display enumeration, stream configuration, pure-Blood
+/// frame queue state machine, and zero-copy `CVPixelBuffer`/`IOSurfaceRef`
+/// handoff (`pkg/capture/sck/sck_darwin.go`).
+namespace planck.capture_darwin
+
+// ============================================================================
+// CoreVideo Pixel Format Constants
+// ============================================================================
+
+/// `'BGRA'` — 8-bit SDR desktop surface.
+pub const PIXEL_BGRA: u32 = 0x42475241u32
+/// `'420v'` — 8-bit 4:2:0 semi-planar NV12 video range.
+pub const PIXEL_420V: u32 = 0x34323076u32
+/// `'x420'` — 10-bit 4:2:0 semi-planar P010 video range.
+pub const PIXEL_X420: u32 = 0x78343230u32
+/// `'l10r'` — 10-bit ARGB 2:10:10:10 little-endian (HDR / WCG desktop).
+pub const PIXEL_L10R: u32 = 0x6c313072u32
+
+// Bitflags packed into `planck_sck_open` / `planck_sck_reconfigure`.
+priv const FLAG_SHOWS_CURSOR: u32 = 1u32
+priv const FLAG_HDR: u32 = 2u32
+priv const FLAG_CAPTURES_AUDIO: u32 = 4u32
+priv const FLAG_EXCLUDES_CURRENT_AUDIO: u32 = 8u32
+
+/// Maps a cross-platform `planck.capture.Format` to its Apple CoreVideo FourCC.
+pub fn pixel_format_for(fmt: planck.capture.Format) -> u32 fails { Error } {
+    match fmt {
+        .Bgra8 => PIXEL_BGRA
+        .Rgb10A2 => PIXEL_L10R
+        .Nv12 => PIXEL_420V
+        .P010 => PIXEL_X420
+        .Rgba16F => fail Error {
+            kind: .InvalidConfig,
+            code: SHIM_ERR_INVALID_ARG,
+            detail: "sck: RGBA16F capture format is unsupported by ScreenCaptureKit; use RGB10A2 (l10r) or P010 (x420)",
+        }
+    }
+}
+
+/// Maps an Apple CoreVideo FourCC back to `planck.capture.Format`.
+pub fn capture_format_for_pixel(pixel_format: u32) -> Option<planck.capture.Format> {
+    match pixel_format {
+        0x42475241u32 => .Some(.Bgra8)
+        0x6c313072u32 => .Some(.Rgb10A2)
+        0x34323076u32 => .Some(.Nv12)
+        0x78343230u32 => .Some(.P010)
+        _ => .None
+    }
+}
+
+/// Reports whether `pixel_format` is a 10-bit HDR-capable CoreVideo pixel format.
+pub fn pixel_format_is_ten_bit(pixel_format: u32) -> bool {
+    pixel_format == PIXEL_L10R || pixel_format == PIXEL_X420
+}
+
+// ============================================================================
+// Stream Configuration
+// ============================================================================
+
+/// ScreenCaptureKit stream configuration covering video geometry, refresh rate,
+/// pixel format (BGRA / l10r 10-bit HDR / NV12 / P010), cursor visibility, and
+/// optional ScreenCaptureKit audio tap capture.
+@derive(Copy, Eq, Show)
+pub struct StreamConfig {
+    /// `CGDirectDisplayID` to capture, or `0` for the main display.
+    pub display_id: u32 = 0u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub pixel_format: u32 = PIXEL_BGRA,
+    pub queue_depth: u32 = 4u32,
+    pub shows_cursor: bool = false,
+    pub hdr: bool = false,
+    pub captures_audio: bool = false,
+    pub exclude_current_process_audio: bool = true,
+    pub audio_sample_rate: u32 = 48000u32,
+    pub audio_channels: u32 = 2u32,
+}
+
+/// Convenience preset for 8-bit SDR BGRA capture on the main display.
+pub fn StreamConfig.sdr_bgra(width: u32, height: u32, fps: u32) -> StreamConfig {
+    StreamConfig {
+        display_id: 0u32,
+        width,
+        height,
+        fps,
+        pixel_format: PIXEL_BGRA,
+        queue_depth: 4u32,
+        shows_cursor: false,
+        hdr: false,
+        captures_audio: false,
+        exclude_current_process_audio: true,
+        audio_sample_rate: 48000u32,
+        audio_channels: 2u32,
+    }
+}
+
+/// Convenience preset for 10-bit HDR (`l10r` ARGB 2:10:10:10) capture.
+pub fn StreamConfig.hdr_l10r(width: u32, height: u32, fps: u32) -> StreamConfig {
+    StreamConfig {
+        display_id: 0u32,
+        width,
+        height,
+        fps,
+        pixel_format: PIXEL_L10R,
+        queue_depth: 4u32,
+        shows_cursor: false,
+        hdr: true,
+        captures_audio: false,
+        exclude_current_process_audio: true,
+        audio_sample_rate: 48000u32,
+        audio_channels: 2u32,
+    }
+}
+
+/// Convenience preset for hardware-converted 8-bit 4:2:0 NV12 (`420v`) capture.
+pub fn StreamConfig.nv12(width: u32, height: u32, fps: u32) -> StreamConfig {
+    StreamConfig {
+        display_id: 0u32,
+        width,
+        height,
+        fps,
+        pixel_format: PIXEL_420V,
+        queue_depth: 4u32,
+        shows_cursor: false,
+        hdr: false,
+        captures_audio: false,
+        exclude_current_process_audio: true,
+        audio_sample_rate: 48000u32,
+        audio_channels: 2u32,
+    }
+}
+
+/// Validates stream dimensions, refresh rate, pixel format, HDR compatibility,
+/// queue depth, and optional audio tap parameters.
+pub fn StreamConfig.validate(c: StreamConfig) fails { Error } {
+    if c.width == 0u32 || c.height == 0u32 || (c.width % 2u32) != 0u32 || (c.height % 2u32) != 0u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            code: SHIM_ERR_INVALID_ARG,
+            detail: "sck: size ${c.width}x${c.height} must be positive and even",
+        }
+    }
+    if c.fps == 0u32 || c.fps > 480u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            code: SHIM_ERR_INVALID_ARG,
+            detail: "sck: fps ${c.fps} must be in 1..=480",
+        }
+    }
+    if capture_format_for_pixel(c.pixel_format) is .None {
+        fail Error {
+            kind: .InvalidConfig,
+            code: SHIM_ERR_INVALID_ARG,
+            detail: "sck: unsupported pixel format ${c.pixel_format}",
+        }
+    }
+    if c.hdr && !pixel_format_is_ten_bit(c.pixel_format) {
+        fail Error {
+            kind: .InvalidConfig,
+            code: SHIM_ERR_INVALID_ARG,
+            detail: "sck: HDR capture requires 10-bit pixel format (l10r or x420)",
+        }
+    }
+    if c.queue_depth == 0u32 || c.queue_depth > 8u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            code: SHIM_ERR_INVALID_ARG,
+            detail: "sck: queue_depth ${c.queue_depth} must be in 1..=8",
+        }
+    }
+    if c.captures_audio {
+        if c.audio_sample_rate != 48000u32 && c.audio_sample_rate != 44100u32 {
+            fail Error {
+                kind: .InvalidConfig,
+                code: SHIM_ERR_INVALID_ARG,
+                detail: "sck: audio sample rate ${c.audio_sample_rate} must be 48000 or 44100",
+            }
+        }
+        if c.audio_channels == 0u32 || c.audio_channels > 2u32 {
+            fail Error {
+                kind: .InvalidConfig,
+                code: SHIM_ERR_INVALID_ARG,
+                detail: "sck: audio channels ${c.audio_channels} must be 1 or 2",
+            }
+        }
+    }
+}
+
+/// Returns CoreMedia `minimumFrameInterval` (`1 / fps`) for `SCStreamConfiguration`.
+pub fn StreamConfig.min_frame_interval(c: StreamConfig) -> planck.apple.CmTime {
+    planck.apple.CmTime.new(1i64, c.fps.to_i32())
+}
+
+/// Returns the `planck.capture.Format` matching `c.pixel_format`.
+pub fn StreamConfig.capture_format(c: StreamConfig) -> planck.capture.Format fails { Error } {
+    let .Some(fmt) = capture_format_for_pixel(c.pixel_format) else {
+        fail Error {
+            kind: .InvalidConfig,
+            code: SHIM_ERR_INVALID_ARG,
+            detail: "sck: unsupported pixel format ${c.pixel_format}",
+        }
+    }
+    fmt
+}
+
+priv fn StreamConfig.packed_flags(c: StreamConfig) -> u32 {
+    let f: u32 = 0u32
+    if c.shows_cursor { f |= FLAG_SHOWS_CURSOR }
+    if c.hdr { f |= FLAG_HDR }
+    if c.captures_audio { f |= FLAG_CAPTURES_AUDIO }
+    if c.exclude_current_process_audio { f |= FLAG_EXCLUDES_CURRENT_AUDIO }
+    f
+}
+
+// ============================================================================
+// Display Enumeration & Record Decoding
+// ============================================================================
+
+/// Packed binary record size per display returned by `planck_sck_list_displays`:
+/// `[id:u32][x:i32][y:i32][width:u32][height:u32][refresh_millihz:u32][flags:u32]` = 28 bytes LE.
+pub const DISPLAY_RECORD_BYTES: u64 = 28u64
+pub const DISPLAY_FLAG_PRIMARY: u32 = 1u32
+pub const DISPLAY_FLAG_HDR: u32 = 2u32
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn u32_bits_to_i32(v: u32) -> i32 {
+    if v <= 0x7fffffffu32 {
+        v.to_i32()
+    } else {
+        0i32 - (0u32 - v).to_i32()
+    }
+}
+
+/// Decodes packed little-endian display records emitted by `planck_sck_list_displays`
+/// into `planck.capture.Display` values (matching Go `sck.Displays()`).
+pub fn decode_display_records(buf: [u8]) -> Vec<planck.capture.Display> fails { Error } {
+    if (buf.len() % DISPLAY_RECORD_BYTES) != 0u64 {
+        fail Error {
+            kind: .Backend,
+            code: SHIM_ERR_BACKEND,
+            detail: "sck: malformed display record buffer (${buf.len()} bytes)",
+        }
+    }
+    let count = buf.len() / DISPLAY_RECORD_BYTES
+    let out: Vec<planck.capture.Display> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let off = i * DISPLAY_RECORD_BYTES
+        let id_u32 = read_u32_le(buf, off)
+        let x = u32_bits_to_i32(read_u32_le(buf, off + 4u64))
+        let y = u32_bits_to_i32(read_u32_le(buf, off + 8u64))
+        let width = read_u32_le(buf, off + 12u64)
+        let height = read_u32_le(buf, off + 16u64)
+        let refresh_mhz = read_u32_le(buf, off + 20u64)
+        let flags = read_u32_le(buf, off + 24u64)
+        let id_str = "$id_u32"
+        let adapter = planck.gpu.Adapter {
+            luid: planck.gpu.Luid.zero(),
+            vendor: planck.gpu.Vendor.apple(),
+            device_id: 0u32,
+            name: "Apple GPU",
+            vram_bytes: 0u64,
+            software: false,
+        }
+        out.push(planck.capture.Display {
+            id: id_str.clone(),
+            name: "display $id_str",
+            adapter: move adapter,
+            x,
+            y,
+            width,
+            height,
+            refresh: refresh_mhz.to_f64() / 1000.0f64,
+            hdr: (flags & DISPLAY_FLAG_HDR) != 0u32,
+            primary: (flags & DISPLAY_FLAG_PRIMARY) != 0u32,
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Resolves a decimal display ID string (or empty string for the primary display)
+/// against an enumerated display list, returning its numeric `CGDirectDisplayID`.
+pub fn select_display_id(displays: [planck.capture.Display], requested_id: str) -> u32 fails { Error } {
+    if displays.len() == 0u64 {
+        fail Error {
+            kind: .NoDisplay,
+            code: SHIM_ERR_NO_DISPLAY,
+            detail: "sck: display not in shareable content",
+        }
+    }
+    if requested_id.is_empty() {
+        for d in displays {
+            if d.primary {
+                let parsed = std.num.parse_u64(d.id) ?? 0u64
+                if parsed > 0u64 && parsed <= 0xffffffffu64 {
+                    return parsed.to_u32()
+                }
+            }
+        }
+        let fallback = std.num.parse_u64(displays[0u64].id) ?? 0u64
+        if fallback > 0u64 && fallback <= 0xffffffffu64 {
+            return fallback.to_u32()
+        }
+        fail Error {
+            kind: .NoDisplay,
+            code: SHIM_ERR_NO_DISPLAY,
+            detail: "sck: display not in shareable content",
+        }
+    }
+    for d in displays {
+        if d.id == requested_id {
+            let parsed = std.num.parse_u64(d.id) ?? 0u64
+            if parsed > 0u64 && parsed <= 0xffffffffu64 {
+                return parsed.to_u32()
+            }
+        }
+    }
+    fail Error {
+        kind: .NoDisplay,
+        code: SHIM_ERR_NO_DISPLAY,
+        detail: "sck: display \"$requested_id\" not in shareable content",
+    }
+}
+
+/// Reports whether this host is macOS (Darwin).
+pub fn is_darwin() -> bool needs { Native } {
+    Native.is_darwin() != 0i32
+}
+
+/// Reports whether this process holds Screen Recording permission
+/// (`CGPreflightScreenCaptureAccess`). Returns `false` on non-Darwin OS.
+pub fn allowed() -> bool needs { Native } {
+    Native.allowed() != 0i32
+}
+
+/// Returns the primary display's `CGDirectDisplayID`.
+pub fn main_display_id() -> u32 needs { Native } fails { Error } {
+    let id: u32 = 0u32
+    let rc = Native.main_display_id(mut id)
+    if rc != SHIM_OK {
+        let empty: [u8; 0] = []
+        fail shim_error(rc, empty, "CGMainDisplayID")
+    }
+    id
+}
+
+/// Lists all displays currently shareable through ScreenCaptureKit.
+pub fn displays() -> Vec<planck.capture.Display> needs { Native } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(DISPLAY_RECORD_BYTES * 32u64)
+    let out_len = std.ffi.CSize.from_u64(0u64)
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.list_displays(
+        mut buf.slice_mut(0u64, buf.len()),
+        mut out_len,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, err_buf.view_of(), "list_displays")
+    }
+    decode_display_records(buf.view_range(0u64, out_len.to_u64()))?
+}
+
+// ============================================================================
+// Frame Status, Stats & Pure-Blood Delivery State Machine
+// ============================================================================
+
+/// ScreenCaptureKit `SCFrameStatus` values from `SCStreamFrameInfoStatus`.
+@derive(Copy, Eq, Show)
+pub enum FrameStatus {
+    Complete,
+    Idle,
+    Blank,
+    Suspended,
+    Started,
+    Stopped,
+    Unknown,
+}
+
+/// Decodes raw `SCFrameStatus` integer into `FrameStatus`.
+pub fn FrameStatus.from_raw(raw: i64) -> FrameStatus {
+    match raw {
+        0i64 => .Complete
+        1i64 => .Idle
+        2i64 => .Blank
+        3i64 => .Suspended
+        4i64 => .Started
+        5i64 => .Stopped
+        _ => .Unknown
+    }
+}
+
+/// Cumulative ScreenCaptureKit delivery counters (mirrors Go `sck.Stats` plus
+/// optional audio tap packet counters).
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub complete: u64 = 0u64,
+    pub idle: u64 = 0u64,
+    pub other: u64 = 0u64,
+    pub dropped: u64 = 0u64,
+    pub audio_packets: u64 = 0u64,
+    pub audio_dropped: u64 = 0u64,
+}
+
+/// One delivered ScreenCaptureKit frame carrying both its retained
+/// `CVPixelBufferRef` and its zero-copy backing `IOSurfaceRef`.
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    pub pixel_buffer: u64,
+    pub io_surface: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: u32,
+    pub display_time_ns: i64,
+    pub delivered_ns: i64,
+}
+
+/// Metadata for one drained ScreenCaptureKit audio tap chunk.
+@derive(Copy, Eq, Show)
+pub struct AudioMeta {
+    pub frames: u32,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub pts_ns: i64,
+}
+
+/// Action emitted by the pure-Blood `FrameQueueState` state machine so native
+/// callbacks and unit tests share exact retain/release/drop semantics.
+@derive(Copy, Eq, Show)
+pub enum QueueAction {
+    Enqueued,
+    IgnoredIdle,
+    IgnoredOther,
+    DroppedFull { released_pixel_buffer: u64 },
+}
+
+/// Deterministic bounded-ring state machine matching Go `sck.Source`'s 2-slot
+/// channel, `Stats` accounting, and single held-frame release lifecycle.
+pub struct FrameQueueState {
+    pub capacity: u64,
+    pub queue: Vec<Sample>,
+    pub held: Option<Sample>,
+    pub stats: Stats,
+    pub access_lost: bool,
+    pub closed: bool,
+}
+
+/// Creates a new `FrameQueueState` with bounded queue capacity (minimum 1, default 2).
+pub fn FrameQueueState.new(capacity: u64) -> FrameQueueState {
+    let cap = if capacity == 0u64 { 2u64 } else { capacity }
+    FrameQueueState {
+        capacity: cap,
+        queue: Vec.with_capacity(cap),
+        held: .None,
+        stats: Stats {},
+        access_lost: false,
+        closed: false,
+    }
+}
+
+/// Processes one `SCStreamOutput` delivery event with `status` and `sample`.
+pub fn FrameQueueState.on_delivery(mut st: FrameQueueState, status: FrameStatus, sample: Sample) -> QueueAction {
+    if st.closed || st.access_lost {
+        return .DroppedFull { released_pixel_buffer: sample.pixel_buffer }
+    }
+    match status {
+        .Complete => {
+            st.stats.complete += 1u64
+        }
+        .Idle => {
+            st.stats.idle += 1u64
+            return .IgnoredIdle
+        }
+        _ => {
+            st.stats.other += 1u64
+            return .IgnoredOther
+        }
+    }
+    if sample.pixel_buffer == 0u64 {
+        return .IgnoredOther
+    }
+    if st.queue.len() >= st.capacity {
+        st.stats.dropped += 1u64
+        return .DroppedFull { released_pixel_buffer: sample.pixel_buffer }
+    }
+    st.queue.push(sample)
+    .Enqueued
+}
+
+/// Pops the oldest queued sample, promoting it to `held` and returning any
+/// previously held `pixel_buffer` handle that must be released.
+pub fn FrameQueueState.take_next(mut st: FrameQueueState) -> (Option<Sample>, u64) fails { Error } {
+    if st.closed {
+        fail Error { kind: .Closed, code: SHIM_ERR_CLOSED, detail: "sck: stream is closed" }
+    }
+    if st.queue.is_empty() {
+        if st.access_lost {
+            fail Error { kind: .AccessLost, code: SHIM_ERR_ACCESS_LOST, detail: "sck: stream stopped with error" }
+        }
+        return (.None, 0u64)
+    }
+    let next = st.queue.remove(0u64) catch { NotFound => return (.None, 0u64) }
+    let prev_pb: u64 = match st.held {
+        .Some(old) => old.pixel_buffer
+        .None => 0u64
+    }
+    st.held = .Some(next)
+    (.Some(next), prev_pb)
+}
+
+/// Releases the currently held sample, returning its `pixel_buffer` handle (or `0`).
+pub fn FrameQueueState.release_held(mut st: FrameQueueState) -> u64 {
+    let prev_pb: u64 = match st.held {
+        .Some(old) => old.pixel_buffer
+        .None => 0u64
+    }
+    st.held = .None
+    prev_pb
+}
+
+/// Marks the stream as having lost capture access (e.g. mode change or stop error).
+pub fn FrameQueueState.mark_access_lost(mut st: FrameQueueState) {
+    st.access_lost = true
+}
+
+/// Closes the queue and returns every retained `pixel_buffer` handle (held + queued)
+/// that must be released.
+pub fn FrameQueueState.close_and_drain(mut st: FrameQueueState) -> Vec<u64> {
+    st.closed = true
+    let to_release: Vec<u64> = []
+    if st.held is .Some(old) && old.pixel_buffer != 0u64 {
+        to_release.push(old.pixel_buffer)
+    }
+    st.held = .None
+    for s in st.queue {
+        if s.pixel_buffer != 0u64 {
+            to_release.push(s.pixel_buffer)
+        }
+    }
+    st.queue.clear()
+    to_release
+}
+
+/// Converts a delivered `Sample` into a cross-platform `planck.capture.Frame`
+/// carrying the zero-copy `IOSurfaceRef` (falling back to `pixel_buffer` if 0).
+pub fn sample_to_frame(s: Sample, cfg: StreamConfig) -> planck.capture.Frame fails { Error } {
+    let fmt = capture_format_for_pixel(s.pixel_format) ?? cfg.capture_format()?
+    let surface = if s.io_surface != 0u64 { s.io_surface } else { s.pixel_buffer }
+    let presented = if s.display_time_ns > 0i64 { s.display_time_ns.to_u64() } else { 0u64 }
+    let acquired = if s.delivered_ns > 0i64 { s.delivered_ns.to_u64() } else { 0u64 }
+    planck.capture.Frame {
+        surface,
+        adapter: planck.gpu.Luid.zero(),
+        format: fmt,
+        width: if s.width > 0u32 { s.width } else { cfg.width },
+        height: if s.height > 0u32 { s.height } else { cfg.height },
+        hdr: cfg.hdr || pixel_format_is_ten_bit(s.pixel_format),
+        presented_ns: presented,
+        acquired_ns: acquired,
+        dirty: [],
+    }
+}
+
+// ============================================================================
+// Live Linear ScreenCaptureKit Source
+// ============================================================================
+
+/// Linear handle to a live macOS ScreenCaptureKit display capture session.
+///
+/// Always consume with `Source.close(move src)` to stop capture and release any
+/// held `CVPixelBufferRef` / `IOSurfaceRef`.
+pub linear struct Source {
+    priv handle: u64,
+    priv cfg: StreamConfig,
+    priv held_pixel_buffer: u64,
+    priv held_io_surface: u64,
+}
+
+/// Opens a live ScreenCaptureKit stream using `cfg`.
+pub fn Source.open(cfg: StreamConfig) -> Source needs { Native } fails { Error } {
+    cfg.validate()?
+    let handle: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.open(
+        cfg.display_id,
+        cfg.width,
+        cfg.height,
+        cfg.fps,
+        cfg.pixel_format,
+        cfg.queue_depth,
+        cfg.packed_flags(),
+        cfg.audio_sample_rate,
+        cfg.audio_channels,
+        mut handle,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, err_buf.view_of(), "open")
+    }
+    Source {
+        handle,
+        cfg,
+        held_pixel_buffer: 0u64,
+        held_io_surface: 0u64,
+    }
+}
+
+/// Convenience opener matching Go `sck.OpenDisplay(id, width, height, fps, format)`.
+pub fn Source.open_display(
+    display_id: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    pixel_format: u32,
+) -> Source needs { Native } fails { Error } {
+    let cfg = StreamConfig {
+        display_id,
+        width,
+        height,
+        fps,
+        pixel_format,
+        queue_depth: 4u32,
+        shows_cursor: false,
+        hdr: pixel_format_is_ten_bit(pixel_format),
+        captures_audio: false,
+        exclude_current_process_audio: true,
+        audio_sample_rate: 48000u32,
+        audio_channels: 2u32,
+    }
+    Source.open(cfg)?
+}
+
+/// Returns the active stream configuration.
+pub fn Source.config(s: Source) -> StreamConfig {
+    s.cfg
+}
+
+/// Returns the currently held `CVPixelBufferRef` (0 when released).
+pub fn Source.current_pixel_buffer(s: Source) -> u64 {
+    s.held_pixel_buffer
+}
+
+/// Returns the currently held zero-copy `IOSurfaceRef` (0 when released).
+pub fn Source.current_io_surface(s: Source) -> u64 {
+    s.held_io_surface
+}
+
+/// Dynamically updates a running `SCStream`'s configuration (resolution, refresh,
+/// pixel format, cursor visibility, HDR).
+pub fn Source.reconfigure(mut s: Source, cfg: StreamConfig) needs { Native } fails { Error } {
+    cfg.validate()?
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.reconfigure(
+        s.handle,
+        cfg.width,
+        cfg.height,
+        cfg.fps,
+        cfg.pixel_format,
+        cfg.queue_depth,
+        cfg.packed_flags(),
+        cfg.audio_sample_rate,
+        cfg.audio_channels,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, err_buf.view_of(), "reconfigure")
+    }
+    s.cfg = cfg
+}
+
+/// Waits up to `timeout_ms` for the next complete ScreenCaptureKit sample.
+///
+/// The returned `Sample.pixel_buffer` is retained for the caller; prefer
+/// `next_frame` for automatic previous-frame release management.
+pub fn Source.next_sample(s: Source, timeout_ms: u32) -> Sample needs { Native } fails { Error } {
+    let pb: u64 = 0u64
+    let surf: u64 = 0u64
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let pf: u32 = 0u32
+    let disp_ns: i64 = 0i64
+    let deliv_ns: i64 = 0i64
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.next_sample(
+        s.handle,
+        timeout_ms,
+        mut pb,
+        mut surf,
+        mut w,
+        mut h,
+        mut pf,
+        mut disp_ns,
+        mut deliv_ns,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, err_buf.view_of(), "next_sample")
+    }
+    Sample {
+        pixel_buffer: pb,
+        io_surface: surf,
+        width: w,
+        height: h,
+        pixel_format: pf,
+        display_time_ns: disp_ns,
+        delivered_ns: deliv_ns,
+    }
+}
+
+/// Waits up to `timeout_ms` for the next frame, releasing any previously held
+/// `CVPixelBufferRef` and returning a zero-copy `planck.capture.Frame`.
+pub fn Source.next_frame(mut s: Source, timeout_ms: u32) -> planck.capture.Frame needs { Native } fails { Error } {
+    let smp = s.next_sample(timeout_ms)?
+    s.release()
+    s.held_pixel_buffer = smp.pixel_buffer
+    s.held_io_surface = smp.io_surface
+    sample_to_frame(smp, s.cfg)?
+}
+
+/// Polls one captured ScreenCaptureKit audio chunk into `pcm_out` (interleaved f32).
+/// Returns `.None` when no audio packet is queued.
+pub fn Source.poll_audio(s: Source, mut pcm_out: Vec<f32>) -> Option<AudioMeta> needs { Native } fails { Error } {
+    if pcm_out.len() < 4096u64 {
+        pcm_out.reserve(4096u64 - pcm_out.len())
+        while pcm_out.len() < 4096u64 {
+            pcm_out.push(0.0f32)
+        }
+    }
+    let cap = pcm_out.len()
+    let frames: u32 = 0u32
+    let rate: u32 = 0u32
+    let chans: u32 = 0u32
+    let pts_ns: i64 = 0i64
+    let rc = Native.poll_audio(
+        s.handle,
+        mut pcm_out.items.slice_mut(0u64, cap),
+        mut frames,
+        mut rate,
+        mut chans,
+        mut pts_ns,
+    )
+    if rc == SHIM_ERR_NO_AUDIO {
+        pcm_out.clear()
+        return .None
+    }
+    if rc != SHIM_OK {
+        pcm_out.clear()
+        let empty: [u8; 0] = []
+        fail shim_error(rc, empty, "poll_audio")
+    }
+    let sample_count = frames.to_u64() * chans.to_u64()
+    while pcm_out.len() > sample_count {
+        let _ = pcm_out.pop() catch { NotFound => 0.0f32 }
+    }
+    .Some(AudioMeta {
+        frames,
+        sample_rate: rate,
+        channels: chans,
+        pts_ns,
+    })
+}
+
+/// Releases the currently held `CVPixelBufferRef` back to ScreenCaptureKit's pool.
+pub fn Source.release(mut s: Source) needs { Native } {
+    if s.held_pixel_buffer != 0u64 {
+        Native.release_pixel_buffer(s.held_pixel_buffer)
+        s.held_pixel_buffer = 0u64
+        s.held_io_surface = 0u64
+    }
+}
+
+/// Returns cumulative frame and audio tap statistics for this stream.
+pub fn Source.stats(s: Source) -> Stats needs { Native } {
+    let counts: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let rc = Native.stats(s.handle, mut counts.items.slice_mut(0u64, 6u64))
+    if rc != SHIM_OK {
+        return Stats {}
+    }
+    Stats {
+        complete: counts[0u64],
+        idle: counts[1u64],
+        other: counts[2u64],
+        dropped: counts[3u64],
+        audio_packets: counts[4u64],
+        audio_dropped: counts[5u64],
+    }
+}
+
+/// Stops capture, releases the held frame, and frees the ScreenCaptureKit session.
+pub fn Source.close(move s: Source) needs { Native } {
+    let pb = s.held_pixel_buffer
+    let h = s.handle
+    let Source { handle: _, cfg: _, held_pixel_buffer: _, held_io_surface: _ } = move s
+    if pb != 0u64 {
+        Native.release_pixel_buffer(pb)
+    }
+    if h != 0u64 {
+        Native.close(h)
+    }
+}

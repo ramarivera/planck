@@ -1,0 +1,232 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace planck.capture_darwin
+
+priv fn push_display_rec(
+    mut b: std.bytes.Bytes,
+    id: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    refresh_mhz: u32,
+    flags: u32,
+) {
+    b.push_u32_le(id)
+    b.push_u32_le(i32_bits_to_u32(x))
+    b.push_u32_le(i32_bits_to_u32(y))
+    b.push_u32_le(w)
+    b.push_u32_le(h)
+    b.push_u32_le(refresh_mhz)
+    b.push_u32_le(flags)
+}
+
+@overflow(wrap)
+priv fn i32_bits_to_u32(v: i32) -> u32 {
+    if v >= 0i32 { v.to_u32() } else { 0u32 - (0i32 - v).to_u32() }
+}
+
+test "pixel format roundtrip and HDR predicates" {
+    assert pixel_format_for(.Bgra8)? == PIXEL_BGRA
+    assert pixel_format_for(.Rgb10A2)? == PIXEL_L10R
+    assert pixel_format_for(.Nv12)? == PIXEL_420V
+    assert pixel_format_for(.P010)? == PIXEL_X420
+
+    assert capture_format_for_pixel(PIXEL_BGRA) == .Some(.Bgra8)
+    assert capture_format_for_pixel(PIXEL_L10R) == .Some(.Rgb10A2)
+    assert capture_format_for_pixel(PIXEL_420V) == .Some(.Nv12)
+    assert capture_format_for_pixel(PIXEL_X420) == .Some(.P010)
+    assert capture_format_for_pixel(0x12345678u32) is .None
+
+    assert !pixel_format_is_ten_bit(PIXEL_BGRA)
+    assert !pixel_format_is_ten_bit(PIXEL_420V)
+    assert pixel_format_is_ten_bit(PIXEL_L10R)
+    assert pixel_format_is_ten_bit(PIXEL_X420)
+
+    let rejected = try {
+        let _ = pixel_format_for(.Rgba16F)?
+        false
+    } catch {
+        Error { kind, .. } => kind is .InvalidConfig
+    }
+    assert rejected
+}
+
+test "StreamConfig validation covers SDR BGRA, 10-bit l10r HDR, audio tap, and bad inputs" {
+    let sdr = StreamConfig.sdr_bgra(1920u32, 1080u32, 60u32)
+    sdr.validate()?
+    assert sdr.capture_format()? == .Bgra8
+    let interval = sdr.min_frame_interval()
+    assert interval.value == 1i64 && interval.timescale == 60i32 && interval.is_valid()
+
+    let hdr = StreamConfig.hdr_l10r(3840u32, 2160u32, 120u32)
+    hdr.validate()?
+    assert hdr.hdr
+    assert hdr.capture_format()? == .Rgb10A2
+
+    let nv12 = StreamConfig.nv12(2560u32, 1440u32, 120u32)
+    nv12.captures_audio = true
+    nv12.validate()?
+
+    // Reject odd dimensions.
+    let odd = StreamConfig.sdr_bgra(1921u32, 1080u32, 60u32)
+    let odd_err = try { odd.validate()?; false } catch { Error { kind, .. } => kind is .InvalidConfig }
+    assert odd_err
+
+    // Reject HDR flag paired with 8-bit BGRA.
+    let bad_hdr = StreamConfig.sdr_bgra(1920u32, 1080u32, 60u32)
+    bad_hdr.hdr = true
+    let hdr_err = try { bad_hdr.validate()?; false } catch { Error { kind, .. } => kind is .InvalidConfig }
+    assert hdr_err
+
+    // Reject unsupported audio rate when captures_audio is enabled.
+    let bad_audio = StreamConfig.sdr_bgra(1920u32, 1080u32, 60u32)
+    bad_audio.captures_audio = true
+    bad_audio.audio_sample_rate = 16000u32
+    let audio_err = try { bad_audio.validate()?; false } catch { Error { kind, .. } => kind is .InvalidConfig }
+    assert audio_err
+
+    // Reject out-of-range queue depth.
+    let bad_q = StreamConfig.sdr_bgra(1920u32, 1080u32, 60u32)
+    bad_q.queue_depth = 16u32
+    let q_err = try { bad_q.validate()?; false } catch { Error { kind, .. } => kind is .InvalidConfig }
+    assert q_err
+}
+
+test "display record decoding and primary/explicit display selection" {
+    let b = std.bytes.Bytes.new()
+    push_display_rec(mut b, 1u32, 0i32, 0i32, 3024u32, 1964u32, 120000u32, DISPLAY_FLAG_PRIMARY | DISPLAY_FLAG_HDR)
+    push_display_rec(mut b, 69733248u32, -2560i32, 0i32, 2560u32, 1440u32, 59950u32, 0u32)
+
+    let list = decode_display_records(b.view_of())?
+    assert list.len() == 2u64
+    assert list[0u64].id == "1"
+    assert list[0u64].name == "display 1"
+    assert list[0u64].adapter.vendor == planck.gpu.Vendor.apple()
+    assert list[0u64].width == 3024u32 && list[0u64].height == 1964u32
+    assert list[0u64].refresh == 120.0f64
+    assert list[0u64].primary && list[0u64].hdr
+
+    assert list[1u64].id == "69733248"
+    assert list[1u64].x == -2560i32 && list[1u64].y == 0i32
+    assert !list[1u64].primary && !list[1u64].hdr
+
+    // Empty selects primary; explicit selects matching display; unknown fails NoDisplay.
+    assert select_display_id(list.view_of(), "")? == 1u32
+    assert select_display_id(list.view_of(), "69733248")? == 69733248u32
+
+    let missing = try {
+        let _ = select_display_id(list.view_of(), "999")?
+        false
+    } catch {
+        Error { kind, .. } => kind is .NoDisplay
+    }
+    assert missing
+}
+
+priv fn make_sample(pb: u64, surf: u64, ts: i64) -> Sample {
+    Sample {
+        pixel_buffer: pb,
+        io_surface: surf,
+        width: 1920u32,
+        height: 1080u32,
+        pixel_format: PIXEL_L10R,
+        display_time_ns: ts,
+        delivered_ns: ts + 500000i64,
+    }
+}
+
+test "FrameQueueState state machine tracks complete, idle, other, drops, held release, and close" {
+    let q = FrameQueueState.new(2u64)
+
+    assert q.on_delivery(FrameStatus.from_raw(1i64), make_sample(10u64, 100u64, 1000i64)) is .IgnoredIdle
+    assert q.on_delivery(FrameStatus.from_raw(2i64), make_sample(11u64, 101u64, 2000i64)) is .IgnoredOther
+    assert q.on_delivery(FrameStatus.from_raw(0i64), make_sample(20u64, 200u64, 3000i64)) is .Enqueued
+    assert q.on_delivery(FrameStatus.from_raw(0i64), make_sample(21u64, 201u64, 4000i64)) is .Enqueued
+
+    // 3rd frame while queue is full (cap 2) drops and returns pixel_buffer to release.
+    let drop_act = q.on_delivery(.Complete, make_sample(22u64, 202u64, 5000i64))
+    assert drop_act == .DroppedFull { released_pixel_buffer: 22u64 }
+    assert q.stats.complete == 3u64
+    assert q.stats.idle == 1u64
+    assert q.stats.other == 1u64
+    assert q.stats.dropped == 1u64
+
+    // Pop first frame: no previously held buffer to release yet.
+    let (s1_opt, rel1) = q.take_next()?
+    assert rel1 == 0u64
+    let .Some(s1) = s1_opt else { assert false; return }
+    assert s1.pixel_buffer == 20u64 && s1.io_surface == 200u64
+
+    // Zero-copy IOSurfaceRef handoff into planck.capture.Frame.
+    let frame = sample_to_frame(s1, StreamConfig.hdr_l10r(1920u32, 1080u32, 120u32))?
+    assert frame.surface == 200u64
+    assert frame.format == .Rgb10A2
+    assert frame.hdr
+    assert frame.presented_ns == 3000u64
+    assert frame.acquired_ns == 503000u64
+
+    // Pop second frame: previous held buffer (20) is returned for release.
+    let (s2_opt, rel2) = q.take_next()?
+    assert rel2 == 20u64
+    let .Some(s2) = s2_opt else { assert false; return }
+    assert s2.pixel_buffer == 21u64
+
+    // Queue empty + access_lost surfaces Error.Kind.AccessLost.
+    q.mark_access_lost()
+    let lost = try {
+        let _ = q.take_next()?
+        false
+    } catch {
+        Error { kind, .. } => kind is .AccessLost
+    }
+    assert lost
+
+    // Close drains held buffer (21) and transitions to Closed.
+    let drained = q.close_and_drain()
+    assert drained.len() == 1u64 && drained[0u64] == 21u64
+    let closed_err = try {
+        let _ = q.take_next()?
+        false
+    } catch {
+        Error { kind, .. } => kind is .Closed
+    }
+    assert closed_err
+}
+
+test "native ScreenCaptureKit returns structured UnsupportedPlatform on non-Darwin OS" {
+    provide { Native } {
+        if !is_darwin() {
+            assert !allowed()
+            let main_unsup = try {
+                let _ = main_display_id()?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert main_unsup
+
+            let list_unsup = try {
+                let _ = displays()?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert list_unsup
+
+            let open_unsup = try {
+                let src = Source.open(StreamConfig.sdr_bgra(1280u32, 720u32, 60u32))?
+                src.close()
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert open_unsup
+        } else {
+            // On macOS, CGMainDisplayID is always queryable even without Screen Recording.
+            let id = main_display_id()?
+            assert id != 0u32
+        }
+    }
+}
