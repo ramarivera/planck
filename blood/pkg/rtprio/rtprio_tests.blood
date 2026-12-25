@@ -1,0 +1,171 @@
+namespace planck.rtprio
+
+// Tests mirroring Go `internal/rtprio/boost_test.go` and `internal/rtprio/rtprio_test.go`,
+// plus `BoostGuard` snapshot/restore verification.
+
+priv const EPERM_CODE: i32 = 1i32
+
+test "boost_thread order: fifo wins first" {
+    let tried: Vec<str> = []
+    let got = boost_thread_with(42i32) { (m: BoostMethod, tid: i32, val: i32) -> OpOutcome =>
+        assert tid == 42i32
+        match m {
+            .Fifo => {
+                assert val == FIFO_PRIORITY
+                tried.push("fifo")
+                .Ok
+            }
+            .Nice => {
+                tried.push("nice")
+                .Ok
+            }
+            .RealtimeKit => {
+                tried.push("rtkit")
+                .Ok
+            }
+            .None => .Unavailable
+        }
+    }?
+    assert got == .Fifo
+    assert got.as_str() == "SCHED_FIFO"
+    assert tried.len() == 1u64
+    assert tried[0u64] == "fifo"
+}
+
+test "boost_thread order: falls back to nice when fifo denied" {
+    let tried: Vec<str> = []
+    let got = boost_thread_with(42i32) { (m: BoostMethod, tid: i32, val: i32) -> OpOutcome =>
+        assert tid == 42i32
+        match m {
+            .Fifo => {
+                tried.push("fifo")
+                .Denied { code: EPERM_CODE }
+            }
+            .Nice => {
+                assert val == NICE_LEVEL
+                tried.push("nice")
+                .Ok
+            }
+            .RealtimeKit => {
+                tried.push("rtkit")
+                .Ok
+            }
+            .None => .Unavailable
+        }
+    }?
+    assert got == .Nice
+    assert got.as_str() == "nice"
+    assert tried.len() == 2u64
+    assert tried[0u64] == "fifo"
+    assert tried[1u64] == "nice"
+}
+
+test "boost_thread order: falls back to RealtimeKit when fifo and nice denied" {
+    let tried: Vec<str> = []
+    let got = boost_thread_with(42i32) { (m: BoostMethod, tid: i32, val: i32) -> OpOutcome =>
+        assert tid == 42i32
+        match m {
+            .Fifo => {
+                tried.push("fifo")
+                .Denied { code: EPERM_CODE }
+            }
+            .Nice => {
+                tried.push("nice")
+                .Denied { code: EPERM_CODE }
+            }
+            .RealtimeKit => {
+                assert val == NICE_LEVEL
+                tried.push("rtkit")
+                .Ok
+            }
+            .None => .Unavailable
+        }
+    }?
+    assert got == .RealtimeKit
+    assert got.as_str() == "RealtimeKit"
+    assert tried.len() == 3u64
+    assert tried[0u64] == "fifo"
+    assert tried[1u64] == "nice"
+    assert tried[2u64] == "rtkit"
+}
+
+test "boost_thread order: all denied returns joined errors" {
+    let tried: Vec<str> = []
+    let err_count: u64 = 0u64
+    let all_eperm = true
+    let failed = false
+    let _ = try {
+        let _ = boost_thread_with(42i32) { (m: BoostMethod, tid: i32, _: i32) -> OpOutcome =>
+            assert tid == 42i32
+            match m {
+                .Fifo => {
+                    tried.push("fifo")
+                    .Denied { code: EPERM_CODE }
+                }
+                .Nice => {
+                    tried.push("nice")
+                    .Denied { code: EPERM_CODE }
+                }
+                .RealtimeKit => {
+                    tried.push("rtkit")
+                    .Denied { code: EPERM_CODE }
+                }
+                .None => .Unavailable
+            }
+        }?
+        0i32
+    } catch {
+        BoostError { errors, codes } => {
+            failed = true
+            err_count = errors.len()
+            for c in codes {
+                if c != EPERM_CODE {
+                    all_eperm = false
+                }
+            }
+            1i32
+        }
+    }
+    assert failed
+    assert err_count == 3u64
+    assert all_eperm
+    assert tried.len() == 3u64
+    assert tried[0u64] == "fifo"
+    assert tried[1u64] == "nice"
+    assert tried[2u64] == "rtkit"
+}
+
+test "boost_thread order: nothing available returns None without error" {
+    let got = boost_thread_with(42i32) { (_: BoostMethod, _: i32, _: i32) -> OpOutcome => .Unavailable }?
+    assert got == .None
+    assert got.as_str() == ""
+}
+
+test "boost on worker thread mirrors Go TestBoostOnExitingGoroutine" {
+    provide { RtPrioSys, std.tasks.PoolTasks } {
+        let method = scope {
+            let t = fork { boost() }
+            std.tasks.Task.join_ok(move t)
+        }
+        // Best-effort boost never fails; on Linux it returns Fifo, Nice, RealtimeKit, or None.
+        assert method is .Fifo | .Nice | .RealtimeKit | .None
+    }
+}
+
+test "BoostGuard captures tid/snapshot and restores cleanly" {
+    provide { RtPrioSys, std.tasks.PoolTasks } {
+        let ok = scope {
+            let t = fork {
+                let g = BoostGuard.acquire()
+                assert g.tid() > 0i32
+                let snap = g.saved()
+                assert snap.valid == 1i32
+                assert snap.tid == g.tid()
+                let _ = BoostGuard.restore(move g)
+                true
+            }
+            std.tasks.Task.join_ok(move t)
+        }
+        assert ok
+    }
+}

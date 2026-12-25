@@ -1,0 +1,191 @@
+namespace planck.telemetry
+
+// HTTP/1.1 POST transport over `std.sys.Net` + `std.sys.Dns` and injectable
+// `Transport` / `EnabledCheck` service interfaces.
+
+/// Transport failure returned by `Transport.post`.
+/// `Status` distinguishes an HTTP non-2xx refusal (server rejected the batch)
+/// from network/timeout/cancel failures (server may already have received it).
+@derive(Eq, Show)
+pub enum TransportError {
+    Status { code: u16 },
+    Network { message: str },
+    UnsupportedScheme { scheme: str },
+    InvalidUrl { url: str },
+}
+
+/// Injectable HTTP transport service for sending TelemetryDeck JSON batches.
+pub shareable service Transport {
+    fn post(endpoint: str, content_type: str, body: [u8], timeout_ns: i64) fails { TransportError };
+}
+
+/// Injectable dynamic enabled-state predicate checked before each flush and after lock waits.
+pub shareable service EnabledCheck default EnabledCheck.Always {
+    fn is_enabled() -> bool;
+}
+
+/// Default `EnabledCheck` layer that always permits sends (relying on `Client.set_enabled`).
+pub layer EnabledCheck.Always: EnabledCheck {
+    fn is_enabled() -> bool { true }
+}
+
+priv struct ParsedHttpUrl {
+    host: str,
+    host_header: str,
+    port: u16,
+    path: str,
+}
+
+priv fn parse_http_url(url: str) -> ParsedHttpUrl fails { TransportError } {
+    if url.starts_with("https://") {
+        fail TransportError.UnsupportedScheme { scheme: "https" }
+    }
+    if !url.starts_with("http://") {
+        fail TransportError.InvalidUrl { url: url.clone() }
+    }
+    let rest: view str = url[7u64..url.len()]
+    let slash_idx = try { rest.find("/")? } catch { NotFound => rest.len() }
+    let authority: view str = rest[0u64..slash_idx]
+    let path: str = if slash_idx < rest.len() {
+        let p: view str = rest[slash_idx..rest.len()]
+        p.to_owned()
+    } else {
+        "/"
+    }
+    if authority.is_empty() {
+        fail TransportError.InvalidUrl { url: url.clone() }
+    }
+
+    let host = ""
+    let port: u16 = 80u16
+    if authority.starts_with("[") {
+        let close = try { authority.find("]")? } catch {
+            NotFound => fail TransportError.InvalidUrl { url: url.clone() }
+        }
+        let h_view: view str = authority[1u64..close]
+        host = h_view.to_owned()
+        if close + 1u64 < authority.len() {
+            if authority.byte(close + 1u64) != 58u8 {
+                fail TransportError.InvalidUrl { url: url.clone() }
+            }
+            let p_view: view str = authority[close + 2u64..authority.len()]
+            port = try { std.num.parse_u16(p_view)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail TransportError.InvalidUrl { url: url.clone() }
+            }
+        }
+    } else {
+        let colon = try { authority.find(":")? } catch { NotFound => authority.len() }
+        if colon < authority.len() {
+            let h_view: view str = authority[0u64..colon]
+            let p_view: view str = authority[colon + 1u64..authority.len()]
+            host = h_view.to_owned()
+            port = try { std.num.parse_u16(p_view)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail TransportError.InvalidUrl { url: url.clone() }
+            }
+        } else {
+            host = authority.to_owned()
+        }
+    }
+    if host.is_empty() {
+        fail TransportError.InvalidUrl { url: url.clone() }
+    }
+    ParsedHttpUrl {
+        host: move host,
+        host_header: authority.to_owned(),
+        port: port,
+        path: move path,
+    }
+}
+
+priv fn resolve_first_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { TransportError } {
+    let direct: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch {
+        std.Malformed { .. } => .None
+    }
+    if direct is .Some(a) {
+        return a
+    }
+    let addrs = try { std.sys.Dns.resolve(host)? } catch {
+        _ => fail TransportError.Network { message: "dns resolution failed for $host" }
+    }
+    if addrs.is_empty() {
+        fail TransportError.Network { message: "no addresses resolved for $host" }
+    }
+    try { std.sys.SocketAddr.parse_ip(addrs[0u64], port)? } catch {
+        std.Malformed { .. } => fail TransportError.Network { message: "invalid resolved IP for $host" }
+    }
+}
+
+priv fn parse_http_status(resp: [u8]) -> u16 fails { TransportError } {
+    let line_end: u64 = resp.len()
+    for i in 0u64..resp.len() {
+        if resp[i] == 10u8 || resp[i] == 13u8 {
+            line_end = i
+            break
+        }
+    }
+    let line = try { std.text.from_utf8_slice(resp[0u64..line_end])? } catch {
+        std.Malformed { .. } => fail TransportError.Network { message: "malformed HTTP status line" }
+    }
+    let parts = line.split(" ")
+    if parts.len() < 2u64 || !parts[0u64].starts_with("HTTP/") {
+        fail TransportError.Network { message: "invalid HTTP response: $line" }
+    }
+    try { std.num.parse_u16(parts[1u64])? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail TransportError.Network { message: "invalid HTTP status code in: $line" }
+    }
+}
+
+/// Real HTTP/1.1 POST transport over `std.sys.Net` (supports `http://` endpoints
+/// including localhost test servers; returns `UnsupportedScheme` for `https://` since
+/// Blood `std` does not bundle a TLS client layer).
+pub layer HttpTransport: Transport needs { std.sys.Net, std.sys.Dns } {
+    fn post(endpoint: str, content_type: str, body: [u8], timeout_ns: i64) fails { TransportError } {
+        let parsed = parse_http_url(endpoint)?
+        let addr = resolve_first_addr(parsed.host, parsed.port)?
+        let timeout: Option<std.os.Timespec> = if timeout_ns > 0i64 {
+            .Some(std.os.Timespec {
+                sec: timeout_ns / 1000000000i64,
+                nsec: timeout_ns % 1000000000i64,
+            })
+        } else {
+            .None
+        }
+        let fd = try { std.sys.Net.connect(addr, timeout)? } catch {
+            std.sys.IoError { .. } => fail TransportError.Network { message: "connect failed to $endpoint" }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+
+        let req = std.bytes.Bytes.with_capacity(256u64 + body.len())
+        req.push_str("POST ")
+        req.push_str(parsed.path)
+        req.push_str(" HTTP/1.1\r\nHost: ")
+        req.push_str(parsed.host_header)
+        req.push_str("\r\nContent-Type: ")
+        req.push_str(content_type)
+        req.push_str("\r\nContent-Length: ")
+        req.push_u64(body.len())
+        req.push_str("\r\nConnection: close\r\n\r\n")
+        req.push_bytes(body)
+
+        try { std.sys.Net.send(fd, req.view_of())? } catch {
+            std.sys.IoError { .. } => fail TransportError.Network { message: "send failed to $endpoint" }
+        }
+        let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+
+        let resp = std.bytes.Bytes.with_capacity(512u64)
+        while resp.len() < 65536u64 {
+            let n = try { std.sys.Net.recv_upto(fd, mut resp, 4096u64)? } catch {
+                std.sys.IoError { .. } => fail TransportError.Network { message: "recv failed from $endpoint" }
+            }
+            if n == 0u64 {
+                break
+            }
+        }
+        let status = parse_http_status(resp.view_of())?
+        if status / 100u16 != 2u16 {
+            fail TransportError.Status { code: status }
+        }
+    }
+}

@@ -1,0 +1,131 @@
+namespace planck.telemetry
+
+// Persistent state file (`<config>/telemetry.json`) with cross-process lock file
+// (`telemetry.json.lock`), stale-lock recovery, and atomic `0600` replacement.
+
+/// Persistent install state stored in `<config>/telemetry.json`.
+@derive(Eq, Show)
+pub struct State {
+    pub install_id: str = "",
+    pub first_launch_sent: bool = false,
+}
+
+/// Serializes `State` as indented JSON matching Go's `json.MarshalIndent`.
+pub fn encode_state_json(s: State) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\n  \"install_id\": ")
+    std.json.push_str_with(mut out, s.install_id, std.json.PutStrOptions {})
+    out.push_str(",\n  \"first_launch_sent\": ")
+    if s.first_launch_sent {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str("\n}")
+    out.into_str_lossy()
+}
+
+/// Parses `State` from JSON text, returning a zero `State` on invalid input.
+pub fn decode_state_json(text: str) -> State {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(v) {
+        let id = ""
+        if v.get_view("install_id") is .Some(iv) {
+            if iv.as_str() is .Some(s) {
+                id = move s
+            }
+        }
+        let sent = false
+        if v.get_view("first_launch_sent") is .Some(sv) {
+            if sv.as_bool() is .Some(b) {
+                sent = b
+            }
+        }
+        return State { install_id: move id, first_launch_sent: sent }
+    }
+    State {}
+}
+
+/// Loads `State` from `path`; returns empty `State` if missing or unreadable.
+pub fn load_state(path: str) -> State needs { std.sys.Fs } {
+    if path.is_empty() {
+        return State {}
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return State {}
+        std.Malformed { .. } => return State {}
+    }
+    decode_state_json(text)
+}
+
+priv fn parent_dir_opt(path: str) -> Option<str> {
+    try { .Some(std.path.parent(path)?) } catch { NotFound => .None }
+}
+
+/// Atomically writes `State` to `path` (creating parent dirs; `0600` on POSIX via `Fs.write`).
+pub fn save_state(path: str, st: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() {
+        return
+    }
+    if parent_dir_opt(path) is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let encoded = encode_state_json(st)
+    std.sys.Fs.write(path, std.bytes.of_str(encoded))?
+}
+
+/// Acquires cross-process lock file `lock_path` using exclusive creation (`O_CREAT | O_EXCL`),
+/// clearing locks older than `STALE_LOCK_NS` and waiting up to `LOCK_WAIT_NS`.
+pub fn acquire_lock(lock_path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if parent_dir_opt(lock_path) is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let deadline = std.sys.Clock.now() + LOCK_WAIT_NS.to_u64()
+    loop () {
+        let open_res = try {
+            let fd = std.sys.Fs.open(lock_path, .CreateNew)?
+            std.sys.Fs.close_quiet(move fd)
+            Option<std.sys.IoError>.None
+        } catch {
+            e => Option<std.sys.IoError>.Some(move e)
+        }
+        match move open_res {
+            .None => break
+            .Some(err) => {
+                if !(err.kind is .Exists | .Denied) {
+                    fail err
+                }
+                let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(lock_path)?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if stat_opt is .Some(st) {
+                    let age = std.sys.Clock.wall().ns - st.modified.ns
+                    if age > STALE_LOCK_NS {
+                        let _ = try { std.sys.Fs.remove(lock_path)?; true } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        continue()
+                    }
+                }
+                if std.sys.Clock.now() > deadline {
+                    fail err
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 5000000i64 })
+                continue()
+            }
+        }
+    }
+}
+
+/// Releases cross-process lock file `lock_path` (best-effort).
+pub fn release_lock(lock_path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(lock_path)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}

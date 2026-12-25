@@ -1,0 +1,450 @@
+// Command planck-trace summarizes the per-frame stage traces planck-host
+// and planck-client write when PLANCK_TRACE_HOST and PLANCK_TRACE_CLIENT
+// name a file: p50, p95, p99 and max of each stage, in microseconds.
+//
+//     planck-trace -host host.csv -client client.csv [-skip 120] [-label name]
+namespace planck.trace_cli
+
+/// CLI flags parsed from command-line arguments (matching Go `cmd/planck-trace`).
+@derive(Eq, Show)
+pub struct CliConfig {
+    pub host_path: str = "",
+    pub client_path: str = "",
+    pub skip: i64 = 120i64,
+    pub label: str = "",
+    pub show_help: bool = false,
+}
+
+/// Failure raised during CLI parsing, CSV reading, or output writing.
+@derive(Eq, Show)
+pub struct TraceCliError {
+    pub message: str,
+}
+
+priv fn usage_text() -> str {
+    "Usage of planck-trace:\n  -client string\n    \tclient trace CSV\n  -host string\n    \thost trace CSV\n  -label string\n    \tscenario name for the header\n  -skip int\n    \tframes to skip at the start (warm-up) (default 120)\n"
+}
+
+priv fn split_flag_token(tok: str) -> (str, Option<str>) {
+    let start: u64 = if tok.starts_with("--") { 2u64 } else { 1u64 }
+    let body: view str = tok[start..tok.len()]
+    let eq = try { body.find("=")? } catch { NotFound => body.len() }
+    if eq < body.len() {
+        let name: view str = body[0u64..eq]
+        let val: view str = body[eq + 1u64..body.len()]
+        (name.to_owned(), .Some(val.to_owned()))
+    } else {
+        (body.to_owned(), .None)
+    }
+}
+
+/// Parses Go `flag`-compatible arguments (`-flag val`, `-flag=val`, `--flag val`, `--flag=val`).
+pub fn parse_args(args: [str]) -> CliConfig fails { TraceCliError } {
+    let cfg = CliConfig {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--" {
+            break
+        }
+        if !tok.starts_with("-") || tok == "-" {
+            break
+        }
+        let (name, inline_val) = split_flag_token(tok)
+        if name == "h" || name == "help" {
+            cfg.show_help = true
+            return cfg
+        }
+        let is_known = name == "host" || name == "client" || name == "skip" || name == "label"
+        if !is_known {
+            fail TraceCliError { message: "flag provided but not defined: -$name" }
+        }
+        let val = match move inline_val {
+            .Some(v) => move v
+            .None => {
+                if i + 1u64 >= args.len() {
+                    fail TraceCliError { message: "flag needs an argument: -$name" }
+                }
+                i += 1u64
+                args[i].clone()
+            }
+        }
+        if name == "host" {
+            cfg.host_path = move val
+        } else if name == "client" {
+            cfg.client_path = move val
+        } else if name == "label" {
+            cfg.label = move val
+        } else if name == "skip" {
+            let parsed = try { std.num.parse_i64(val)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    fail TraceCliError { message: "invalid value \"$val\" for flag -skip: parse error" }
+                }
+            }
+            cfg.skip = parsed
+        }
+        i += 1u64
+    }
+    cfg
+}
+
+/// Parsed CSV table with header-to-column index lookup and row slices.
+priv struct CsvTable {
+    cols: Map<str, u64>,
+    rows: Vec<Vec<str>>,
+}
+
+/// Parses an RFC-4180 CSV record starting at byte offset `pos`, advancing `pos` past EOL.
+/// Returns `.None` at EOF (skipping completely empty lines, matching Go `encoding/csv`).
+priv fn next_csv_record(bytes: [u8], mut pos: u64) -> Option<Vec<str>> fails { TraceCliError } {
+    let n = bytes.len()
+    // Skip empty lines (CR/LF only) just like Go's encoding/csv.
+    while pos < n && (bytes[pos] == 10u8 || bytes[pos] == 13u8) {
+        pos += 1u64
+    }
+    if pos >= n {
+        return .None
+    }
+
+    let fields: Vec<str> = []
+    loop () {
+        if pos < n && bytes[pos] == 34u8 {
+            // Quoted field
+            pos += 1u64
+            let field = std.bytes.Bytes.new()
+            let closed = false
+            while pos < n {
+                let c = bytes[pos]
+                if c == 34u8 {
+                    if pos + 1u64 < n && bytes[pos + 1u64] == 34u8 {
+                        field.push_byte(34u8)
+                        pos += 2u64
+                    } else {
+                        pos += 1u64
+                        closed = true
+                        break
+                    }
+                } else {
+                    field.push_byte(c)
+                    pos += 1u64
+                }
+            }
+            if !closed {
+                fail TraceCliError { message: "parse error: extraneous or missing \" in quoted-field" }
+            }
+            fields.push(field.into_str_lossy())
+        } else {
+            // Unquoted field
+            let start = pos
+            while pos < n {
+                let c = bytes[pos]
+                if c == 44u8 || c == 10u8 || c == 13u8 {
+                    break
+                }
+                pos += 1u64
+            }
+            let s = try { std.text.from_utf8_slice(bytes[start..pos])? } catch {
+                std.Malformed { .. } => std.text.from_utf8_lossy(bytes[start..pos])
+            }
+            fields.push(move s)
+        }
+
+        if pos >= n {
+            break
+        }
+        let delim = bytes[pos]
+        if delim == 44u8 {
+            pos += 1u64
+            continue
+        }
+        if delim == 13u8 {
+            pos += 1u64
+            if pos < n && bytes[pos] == 10u8 {
+                pos += 1u64
+            }
+            break
+        }
+        if delim == 10u8 {
+            pos += 1u64
+            break
+        }
+        fail TraceCliError { message: "parse error: unexpected character after quoted field" }
+    }
+    .Some(move fields)
+}
+
+priv fn io_kind_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory"
+        .Denied => "permission denied"
+        .Exists => "file exists"
+        .IsDir => "is a directory"
+        .NotDir => "not a directory"
+        .TimedOut => "i/o timeout"
+        _ => "i/o error"
+    }
+}
+
+priv fn load_csv(path: str) -> CsvTable needs { std.sys.Fs } fails { TraceCliError } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = io_kind_text(kind)
+            fail TraceCliError { message: "open $path: $reason" }
+        }
+    }
+    let bytes = raw.view_of()
+    let pos: u64 = 0u64
+    let header_opt = next_csv_record(bytes, mut pos)?
+    let header = match move header_opt {
+        .None => fail TraceCliError { message: "$path: empty" }
+        .Some(h) => move h
+    }
+    let cols: Map<str, u64> = Map.new()
+    for i in 0u64..header.len() {
+        cols.insert(header[i].clone(), i)
+    }
+    let rows: Vec<Vec<str>> = []
+    loop () {
+        let rec_opt = next_csv_record(bytes, mut pos)?
+        match move rec_opt {
+            .None => break
+            .Some(r) => rows.push(move r)
+        }
+    }
+    CsvTable { cols: move cols, rows: move rows }
+}
+
+priv fn col_index(t: CsvTable, name: str) -> Option<u64> {
+    t.cols.lookup(name)
+}
+
+priv fn cell_i64(row: [str], col: Option<u64>) -> i64 {
+    let idx = match col {
+        .None => return 0i64
+        .Some(i) => i
+    }
+    if idx >= row.len() {
+        return 0i64
+    }
+    let s = row[idx]
+    if s == "true" {
+        return 1i64
+    }
+    try { std.num.parse_i64(s)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0i64
+    }
+}
+
+priv struct Stage {
+    name: str,
+    us: Vec<f64>,
+}
+
+priv struct StageCollector {
+    order: Vec<Stage>,
+    by_name: Map<str, u64>,
+}
+
+priv fn StageCollector.new() -> StageCollector {
+    StageCollector {
+        order: [],
+        by_name: Map.new(),
+    }
+}
+
+priv fn StageCollector.add(mut sc: StageCollector, name: str, ns: i64) {
+    let us_val = ns.to_f64() / 1000.0
+    if sc.by_name.lookup(name) is .Some(idx) {
+        sc.order[idx].us.push(us_val)
+        return
+    }
+    let idx = sc.order.len()
+    sc.by_name.insert(name.clone(), idx)
+    let vals: Vec<f64> = Vec.with_capacity<f64>(256u64)
+    vals.push(us_val)
+    sc.order.push(Stage {
+        name: name.clone(),
+        us: move vals,
+    })
+}
+
+/// Summarizes host and/or client trace CSV files into a Markdown latency table
+/// matching Go `cmd/planck-trace` byte-for-byte.
+pub fn summarize(host_path: str, client_path: str, skip: i64, label: str) -> str needs { std.sys.Fs } fails { TraceCliError } {
+    let sc = StageCollector.new()
+    let keys: u64 = 0u64
+
+    if !host_path.is_empty() {
+        let h = load_csv(host_path)?
+        let c_present = col_index(h, "present")
+        let c_acquired = col_index(h, "acquired")
+        let c_encstart = col_index(h, "encstart")
+        let c_firstslice = col_index(h, "firstslice")
+        let c_encend = col_index(h, "encend")
+        let c_sendend = col_index(h, "sendend")
+        let c_bytes = col_index(h, "bytes")
+        let c_key = col_index(h, "key")
+
+        for i in 0u64..h.rows.len() {
+            if i.to_i64() < skip {
+                continue
+            }
+            let r = h.rows[i].view_of()
+            let present = cell_i64(r, c_present)
+            let acq = cell_i64(r, c_acquired)
+            let es = cell_i64(r, c_encstart)
+            let ee = cell_i64(r, c_encend)
+            if cell_i64(r, c_key) == 1i64 {
+                keys += 1u64
+            }
+            sc.add("host: compositor present -> acquire", acq - present)
+            sc.add("host: acquire -> encode start", es - acq)
+            sc.add("host: encode", ee - es)
+            let fs = cell_i64(r, c_firstslice)
+            if fs > 0i64 {
+                sc.add("host: encode start -> first slice ready", fs - es)
+            }
+            let sendend = cell_i64(r, c_sendend)
+            sc.add("host: FEC+AEAD+sendto (whole frame)", sendend - ee)
+            sc.add("host: present -> last datagram sent", sendend - present)
+            sc.add("frame size (KB)", cell_i64(r, c_bytes))
+        }
+    }
+
+    if !client_path.is_empty() {
+        let c = load_csv(client_path)?
+        let c_err = col_index(c, "err")
+        let c_encend = col_index(c, "encend")
+        let c_firstpkt = col_index(c, "firstpkt")
+        let c_done = col_index(c, "done")
+        let c_complete = col_index(c, "complete")
+        let c_dequeue = col_index(c, "dequeue")
+        let c_queuelen = col_index(c, "queuelen")
+        let c_decodens = col_index(c, "decodens")
+        let c_presentns = col_index(c, "presentns")
+        let c_present = col_index(c, "present")
+        let c_presentat = col_index(c, "presentat")
+        let c_glassat = col_index(c, "glassat")
+        let c_rttns = col_index(c, "rttns")
+
+        for i in 0u64..c.rows.len() {
+            let r = c.rows[i].view_of()
+            if i.to_i64() < skip || cell_i64(r, c_err) == 1i64 {
+                continue
+            }
+            let enc_end = cell_i64(r, c_encend)
+            let first = cell_i64(r, c_firstpkt)
+            let done = cell_i64(r, c_done)
+            let complete = cell_i64(r, c_complete)
+            let deq = cell_i64(r, c_dequeue)
+            if first > 0i64 {
+                sc.add("net: encode end -> first datagram read", first - enc_end)
+                sc.add("net: first -> last datagram (reassembly)", complete - first)
+            }
+            sc.add("net: encode end -> frame reassembled", complete - enc_end)
+            sc.add("client: queue wait", deq - complete)
+            sc.add("client: frames queued ahead (count)", cell_i64(r, c_queuelen) * 1000i64)
+            sc.add("client: decode (VT callback)", cell_i64(r, c_decodens))
+            let p = cell_i64(r, c_presentns)
+            if p > 0i64 {
+                sc.add("client: present call", p)
+            }
+            sc.add("client: Submit total", done - deq)
+            let present = cell_i64(r, c_present)
+            sc.add("E2E: host present -> client Submit done", done - present)
+            let pa = cell_i64(r, c_presentat)
+            if pa > 0i64 {
+                sc.add("client: Submit done -> present start", pa - done)
+            }
+            let g = cell_i64(r, c_glassat)
+            if g > 0i64 {
+                sc.add("client: present start -> glass", g - pa)
+                sc.add("E2E: host present -> glass", g - present)
+            }
+            sc.add("clock: RTT", cell_i64(r, c_rttns))
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    if !label.is_empty() {
+        out.push_str("### ")
+        out.push_str(label)
+        out.push_str("\n\n")
+    }
+    out.push_str("| stage (us unless noted) | n | p50 | p95 | p99 | max |\n|---|---:|---:|---:|---:|---:|\n")
+
+    for i in 0u64..sc.order.len() {
+        if sc.order[i].us.is_empty() {
+            continue
+        }
+        sc.order[i].us.sort()
+        let v = sc.order[i].us.view_of()
+        let p50 = planck.bench.percentile_floor_index(v, 0.5)
+        let p95 = planck.bench.percentile_floor_index(v, 0.95)
+        let p99 = planck.bench.percentile_floor_index(v, 0.99)
+        let mx = v[v.len() - 1u64]
+        out.push_str("| ")
+        out.push_str(sc.order[i].name)
+        out.push_str(" | ")
+        out.push_u64(v.len())
+        out.push_str(" | ")
+        out.push_str(std.text.fmt_f64_fixed_ties_even(p50, 0u64))
+        out.push_str(" | ")
+        out.push_str(std.text.fmt_f64_fixed_ties_even(p95, 0u64))
+        out.push_str(" | ")
+        out.push_str(std.text.fmt_f64_fixed_ties_even(p99, 0u64))
+        out.push_str(" | ")
+        out.push_str(std.text.fmt_f64_fixed_ties_even(mx, 0u64))
+        out.push_str(" |\n")
+    }
+
+    if keys > 0u64 {
+        out.push_str("\nkeyframes after skip: ")
+        out.push_u64(keys)
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Runs the CLI with injected `Fs`, `Env`, and `Stdio` services, returning the exit code.
+pub fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let cfg = try { parse_args(args.view_of())? } catch {
+        TraceCliError { message } => {
+            std.sys.Stdio.eprintln("planck-trace: $message")
+            return 1u8
+        }
+    }
+    if cfg.show_help {
+        std.sys.Stdio.eprintln(usage_text())
+        return 0u8
+    }
+    let report = try { summarize(cfg.host_path, cfg.client_path, cfg.skip, cfg.label)? } catch {
+        TraceCliError { message } => {
+            std.sys.Stdio.eprintln("planck-trace: $message")
+            return 1u8
+        }
+    }
+    let report_bytes: [u8] = report
+    let wrote = try {
+        std.sys.Stdio.write_out(report_bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = io_kind_text(kind)
+            std.sys.Stdio.eprintln("planck-trace: write stdout: $reason")
+            false
+        }
+    }
+    if !wrote {
+        return 1u8
+    }
+    0u8
+}
+
+/// Production entry point for the `planck-trace` binary.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli()
+    }
+}
