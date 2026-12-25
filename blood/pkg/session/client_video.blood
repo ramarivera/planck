@@ -1,0 +1,352 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Client-side VA-API hardware decoding, reference-picture recovery admission,
+/// phase-lock estimation, per-stage latency windows, and `PLANCK_TRACE_CLIENT` CSV
+/// recording. Port of Go `internal/session/{stream.go,sink.go,phase.go}`.
+namespace planck.session
+
+priv const CLIENT_PLI_MIN_INTERVAL_NS: u64 = 200_000_000u64
+
+priv fn select_vaapi_decode_adapter(
+    adapter_match: str,
+) -> planck.gpu.Adapter needs { std.sys.Fs, planck.gpu.Native, planck.decode_vaapi.Native } {
+    let ads = match try planck.decode_vaapi.adapters() {
+        .Ok(list) => list,
+        .Err(_) => [],
+    }
+    for a in ads {
+        if matches_adapter(a, adapter_match) {
+            return planck.gpu.Adapter {
+                luid: a.luid,
+                vendor: a.vendor,
+                device_id: a.device_id,
+                name: a.name.clone(),
+                vram_bytes: a.vram_bytes,
+                software: a.software,
+            }
+        }
+    }
+    planck.gpu.Adapter.empty()
+}
+
+priv fn vaapi_decode_codec(c: planck.encode.Codec) -> planck.decode_vaapi.Codec fails { SessionError } {
+    match c {
+        .Hevc => .Hevc,
+        .H264 => .H264,
+        .Av1 => fail err(.Unsupported, "session: VA-API client decoder does not support AV1"),
+        .PyroWave => fail err(.Unsupported, "session: VA-API client decoder does not support PyroWave"),
+    }
+}
+
+priv fn err_from_vaapi_dec(e: planck.decode_vaapi.Error) -> SessionError {
+    let kind: ErrorKind = match e.kind {
+        .InvalidConfig => .InvalidArgument,
+        .Unsupported => .Unsupported,
+        .Io => .Io,
+        .Syntax | .PoolExhausted | .Vaapi => .Decode,
+    }
+    SessionError { kind, detail: e.detail.clone() }
+}
+
+/// Client-side VA-API decoder pipeline with reference-picture recovery, phase-lock
+/// estimation, rolling latency windows, and `PLANCK_TRACE_CLIENT` recording.
+pub linear struct ClientVideoDecoder {
+    pub codec: planck.encode.Codec,
+    pub chroma: planck.encode.Chroma,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub frames_received: u64,
+    pub frames_decoded: u64,
+    pub frames_lost: u64,
+    pub frames_dropped: u64,
+    pub frames_partial: u64,
+    pub slices_recovered: u64,
+    pub sink_errors: u64,
+    pub keyframes: u64,
+    pub encode_win: LatencyWindow,
+    pub net_win: LatencyWindow,
+    pub decode_win: LatencyWindow,
+    pub present_win: LatencyWindow,
+    pub e2e_win: LatencyWindow,
+    pub rate: RateTracker,
+    pub tracer: ClientTracer,
+    pub need_pli: bool,
+    pub pending_inv_from: u32,
+    pub pending_inv_through: u32,
+    pub has_pending_inv: bool,
+
+    priv decoder: planck.decode_vaapi.Decoder,
+    priv recovery: RefRecovery,
+    priv phase: planck.phaselock.Estimator,
+    priv nominal_period_ns: i64,
+    priv phase_anchor_ns: i64,
+    priv last_pli_ns: u64,
+}
+
+/// Opens a Linux VA-API hardware decoder pipeline for the negotiated stream parameters.
+pub fn ClientVideoDecoder.open(
+    codec: planck.encode.Codec,
+    chroma: planck.encode.Chroma,
+    width: u32,
+    height: u32,
+    fps: u32,
+    adapter_match: str,
+    trace_path: str,
+) -> ClientVideoDecoder needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+} fails { SessionError } {
+    let vcodec = vaapi_decode_codec(codec)?
+    let adapter = select_vaapi_decode_adapter(adapter_match)
+    let decoder = planck.decode_vaapi.Decoder.open(
+        adapter,
+        planck.decode_vaapi.Config { codec: vcodec },
+    ) catch { e => fail err_from_vaapi_dec(e) }
+
+    let eff_fps = if fps > 0u32 { fps } else { 60u32 }
+    let period_ns = (1_000_000_000u64 / eff_fps.to_u64()).to_i64()
+    let phase = planck.phaselock.Estimator.new()
+    phase.set_nominal_period(period_ns)
+
+    ClientVideoDecoder {
+        codec,
+        chroma,
+        width: if width > 0u32 { width } else { 1920u32 },
+        height: if height > 0u32 { height } else { 1080u32 },
+        fps: eff_fps,
+        frames_received: 0u64,
+        frames_decoded: 0u64,
+        frames_lost: 0u64,
+        frames_dropped: 0u64,
+        frames_partial: 0u64,
+        slices_recovered: 0u64,
+        sink_errors: 0u64,
+        keyframes: 0u64,
+        encode_win: LatencyWindow.new(LATENCY_WINDOW),
+        net_win: LatencyWindow.new(LATENCY_WINDOW),
+        decode_win: LatencyWindow.new(LATENCY_WINDOW),
+        present_win: LatencyWindow.new(LATENCY_WINDOW),
+        e2e_win: LatencyWindow.new(LATENCY_WINDOW),
+        rate: RateTracker.new(),
+        tracer: ClientTracer.from_path(trace_path),
+        need_pli: false,
+        pending_inv_from: 0u32,
+        pending_inv_through: 0u32,
+        has_pending_inv: false,
+        decoder: move decoder,
+        recovery: RefRecovery.new(),
+        phase: move phase,
+        nominal_period_ns: period_ns,
+        phase_anchor_ns: 0i64,
+        last_pli_ns: 0u64,
+    }
+}
+
+/// Records FEC/reassembler frame loss statistics from `SessionHandler.on_frame_stats`.
+pub fn ClientVideoDecoder.on_frame_stats(mut v: ClientVideoDecoder, stats: planck.fec.FrameStats) {
+    if !stats.complete {
+        v.frames_lost += 1u64
+        v.need_pli = true
+    }
+    if stats.slices_recovered > 0u64 {
+        v.slices_recovered += stats.slices_recovered
+    }
+}
+
+/// Processes one complete (or partial) received video access unit through reference
+/// recovery admission, VA-API hardware decode, latency accounting, phase estimation,
+/// and `PLANCK_TRACE_CLIENT` recording.
+pub fn ClientVideoDecoder.decode_frame(
+    mut v: ClientVideoDecoder,
+    meta: planck.transport.VideoFrameMeta,
+    data: [u8],
+    queue_len: i64,
+    clock_offset_ns: i64,
+    rtt_ns: i64,
+) needs { planck.decode_vaapi.Native, planck.transport_core.Native } {
+    v.frames_received += 1u64
+    if meta.partial {
+        v.frames_partial += 1u64
+    }
+
+    let dequeue_ns = planck.transport_core.mono_ns().to_i64()
+    let adm = v.recovery.admit(meta.info, dequeue_ns)
+    if adm.invalidate {
+        v.has_pending_inv = true
+        v.pending_inv_from = adm.invalid_from
+        v.pending_inv_through = adm.invalid_through
+    }
+    if adm.give_up {
+        v.need_pli = true
+    }
+    if !adm.decode {
+        v.frames_dropped += 1u64
+        return
+    }
+
+    let dec_start = planck.transport_core.mono_ns().to_i64()
+    let dec_res = try v.decoder.decode(data, meta.info.capture_ts)
+    let done_ns = planck.transport_core.mono_ns().to_i64()
+    let decode_ns = if done_ns >= dec_start { done_ns - dec_start } else { 0i64 }
+
+    let decode_err = false
+    match dec_res {
+        .Ok(.Some(df)) => {
+            if df.width > 0u32 && df.height > 0u32 {
+                v.width = df.width
+                v.height = df.height
+            }
+            v.decoder.release(df)
+            v.frames_decoded += 1u64
+            if meta.info.keyframe {
+                v.keyframes += 1u64
+            }
+            v.rate.add(done_ns, meta.bytes)
+            v.decode_win.add(ns_to_ms(decode_ns))
+
+            if meta.info.capture_ts > 0i64 && meta.info.encode_ts >= meta.info.capture_ts {
+                let enc_ns = meta.info.encode_ts - meta.info.capture_ts
+                v.encode_win.add(ns_to_ms(enc_ns))
+            }
+
+            let arrival = if meta.arrival_ts > 0i64 { meta.arrival_ts } else { dequeue_ns }
+            if meta.info.encode_ts > 0i64 {
+                let net_ns = arrival - (meta.info.encode_ts + clock_offset_ns)
+                if net_ns >= 0i64 && net_ns < 5_000_000_000i64 {
+                    v.net_win.add(ns_to_ms(net_ns))
+                }
+            }
+            if meta.info.capture_ts > 0i64 {
+                let e2e_ns = done_ns - (meta.info.capture_ts + clock_offset_ns)
+                if e2e_ns >= 0i64 && e2e_ns < 5_000_000_000i64 {
+                    v.e2e_win.add(ns_to_ms(e2e_ns))
+                }
+            }
+
+            if v.phase_anchor_ns == 0i64 {
+                v.phase_anchor_ns = done_ns
+            }
+            let grid = planck.phaselock.Grid {
+                period: v.nominal_period_ns,
+                anchor: v.phase_anchor_ns,
+            }
+            let next_glass = grid.next(done_ns)
+            v.phase.observe(
+                planck.phaselock.Sample {
+                    frame: meta.info.frame_id,
+                    ready: done_ns,
+                    gpu_done: done_ns,
+                    glass: next_glass,
+                },
+                grid,
+            )
+        }
+        .Ok(.None) => {}
+        .Err(_) => {
+            decode_err = true
+            v.sink_errors += 1u64
+            v.need_pli = true
+        }
+    }
+
+    if v.tracer.enabled() {
+        let complete_ns = if meta.arrival_ts > 0i64 { meta.arrival_ts } else { dequeue_ns }
+        let _ = v.tracer.add(move ClientTraceRow {
+            frame: meta.info.frame_id,
+            key: meta.info.keyframe,
+            bytes: meta.bytes,
+            present: meta.info.capture_ts,
+            enc_end: meta.info.encode_ts,
+            first_pkt: complete_ns,
+            complete: complete_ns,
+            queue_len,
+            dequeue: dequeue_ns,
+            decode_ns,
+            present_ns: 0i64,
+            done: done_ns,
+            offset_ns: clock_offset_ns,
+            rtt_ns,
+            err: decode_err,
+            present_at: done_ns,
+            glass_at: 0i64,
+            gpu_done_at: done_ns,
+        })
+    }
+}
+
+/// Returns the current phase-lock estimator report for host feedback.
+pub fn ClientVideoDecoder.phase_report(mut v: ClientVideoDecoder) -> planck.phaselock.Report {
+    v.phase.report()
+}
+
+/// Flushes any pending `RefInvalidate` or rate-limited `PLI` control message to `sess`.
+pub fn ClientVideoDecoder.flush_recovery(
+    mut v: ClientVideoDecoder,
+    mut sess: planck.transport.Session,
+    now_ns: u64,
+) needs {
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+} fails { SessionError } {
+    if v.has_pending_inv {
+        let from_id = v.pending_inv_from
+        let through_id = v.pending_inv_through
+        v.has_pending_inv = false
+        sess.send_ref_invalidate(from_id, through_id) catch { e => fail err_from_transport(e) }
+    }
+    if v.need_pli && (v.last_pli_ns == 0u64 || now_ns - v.last_pli_ns >= CLIENT_PLI_MIN_INTERVAL_NS) {
+        v.need_pli = false
+        v.last_pli_ns = now_ns
+        sess.send_pli() catch { e => fail err_from_transport(e) }
+    }
+}
+
+/// Flushes `PLANCK_TRACE_CLIENT` CSV and closes the VA-API hardware decoder.
+pub fn ClientVideoDecoder.close(
+    move v: ClientVideoDecoder,
+) needs { std.sys.Fs, planck.decode_vaapi.Native } {
+    let ClientVideoDecoder {
+        codec: _,
+        chroma: _,
+        width: _,
+        height: _,
+        fps: _,
+        frames_received: _,
+        frames_decoded: _,
+        frames_lost: _,
+        frames_dropped: _,
+        frames_partial: _,
+        slices_recovered: _,
+        sink_errors: _,
+        keyframes: _,
+        encode_win: _,
+        net_win: _,
+        decode_win: _,
+        present_win: _,
+        e2e_win: _,
+        rate: _,
+        tracer,
+        need_pli: _,
+        pending_inv_from: _,
+        pending_inv_through: _,
+        has_pending_inv: _,
+        decoder,
+        recovery: _,
+        phase: _,
+        nominal_period_ns: _,
+        phase_anchor_ns: _,
+        last_pli_ns: _,
+    } = move v
+    if tracer.enabled() {
+        match try tracer.flush() {
+            .Ok(()) => (),
+            .Err(_) => (),
+        }
+    }
+    decoder.close()
+}

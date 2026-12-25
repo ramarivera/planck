@@ -1,0 +1,454 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Planck Client session runtime (`Quality`, `ClientConfig`, `ClientRunResult`, `Client`):
+/// mTLS QUIC + AEAD UDP dial (paired or PIN), client capability advertisement,
+/// VA-API hardware decode loop, PLI/RefInvalidate recovery, phase-lock reporting,
+/// live `ClientStats` & `HeadlessSummary` JSON generation, and `PLANCK_TRACE_CLIENT` CSV.
+/// Port of Go `internal/session/client.go` and `cmd/planck-client/headless.go`.
+namespace planck.session
+
+priv const CLIENT_REPORT_INTERVAL_NS: u64 = 1_000_000_000u64
+priv const CLIENT_PHASE_INTERVAL_NS: u64 = 500_000_000u64
+
+/// Requested stream quality sent to hosts (legacy negotiation or initial request).
+@derive(Copy, Eq, Show)
+pub struct Quality {
+    pub codec: planck.encode.Codec = .Hevc,
+    pub chroma: planck.encode.Chroma = .Nv12,
+    pub width: u32 = 1920u32,
+    pub height: u32 = 1080u32,
+    pub fps: u32 = 60u32,
+    pub bitrate_kbps: u32 = 20_000u32,
+    pub slices: u32 = 1u32,
+}
+
+/// Client connection & runtime configuration for `Client.connect`.
+pub struct ClientConfig {
+    pub config_dir: str = "",
+    pub name: str = "planck-client",
+    pub quality: Quality = Quality {},
+    pub overrides: planck.defaults.UserOverrides = planck.defaults.UserOverrides {},
+    pub pin: str = "",
+    pub host_policy: planck.quic_mtls.HostPolicy = .AnyVerifiedPeer,
+    pub identity: Option<planck.quic_mtls.Identity> = .None,
+    pub adapter: str = "",
+    pub clipboard: planck.clipboard.ClipboardConfig = planck.clipboard.ClipboardConfig {},
+    pub trace_client_path: str = "",
+    pub handshake_timeout_ms: u64 = 10_000u64,
+    pub media_timeout_ms: u64 = 5_000u64,
+    pub calibrate: CalibrationMode = .None,
+    pub disable_files: bool = false,
+    pub lan_path: bool = true,
+    pub target_frames: u64 = 0u64,
+    pub max_duration_ms: u64 = 0u64,
+}
+
+/// Final telemetry and headless JSON summary produced by `Client.run`.
+@derive(Show)
+pub struct ClientRunResult {
+    pub stats: ClientStats,
+    pub summary: HeadlessSummary,
+    pub summary_json: str,
+    pub profile: Option<planck.defaults.ResolvedProfile>,
+}
+
+priv fn load_or_create_client_identity(
+    cfg: ClientConfig,
+) -> planck.quic_mtls.Identity needs { std.sys.Fs, planck.quic_mtls.Native } fails { SessionError } {
+    if cfg.identity is .Some(id) {
+        return id.clone()
+    }
+    if !cfg.config_dir.is_empty() {
+        let cert_path = std.path.join(cfg.config_dir, "client-cert.pem")
+        let key_path = std.path.join(cfg.config_dir, "client-key.pem")
+        return planck.quic_mtls.Identity.load_or_create(cert_path, key_path, cfg.name) catch {
+            e => fail err(.Config, "session: client identity: $e")
+        }
+    }
+    planck.quic_mtls.Identity.generate(cfg.name) catch {
+        e => fail err(.Config, "session: client identity generate: $e")
+    }
+}
+
+/// Live Planck client connected to a host with an active VA-API hardware decoder.
+pub linear struct Client {
+    pub cfg: ClientConfig,
+    pub remote_addr: std.sys.SocketAddr,
+    pub profile: Option<planck.defaults.ResolvedProfile>,
+    pub input_sent: u64,
+
+    priv session: planck.transport.Session,
+    priv video: ClientVideoDecoder,
+    priv events: ClientSessionEvents,
+    priv clipboard: SessionClipboard,
+}
+
+/// Dials `remote`, exchanges client/host capabilities, resolves the stream profile,
+/// and opens the matching Linux VA-API hardware decoder.
+pub fn Client.connect(
+    remote: std.sys.SocketAddr,
+    cfg: ClientConfig,
+) -> Client needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+} fails { SessionError } {
+    let id = load_or_create_client_identity(cfg)?
+    let client_caps = probe_linux_client_capabilities()
+    let route_kind: planck.defaults.RouteKind = if cfg.lan_path { .LAN } else { .WAN }
+    let env = ClientCapsEnvelope {
+        v: CLIENT_CAPS_VERSION,
+        client: move client_caps,
+        route: planck.defaults.RouteInfo {
+            kind: route_kind,
+            lan_datagram: cfg.lan_path,
+        },
+        overrides: cfg.overrides.clone(),
+        calibrate: cfg.calibrate,
+    }
+    let caps_json = std.bytes.of_str(std.json.encode(env))
+
+    let req_cfg = planck.wire.SessionConfig {
+        codec: codec_to_wire(cfg.quality.codec),
+        chroma: chroma_to_wire(cfg.quality.chroma),
+        width: cfg.quality.width.to_u16(),
+        height: cfg.quality.height.to_u16(),
+        fps: cfg.quality.fps.to_u16(),
+        bitrate_kbps: cfg.quality.bitrate_kbps,
+        slices: cfg.quality.slices.to_u8(),
+        sub_frame: false,
+        audio_sample_rate: 48_000u32,
+        audio_channels: 2u8,
+    }
+
+    let tcfg = planck.transport.ClientConfig {
+        identity: move id,
+        host_policy: cfg.host_policy,
+        name: cfg.name.clone(),
+        pin: cfg.pin.clone(),
+        session_config: req_cfg,
+        capabilities_json: move caps_json,
+        calibration: !(cfg.calibrate is .None),
+        disable_files: cfg.disable_files,
+        lan_path: cfg.lan_path,
+        handshake_timeout_ms: cfg.handshake_timeout_ms,
+        media_timeout_ms: cfg.media_timeout_ms,
+    }
+
+    let sess = planck.transport.dial(remote, tcfg) catch {
+        e => fail err_from_transport(e)
+    }
+
+    let profile: Option<planck.defaults.ResolvedProfile> = match try parse_profile(sess.profile_json.view_of()) {
+        .Ok(p) => p,
+        .Err(_) => .None,
+    }
+
+    let dec_codec = codec_from_wire(sess.config.codec)
+    let dec_chroma: planck.encode.Chroma = if profile is .Some(prof) {
+        stream_chroma(prof)
+    } else {
+        cfg.quality.chroma
+    }
+    let dec_w = if sess.config.width > 0u16 { sess.config.width.to_u32() } else { cfg.quality.width }
+    let dec_h = if sess.config.height > 0u16 { sess.config.height.to_u32() } else { cfg.quality.height }
+    let dec_fps = if sess.config.fps > 0u16 { sess.config.fps.to_u32() } else { cfg.quality.fps }
+
+    let trace_path = if !cfg.trace_client_path.is_empty() {
+        cfg.trace_client_path.clone()
+    } else {
+        std.sys.Env.var(TRACE_CLIENT_ENV) ?? ""
+    }
+
+    let video = ClientVideoDecoder.open(
+        dec_codec,
+        dec_chroma,
+        dec_w,
+        dec_h,
+        dec_fps,
+        cfg.adapter,
+        trace_path,
+    ) catch {
+        e => {
+            sess.close(.ProtocolError, e.detail)
+            fail move e
+        }
+    }
+
+    let clip = SessionClipboard.new(cfg.clipboard)
+    clip.connected(sess.peer_fingerprint)
+
+    Client {
+        cfg: cfg.clone(),
+        remote_addr: remote,
+        profile: move profile,
+        input_sent: 0u64,
+        session: move sess,
+        video: move video,
+        events: ClientSessionEvents.new(),
+        clipboard: move clip,
+    }
+}
+
+/// Sends one input event to the host over AEAD UDP.
+pub fn Client.send_input(
+    mut c: Client,
+    ev: planck.input.Event,
+) needs { planck.transport_core.Native, std.sys.Net } fails { SessionError } {
+    let w = ev.to_wire() catch { _ => fail err(.Input, "session: invalid client input event") }
+    c.session.send_input(w) catch { e => fail err_from_transport(e) }
+    c.input_sent += 1u64
+}
+
+/// Captures a live `ClientStats` snapshot from the active transport & decoder pipelines.
+pub fn Client.stats(mut c: Client) -> ClientStats needs { planck.transport_core.Native } {
+    let now_ns = planck.transport_core.mono_ns().to_i64()
+    let (fps, kbps) = c.video.rate.per(now_ns)
+    let ts = c.session.stats()
+    let enc_l = c.video.encode_win.summary()
+    let net_l = c.video.net_win.summary()
+    let dec_l = c.video.decode_win.summary()
+    let pres_l = c.video.present_win.summary()
+    let e2e_l = c.video.e2e_win.summary()
+    let total_f = c.video.frames_received + c.video.frames_lost
+    let loss_pct = if total_f > 0u64 {
+        c.video.frames_lost.to_f64() * 100.0 / total_f.to_f64()
+    } else {
+        0.0
+    }
+    ClientStats {
+        connected: !c.session.is_closed() && !c.events.peer_closed,
+        host_name: c.session.peer_name.clone(),
+        host_id: c.session.peer_identity.clone(),
+        identity: planck.quic_mtls.fingerprint_hex(c.session.peer_fingerprint),
+        addr: "${c.remote_addr}",
+        path: c.session.path.to_str(),
+        codec: c.video.codec.label(),
+        chroma: c.video.chroma.label(),
+        profile: c.profile.clone(),
+        width: c.video.width,
+        height: c.video.height,
+        fps,
+        kbps,
+        datagram_bytes: c.session.max_datagram,
+        max_bitrate_kbps: ts.target_kbps,
+        encode_ms: enc_l.p50,
+        network_ms: net_l.p50,
+        rtt_ms: ns_to_ms(ts.rtt_ns),
+        decode_ms: dec_l.p50,
+        present_ms: pres_l.p50,
+        e2e_ms: e2e_l.p50,
+        encode: enc_l,
+        network: net_l,
+        decode: dec_l,
+        present: pres_l,
+        e2e: e2e_l,
+        capture_ms: c.events.last_host_stats.capture_micros.to_f64() / 1000.0,
+        host_encode_ms: c.events.last_host_stats.encode_micros.to_f64() / 1000.0,
+        fec_parity_pct: ts.fec_loss * 100.0,
+        loss_pct,
+        frames_received: c.video.frames_received,
+        frames_decoded: c.video.frames_decoded,
+        frames_lost: c.video.frames_lost,
+        frames_dropped: c.video.frames_dropped,
+        frames_partial: c.video.frames_partial,
+        slices_recovered: c.video.slices_recovered,
+        sink_errors: c.video.sink_errors,
+        keyframes: c.video.keyframes,
+        audio_packets: c.events.audio_packets,
+        input_sent: c.input_sent,
+        clipboard: c.clipboard.stats(),
+    }
+}
+
+/// Runs the client streaming & VA-API decode loop until `cfg.target_frames` frames are
+/// decoded, `cfg.max_duration_ms` elapses, or the host disconnects, returning live stats
+/// and the `HeadlessSummary` JSON matching `planck-client -headless -json`.
+pub fn Client.run(
+    mut c: Client,
+) -> ClientRunResult needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.decode_vaapi.Native,
+} fails { SessionError } {
+    let start_ns = planck.transport_core.mono_ns()
+    let last_report_ns = start_ns
+    let last_phase_ns = start_ns
+    let rtts_ms: Vec<f64> = Vec.with_capacity(256u64)
+
+    loop {
+        if c.session.is_closed() || c.events.peer_closed {
+            break
+        }
+        if c.cfg.target_frames > 0u64 && c.video.frames_decoded >= c.cfg.target_frames {
+            break
+        }
+        let now_ns = planck.transport_core.mono_ns()
+        if c.cfg.max_duration_ms > 0u64 && now_ns - start_ns >= c.cfg.max_duration_ms * 1_000_000u64 {
+            break
+        }
+
+        let pump_res = try c.session.pump(mut c.events, 2u64)
+        if pump_res is .Err(te) {
+            if te.is_closed() {
+                break
+            }
+            fail err_from_transport(te)
+        }
+
+        // Apply FEC frame loss / recovery stats
+        if !c.events.pending_frame_stats.is_empty() {
+            let fstats = std.mem.replace(mut c.events.pending_frame_stats, [])
+            for fs in fstats {
+                c.video.on_frame_stats(fs)
+            }
+        }
+
+        // Decode all received video access units in FIFO order and recycle their byte buffers
+        if !c.events.pending_frames.is_empty() {
+            let frames = std.mem.replace(mut c.events.pending_frames, [])
+            let qlen = frames.len().to_i64()
+            let off_ns = c.session.clock_offset_ns()
+            let rtt_ns = c.session.rtt_ns()
+            for qf in move frames {
+                let QueuedVideoFrame { meta, data } = move qf
+                c.video.decode_frame(meta, data.view_of(), qlen, off_ns, rtt_ns)
+                c.events.recycle(move data)
+                if c.cfg.target_frames > 0u64 && c.video.frames_decoded >= c.cfg.target_frames {
+                    break
+                }
+            }
+        }
+
+        // Apply incoming clipboard items through echo-suppression guard
+        if !c.events.pending_clips.is_empty() {
+            let clips = std.mem.replace(mut c.events.pending_clips, [])
+            for cl in clips {
+                let _ = c.clipboard.apply_incoming(cl) { _ => () }
+            }
+        }
+
+        // Flush PLI / RefInvalidate recovery requests
+        let step_now = planck.transport_core.mono_ns()
+        let rec_res = try c.video.flush_recovery(mut c.session, step_now)
+        if rec_res is .Err(re) {
+            if re.kind is .Closed {
+                break
+            }
+            fail move re
+        }
+
+        // Periodic DisplayPhase feedback to host
+        if step_now - last_phase_ns >= CLIENT_PHASE_INTERVAL_NS {
+            last_phase_ns = step_now
+            let rep = c.video.phase_report()
+            if rep.valid {
+                match try c.session.send_control(.DisplayPhase(wire_display_phase_from_report(rep))) {
+                    .Ok(()) => ()
+                    .Err(pe) => {
+                        if pe.is_closed() {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        // Periodic StatsReport & RTT sample collection
+        if step_now - last_report_ns >= CLIENT_REPORT_INTERVAL_NS {
+            last_report_ns = step_now
+            let rtt = c.session.rtt_ns()
+            if rtt > 0i64 {
+                rtts_ms.push(ns_to_ms(rtt))
+            }
+            let st_now = c.stats()
+            let sr = planck.wire.StatsReport {
+                rtt_micros: std.num.clamp((st_now.rtt_ms * 1000.0 + 0.5).to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+                jitter_micros: 0u32,
+                loss_permille: std.num.clamp((st_now.loss_pct * 10.0 + 0.5).to_i64(), 0i64, 1000i64).to_u16(),
+                frames_received: std.num.clamp(st_now.frames_received.to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+                frames_dropped: std.num.clamp(st_now.frames_dropped.to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+                frames_recovered: std.num.clamp(st_now.slices_recovered.to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+                decode_micros: std.num.clamp((st_now.decode_ms * 1000.0 + 0.5).to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+                received_kbps: std.num.clamp((st_now.kbps + 0.5).to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+            }
+            match try c.session.send_control(.StatsReport(sr)) {
+                .Ok(()) => ()
+                .Err(se) => {
+                    if se.is_closed() {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let end_ns = planck.transport_core.mono_ns()
+    let rtt_final = c.session.rtt_ns()
+    if rtt_final > 0i64 && rtts_ms.is_empty() {
+        rtts_ms.push(ns_to_ms(rtt_final))
+    }
+    let duration_s = (end_ns - start_ns).to_f64() / 1_000_000_000.0
+    let final_stats = c.stats()
+    let tstats = c.session.stats()
+    let summary = build_headless_summary(
+        final_stats,
+        duration_s,
+        tstats.bytes_received,
+        rtts_ms,
+        [],
+    )
+    let summary_json = std.json.encode(summary)
+
+    // Flush trace CSV before returning so callers can inspect the file immediately
+    if c.video.tracer.enabled() {
+        c.video.tracer.flush()?
+    }
+
+    ClientRunResult {
+        stats: move final_stats,
+        summary: move summary,
+        summary_json,
+        profile: c.profile.clone(),
+    }
+}
+
+/// Closes the client decoder, transport session, and clipboard state cleanly.
+pub fn Client.close(
+    move c: Client,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.decode_vaapi.Native,
+} {
+    let Client {
+        cfg: _,
+        remote_addr: _,
+        profile: _,
+        input_sent: _,
+        session,
+        video,
+        events: _,
+        clipboard,
+    } = move c
+    clipboard.disconnected(false, planck.transport_core.mono_ns())
+    clipboard.close()
+    video.close()
+    session.close(.Normal, "client closed")
+}
