@@ -1,0 +1,727 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Linux NVENC hardware video encoder backed by runtime `dlopen` of
+/// `libnvidia-encode.so.1` and `libcuda.so.1` (exact port of
+/// `pkg/encode/nvenc/nvenc.go` and `nvenc_linux.go`).
+namespace planck.encode_nvenc
+
+/// Video codec supported by NVENC.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+pub fn Codec.label(c: Codec) -> str {
+    match c {
+        .H264 => "H.264"
+        .Hevc => "HEVC"
+        .Av1 => "AV1"
+    }
+}
+
+priv fn Codec.shim_id(c: Codec) -> u32 {
+    match c {
+        .H264 => 1u32
+        .Hevc => 2u32
+        .Av1 => 3u32
+    }
+}
+
+/// Coded sample layout of the NVENC bitstream.
+@derive(Copy, Eq, Show)
+pub enum Chroma {
+    Nv12,
+    P010,
+    Yuv444,
+    Yuv444P10,
+}
+
+pub fn Chroma.label(c: Chroma) -> str {
+    match c {
+        .Nv12 => "NV12"
+        .P010 => "P010"
+        .Yuv444 => "YUV444"
+        .Yuv444P10 => "YUV444P10"
+    }
+}
+
+pub fn Chroma.is_ten_bit(c: Chroma) -> bool {
+    c is .P010 | .Yuv444P10
+}
+
+pub fn Chroma.is_full(c: Chroma) -> bool {
+    c is .Yuv444 | .Yuv444P10
+}
+
+priv fn Chroma.shim_id(c: Chroma) -> u32 {
+    match c {
+        .Nv12 => 1u32
+        .P010 => 2u32
+        .Yuv444 => 3u32
+        .Yuv444P10 => 4u32
+    }
+}
+
+/// Split-frame encode mode policy.
+@derive(Copy, Eq, Show)
+pub enum Split {
+    Auto,
+    On,
+    Off,
+}
+
+pub fn Split.label(s: Split) -> str {
+    match s {
+        .Auto => "auto"
+        .On => "on"
+        .Off => "off"
+    }
+}
+
+/// Structured error kinds for NVENC operations.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// NVIDIA driver / `libcuda.so.1` / `libnvidia-encode.so.1` or CUDA device not present.
+    NotAvailable,
+    InvalidConfig,
+    Unsupported,
+    Nvenc,
+    Cuda,
+    Io,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub detail: str,
+}
+
+/// NVENC encoder session configuration.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub codec: Codec = .Hevc,
+    pub chroma: Chroma = .Nv12,
+    pub source: planck.capture.Format = .Bgra8,
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub fps: u32 = 0u32,
+    pub bitrate_kbps: u32 = 0u32,
+    pub intra_refresh_period: u32 = 0u32,
+    pub slices: u32 = 0u32,
+    pub sub_frame: bool = false,
+    pub split: Split = .Auto,
+    pub hdr10: bool = false,
+}
+
+pub fn Config.split_frame(c: Config) -> bool {
+    match c.split {
+        .On => true
+        .Off => false
+        .Auto => c.slices <= 1u32 && (c.height >= 1440u32 || (c.height >= 1080u32 && c.fps >= 200u32))
+    }
+}
+
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.width == 0u32 || c.height == 0u32 || (c.width % 2u32) != 0u32 || (c.height % 2u32) != 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "nvenc: size ${c.width}x${c.height} must be positive and even" }
+    }
+    if c.fps == 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "nvenc: fps must be positive" }
+    }
+    if c.bitrate_kbps == 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "nvenc: bitrate must be positive" }
+    }
+    if !c.chroma.is_ten_bit() && (c.source is .P010) {
+        fail Error { kind: .InvalidConfig, detail: "nvenc: P010 source cannot feed 8-bit ${c.chroma.label()} encode" }
+    }
+    if c.sub_frame && c.slices < 2u32 {
+        fail Error { kind: .InvalidConfig, detail: "nvenc: sub-frame output needs at least 2 slices" }
+    }
+    if c.hdr10 && (!c.chroma.is_ten_bit() || (c.codec is .H264)) {
+        fail Error { kind: .InvalidConfig, detail: "nvenc: HDR10 needs 10-bit HEVC or AV1, not ${c.codec.label()} ${c.chroma.label()}" }
+    }
+}
+
+/// NVENC-specific options beyond `Config`.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// When non-zero, overrides `Config.split` with an explicit
+    /// `NV_ENC_SPLIT_ENCODE_MODE` (e.g. `2` forces two engines, `15` disables).
+    pub split_mode: u32 = 0u32,
+}
+
+/// Computes the `NV_ENC_SPLIT_ENCODE_MODE` value from `cfg` and `opts`.
+pub fn split_mode_for(cfg: Config, opts: Options) -> u32 {
+    if opts.split_mode != 0u32 {
+        return opts.split_mode
+    }
+    if cfg.split_frame() {
+        return SPLIT_TWO_FORCED
+    }
+    if cfg.split is .Off {
+        return SPLIT_DISABLED
+    }
+    SPLIT_DRIVER_AUTO
+}
+
+/// Maps `planck.capture.Format` to an NVENC buffer format code.
+pub fn buffer_format(f: planck.capture.Format) -> u32 fails { Error } {
+    match f {
+        .Bgra8 => BUF_ARGB
+        .Rgb10A2 => BUF_ABGR10
+        .Nv12 => BUF_NV12
+        .P010 => BUF_YUV42010
+        .Rgba16F => fail Error { kind: .Unsupported, detail: "nvenc: input format RGBA16F unsupported" }
+    }
+}
+
+/// Probed capabilities of one NVIDIA GPU's NVENC engine.
+@derive(Show)
+pub struct Caps {
+    pub adapter: planck.gpu.Adapter,
+    pub codecs: Vec<Codec>,
+    pub h264_chroma: Vec<Chroma>,
+    pub hevc_chroma: Vec<Chroma>,
+    pub av1_chroma: Vec<Chroma>,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub intra_refresh: bool,
+    pub sub_frame: bool,
+    pub ref_invalidation: bool,
+    pub engines: u32,
+}
+
+/// Metadata for one picture written into a reusable `Bytes` buffer.
+@derive(Eq, Show)
+pub struct PacketMeta {
+    pub bytes_written: u64,
+    pub keyframe: bool,
+    pub slice_ends: Vec<u64>,
+    pub pts: i64,
+    pub first_slice_ns: u64,
+}
+
+/// Owned encoded access unit.
+pub struct Packet {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub slice_ends: Vec<u64>,
+    pub pts: i64,
+}
+
+/// Reports whether NVIDIA CUDA + NVENC 13.1+ is available on this machine,
+/// returning `(max_major, max_minor)` on success or failing with
+/// `Error { kind: .NotAvailable, .. }` on non-NVIDIA systems.
+pub fn available() -> (u32, u32) needs { Native } fails { Error } {
+    let major: u32 = 0u32
+    let minor: u32 = 0u32
+    let count: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.available(mut major, mut minor, mut count, mut err_buf.slice_mut(0u64, 512u64))
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+    (major, minor)
+}
+
+/// Reports whether NVENC is available without propagating an error.
+pub fn is_available() -> bool needs { Native } {
+    try {
+        let _ = available()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+}
+
+priv struct CudaAdapter {
+    pub ordinal: i32,
+    pub adapter: planck.gpu.Adapter,
+}
+
+priv fn enumerate_cuda_devices() -> Vec<CudaAdapter> needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    let major: u32 = 0u32
+    let minor: u32 = 0u32
+    let count: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.available(mut major, mut minor, mut count, mut err_buf.slice_mut(0u64, 512u64))
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+
+    let nodes = try {
+        planck.gpu.render_nodes()?
+    } catch {
+        planck.gpu.Error { .. } => []
+    }
+
+    let out: Vec<CudaAdapter> = Vec.with_capacity(count.to_u64())
+    for i in 0u32..count {
+        let nbuf = std.bytes.Bytes.zeroed(256u64)
+        let nlen = std.ffi.CSize.from_u64(0u64)
+        let bbuf = std.bytes.Bytes.zeroed(64u64)
+        let blen = std.ffi.CSize.from_u64(0u64)
+        let vram: u64 = 0u64
+        let ebuf = std.bytes.Bytes.zeroed(256u64)
+        let irc = Native.device_info(
+            i.to_i32(),
+            mut nbuf.slice_mut(0u64, 256u64),
+            mut nlen,
+            mut bbuf.slice_mut(0u64, 64u64),
+            mut blen,
+            mut vram,
+            mut ebuf.slice_mut(0u64, 256u64),
+        )
+        if irc != 0i32 {
+            continue
+        }
+        let name = if nlen.to_u64() > 0u64 {
+            std.text.from_utf8_lossy(nbuf.view_range(0u64, nlen.to_u64()))
+        } else {
+            "NVIDIA CUDA ${i}"
+        }
+        let bus = if blen.to_u64() > 0u64 {
+            std.text.from_utf8_lossy(bbuf.view_range(0u64, blen.to_u64()))
+        } else {
+            ""
+        }
+        let adapter = planck.gpu.Adapter {
+            luid: planck.gpu.Luid.new(i.to_u64() + 1u64),
+            vendor: planck.gpu.Vendor.nvidia(),
+            device_id: 0u32,
+            name,
+            vram_bytes: vram,
+            software: false,
+        }
+        if !bus.is_empty() {
+            if node_for_bus(nodes.view_of(), bus) is .Some(rn) {
+                adapter.luid = rn.adapter.luid
+                adapter.device_id = rn.adapter.device_id
+            }
+        }
+        out.push(CudaAdapter { ordinal: i.to_i32(), adapter: move adapter })
+    }
+    if out.is_empty() {
+        fail Error { kind: .NotAvailable, detail: "nvenc: no CUDA device" }
+    }
+    out
+}
+
+/// Lists all CUDA devices NVENC can encode on, correlating PCI bus IDs with
+/// Linux DRM render nodes when present (matching `nvenc_linux.go`).
+pub fn adapters() -> Vec<planck.gpu.Adapter> needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    let devs = enumerate_cuda_devices()?
+    let out: Vec<planck.gpu.Adapter> = Vec.with_capacity(devs.len())
+    for d in move devs {
+        out.push(d.adapter)
+    }
+    out
+}
+
+priv fn resolve_ordinal(adapter: planck.gpu.Adapter) -> (i32, planck.gpu.Adapter) needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    let devs = enumerate_cuda_devices()?
+    let idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < devs.len() {
+        if adapter.luid.raw != 0u64 && devs[i].adapter.luid == adapter.luid {
+            idx = i
+            break
+        }
+        i += 1u64
+    }
+    let chosen = clone_adapter(devs[idx].adapter)
+    (devs[idx].ordinal, move chosen)
+}
+
+/// Probes NVENC capabilities for `adapter`'s CUDA device.
+pub fn probe(adapter: planck.gpu.Adapter) -> Caps needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    let (ord, resolved) = resolve_ordinal(adapter)?
+    let raw_caps: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.probe(ord, mut raw_caps.items.slice_mut(0u64, 10u64), mut err_buf.slice_mut(0u64, 512u64))
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+    caps_from_raw(move resolved, raw_caps.view_of())
+}
+
+/// Live Linux NVENC hardware video encoder session.
+pub struct Encoder {
+    priv handle: u64,
+    priv cfg: Config,
+    priv opts: Options,
+    priv caps: Caps,
+    priv last_first_slice_ns: u64,
+}
+
+/// Opens an NVENC hardware encoder on `adapter`'s CUDA device.
+pub fn Encoder.open(
+    adapter: planck.gpu.Adapter,
+    cfg: Config,
+    opts: Options,
+) -> Encoder needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    cfg.validate()?
+    let (ord, resolved) = resolve_ordinal(adapter)?
+    let src_id: u32 = match cfg.source {
+        .Bgra8 => 1u32
+        .Rgb10A2 => 2u32
+        .Rgba16F => 3u32
+        .Nv12 => 4u32
+        .P010 => 5u32
+    }
+    let flags: u32 = (if cfg.sub_frame { 1u32 } else { 0u32 }) | (if cfg.hdr10 { 2u32 } else { 0u32 })
+    let cfg_u32: Vec<u32> = [
+        cfg.codec.shim_id(),
+        cfg.chroma.shim_id(),
+        src_id,
+        cfg.width,
+        cfg.height,
+        cfg.fps,
+        cfg.bitrate_kbps,
+        cfg.intra_refresh_period,
+        cfg.slices,
+        flags,
+        split_mode_for(cfg, opts),
+    ]
+    let raw_caps: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let handle = Native.open(
+        ord,
+        cfg_u32.view_of(),
+        mut raw_caps.items.slice_mut(0u64, 10u64),
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if handle == 0u64 {
+        let msg = cstr_buf_to_str(err_buf.view_of())
+        let kind: Error.Kind = if msg.contains("no NVIDIA") || msg.contains("no NVENC") || msg.contains("no CUDA") {
+            .NotAvailable
+        } else if msg.contains("unsupported") {
+            .Unsupported
+        } else {
+            .Nvenc
+        }
+        fail Error { kind, detail: msg }
+    }
+    let caps = caps_from_raw(move resolved, raw_caps.view_of())
+    Encoder {
+        handle,
+        cfg,
+        opts,
+        caps: move caps,
+        last_first_slice_ns: 0u64,
+    }
+}
+
+pub fn Encoder.caps(e: Encoder) -> Caps {
+    Caps {
+        adapter: clone_adapter(e.caps.adapter),
+        codecs: e.caps.codecs.clone(),
+        h264_chroma: e.caps.h264_chroma.clone(),
+        hevc_chroma: e.caps.hevc_chroma.clone(),
+        av1_chroma: e.caps.av1_chroma.clone(),
+        max_width: e.caps.max_width,
+        max_height: e.caps.max_height,
+        intra_refresh: e.caps.intra_refresh,
+        sub_frame: e.caps.sub_frame,
+        ref_invalidation: e.caps.ref_invalidation,
+        engines: e.caps.engines,
+    }
+}
+
+pub fn Encoder.config(e: Encoder) -> Config { e.cfg }
+pub fn Encoder.options(e: Encoder) -> Options { e.opts }
+pub fn Encoder.first_slice_ns(e: Encoder) -> u64 { e.last_first_slice_ns }
+
+pub fn Encoder.encode_bgra_into(
+    mut e: Encoder,
+    bgra: [u8],
+    stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.ensure_open()?
+    let empty: Vec<u8> = []
+    e.encode_host_planes(planck.capture.FOURCC_XRGB8888, bgra, stride, empty.view_of(), 0u32, width, height, force_key, mut out)?
+}
+
+pub fn Encoder.encode_nv12_into(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.ensure_open()?
+    e.encode_host_planes(planck.capture.FOURCC_NV12, y_plane, y_stride, uv_plane, uv_stride, width, height, force_key, mut out)?
+}
+
+pub fn Encoder.encode_p010_into(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.ensure_open()?
+    e.encode_host_planes(planck.capture.FOURCC_P010, y_plane, y_stride, uv_plane, uv_stride, width, height, force_key, mut out)?
+}
+
+pub fn Encoder.encode_dmabuf_into(
+    mut e: Encoder,
+    dmabuf: planck.capture.DmaBuf,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.ensure_open()?
+    let fds: Vec<i32> = [dmabuf.fds[0u64], dmabuf.fds[1u64], dmabuf.fds[2u64], dmabuf.fds[3u64]]
+    let offsets: Vec<u32> = [dmabuf.offsets[0u64], dmabuf.offsets[1u64], dmabuf.offsets[2u64], dmabuf.offsets[3u64]]
+    let pitches: Vec<u32> = [dmabuf.pitches[0u64], dmabuf.pitches[1u64], dmabuf.pitches[2u64], dmabuf.pitches[3u64]]
+    let meta: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.encode_dmabuf(
+        e.handle,
+        dmabuf.fourcc,
+        dmabuf.modifier,
+        dmabuf.width,
+        dmabuf.height,
+        dmabuf.planes,
+        fds.view_of(),
+        offsets.view_of(),
+        pitches.view_of(),
+        dmabuf.serial,
+        if force_key { 1u32 } else { 0u32 },
+        mut meta.items.slice_mut(0u64, 5u64),
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+    e.finish_copy_coded(meta.view_of(), mut out)?
+}
+
+pub fn Encoder.set_bitrate(mut e: Encoder, kbps: u32) needs { Native } fails { Error } {
+    e.ensure_open()?
+    if kbps == 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "nvenc: bitrate must be positive" }
+    }
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.set_bitrate(e.handle, kbps, mut err_buf.slice_mut(0u64, 512u64))
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+    e.cfg.bitrate_kbps = kbps
+}
+
+pub fn Encoder.invalidate_refs(mut e: Encoder, pts: i64) needs { Native } fails { Error } {
+    e.ensure_open()?
+    if !e.caps.ref_invalidation {
+        fail Error { kind: .Unsupported, detail: "nvenc: reference invalidation unsupported" }
+    }
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.invalidate_refs(e.handle, pts, mut err_buf.slice_mut(0u64, 512u64))
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+}
+
+pub fn Encoder.close(mut e: Encoder) needs { Native } {
+    if e.handle != 0u64 {
+        Native.close(e.handle)
+        e.handle = 0u64
+    }
+}
+
+priv fn Encoder.ensure_open(e: Encoder) fails { Error } {
+    if e.handle == 0u64 {
+        fail Error { kind: .Nvenc, detail: "nvenc: encoder is closed" }
+    }
+}
+
+priv fn Encoder.encode_host_planes(
+    mut e: Encoder,
+    drm_fourcc: u32,
+    plane0: [u8],
+    pitch0: u32,
+    plane1: [u8],
+    pitch1: u32,
+    w: u32,
+    h: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    let meta: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.encode_host(
+        e.handle,
+        drm_fourcc,
+        plane0,
+        pitch0,
+        plane1,
+        pitch1,
+        w,
+        h,
+        if force_key { 1u32 } else { 0u32 },
+        mut meta.items.slice_mut(0u64, 5u64),
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+    e.finish_copy_coded(meta.view_of(), mut out)?
+}
+
+priv fn Encoder.finish_copy_coded(
+    mut e: Encoder,
+    meta: [u64],
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    let size = meta[0u64]
+    let keyframe = meta[1u64] != 0u64
+    let pts = meta[2u64].to_i64()
+    let num_slices_hint = meta[3u64]
+    let first_slice_ns = meta[4u64]
+    e.last_first_slice_ns = first_slice_ns
+
+    out.clear()
+    out.resize(size, 0u8)
+    let slice_cap: u64 = if e.cfg.slices > 1u32 { e.cfg.slices.to_u64() } else { 1u64 }
+    let offsets: Vec<u32> = Vec.with_capacity(slice_cap)
+    for _ in 0u64..slice_cap {
+        offsets.push(0u32)
+    }
+    let copied_slices: u32 = 0u32
+    let rc = Native.copy_coded(
+        e.handle,
+        mut out.slice_mut(0u64, size),
+        mut offsets.items.slice_mut(0u64, slice_cap),
+        mut copied_slices,
+    )
+    if rc != 0i32 {
+        fail Error { kind: .Nvenc, detail: "nvenc: failed to copy coded bitstream" }
+    }
+
+    let slice_ends: Vec<u64> = []
+    if e.cfg.slices > 1u32 && e.cfg.sub_frame && num_slices_hint > 0u64 {
+        let _ = append_slice_ends(
+            mut slice_ends,
+            out.view_of(),
+            copied_slices.to_u64(),
+            e.cfg.codec,
+            offsets.view_of(),
+            true,
+        )
+    }
+
+    PacketMeta {
+        bytes_written: size,
+        keyframe,
+        slice_ends,
+        pts,
+        first_slice_ns,
+    }
+}
+
+priv fn chroma_list_from_mask(mask: u32) -> Vec<Chroma> {
+    let out: Vec<Chroma> = []
+    if (mask & 1u32) != 0u32 { out.push(.Nv12) }
+    if (mask & 2u32) != 0u32 { out.push(.P010) }
+    if (mask & 4u32) != 0u32 { out.push(.Yuv444) }
+    if (mask & 8u32) != 0u32 { out.push(.Yuv444P10) }
+    out
+}
+
+priv fn caps_from_raw(move adapter: planck.gpu.Adapter, raw: [u32]) -> Caps {
+    let codecs: Vec<Codec> = []
+    if (raw[0u64] & 1u32) != 0u32 { codecs.push(.H264) }
+    if (raw[0u64] & 2u32) != 0u32 { codecs.push(.Hevc) }
+    if (raw[0u64] & 4u32) != 0u32 { codecs.push(.Av1) }
+    Caps {
+        adapter,
+        codecs,
+        h264_chroma: chroma_list_from_mask(raw[1u64]),
+        hevc_chroma: chroma_list_from_mask(raw[2u64]),
+        av1_chroma: chroma_list_from_mask(raw[3u64]),
+        max_width: raw[4u64],
+        max_height: raw[5u64],
+        intra_refresh: raw[6u64] != 0u32,
+        sub_frame: raw[7u64] != 0u32,
+        ref_invalidation: raw[8u64] != 0u32,
+        engines: raw[9u64],
+    }
+}
+
+priv fn node_for_bus(nodes: [planck.gpu.RenderNode], bus: str) -> Option<planck.gpu.RenderNode> needs { std.sys.Fs } {
+    let want = ascii_lower(bus)
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let base = path_basename(nodes[i].path)
+        let dev_link = std.path.join(std.path.join("/sys/class/drm", base), "device")
+        let target_res = try std.sys.Fs.read_link(dev_link)
+        if target_res is .Ok(target) {
+            if !target.is_empty() && ascii_lower(path_basename(target)) == want {
+                return .Some(clone_node(nodes[i]))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn path_basename(path: str) -> str {
+    let b: [u8] = path
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let start = end
+    while start > 0u64 && b[start - 1u64] != '/' {
+        start -= 1u64
+    }
+    path[start..end].clone()
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for ch in b {
+        if ch >= 'A' && ch <= 'Z' {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.into_str() ?? ""
+}
+
+priv fn clone_adapter(a: planck.gpu.Adapter) -> planck.gpu.Adapter {
+    planck.gpu.Adapter {
+        luid: a.luid,
+        vendor: a.vendor,
+        device_id: a.device_id,
+        name: a.name.clone(),
+        vram_bytes: a.vram_bytes,
+        software: a.software,
+    }
+}
+
+priv fn clone_node(n: planck.gpu.RenderNode) -> planck.gpu.RenderNode {
+    planck.gpu.RenderNode {
+        path: n.path.clone(),
+        driver: n.driver.clone(),
+        drm_desc: n.drm_desc.clone(),
+        adapter: clone_adapter(n.adapter),
+    }
+}
