@@ -1,0 +1,433 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// Wire codec, live loopback UDP, Tailscale probe, and multi-path Racer tests for `planck.discovery`.
+namespace planck.discovery
+
+priv fn repeat_str(chunk: str, count: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk.len() * count)
+    for _ in 0..count {
+        b.push_str(chunk)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn make_test_beacon() -> Beacon {
+    Beacon {
+        host_id: "host-1",
+        name: "bigboi",
+        control_port: 47995u16,
+        cert_fingerprint: repeat_str("ab", 32),
+        os: "windows",
+        gpus: ["NVIDIA GeForce RTX 4080", "AMD Radeon RX 6700 XT"],
+        tailscale_ip: "100.104.23.37",
+    }
+}
+
+priv fn bind_loopback_udp() -> (std.os.Fd, std.sys.SocketAddr) needs { std.sys.Net, DiscSys } fails { DiscoveryError } {
+    let fd: std.os.Fd = open_udp(std.sys.SocketAddr.localhost(0u16), UdpOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let port: u16 = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        e => fail DiscoveryError.Io { message: "$e" },
+    }
+    (fd, std.sys.SocketAddr.localhost(port))
+}
+
+priv fn dead_loopback_addr() -> std.sys.SocketAddr needs { std.sys.Net, DiscSys } fails { DiscoveryError } {
+    let (fd, addr): (std.os.Fd, std.sys.SocketAddr) = bind_loopback_udp()?
+    std.sys.Net.close_quiet(move fd)
+    addr
+}
+
+test "message encode/decode round-trip and malformed/oversized rejections" {
+    let tb: Beacon = make_test_beacon()
+    let pkt: Vec<u8> = encode_message(Message {
+        kind: .Reply,
+        nonce: 9,
+        beacon: .Some(tb.clone()),
+    })?
+    let m: Message = decode_message(pkt)?
+    assert m.version == PROTOCOL_VERSION
+    assert m.kind == MsgType.Reply
+    assert m.nonce == 9
+    assert m.beacon == .Some(tb)
+
+    // Wire JSON matches Go schema exact field names
+    let wire_text: str = std.text.from_utf8(pkt)?
+    assert wire_text.contains("\"v\":\"planck-disc-v1\"")
+    assert wire_text.contains("\"t\":\"reply\"")
+    assert wire_text.contains("\"n\":9")
+    assert wire_text.contains("\"hostID\":\"host-1\"")
+    assert wire_text.contains("\"controlPort\":47995")
+    assert wire_text.contains("\"certFingerprint\":\"")
+    assert wire_text.contains("\"tailscaleIP\":\"100.104.23.37\"")
+
+    // Malformed / wrong-version / missing-id / oversized datagrams rejected
+    let bad_inputs: Vec<str> = [
+        "\x00\x01hello",
+        "{\"v\":\"planck-disc-v2\",\"t\":\"probe\",\"n\":1}",
+        "{\"v\":\"planck-disc-v1\",\"t\":\"hello\"}",
+        "{\"v\":\"planck-disc-v1\",\"t\":\"reply\",\"n\":1}",
+        "{\"v\":\"planck-disc-v1\",\"t\":\"beacon\",\"b\":{\"name\":\"x\"}}",
+        "{\"v\":\"planck-disc-v1\",\"t\":\"probe\",\"x\":\"${repeat_str("a", MAX_MESSAGE_LEN)}\"}",
+    ]
+    for raw in bad_inputs {
+        assert (try decode_message(std.bytes.of_str(raw))) is .Err(.NotPlanck)
+    }
+
+    // Oversized beacon encode rejected
+    let big: Beacon = make_test_beacon()
+    big.gpus = [repeat_str("g", MAX_MESSAGE_LEN)]
+    assert (try encode_message(Message { kind: .Beacon, beacon: .Some(big) })) is .Err(.MessageTooLarge { .. })
+}
+
+test "directed_broadcast math and live broadcast_addrs" {
+    assert directed_broadcast(std.sys.Ipv4Addr.parse("192.168.188.165")?, 24u32).text() == "192.168.188.255"
+    assert directed_broadcast(std.sys.Ipv4Addr.parse("10.1.2.3")?, 8u32).text() == "10.255.255.255"
+    assert directed_broadcast(std.sys.Ipv4Addr.parse("172.16.5.4")?, 20u32).text() == "172.16.15.255"
+
+    provide { DiscSys } {
+        let addrs: Vec<std.sys.SocketAddr> = broadcast_addrs(DEFAULT_PORT)
+        for ap in addrs {
+            assert ap.is_v4() && ap.port() == DEFAULT_PORT
+        }
+    }
+}
+
+test "live loopback UDP serve and probe" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiscSys } {
+        let tb: Beacon = make_test_beacon()
+        let (srv_fd, srv_addr): (std.os.Fd, std.sys.SocketAddr) = bind_loopback_udp()?
+        defer std.sys.Net.close_quiet(move srv_fd)
+
+        let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+
+        let dead: std.sys.SocketAddr = dead_loopback_addr()?
+        let (probe_res, timeout_res) = scope {
+            let srv = fork {
+                let _ = try serve(srv_fd, tb, cancel)
+            }
+            let pr: Result<(Beacon, u64), DiscoveryError> = try probe(srv_addr, 2_000_000_000, cancel)
+
+            let tr: Result<(Beacon, u64), DiscoveryError> = try probe(dead, 200_000_000, cancel)
+
+            cancel.cancel()
+            let _ = std.tasks.Task.join_ok(move srv)
+            (pr, tr)
+        }
+
+        let (got_b, rtt_ns): (Beacon, u64) = probe_res?
+        assert got_b == tb
+        assert rtt_ns > 0 && rtt_ns < 1_000_000_000
+        assert timeout_res is .Err(.Timeout)
+    }
+}
+
+test "live loopback announce and listen" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiscSys } {
+        let tb: Beacon = make_test_beacon()
+        let (listen_fd, listen_addr): (std.os.Fd, std.sys.SocketAddr) = bind_loopback_udp()?
+        defer std.sys.Net.close_quiet(move listen_fd)
+        let (send_fd, send_addr): (std.os.Fd, std.sys.SocketAddr) = bind_loopback_udp()?
+        defer std.sys.Net.close_quiet(move send_fd)
+
+        let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let ch: std.sync.Channel<Announcement> = std.sync.Channel.unbounded()
+
+        let heard_res: Result<Announcement, std.sync.RecvTimeoutError> = scope {
+            let ltask = fork {
+                let _ = try listen(listen_fd, cancel) { a =>
+                    let _ = ch.try_send(a.clone())
+                }
+            }
+
+            let atask = fork {
+                let dst: Vec<std.sys.SocketAddr> = [listen_addr]
+                let _ = try announce(send_fd, tb, dst, 20, cancel)
+            }
+
+            let got: Result<Announcement, std.sync.RecvTimeoutError> = ch.recv_timeout(2_000_000_000)
+            cancel.cancel()
+            let _ = std.tasks.Task.join_ok(move ltask)
+            let _ = std.tasks.Task.join_ok(move atask)
+            got
+        }
+        std.sync.Channel.close(ch)
+        std.sync.Channel.release(move ch)
+
+        let .Ok(a) = heard_res else {
+            assert false
+            return
+        }
+        assert a.kind == PathKind.LanDirect
+        assert a.addr == send_addr
+        assert a.beacon.host_id == "host-1"
+        let cand: Candidate = a.candidate()
+        assert cand.host_id == "host-1" && cand.addr == send_addr && cand.kind == PathKind.LanDirect
+    }
+}
+
+test "live loopback probe_all and probe_tailscale_status" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiscSys } {
+        let tb: Beacon = make_test_beacon()
+        let (srv_fd, srv_addr): (std.os.Fd, std.sys.SocketAddr) = bind_loopback_udp()?
+        defer std.sys.Net.close_quiet(move srv_fd)
+
+        let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+
+        let (all_found, ts_direct, ts_derp, no_dl) = scope {
+            let srv = fork {
+                let _ = try serve(srv_fd, tb, cancel)
+            }
+
+            // probe_all against loopback host
+            let found_lan: Vec<Announcement> = []
+            let dst: Vec<std.sys.SocketAddr> = [srv_addr]
+            let _ = try probe_all(dst, 250_000_000, cancel) { a =>
+                found_lan.push(a.clone())
+            }
+
+            // probe_tailscale_status: direct peer (IPv6 listed first, prefers IPv4 loopback)
+            let v6_ts: std.sys.IpAddr = (try std.sys.IpAddr.parse("fd7a:115c:a1e0::1")).ok() ?? srv_addr.ip()
+            let st_direct: planck.tailscale.Status = planck.tailscale.Status {
+                backend_state: "Running",
+                peers: [
+                    planck.tailscale.Node {
+                        host_name: "bigboi",
+                        online: true,
+                        direct: true,
+                        tailscale_ips: [v6_ts, srv_addr.ip()],
+                    },
+                    planck.tailscale.Node {
+                        host_name: "offline",
+                        online: false,
+                        tailscale_ips: [srv_addr.ip()],
+                    },
+                    planck.tailscale.Node {
+                        host_name: "phone",
+                        online: true,
+                        tailscale_ips: [],
+                    },
+                ],
+            }
+            let r_direct: Result<Vec<Announcement>, DiscoveryError> =
+                try probe_tailscale_status(st_direct.clone(), srv_addr.port(), 300_000_000, cancel)
+
+            // Relayed peer
+            let st_derp: planck.tailscale.Status = st_direct.clone()
+            st_derp.peers[0].direct = false
+            let r_derp: Result<Vec<Announcement>, DiscoveryError> =
+                try probe_tailscale_status(st_derp, srv_addr.port(), 300_000_000, cancel)
+
+            // Missing deadline rejected
+            let r_nd: Result<Vec<Announcement>, DiscoveryError> =
+                try probe_tailscale_status(st_direct, srv_addr.port(), 0, cancel)
+
+            cancel.cancel()
+            let _ = std.tasks.Task.join_ok(move srv)
+            (found_lan, r_direct, r_derp, r_nd)
+        }
+
+        assert all_found.len() >= 1 && all_found[0].beacon.host_id == "host-1" && all_found[0].kind == PathKind.LanDirect
+        let d_list: Vec<Announcement> = ts_direct?
+        assert d_list.len() == 1 && d_list[0].kind == PathKind.TailscaleDirect && d_list[0].addr == srv_addr
+        let r_list: Vec<Announcement> = ts_derp?
+        assert r_list.len() == 1 && r_list[0].kind == PathKind.TailscaleDerp
+        assert no_dl is .Err(.DeadlineRequired)
+    }
+}
+
+test "Racer loopback: LAN wins over Tailscale and falls back to DERP after head starts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiscSys, Prober.Udp } {
+        let tb: Beacon = make_test_beacon()
+        let (lan_fd, lan_addr): (std.os.Fd, std.sys.SocketAddr) = bind_loopback_udp()?
+        defer std.sys.Net.close_quiet(move lan_fd)
+        let (ts_fd, ts_addr): (std.os.Fd, std.sys.SocketAddr) = bind_loopback_udp()?
+        defer std.sys.Net.close_quiet(move ts_fd)
+        let (derp_fd, derp_addr): (std.os.Fd, std.sys.SocketAddr) = bind_loopback_udp()?
+        defer std.sys.Net.close_quiet(move derp_fd)
+
+        let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+
+        let d1: std.sys.SocketAddr = dead_loopback_addr()?
+        let d2: std.sys.SocketAddr = dead_loopback_addr()?
+        let (lan_win, derp_win, derp_elapsed_ns) = scope {
+            let s1 = fork {
+                let _ = try serve(lan_fd, tb, cancel)
+            }
+            let s2 = fork {
+                let _ = try serve(ts_fd, tb, cancel)
+            }
+            let s3 = fork {
+                let _ = try serve(derp_fd, tb, cancel)
+            }
+
+            let r1: Result<RaceResult, DiscoveryError> = try (Racer {}).race(
+                [
+                    Candidate { host_id: "host-1", kind: .TailscaleDirect, addr: ts_addr },
+                    Candidate { host_id: "host-1", kind: .LanDirect, addr: lan_addr },
+                ],
+                2_000_000_000,
+                cancel,
+            )
+
+            let t0: u64 = std.sys.Clock.now()
+            let r2: Result<RaceResult, DiscoveryError> = try (Racer { head_start_ns: 40_000_000 }).race(
+                [
+                    Candidate { kind: .LanDirect, addr: d1 },
+                    Candidate { kind: .TailscaleDirect, addr: d2 },
+                    Candidate { kind: .TailscaleDerp, addr: derp_addr },
+                ],
+                2_000_000_000,
+                cancel,
+            )
+            let el: u64 = std.sys.Clock.now() - t0
+
+            cancel.cancel()
+            let _ = std.tasks.Task.join_ok(move s1)
+            let _ = std.tasks.Task.join_ok(move s2)
+            let _ = std.tasks.Task.join_ok(move s3)
+            (r1, r2, el)
+        }
+
+        let w1: RaceResult = lan_win?
+        assert w1.candidate.kind == PathKind.LanDirect
+        assert w1.candidate.addr == lan_addr
+        assert w1.safe_shard_payload == 1152
+        assert w1.recommended_max_bitrate_kbps == LAN_MAX_BITRATE_KBPS
+        assert w1.control_addr == std.sys.SocketAddr.from_ip(lan_addr.ip(), 47995u16)
+        assert w1.rtt_ns > 0
+
+        let w2: RaceResult = derp_win?
+        assert w2.candidate.kind == PathKind.TailscaleDerp
+        assert w2.recommended_max_bitrate_kbps == 20_000
+        assert derp_elapsed_ns >= 75_000_000
+    }
+}
+
+// Scripted Prober layer for deterministic head-start, promotion, wrong-host, and all-fail tests.
+priv struct ScriptedState {
+    t0_ns: u64
+    started: Map<str, u64> = Map.new()
+    delay_ns: Map<str, u64> = Map.new()
+    should_fail: Map<str, bool> = Map.new()
+    beacons: Map<str, Beacon> = Map.new()
+}
+
+priv layer ScriptedProber(move state: std.sync.Shared<std.sync.Mutex<ScriptedState>>): Prober needs { std.sys.Clock, std.tasks.Tasks } {
+    fn probe(
+        addr: std.sys.SocketAddr,
+        _timeout_ns: u64,
+        cancel: std.tasks.CancelSource,
+    ) -> (Beacon, u64) fails { DiscoveryError } {
+        let key: str = addr.text()
+        let (delay, do_fail, beacon): (u64, bool, Beacon) = std.sync.Shared.with_mutex(state) { mut s =>
+            let now: u64 = std.sys.Clock.now()
+            let elapsed: u64 = if now >= s.t0_ns { now - s.t0_ns } else { 0 }
+            s.started.insert(key.clone(), elapsed)
+            let d: u64 = s.delay_ns.lookup(key) ?? 0
+            let f: bool = s.should_fail.lookup(key) ?? false
+            let b: Beacon = s.beacons.lookup(key) ?? make_test_beacon()
+            (d, f, b)
+        }
+        if do_fail {
+            fail DiscoveryError.Io { message: "unreachable" }
+        }
+        if delay > 0 {
+            let tok: std.tasks.CancelToken = cancel.token()
+            if tok.wait_timeout(delay) {
+                fail DiscoveryError.Cancelled
+            }
+        }
+        (beacon, if delay > 0 { delay } else { 1 })
+    }
+}
+
+test "Racer scripted: head-start, slow LAN loss, immediate promotion, wrong-host rejection, all-fail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr_lan: std.sys.SocketAddr = std.sys.SocketAddr.parse("192.168.188.126:47997")?
+        let addr_ts: std.sys.SocketAddr = std.sys.SocketAddr.parse("100.104.23.37:47997")?
+        let addr_derp: std.sys.SocketAddr = std.sys.SocketAddr.parse("100.104.23.38:47997")?
+        let all_cands: Vec<Candidate> = [
+            Candidate { host_id: "host-1", kind: .TailscaleDerp, addr: addr_derp },
+            Candidate { host_id: "host-1", kind: .TailscaleDirect, addr: addr_ts },
+            Candidate { host_id: "host-1", kind: .LanDirect, addr: addr_lan },
+        ]
+        let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+
+        // 1. LAN slower (25ms) but inside 50ms head start -> LAN wins, TS never starts
+        let s1: std.sync.Shared<std.sync.Mutex<ScriptedState>> = std.sync.Shared.new_mutex(ScriptedState {
+            t0_ns: std.sys.Clock.now(),
+        })
+        defer std.sync.Shared.release_mutex(move s1)
+        std.sync.Shared.with_mutex(s1) { mut st => st.delay_ns.insert(addr_lan.text(), 25_000_000) }
+        let res1: RaceResult = provide { ScriptedProber(s1.share()) } {
+            (Racer { head_start_ns: 50_000_000 }).race(all_cands, 2_000_000_000, cancel)?
+        }
+        let ts_started_1: bool = std.sync.Shared.with_mutex(s1) { st => st.started.contains(addr_ts.text()) }
+        assert res1.candidate.kind == PathKind.LanDirect && !ts_started_1
+
+        // 2. Slow LAN (500ms) -> Tailscale Direct starts after >=45ms head start and wins
+        let s2: std.sync.Shared<std.sync.Mutex<ScriptedState>> = std.sync.Shared.new_mutex(ScriptedState {
+            t0_ns: std.sys.Clock.now(),
+        })
+        defer std.sync.Shared.release_mutex(move s2)
+        std.sync.Shared.with_mutex(s2) { mut st => st.delay_ns.insert(addr_lan.text(), 500_000_000) }
+        let res2: RaceResult = provide { ScriptedProber(s2.share()) } {
+            (Racer { head_start_ns: 50_000_000 }).race(all_cands, 2_000_000_000, cancel)?
+        }
+        let ts_start_2: u64 = std.sync.Shared.with_mutex(s2) { st => st.started.lookup(addr_ts.text()) ?? 0 }
+        assert res2.candidate.kind == PathKind.TailscaleDirect && res2.recommended_max_bitrate_kbps == 100_000
+        assert ts_start_2 >= 45_000_000
+
+        // 3. Failed LAN tier promotes Tailscale immediately (<40ms)
+        let s3: std.sync.Shared<std.sync.Mutex<ScriptedState>> = std.sync.Shared.new_mutex(ScriptedState {
+            t0_ns: std.sys.Clock.now(),
+        })
+        defer std.sync.Shared.release_mutex(move s3)
+        std.sync.Shared.with_mutex(s3) { mut st => st.should_fail.insert(addr_lan.text(), true) }
+        let t3: u64 = std.sys.Clock.now()
+        let res3: RaceResult = provide { ScriptedProber(s3.share()) } {
+            (Racer { head_start_ns: 50_000_000 }).race(all_cands, 2_000_000_000, cancel)?
+        }
+        let el3: u64 = std.sys.Clock.now() - t3
+        assert res3.candidate.kind == PathKind.TailscaleDirect && el3 < 40_000_000
+
+        // 4. Rejects wrong host ID on LAN and falls through to Tailscale
+        let s4: std.sync.Shared<std.sync.Mutex<ScriptedState>> = std.sync.Shared.new_mutex(ScriptedState {
+            t0_ns: std.sys.Clock.now(),
+        })
+        defer std.sync.Shared.release_mutex(move s4)
+        let wrong_b: Beacon = make_test_beacon()
+        wrong_b.host_id = "someone-else"
+        std.sync.Shared.with_mutex(s4) { mut st => st.beacons.insert(addr_lan.text(), wrong_b.clone()) }
+        let res4: RaceResult = provide { ScriptedProber(s4.share()) } {
+            (Racer { head_start_ns: 50_000_000 }).race(all_cands, 2_000_000_000, cancel)?
+        }
+        assert res4.candidate.kind == PathKind.TailscaleDirect && res4.beacon.host_id == "host-1"
+
+        // 5. All fail -> AllPathsFailed; empty candidates -> NoCandidates
+        let s5: std.sync.Shared<std.sync.Mutex<ScriptedState>> = std.sync.Shared.new_mutex(ScriptedState {
+            t0_ns: std.sys.Clock.now(),
+        })
+        defer std.sync.Shared.release_mutex(move s5)
+        std.sync.Shared.with_mutex(s5) { mut st =>
+            st.should_fail.insert(addr_lan.text(), true)
+            st.should_fail.insert(addr_ts.text(), true)
+            st.should_fail.insert(addr_derp.text(), true)
+        }
+        let all_fail: Result<RaceResult, DiscoveryError> = provide { ScriptedProber(s5.share()) } {
+            try (Racer {}).race(all_cands, 2_000_000_000, cancel)
+        }
+        let empty_fail: Result<RaceResult, DiscoveryError> = provide { ScriptedProber(s5.share()) } {
+            try (Racer {}).race([], 2_000_000_000, cancel)
+        }
+        assert all_fail is .Err(.AllPathsFailed { .. })
+        assert empty_fail is .Err(.NoCandidates)
+    }
+}

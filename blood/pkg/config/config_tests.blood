@@ -1,0 +1,310 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+// Unit tests for planck.config using std.sys.MemFs, std.sys.Env.Fixed, and real TempDir.
+namespace planck.config
+
+priv fn repeat_str(chunk: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count { out.push(chunk) }
+    out
+}
+
+priv fn lan_calibration() -> CalibratedRoute {
+    CalibratedRoute {
+        at: "2026-11-26T16:00:00Z",
+        overrides: planck.defaults.UserOverrides {
+            codec: "av1",
+            bit_depth: "10",
+            sub_frame_slices: "4",
+            nvenc_2engine_split: "off",
+            vsync_mode: "off",
+            phase_lock: "on",
+        },
+        receive_queue: planck.defaults.ReceiveQueue { bytes: 120 * 1452, drain_mbps: 160 },
+        link: CalibratedLink {
+            rtt_p50_micros: 410,
+            rtt_p99_micros: 900,
+            jitter_micros: 60,
+            bandwidth_mbps: 2200,
+            datagram_bytes: 1452,
+        },
+        glass_ms: 9.5,
+        warnings: ["composited"],
+    }
+}
+
+test "dir resolves XDG_CONFIG_HOME then HOME/.config and fails when unset" {
+    let m1: std.sys.EnvMap = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/custom/xdg"), ("HOME", "/home/alice")])?
+    provide { std.sys.Env.Fixed(move m1) } {
+        let d: str = dir()?
+        assert d == "/custom/xdg/planck"
+    }
+
+    let m2: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.Env.Fixed(move m2) } {
+        let d: str = dir()?
+        assert d == "/home/alice/.config/planck"
+    }
+
+    let m3: std.sys.EnvMap = std.sys.EnvMap.from([("XDG_CONFIG_HOME", ""), ("HOME", "/home/bob")])?
+    provide { std.sys.Env.Fixed(move m3) } {
+        let d: str = dir()?
+        assert d == "/home/bob/.config/planck"
+    }
+
+    provide { std.sys.Env.Empty } {
+        let res: Result<str, ConfigError> = try dir()
+        assert res is .Err(.NoConfigDir)
+    }
+}
+
+test "pretty_hostname parses /etc/machine-info formats" {
+    assert pretty_hostname("") == ""
+    assert pretty_hostname("CHASSIS=desktop\nPRETTY_HOSTNAME=\"Chris's Desktop\"\n") == "Chris's Desktop"
+    assert pretty_hostname("PRETTY_HOSTNAME='Living Room PC'\n") == "Living Room PC"
+    assert pretty_hostname("PRETTY_HOSTNAME=plain\n") == "plain"
+    assert pretty_hostname("  PRETTY_HOSTNAME = \"spaced\"  \n") == "spaced"
+    assert pretty_hostname("PRETTY_HOSTNAME=\"say \\\"hi\\\"\"\n") == "say \"hi\""
+    assert pretty_hostname("# PRETTY_HOSTNAME=commented\nICON_NAME=computer\n") == ""
+    assert pretty_hostname("PRETTY_HOSTNAME=\"\"\n") == ""
+    assert pretty_hostname("OTHER_PRETTY_HOSTNAME=x\n") == ""
+}
+
+test "hostname reads /etc/machine-info in MemFs and trims .local" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let _ = try std.sys.Fs.make_dir_all("/etc")
+        let _ = try std.sys.write_text("/etc/machine-info", "CHASSIS=desktop\nPRETTY_HOSTNAME=\"Planck Rig\"\n")
+        assert hostname() == "Planck Rig"
+    }
+    // Live host check: hostname() returns non-empty name without .local suffix.
+    provide { std.sys.Host } {
+        let h: str = hostname()
+        assert !h.is_empty() && !h.ends_with(".local") && h == h.trim()
+    }
+}
+
+test "host config round-trip, atomic write, and permissions in real TempDir" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("planck-cfg-")?
+        defer { let _ = try td.close() }
+        let d: str = std.path.join(td.path(), "planck")
+
+        let first: HostConfig = load_host_config(d)?
+        assert first.host_id.len() == 32
+        assert first.control_port == 41001u16
+        assert first.media_port == 41002u16
+        assert first.discovery_port == 41000u16
+        assert first.require_pin_for_lan && first.allow_tailscale_same_user
+        assert first.cert_path == std.path.join(d, "host-cert.pem")
+
+        first.name = "bigboi"
+        first.display = r"\\.\DISPLAY1"
+        first.codec = "av1"
+        first.chroma = "yuv444p10"
+        first.fps = 240
+        first.require_pin_for_lan = false
+        first.policy = planck.defaults.UserOverrides { bitrate_mbps: 50, virtual_display: "off" }
+        first.audio_exclude_apps = new_app_list(["  Discord ", "discord", "", "Spotify"])
+        assert first.audio_exclude_apps.names() == ["Discord", "Spotify"]
+
+        save_host_config(d, first)?
+
+        // Only host.json should exist in dir (no leftover atomic temp files) with mode 0600.
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(d)?
+        assert entries.len() == 1
+        assert entries[0].name == HOST_CONFIG_FILE
+        let st: std.sys.Stat = std.sys.Fs.stat(std.path.join(d, HOST_CONFIG_FILE))?
+        assert (st.mode & 0x1FFu16) == 384u16
+
+        let again: HostConfig = load_host_config(d)?
+        assert again == first
+    }
+}
+
+test "host config old default ports migration and hosting fields in MemFs" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/c1")?
+        std.sys.write_text("/c1/host.json", "{\"hostID\":\"h1\",\"controlPort\":47701,\"mediaPort\":47702,\"discoveryPort\":47700,\"codec\":\"hevc\",\"chroma\":\"nv12\",\"fps\":60,\"maxBitrateKbps\":1000,\"certPath\":\"c\",\"keyPath\":\"k\"}")?
+        let c1: HostConfig = load_host_config("/c1")?
+        assert c1.control_port == 41001u16 && c1.media_port == 41002u16 && c1.discovery_port == 41000u16
+
+        // Before discoveryPort existed
+        std.sys.Fs.make_dir_all("/c2")?
+        std.sys.write_text("/c2/host.json", "{\"hostID\":\"h1\",\"controlPort\":47701,\"mediaPort\":47702,\"codec\":\"hevc\",\"chroma\":\"nv12\",\"fps\":60,\"maxBitrateKbps\":1000,\"certPath\":\"c\",\"keyPath\":\"k\"}")?
+        let c2: HostConfig = load_host_config("/c2")?
+        assert c2.control_port == 41001u16 && c2.media_port == 41002u16 && c2.discovery_port == 41000u16
+
+        // Discovery explicitly off -> ports stay
+        std.sys.Fs.make_dir_all("/c3")?
+        std.sys.write_text("/c3/host.json", "{\"hostID\":\"h1\",\"controlPort\":47701,\"mediaPort\":47702,\"discoveryPort\":0,\"codec\":\"hevc\",\"chroma\":\"nv12\",\"fps\":60,\"maxBitrateKbps\":1000,\"certPath\":\"c\",\"keyPath\":\"k\"}")?
+        let c3: HostConfig = load_host_config("/c3")?
+        assert c3.control_port == 47701u16 && c3.media_port == 47702u16 && c3.discovery_port == 0u16
+
+        // Old control/media beside new discovery -> chosen ports stay
+        std.sys.Fs.make_dir_all("/c4")?
+        std.sys.write_text("/c4/host.json", "{\"hostID\":\"h1\",\"controlPort\":47701,\"mediaPort\":47702,\"discoveryPort\":41000,\"codec\":\"hevc\",\"chroma\":\"nv12\",\"fps\":60,\"maxBitrateKbps\":1000,\"certPath\":\"c\",\"keyPath\":\"k\"}")?
+        let c4: HostConfig = load_host_config("/c4")?
+        assert c4.control_port == 47701u16 && c4.media_port == 47702u16 && c4.discovery_port == 41000u16
+
+        // Explicit empty clipboard -> CLIPBOARD_OFF
+        std.sys.Fs.make_dir_all("/c5")?
+        std.sys.write_text("/c5/host.json", "{\"hostID\":\"h1\",\"controlPort\":41001,\"mediaPort\":41002,\"discoveryPort\":41000,\"clipboard\":\"\",\"codec\":\"hevc\",\"chroma\":\"nv12\",\"fps\":60,\"maxBitrateKbps\":1000,\"certPath\":\"c\",\"keyPath\":\"k\"}")?
+        let c5: HostConfig = load_host_config("/c5")?
+        assert c5.clipboard == CLIPBOARD_OFF
+
+        // Validation rejections
+        let bad: HostConfig = default_host_config("/c6")
+        bad.fixed_pin = "12345"
+        assert (try bad.validate()).is_err()
+        bad.fixed_pin = "12345a"
+        assert (try bad.validate()).is_err()
+        bad.fixed_pin = "012345"
+        bad.clipboard = "sideways"
+        assert (try bad.validate()).is_err()
+        bad.clipboard = CLIPBOARD_HOST_TO_CLIENT
+        bad.media_port = bad.control_port
+        assert (try bad.validate()).is_err()
+        bad.control_port = 0u16
+        bad.media_port = 0u16
+        bad.discovery_port = 0u16
+        save_host_config("/c6", bad)?
+        let back: HostConfig = load_host_config("/c6")?
+        assert back.control_port == 0u16 && back.fixed_pin == "012345" && back.clipboard == CLIPBOARD_HOST_TO_CLIENT
+    }
+}
+
+test "client config round-trip, pins, cert fingerprint, and calibration" {
+    provide { std.sys.MemFs() } {
+        let dir: str = "/client-test"
+        let cfg: ClientConfig = load_client_config(dir)?
+        assert cfg.audio_enabled && cfg.preferred_codec == "hevc"
+        assert cfg.telemetry_on() && cfg.streams_open_fullscreen() && cfg.stream_windows() == 2
+
+        // CertFingerprint matches SHA-256 lowercase 64-char hex
+        let sample_der: [u8] = "planck-test-cert-der"
+        let fp: str = cert_fingerprint(sample_der)
+        assert fp.len() == 64 && std.enc.is_lower_hex(fp)
+        verify_pinned_cert(fp, sample_der)?
+        let wrong_fp: str = repeat_str("cd", 32)
+        assert (try verify_pinned_cert(wrong_fp, sample_der)) is .Err(.FingerprintMismatch { .. })
+
+        // Pin + CheckPin (case-insensitive)
+        let upper_fp: str = repeat_str("AB", 32)
+        let lower_fp: str = repeat_str("ab", 32)
+        cfg.pin(PinnedHost {
+            host_id: "h1",
+            name: "bigboi",
+            cert_fingerprint: upper_fp.clone(),
+            paired_at: "2026-11-23T14:00:00Z",
+            last_addr: "192.168.188.126:47998",
+            last_lan_addr: "192.168.188.126:41001",
+            last_tailscale_addr: "100.64.0.2:41001",
+        })?
+        assert (try cfg.pin(PinnedHost { host_id: "bad", cert_fingerprint: "short" })).is_err()
+
+        // Apply per-route calibrations
+        let lan_cal: CalibratedRoute = lan_calibration()
+        let ts_cal: CalibratedRoute = lan_calibration()
+        ts_cal.overrides = planck.defaults.UserOverrides { codec: "hevc" }
+        ts_cal.receive_queue = planck.defaults.ReceiveQueue {}
+        cfg.apply_calibration("h1", "lan-direct", lan_cal)?
+        cfg.apply_calibration("h1", "tailscale-direct", ts_cal)?
+        assert (try cfg.apply_calibration("nobody", "lan-direct", lan_cal)) is .Err(.UnknownHost { .. })
+        assert (try cfg.apply_calibration("h1", "", lan_cal)).is_err()
+        let bad_cal: CalibratedRoute = lan_calibration()
+        bad_cal.receive_queue.drain_mbps = 0
+        assert (try cfg.apply_calibration("h1", "lan-direct", bad_cal)).is_err()
+
+        // Per-host overrides
+        cfg.overrides = planck.defaults.UserOverrides { codec: "hevc", fps: "120", vsync_mode: "on" }
+        cfg.host_overrides.insert("h1", planck.defaults.UserOverrides { resolution: "1080p", codec: "pyrowave", virtual_display_gpu: "4080" })
+        cfg.telemetry_enabled = .Some(false)
+
+        save_client_config(dir, cfg)?
+        let loaded: ClientConfig = load_client_config(dir)?
+        assert !loaded.telemetry_on() && !telemetry_on_dir(dir)
+
+        let checked: PinnedHost = loaded.check_pin("h1", upper_fp)?
+        assert checked.name == "bigboi" && checked.cert_fingerprint == lower_fp
+        assert checked.paired_at == "2026-11-23T14:00:00Z"
+        assert checked.last_lan_addr == "192.168.188.126:41001"
+        assert checked.last_tailscale_addr == "100.64.0.2:41001"
+        assert (try loaded.check_pin("h1", wrong_fp)) is .Err(.FingerprintMismatch { .. })
+        assert (try loaded.check_pin("h2", lower_fp)) is .Err(.UnknownHost { .. })
+
+        // Overrides merge
+        let merged: planck.defaults.UserOverrides = loaded.overrides_for("h1")
+        assert merged == planck.defaults.UserOverrides {
+            codec: "pyrowave", fps: "120", vsync_mode: "on", resolution: "1080p", virtual_display_gpu: "4080",
+        }
+        assert loaded.overrides_for("other") == cfg.overrides
+
+        // Calibration lookup, override precedence, Route(), and reset
+        let got_lan: CalibratedRoute = loaded.calibration("h1", "lan-direct") ?? CalibratedRoute {}
+        assert got_lan == lan_cal
+        assert loaded.calibration("h1", "tailscale-derp").is_none()
+
+        let cal_ov: planck.defaults.UserOverrides = got_lan.resolve_overrides(planck.defaults.UserOverrides { codec: "hevc", vsync_mode: "auto", fps: "240" })
+        assert cal_ov.codec == "hevc" && cal_ov.fps == "240" && cal_ov.bit_depth == "10" && cal_ov.vsync_mode == "off"
+        let cal_route: planck.defaults.RouteInfo = got_lan.route(planck.defaults.RouteInfo { kind: .LAN, lan_datagram: true })
+        assert cal_route.probed_mbps == 2200 && cal_route.rtt_micros == 410 && cal_route.lan_datagram
+        assert cal_route.receive_queue == .Some(lan_cal.receive_queue)
+
+        loaded.reset_calibration("h1", "lan-direct")
+        assert loaded.calibration("h1", "lan-direct").is_none()
+        assert loaded.calibration("h1", "tailscale-direct").is_some()
+        loaded.reset_calibration("h1", "")
+        assert loaded.calibration("h1", "tailscale-direct").is_none()
+    }
+}
+
+test "legacy client config migration, overlay placements, and update helper" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/leg1")?
+        std.sys.write_text("/leg1/client.json", "{\"preferredCodec\":\"av1\",\"preferredChroma\":\"yuv444p10\",\"targetFPS\":240,\"maxBitrateKbps\":100000}")?
+        let c1: ClientConfig = load_client_config("/leg1")?
+        assert c1.overrides == planck.defaults.UserOverrides { codec: "av1", chroma: "444", bit_depth: "10", fps: "240" }
+
+        // Resetting migrated override to auto persists because saved file now includes "overrides".
+        c1.overrides.codec = "auto"
+        save_client_config("/leg1", c1)?
+        let c1b: ClientConfig = load_client_config("/leg1")?
+        assert c1b.overrides.codec == "auto"
+
+        // File with explicit "overrides": {} does not migrate legacy fields.
+        std.sys.Fs.make_dir_all("/leg2")?
+        std.sys.write_text("/leg2/client.json", "{\"preferredCodec\":\"av1\",\"preferredChroma\":\"yuv444\",\"targetFPS\":60,\"maxBitrateKbps\":100000,\"overrides\":{}}")?
+        let c2: ClientConfig = load_client_config("/leg2")?
+        assert c2.overrides == planck.defaults.UserOverrides {}
+
+        // Overlay layout legacy fractions vs placements
+        std.sys.Fs.make_dir_all("/ov")?
+        std.sys.write_text("/ov/client.json", "{\"overlay\":{\"dock\":\"left\",\"dockFrac\":0.5,\"buttonX\":0.9,\"buttonY\":0.3,\"metrics\":true,\"metricsX\":0.7,\"metricsY\":0.02}}")?
+        let cov: ClientConfig = load_client_config("/ov")?
+        assert cov.overlay == .Some(OverlayLayout {
+            dock: "left", dock_frac: 0.5, metrics: true, button_x: 0.9, button_y: 0.3, metrics_x: 0.7, metrics_y: 0.02,
+        })
+
+        // Update helper
+        update_client_config("/ov", { mut c =>
+            c.device_name = "couch-mac"
+            c.overlay = .Some(OverlayLayout {
+                dock: "right", dock_frac: 0.25, metrics: true, metrics_compact: true,
+                button: .Some(Placement { anchor_x: "center", anchor_y: "end", offset_x: -10.5, offset_y: 40.0 }),
+                metrics_place: .Some(Placement { anchor_x: "end", anchor_y: "start", offset_x: 16.0, offset_y: 16.0 }),
+            })
+        })?
+        let raw_ov: str = std.sys.Fs.read_text("/ov/client.json")?
+        assert !raw_ov.contains("\"buttonX\"") && raw_ov.contains("\"metricsPlace\"")
+        let cov2: ClientConfig = load_client_config("/ov")?
+        assert cov2.device_name == "couch-mac"
+        assert cov2.stream_windows() == DEFAULT_STREAM_WINDOWS
+
+        // Corrupt JSON & invalid codec rejected
+        std.sys.Fs.make_dir_all("/bad")?
+        std.sys.write_text("/bad/client.json", "{not json")?
+        assert (try load_client_config("/bad")).is_err()
+        assert !telemetry_on_dir("/bad")
+        std.sys.write_text("/bad/client.json", "{\"preferredCodec\":\"vp9\"}")?
+        assert (try load_client_config("/bad")).is_err()
+    }
+}

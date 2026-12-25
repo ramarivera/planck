@@ -1,0 +1,224 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// Multi-path candidate racing with tiered head-starts (LAN direct -> Tailscale direct -> DERP).
+namespace planck.discovery
+
+/// Default head-start (50 ms) each path kind gets before the next, worse tier begins probing.
+pub const DEFAULT_HEAD_START_NS: u64 = 50_000_000
+
+/// Winning path selected by `Racer.race`.
+@derive(std.Eq, std.Show)
+pub struct RaceResult {
+    pub candidate: Candidate
+    pub beacon: Beacon
+    pub control_addr: std.sys.SocketAddr
+    pub rtt_ns: u64
+    pub safe_shard_payload: i64
+    pub recommended_max_bitrate_kbps: i64
+}
+
+/// Pluggable shareable prober service used by `Racer.race`.
+/// Production callers wire `Prober.Udp`; tests can provide deterministic scripted layers.
+pub shareable service Prober default Prober.Udp {
+    fn probe(
+        addr: std.sys.SocketAddr,
+        timeout_ns: u64,
+        cancel: std.tasks.CancelSource,
+    ) -> (Beacon, u64) fails { DiscoveryError };
+}
+
+/// Default UDP discovery prober layer backed by `planck.discovery.probe`.
+pub layer Prober.Udp: Prober needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn probe(
+        addr: std.sys.SocketAddr,
+        timeout_ns: u64,
+        cancel: std.tasks.CancelSource,
+    ) -> (Beacon, u64) fails { DiscoveryError } {
+        planck.discovery.probe(addr, timeout_ns, cancel)?
+    }
+}
+
+/// Tiered multi-path candidate racer.
+@derive(Copy, std.Eq, std.Show)
+pub struct Racer {
+    pub head_start_ns: u64 = DEFAULT_HEAD_START_NS
+}
+
+priv struct RaceOutcome {
+    cand: Candidate
+    res: Result<(Beacon, u64), DiscoveryError>
+}
+
+priv fn build_tiers(candidates: [Candidate]) -> Vec<Vec<Candidate>> {
+    let kinds: [PathKind; 3] = [PathKind.LanDirect, PathKind.TailscaleDirect, PathKind.TailscaleDerp]
+    let tiers: Vec<Vec<Candidate>> = []
+    for k in kinds {
+        let tier: Vec<Candidate> = []
+        for i in 0..candidates.len() {
+            if candidates[i].kind == k {
+                tier.push(candidates[i].clone())
+            }
+        }
+        if !tier.is_empty() {
+            tiers.push(move tier)
+        }
+    }
+    tiers
+}
+
+/// Probes `candidates` in tiers by `PathKind` (`LanDirect` first, `TailscaleDirect` after one
+/// head-start, `TailscaleDerp` after another). A tier starts early when every candidate started
+/// before it has failed. The first valid reply matching `candidate.host_id` (if set) wins,
+/// and all losing probes are cancelled before returning.
+pub fn Racer.race(
+    r: Racer,
+    candidates: [Candidate],
+    timeout_ns: u64,
+    cancel: std.tasks.CancelSource,
+) -> RaceResult needs { Prober, std.sys.Clock, std.tasks.Tasks } fails { DiscoveryError } {
+    let head_start: u64 = if r.head_start_ns == 0 { DEFAULT_HEAD_START_NS } else { r.head_start_ns }
+    let tiers: Vec<Vec<Candidate>> = build_tiers(candidates)
+    if tiers.is_empty() {
+        fail DiscoveryError.NoCandidates
+    }
+
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = if timeout_ns > 0 { start_ns + timeout_ns } else { 0 }
+
+    let race_cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move race_cancel)
+
+    let outcomes: std.sync.Channel<RaceOutcome> = std.sync.Channel.unbounded()
+    let result: Result<RaceResult, DiscoveryError> = scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let pending: u64 = 0
+        let next_tier: u64 = 0
+        let next_tier_at: u64 = start_ns
+        let errs: Vec<str> = []
+
+        // Launch tier 0 immediately
+        for idx in 0..tiers[0].len() {
+            let t = fork {
+                let cand: Candidate = tiers[0][idx].clone()
+                let p_res: Result<(Beacon, u64), DiscoveryError> = try Prober.probe(cand.addr, timeout_ns, race_cancel)
+                let _ = outcomes.try_send(RaceOutcome { cand, res: p_res })
+            }
+            tasks.push_linear(move t)
+            pending += 1
+        }
+        next_tier = 1
+        next_tier_at = std.sys.Clock.now() + head_start
+
+        let outcome_res: Result<RaceResult, DiscoveryError> = loop {
+            if cancel.is_cancelled() {
+                break .Err(DiscoveryError.Cancelled)
+            }
+            let now: u64 = std.sys.Clock.now()
+            if deadline_ns > 0 && now >= deadline_ns {
+                break .Err(DiscoveryError.Timeout)
+            }
+
+            // Promote next tier when head-start elapses
+            if next_tier < tiers.len() && now >= next_tier_at {
+                let tier_i: u64 = next_tier
+                let rem_budget: u64 = if deadline_ns > 0 {
+                    if deadline_ns > now { deadline_ns - now } else { 1 }
+                } else {
+                    0
+                }
+                for idx in 0..tiers[tier_i].len() {
+                    let t = fork {
+                        let cand: Candidate = tiers[tier_i][idx].clone()
+                        let p_res: Result<(Beacon, u64), DiscoveryError> = try Prober.probe(cand.addr, rem_budget, race_cancel)
+                        let _ = outcomes.try_send(RaceOutcome { cand, res: p_res })
+                    }
+                    tasks.push_linear(move t)
+                    pending += 1
+                }
+                next_tier += 1
+                next_tier_at = std.sys.Clock.now() + head_start
+            }
+
+            // Compute bounded wait until next tier promotion, deadline, or cancel poll slice
+            let wait_ns: u64 = 10_000_000
+            let cur_ns: u64 = std.sys.Clock.now()
+            if next_tier < tiers.len() {
+                if next_tier_at > cur_ns {
+                    let until_tier: u64 = next_tier_at - cur_ns
+                    if until_tier < wait_ns { wait_ns = until_tier }
+                } else {
+                    wait_ns = 1_000_000
+                }
+            }
+            if deadline_ns > 0 {
+                if deadline_ns > cur_ns {
+                    let until_dl: u64 = deadline_ns - cur_ns
+                    if until_dl < wait_ns { wait_ns = until_dl }
+                } else {
+                    break .Err(DiscoveryError.Timeout)
+                }
+            }
+
+            match outcomes.recv_timeout(wait_ns) {
+                .Ok(o) => {
+                    pending -= 1
+                    let valid_win: Option<(Beacon, u64)> = match o.res {
+                        .Ok((b, rtt_ns)) => {
+                            if !o.cand.host_id.is_empty() && b.host_id != o.cand.host_id {
+                                errs.push("${o.cand.kind.as_str()} ${o.cand.addr.text()}: host ID \"${b.host_id}\", want \"${o.cand.host_id}\"")
+                                .None
+                            } else {
+                                .Some((b.clone(), rtt_ns))
+                            }
+                        }
+                        .Err(e) => {
+                            errs.push("${o.cand.kind.as_str()} ${o.cand.addr.text()}: $e")
+                            .None
+                        }
+                    }
+                    if valid_win is .Some((b, rtt_ns)) {
+                        let clean_ip: std.sys.IpAddr = planck.tailscale.unmap_ip(o.cand.addr.ip())
+                        let control_addr: std.sys.SocketAddr = std.sys.SocketAddr.from_ip(clean_ip, b.control_port)
+                        let kbps: i64 = o.cand.kind.recommended_max_bitrate_kbps()
+                        break .Ok(RaceResult {
+                            candidate: o.cand.clone(),
+                            beacon: b,
+                            control_addr,
+                            rtt_ns,
+                            safe_shard_payload: SAFE_SHARD_PAYLOAD,
+                            recommended_max_bitrate_kbps: kbps,
+                        })
+                    }
+                    if pending == 0 {
+                        if next_tier == tiers.len() {
+                            break .Err(DiscoveryError.AllPathsFailed {
+                                detail: "discovery: every path failed: ${std.text.join(errs, "; ")}",
+                            })
+                        }
+                        // All candidates in earlier tiers failed -> promote next tier immediately!
+                        next_tier_at = 0
+                    }
+                }
+                .Err(.Timeout) => {}
+                .Err(.Closed) => {
+                    break .Err(DiscoveryError.AllPathsFailed {
+                        detail: "discovery: every path failed: ${std.text.join(errs, "; ")}",
+                    })
+                }
+            }
+        }
+
+        // Cancel losing probes and join all workers before leaving scope.
+        race_cancel.cancel()
+        std.Vec.drain_with(move tasks) { move t =>
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+        outcome_res
+    }
+    std.sync.Channel.close(outcomes)
+    std.sync.Channel.release(move outcomes)
+
+    match result {
+        .Ok(winner) => winner,
+        .Err(e) => fail e,
+    }
+}

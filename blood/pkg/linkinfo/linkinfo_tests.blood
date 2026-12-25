@@ -1,0 +1,126 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// Unit and live host tests for `planck.linkinfo`.
+namespace planck.linkinfo
+
+priv fn mk_iface(
+    root: str,
+    name: str,
+    files: Vec<(str, str)>,
+    dirs: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base: str = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(base)?
+    for i in 0..files.len() {
+        let (rel, content): (str, str) = files[i].clone()
+        std.sys.write_text(std.path.join(base, rel), content)?
+    }
+    for d in dirs {
+        std.sys.Fs.make_dir_all(std.path.join(base, d))?
+    }
+}
+
+priv const PROC_ROUTE_FIXTURE: str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\nwlan0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\neth0\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\neth0\t0000A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\ndocker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+
+test "sysfs_link classifies ethernet, wifi, virtual, and bridge interfaces" {
+    provide { std.sys.MemFs() } {
+        let root: str = "/sys/class/net"
+        mk_iface(root, "eth0", [("type", "1\n"), ("speed", "2500\n"), ("operstate", "up\n"), ("mtu", "1500\n")], ["device"])?
+        mk_iface(root, "eth10g", [("type", "1\n"), ("speed", "10000\n"), ("operstate", "up\n"), ("mtu", "9000\n")], ["device"])?
+        mk_iface(root, "enp3s0", [("type", "1\n"), ("speed", "-1\n"), ("operstate", "up\n"), ("mtu", "1500\n")], ["device"])?
+        mk_iface(root, "enp4s0", [("type", "1\n"), ("speed", "1000\n"), ("operstate", "down\n"), ("mtu", "1500\n")], ["device"])?
+        mk_iface(root, "wlan0", [("type", "1\n"), ("speed", "-1\n"), ("operstate", "up\n"), ("mtu", "1500\n")], ["device", "phy80211"])?
+        mk_iface(root, "wlp2s0", [("type", "1\n"), ("mtu", "1500\n")], ["device", "wireless"])?
+        mk_iface(root, "lo", [("type", "772\n"), ("mtu", "65536\n")], [])?
+        mk_iface(root, "tailscale0", [("type", "65534\n"), ("speed", "-1\n"), ("mtu", "1280\n")], [])?
+        mk_iface(root, "veth1a2b", [("type", "1\n"), ("speed", "10000\n"), ("mtu", "1500\n")], [])?
+        mk_iface(root, "br0", [("type", "1\n"), ("mtu", "1500\n")], ["bridge", "brif/veth1a2b", "brif/eth0"])?
+        mk_iface(root, "brfast", [("type", "1\n"), ("mtu", "9000\n")], ["bridge", "brif/eth0", "brif/eth10g"])?
+        mk_iface(root, "brw", [("type", "1\n"), ("mtu", "1500\n")], ["bridge", "brif/wlan0"])?
+        mk_iface(root, "brempty", [("type", "1\n"), ("mtu", "1500\n")], ["bridge", "brif"])?
+
+        assert sysfs_link(root, "eth0")? == planck.defaults.Link { wired: true, speed_mbps: 2500 }
+        assert sysfs_link(root, "enp3s0")? == planck.defaults.Link { wired: true, speed_mbps: 0 }
+        assert sysfs_link(root, "enp4s0")? == planck.defaults.Link { wired: true, speed_mbps: 0 }
+        assert sysfs_link(root, "wlan0")? == planck.defaults.Link {}
+        assert sysfs_link(root, "wlp2s0")? == planck.defaults.Link {}
+        assert sysfs_link(root, "lo")? == planck.defaults.Link {}
+        assert sysfs_link(root, "tailscale0")? == planck.defaults.Link {}
+        assert sysfs_link(root, "veth1a2b")? == planck.defaults.Link {}
+        assert sysfs_link(root, "br0")? == planck.defaults.Link { wired: true, speed_mbps: 2500 }
+        assert sysfs_link(root, "brfast")? == planck.defaults.Link { wired: true, speed_mbps: 10000 }
+        assert sysfs_link(root, "brw")? == planck.defaults.Link {}
+        assert sysfs_link(root, "brempty")? == planck.defaults.Link {}
+
+        let missing: Result<planck.defaults.Link, LinkError> = try sysfs_link(root, "gone0")
+        assert missing is .Err(.Sysfs { .. })
+
+        // MTU and FeatureLANDatagram (>= 1500) classification
+        let eth_info: InterfaceInfo = sysfs_interface_info(root, "eth0")?
+        assert eth_info.mtu == 1500 && eth_info.lan_datagram && eth_info.link.wired
+        let jumbo: InterfaceInfo = sysfs_interface_info(root, "eth10g")?
+        assert jumbo.mtu == 9000 && jumbo.lan_datagram && jumbo.link.speed_mbps == 10000
+        let ts_info: InterfaceInfo = sysfs_interface_info(root, "tailscale0")?
+        assert ts_info.mtu == 1280 && !ts_info.lan_datagram && !ts_info.link.wired
+        let lo_info: InterfaceInfo = sysfs_interface_info(root, "lo")?
+        assert lo_info.mtu == 65536 && lo_info.lan_datagram && !lo_info.link.wired
+    }
+}
+
+test "proc_route_default and proc_route_for_ipv4 select lowest metric and longest prefix" {
+    assert proc_route_default(PROC_ROUTE_FIXTURE)? == "eth0"
+
+    let down: str = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t0100A8C0\t0002\t0\t0\t0\t00000000\t0\t0\t0\n"
+    assert (try proc_route_default(down)) is .Err(.NoDefaultRoute)
+    assert (try proc_route_default("Iface\tDestination\n")) is .Err(.NoDefaultRoute)
+
+    let bad_metric: str = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t0100A8C0\t0003\t0\t0\tabc\t00000000\t0\t0\t0\n"
+    assert (try proc_route_default(bad_metric)) is .Err(.BadRouteMetric { .. })
+
+    // Longest-prefix IPv4 route selection
+    let docker_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse("172.17.0.2")?
+    assert proc_route_for_ipv4(PROC_ROUTE_FIXTURE, docker_ip)? == "docker0"
+    let lan_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse("192.168.0.42")?
+    assert proc_route_for_ipv4(PROC_ROUTE_FIXTURE, lan_ip)? == "eth0"
+    let public_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse("1.1.1.1")?
+    assert proc_route_for_ipv4(PROC_ROUTE_FIXTURE, public_ip)? == "eth0"
+    let lo_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse("127.0.0.1")?
+    assert proc_route_for_ipv4(PROC_ROUTE_FIXTURE, lo_ip)? == "lo"
+}
+
+test "unmap_ip unmaps IPv4-mapped IPv6 addresses" {
+    let mapped: std.sys.IpAddr = std.sys.IpAddr.parse("::ffff:127.0.0.1")?
+    let unmapped: std.sys.IpAddr = unmap_ip(mapped)
+    assert unmapped == std.sys.IpAddr.parse("127.0.0.1")?
+
+    let pure_v6: std.sys.IpAddr = std.sys.IpAddr.parse("fd7a:115c:a1e0::1")?
+    assert unmap_ip(pure_v6) == pure_v6
+}
+
+test "live route to loopback is not wired and default route interface probes cleanly" {
+    provide { std.sys.Host, RouteSys } {
+        let lo_addr: std.sys.IpAddr = std.sys.IpAddr.parse("127.0.0.1")?
+        let info: InterfaceInfo = route(lo_addr)?
+        assert !info.name.is_empty()
+        assert !info.link.wired
+        assert info.link.speed_mbps == 0
+        assert info.mtu >= LAN_DATAGRAM_MIN_MTU
+        assert info.lan_datagram
+
+        // IPv4-mapped IPv6 loopback resolves identically
+        let (mname, mlink): (str, planck.defaults.Link) = route_link(std.sys.IpAddr.parse("::ffff:127.0.0.1")?)?
+        assert mname == info.name && !mlink.wired
+
+        // Live default route interface from /proc/net/route
+        let def_iface: str = default_route_interface()?
+        assert !def_iface.is_empty()
+        let def_info: InterfaceInfo = probe_interface(def_iface)?
+        assert def_info.name == def_iface && def_info.mtu > 0
+
+        // Kernel UDP connect route to 1.1.1.1 matches /proc/net/route via_proc
+        let pub_ip: std.sys.IpAddr = std.sys.IpAddr.parse("1.1.1.1")?
+        let k_info: InterfaceInfo = route(pub_ip)?
+        let p_info: InterfaceInfo = route_via_proc(pub_ip)?
+        assert !k_info.name.is_empty() && k_info.mtu > 0
+        assert p_info.name == def_iface
+    }
+}

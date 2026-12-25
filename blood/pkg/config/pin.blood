@@ -1,0 +1,158 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+// Port of pkg/config/pin.go and CertFingerprint from pkg/config/identity.go.
+namespace planck.config
+
+pub const ZERO_TIMESTAMP: str = "0001-01-01T00:00:00Z"
+
+/// Lowercase hex SHA-256 fingerprint of a DER-encoded X.509 certificate.
+pub fn cert_fingerprint(der: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(der)
+    std.enc.hex_32(digest)
+}
+
+/// Structured error returned by pin verification, config validation, and persistence.
+@derive(std.Eq, std.Show)
+pub enum ConfigError {
+    NoConfigDir,
+    UnknownHost { host_id: str },
+    FingerprintMismatch { host_id: str, expected: str, received: str },
+    InvalidPin { message: str },
+    Validation { message: str },
+    Parse { path: str, message: str },
+    Io { path: str, message: str },
+}
+
+pub fn ConfigError.format_message(e: ConfigError) -> str {
+    match e {
+        .NoConfigDir => "config: neither XDG_CONFIG_HOME nor HOME is set",
+        .UnknownHost { host_id } => "config: host is not paired: ${host_id}",
+        .FingerprintMismatch { host_id: _, expected, received } => {
+            let exp12: str = if expected.len() > 12 { expected[0..12].clone() } else { expected.clone() }
+            let rec12: str = if received.len() > 12 { received[0..12].clone() } else { received.clone() }
+            "Host certificate changed. Saved: ${exp12}. Received: ${rec12}. Only pair again if you verified the new fingerprint on the host."
+        }
+        .InvalidPin { message } => message.clone(),
+        .Validation { message } => message.clone(),
+        .Parse { path, message } => "config: ${path}: ${message}",
+        .Io { path, message } => "config: ${path}: ${message}",
+    }
+}
+
+/// Verifies a peer's raw DER certificate against an expected SHA-256 hex fingerprint.
+pub fn verify_pinned_cert(expected_fingerprint: str, leaf_der: [u8]) fails { ConfigError } {
+    if leaf_der.len() == 0 {
+        fail ConfigError.InvalidPin { message: "config: peer sent no certificate" }
+    }
+    let got: str = cert_fingerprint(leaf_der)
+    if !equal_fold_ascii(got, expected_fingerprint) {
+        fail ConfigError.FingerprintMismatch {
+            host_id: "",
+            expected: expected_fingerprint.clone(),
+            received: got,
+        }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct PinnedHost {
+    pub host_id: str = "",
+    pub name: str = "",
+    pub cert_fingerprint: str = "",
+    pub paired_at: str = ZERO_TIMESTAMP,
+    pub last_addr: str = "",
+    pub last_lan_addr: str = "",
+    pub last_tailscale_addr: str = "",
+    pub calibrated: Map<str, CalibratedRoute> = Map.new<str, CalibratedRoute>(),
+}
+
+impl std.Json for PinnedHost {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("hostID", x.host_id)
+        w.field_str("name", x.name)
+        w.field_str("certFingerprint", x.cert_fingerprint)
+        let ts: str = if x.paired_at.is_empty() { ZERO_TIMESTAMP } else { x.paired_at.clone() }
+        w.field_str("pairedAt", ts)
+        if !x.last_addr.is_empty() { w.field_str("lastAddr", x.last_addr) }
+        if !x.last_lan_addr.is_empty() { w.field_str("lastLANAddr", x.last_lan_addr) }
+        if !x.last_tailscale_addr.is_empty() { w.field_str("lastTailscaleAddr", x.last_tailscale_addr) }
+        if x.calibrated.len() > 0 { w.field("calibrated", x.calibrated) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PinnedHost fails { std.json.Bad } {
+        std.Json.from_json_at<PinnedHost>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PinnedHost fails { std.json.Bad } {
+        let h: PinnedHost = PinnedHost {}
+        let r: ObjReader = obj_enter(bytes, mut at, depth, "PinnedHost")?
+        defer { at = r.at }
+        if r.empty { return h }
+        loop {
+            match obj_next_key(bytes, mut r)? {
+                .Some(key) => {
+                    let vat: u64 = r.at
+                    if key == "hostID" {
+                        h.host_id = read_str_or_null(bytes, mut vat, r.next_depth)?
+                    } else if key == "name" {
+                        h.name = read_str_or_null(bytes, mut vat, r.next_depth)?
+                    } else if key == "certFingerprint" {
+                        h.cert_fingerprint = read_str_or_null(bytes, mut vat, r.next_depth)?
+                    } else if key == "pairedAt" {
+                        let s: str = read_str_or_null(bytes, mut vat, r.next_depth)?
+                        h.paired_at = if s.is_empty() { ZERO_TIMESTAMP } else { move s }
+                    } else if key == "lastAddr" {
+                        h.last_addr = read_str_or_null(bytes, mut vat, r.next_depth)?
+                    } else if key == "lastLANAddr" {
+                        h.last_lan_addr = read_str_or_null(bytes, mut vat, r.next_depth)?
+                    } else if key == "lastTailscaleAddr" {
+                        h.last_tailscale_addr = read_str_or_null(bytes, mut vat, r.next_depth)?
+                    } else if key == "calibrated" {
+                        h.calibrated = read_map_or_null<CalibratedRoute>(bytes, mut vat, r.next_depth)?
+                    } else {
+                        std.json.skip_value_at(bytes, mut vat, r.next_depth)?
+                    }
+                    r.at = vat
+                    if obj_after_value(bytes, mut r)? { continue }
+                    break
+                }
+                .None => break,
+            }
+        }
+        h
+    }
+    fn absent() -> PinnedHost fails { std.json.Bad } { PinnedHost {} }
+}
+
+/// Records a paired host, replacing any earlier pin for the same host_id.
+pub fn ClientConfig.pin(mut c: ClientConfig, h: PinnedHost) fails { ConfigError } {
+    if h.host_id.is_empty() || h.cert_fingerprint.len() != 64 {
+        fail ConfigError.InvalidPin {
+            message: "config: pin needs a hostID and a SHA-256 fingerprint, got \"${h.host_id}\" / \"${h.cert_fingerprint}\"",
+        }
+    }
+    let normalized: PinnedHost = h.clone()
+    normalized.cert_fingerprint = ascii_lower(h.cert_fingerprint)
+    if normalized.paired_at.is_empty() {
+        normalized.paired_at = ZERO_TIMESTAMP
+    }
+    let key: str = normalized.host_id.clone()
+    c.pinned_hosts.insert(move key, move normalized)
+}
+
+/// Reports whether fingerprint matches the one pinned for host_id.
+pub fn ClientConfig.check_pin(c: ClientConfig, host_id: str, fingerprint: str) -> PinnedHost fails { ConfigError } {
+    let h: PinnedHost = match c.pinned_hosts.lookup(host_id) {
+        .Some(found) => found,
+        .None => fail ConfigError.UnknownHost { host_id: host_id.clone() },
+    }
+    if !equal_fold_ascii(h.cert_fingerprint, fingerprint) {
+        fail ConfigError.FingerprintMismatch {
+            host_id: host_id.clone(),
+            expected: h.cert_fingerprint.clone(),
+            received: fingerprint.clone(),
+        }
+    }
+    h
+}

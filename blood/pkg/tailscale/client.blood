@@ -1,0 +1,461 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// HTTP/1.1 LocalAPI client over Unix domain sockets and authenticated localhost TCP.
+namespace planck.tailscale
+
+priv const LOCALAPI_HOST: str = "local-tailscaled.sock"
+priv const POLL_TOKEN_SOCK: u64 = 1
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if haystack.len() < needle.len() { return false }
+    let limit: u64 = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        let matched: bool = for j in 0..needle.len() {
+            if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    let n: u64 = buf.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 3 < n && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some((i, i + 4))
+        }
+        if i + 1 < n && buf[i] == '\n' && buf[i + 1] == '\n' {
+            return .Some((i, i + 2))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_hex_len(s: str) -> Option<u64> {
+    let trimmed: str = s.trim()
+    // Strip optional chunk extensions (`;...`)
+    let end: u64 = trimmed.len()
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == ';' {
+            end = i
+            break
+        }
+    }
+    let hex: str = trimmed[0..end].trim()
+    if hex.is_empty() || hex.len() > 16 { return .None }
+    let acc: u64 = 0
+    for i in 0..hex.len() {
+        let b: u8 = hex.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn decode_chunked_body(raw: [u8], path: str) -> Vec<u8> fails { TailscaleError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n: u64 = raw.len()
+    while i < n {
+        let line_start: u64 = i
+        while i < n && raw[i] != '\n' {
+            i += 1
+        }
+        if i >= n {
+            fail TailscaleError.Io { message: "tailscale: $path: truncated chunk size" }
+        }
+        let line_end: u64 = if i > line_start && raw[i - 1] == '\r' { i - 1 } else { i }
+        i += 1
+        let size_str: str = try {
+            std.text.from_utf8_slice(raw[line_start..line_end])?
+        } catch {
+            std.Malformed { .. } => fail TailscaleError.Io { message: "tailscale: $path: invalid chunk header" },
+        }
+        let .Some(chunk_len) = parse_hex_len(size_str) else {
+            fail TailscaleError.Io { message: "tailscale: $path: invalid chunk size \"$size_str\"" }
+        }
+        if chunk_len == 0 {
+            break
+        }
+        if chunk_len > n - i {
+            fail TailscaleError.Io { message: "tailscale: $path: truncated chunk payload" }
+        }
+        if out.len() + chunk_len > MAX_RESPONSE_BYTES {
+            fail TailscaleError.Io { message: "tailscale: $path: response exceeded limit" }
+        }
+        out.push_bytes(raw[i..i + chunk_len])
+        i += chunk_len
+        if i < n && raw[i] == '\r' { i += 1 }
+        if i < n && raw[i] == '\n' { i += 1 }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn body_preview(body: [u8]) -> str {
+    let cap: u64 = if body.len() > 200 { 200 } else { body.len() }
+    std.text.from_utf8_lossy(body[0..cap])
+}
+
+priv fn build_http_request(path: str, token: str) -> std.bytes.Bytes {
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    req.push_str("GET ")
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(LOCALAPI_HOST)
+    req.push_str("\r\nUser-Agent: planck-blood/1.0\r\nConnection: close\r\n")
+    if !token.is_empty() {
+        let cred: str = ":$token"
+        let encoded: str = std.enc.base64_str(cred, std.enc.Base64.Standard)
+        req.push_str("Authorization: Basic ")
+        req.push_str(encoded)
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    req
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    if deadline_ns == 0 { return .None }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns {
+        .Some(0)
+    } else {
+        .Some(deadline_ns - now)
+    }
+}
+
+priv fn wait_ready(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
+    let tok: std.sys.Token = std.sys.Token { raw: POLL_TOKEN_SOCK }
+    try {
+        std.sys.Poll.modify_fd(mut poller, fd, tok, interest)?
+    } catch {
+        e => fail TailscaleError.Io { message: "tailscale: poll modify: $e" },
+    }
+    loop {
+        let wait_ns: Option<u64> = remaining_ns(deadline_ns)
+        if wait_ns is .Some(rem) && rem == 0 {
+            fail TailscaleError.Timeout
+        }
+        let n: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, wait_ns)?
+        } catch {
+            e => fail TailscaleError.Io { message: "tailscale: poll wait: $e" },
+        }
+        if n > 0 {
+            return
+        }
+        if wait_ns is .Some(_) {
+            if remaining_ns(deadline_ns) is .Some(rem) && rem == 0 {
+                fail TailscaleError.Timeout
+            }
+        }
+    }
+}
+
+priv fn dial_endpoint(ep: Endpoint, timeout_ns: u64) -> (std.os.Fd, str) needs { std.sys.Net, std.sys.Unix } fails { TailscaleError } {
+    match ep {
+        .Unix { path } => {
+            let fd: std.os.Fd = try {
+                std.sys.Unix.connect(path)?
+            } catch {
+                e => fail TailscaleError.NotRunning { detail: "$e" },
+            }
+            (fd, "")
+        }
+        .Tcp { addr, token } => {
+            let ts: Option<std.os.Timespec> = if timeout_ns > 0 {
+                .Some(std.os.Timespec {
+                    sec: (timeout_ns / 1_000_000_000).to_i64(),
+                    nsec: (timeout_ns % 1_000_000_000).to_i64(),
+                })
+            } else {
+                .None
+            }
+            let fd: std.os.Fd = try {
+                std.sys.Net.connect(addr, ts)?
+            } catch {
+                e => fail TailscaleError.NotRunning { detail: "$e" },
+            }
+            (fd, token.clone())
+        }
+        .Unavailable => fail TailscaleError.NotRunning { detail: "no localapi endpoint" },
+    }
+}
+
+priv fn get_body(c: Client, path: str) -> Vec<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = if c.timeout_ns > 0 { start_ns + c.timeout_ns } else { 0 }
+
+    let (fd, token): (std.os.Fd, str) = dial_endpoint(c.endpoint, c.timeout_ns)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail TailscaleError.Io { message: "tailscale: set_nonblocking: $e" },
+    }
+
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail TailscaleError.Io { message: "tailscale: poll open: $e" },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let tok: std.sys.Token = std.sys.Token { raw: POLL_TOKEN_SOCK }
+    try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable))?
+    } catch {
+        e => fail TailscaleError.Io { message: "tailscale: poll register: $e" },
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+    // Write HTTP/1.1 request
+    let req: std.bytes.Bytes = build_http_request(path, token)
+    let sent: u64 = 0
+    while sent < req.len() {
+        if remaining_ns(deadline_ns) is .Some(rem) && rem == 0 {
+            fail TailscaleError.Timeout
+        }
+        let wrote_res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, req, sent)
+        match wrote_res {
+            .Ok(n) => {
+                if n == 0 {
+                    fail TailscaleError.Io { message: "tailscale: write request: short write" }
+                }
+                sent += n
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    wait_ready(mut poller, mut events, fd.borrow(), std.sys.Interest.of(.Writable), deadline_ns)?
+                } else {
+                    fail TailscaleError.Io { message: "tailscale: write request: $e" }
+                }
+            }
+        }
+    }
+
+    // Read HTTP/1.1 response until EOF or cap
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let read_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    loop {
+        if remaining_ns(deadline_ns) is .Some(rem) && rem == 0 {
+            fail TailscaleError.Timeout
+        }
+        if raw.len() >= MAX_RESPONSE_BYTES + 65536 {
+            break
+        }
+        let got_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut raw, 16384)
+        match got_res {
+            .Ok(n) => {
+                if n == 0 { break }
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    wait_ready(mut poller, mut events, fd.borrow(), read_interest, deadline_ns)?
+                } else {
+                    fail TailscaleError.Io { message: "tailscale: read response: $e" }
+                }
+            }
+        }
+    }
+
+    let resp_vec: Vec<u8> = std.bytes.Bytes.into_vec(move raw)
+    let .Some((hdr_end, body_start)) = find_header_end(resp_vec) else {
+        fail TailscaleError.Io { message: "tailscale: read response: missing HTTP header terminator" }
+    }
+    let hdr_text: str = try {
+        std.text.from_utf8_slice(resp_vec[0..hdr_end])?
+    } catch {
+        std.Malformed { .. } => fail TailscaleError.Io { message: "tailscale: read response: non-utf8 headers" },
+    }
+    let lines: Vec<str> = hdr_text.lines()
+    if lines.is_empty() {
+        fail TailscaleError.Io { message: "tailscale: read response: empty status line" }
+    }
+    let status_line: str = lines[0].trim()
+    let sp1: u64 = try {
+        status_line.find(" ")?
+    } catch {
+        NotFound => fail TailscaleError.Io { message: "tailscale: read response: malformed status line \"$status_line\"" },
+    }
+    let rest: str = status_line[sp1 + 1..].trim()
+    let code_end: u64 = (try rest.find(" ")).ok() ?? rest.len()
+    let code_u64: u64 = try {
+        std.num.parse_u64(rest[0..code_end])?
+    } catch {
+        std.Malformed { .. } => fail TailscaleError.Io { message: "tailscale: read response: bad status code" },
+        std.Overflow { .. } => fail TailscaleError.Io { message: "tailscale: read response: status code overflow" },
+    }
+    let status_code: u16 = code_u64.to_u16()
+
+    let is_chunked: bool = false
+    let content_len: Option<u64> = .None
+    for i in 1..lines.len() {
+        let ln: str = lines[i].trim()
+        if (try ln.find(":")) is .Ok(colon) {
+            let hname: str = ln[0..colon].trim()
+            let hval: str = ln[colon + 1..].trim()
+            if eq_ignore_ascii_case(hname, "transfer-encoding") && contains_ignore_ascii_case(hval, "chunked") {
+                is_chunked = true
+            } else if eq_ignore_ascii_case(hname, "content-length") {
+                let parsed: Option<u64> = try std.num.parse_u64(hval)
+                if parsed is .Some(cl) {
+                    content_len = .Some(cl)
+                }
+            }
+        }
+    }
+
+    let raw_body: [u8] = resp_vec[body_start..]
+    let body: Vec<u8> = if is_chunked {
+        decode_chunked_body(raw_body, path)?
+    } else if content_len is .Some(cl) {
+        let take: u64 = if cl < raw_body.len() { cl } else { raw_body.len() }
+        let limited: u64 = if take > MAX_RESPONSE_BYTES { MAX_RESPONSE_BYTES } else { take }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limited)
+        out.push_bytes(raw_body[0..limited])
+        std.bytes.Bytes.into_vec(move out)
+    } else {
+        let limited: u64 = if raw_body.len() > MAX_RESPONSE_BYTES { MAX_RESPONSE_BYTES } else { raw_body.len() }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limited)
+        out.push_bytes(raw_body[0..limited])
+        std.bytes.Bytes.into_vec(move out)
+    }
+
+    if status_code != 200u16 {
+        fail TailscaleError.Http {
+            path: path.clone(),
+            code: status_code,
+            body: body_preview(body),
+        }
+    }
+    body
+}
+
+priv fn status_from_cli(timeout_ns: u64) -> Vec<u8> needs { std.sys.Process } fails { TailscaleError } {
+    let bins: Vec<str> = match std.os.target() {
+        .MacOs => ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"],
+        .Windows => ["tailscale", r"C:\Program Files\Tailscale\tailscale.exe"],
+        _ => ["tailscale"],
+    }
+    let last_err: str = "tailscale CLI not found"
+    for bin in bins {
+        let cmd: std.sys.Command = std.sys.Command {
+            program: bin.clone(),
+            args: ["status", "--json"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Null,
+            timeout_ns,
+        }
+        let run_res: Option<std.sys.Output> = try {
+            .Some(std.sys.Process.run(cmd)?)
+        } catch {
+            std.sys.Nonzero { .. } => {
+                last_err = "tailscale CLI exited nonzero"
+                .None
+            }
+            e => {
+                last_err = "$e"
+                .None
+            }
+        }
+        if run_res is .Some(out) {
+            return std.bytes.of_str(out.stdout)
+        }
+    }
+    fail TailscaleError.NotRunning { detail: last_err }
+}
+
+/// Queries `/localapi/v0/status` over the configured LocalAPI endpoint.
+pub fn Client.status(c: Client) -> Status needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
+    let body: Vec<u8> = get_body(c, "/localapi/v0/status")?
+    parse_status_json(body)?
+}
+
+/// Queries `/localapi/v0/status`, falling back to `tailscale status --json` if `cli_fallback`
+/// is enabled and the LocalAPI returns `NotRunning`.
+pub fn Client.status_or_cli(c: Client) -> Status needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { TailscaleError } {
+    let api_res: Result<Status, TailscaleError> = try c.status()
+    match api_res {
+        .Ok(st) => st,
+        .Err(err) => {
+            if c.cli_fallback && (err is .NotRunning { .. }) {
+                if (try status_from_cli(c.timeout_ns)) is .Ok(raw) {
+                    return parse_status_json(raw)?
+                }
+            }
+            fail err
+        }
+    }
+}
+
+/// Identifies the tailnet node behind `remote_addr` (`"ip"` or `"ip:port"`).
+/// `is_same_user` is true only when `user_id != 0 && user_id == self.user_id`;
+/// tagged devices never match.
+pub fn Client.whois(c: Client, remote_addr: str) -> PeerIdentity needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
+    let valid_addr: bool = (try std.sys.SocketAddr.parse(remote_addr)).is_ok()
+        || (try std.sys.IpAddr.parse(remote_addr)).is_ok()
+    if !valid_addr {
+        fail TailscaleError.InvalidAddress { addr: remote_addr.clone() }
+    }
+    let st: Status = c.status()?
+    let req_path: str = "/localapi/v0/whois?addr="
+    std.enc.push_percent(mut req_path, remote_addr, std.enc.PercentSet.Form)
+    let body: Vec<u8> = try {
+        get_body(c, req_path)?
+    } catch {
+        TailscaleError.Http { code: 404u16, .. } => fail TailscaleError.PeerNotFound { target: remote_addr.clone() },
+        other => fail other,
+    }
+    parse_whois_json(body, st.self_node.user_id)?
+}
+
+/// Reports how traffic to the peer owning `peer_ip` currently flows (direct vs DERP relay).
+pub fn Client.path_info(c: Client, peer_ip: std.sys.IpAddr) -> PathInfo needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
+    let st: Status = c.status()?
+    let target: std.sys.IpAddr = unmap_ip(peer_ip)
+    for p in st.peers {
+        for ip in p.tailscale_ips {
+            if ip == target {
+                return path_for(p)
+            }
+        }
+    }
+    fail TailscaleError.PeerNotFound { target: target.text() }
+}

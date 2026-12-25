@@ -1,0 +1,284 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// Linux sysfs (`/sys/class/net`) and `/proc/net/route` parsing for `planck.linkinfo`.
+/// Pure `std.sys.Fs` so unit tests run deterministically against synthetic `MemFs` trees.
+namespace planck.linkinfo
+
+pub const DEFAULT_SYS_CLASS_NET: str = "/sys/class/net"
+pub const DEFAULT_PROC_ROUTE: str = "/proc/net/route"
+
+/// Standard Ethernet MTU floor for LAN datagram eligibility (`FeatureLANDatagram`).
+pub const LAN_DATAGRAM_MIN_MTU: i64 = 1500
+
+priv const ARPHRD_ETHER: i64 = 1
+priv const MAX_BRIDGE_DEPTH: u64 = 2
+priv const RTF_UP: u64 = 1
+
+/// Errors returned while probing routes and interface attributes.
+@derive(std.Eq, std.Show)
+pub enum LinkError {
+    NoInterface
+    NoDefaultRoute
+    BadRouteMetric { raw: str }
+    Sysfs { path: str, message: str }
+    Route { message: str }
+    Unsupported
+}
+
+/// Complete link metadata probed for a local network interface.
+@derive(std.Eq, std.Show)
+pub struct InterfaceInfo {
+    pub name: str = ""
+    pub link: planck.defaults.Link = planck.defaults.Link {}
+    pub mtu: i64 = 0
+    pub lan_datagram: bool = false
+}
+
+priv fn read_trim(path: str) -> str needs { std.sys.Fs } fails { LinkError } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail LinkError.Sysfs { path: path.clone(), message: "non-utf8 sysfs file" },
+        e => fail LinkError.Sysfs { path: path.clone(), message: "$e" },
+    }
+    text.trim()
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)).is_ok()
+}
+
+/// Reads an interface's link properties from a `/sys/class/net` root directory.
+/// Ethernet-type interfaces (`type == 1`) backed by a `device` entry are wired, 802.11 ones
+/// (`phy80211` or `wireless`) are wireless, and a bridge (`brif`) is wired when any member
+/// (up to depth 2) is wired, reporting the highest wired member speed.
+pub fn sysfs_link(root: str, name: str) -> planck.defaults.Link needs { std.sys.Fs } fails { LinkError } {
+    sysfs_link_depth(root, name, 0)?
+}
+
+priv fn sysfs_link_depth(root: str, name: str, depth: u64) -> planck.defaults.Link needs { std.sys.Fs } fails { LinkError } {
+    let dir: str = std.path.join(root, name)
+    let _ = try {
+        std.sys.Fs.stat(dir)?
+    } catch {
+        e => fail LinkError.Sysfs { path: dir.clone(), message: "$e" },
+    }
+    if path_exists(std.path.join(dir, "phy80211")) || path_exists(std.path.join(dir, "wireless")) {
+        return planck.defaults.Link {}
+    }
+    let brif_dir: str = std.path.join(dir, "brif")
+    if depth < MAX_BRIDGE_DEPTH {
+        if (try std.sys.Fs.list(brif_dir)) is .Ok(members) {
+            let best: planck.defaults.Link = planck.defaults.Link {}
+            for m in members {
+                if (try sysfs_link_depth(root, m.name, depth + 1)) is .Ok(l) {
+                    if l.wired && (!best.wired || l.speed_mbps > best.speed_mbps) {
+                        best = l
+                    }
+                }
+            }
+            return best
+        }
+    }
+    let typ_text: str = read_trim(std.path.join(dir, "type"))?
+    let typ: i64 = std.num.parse_i64(typ_text) ?? -1
+    if typ != ARPHRD_ETHER {
+        return planck.defaults.Link {}
+    }
+    if !path_exists(std.path.join(dir, "device")) {
+        return planck.defaults.Link {}
+    }
+    let link: planck.defaults.Link = planck.defaults.Link { wired: true, speed_mbps: 0 }
+    let oper: str = (try read_trim(std.path.join(dir, "operstate"))).ok() ?? ""
+    if oper == "down" {
+        return link
+    }
+    if (try read_trim(std.path.join(dir, "speed"))) is .Ok(speed_text) {
+        let mbps: i64 = std.num.parse_i64(speed_text) ?? 0
+        if mbps > 0 {
+            link.speed_mbps = mbps
+        }
+    }
+    link
+}
+
+/// Reads `<root>/<name>/mtu` as a positive integer.
+pub fn sysfs_mtu(root: str, name: str) -> i64 needs { std.sys.Fs } fails { LinkError } {
+    let p: str = std.path.join(std.path.join(root, name), "mtu")
+    let raw: str = read_trim(p)?
+    let mtu: i64 = try {
+        std.num.parse_i64(raw)?
+    } catch {
+        std.Malformed { .. } => fail LinkError.Sysfs { path: p, message: "invalid mtu \"$raw\"" },
+        std.Overflow { .. } => fail LinkError.Sysfs { path: p, message: "mtu overflow \"$raw\"" },
+    }
+    if mtu <= 0 {
+        fail LinkError.Sysfs { path: p, message: "non-positive mtu \"$raw\"" }
+    }
+    mtu
+}
+
+/// Reads link classification, MTU, and LAN datagram capability (`mtu >= 1500`) from sysfs.
+pub fn sysfs_interface_info(root: str, name: str) -> InterfaceInfo needs { std.sys.Fs } fails { LinkError } {
+    let link: planck.defaults.Link = sysfs_link(root, name)?
+    let mtu: i64 = (try sysfs_mtu(root, name)).ok() ?? 0
+    InterfaceInfo {
+        name: name.clone(),
+        link,
+        mtu,
+        lan_datagram: mtu >= LAN_DATAGRAM_MIN_MTU,
+    }
+}
+
+priv fn split_ascii_fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(line.byte(i)) {
+            i += 1
+        }
+        let start: u64 = i
+        while i < n && !is_ascii_ws(line.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 16 { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn popcount_u32(v: u32) -> u32 {
+    let x: u32 = v
+    let c: u32 = 0
+    while x != 0u32 {
+        c += x & 1u32
+        x = x >> 1u32
+    }
+    c
+}
+
+/// Converts a host-endian `/proc/net/route` 32-bit hex word (little-endian on x86_64/arm64)
+/// into a canonical big-endian `Ipv4Addr.bits()` value so `a.b.c.d` matches `Ipv4Addr`.
+priv fn proc_hex_ipv4_bits(hex: str) -> Option<u32> {
+    let raw: u64 = match parse_hex_u64(hex) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if raw > 0xFFFF_FFFFu64 { return .None }
+    let le: u32 = raw.to_u32()
+    .Some(le.swap_bytes())
+}
+
+/// Returns the interface of the IPv4 default route from the text of `/proc/net/route`:
+/// the live (`RTF_UP`) route with destination and mask `00000000`, breaking ties by lowest metric.
+pub fn proc_route_default(route_text: str) -> str fails { LinkError } {
+    let lines: Vec<str> = route_text.lines()
+    let best: str = ""
+    let has_best: bool = false
+    let best_metric: i64 = 0
+    for i in 0..lines.len() {
+        if i == 0 { continue }
+        let f: Vec<str> = split_ascii_fields(lines[i])
+        if f.len() < 8 { continue }
+        let flags: u64 = match parse_hex_u64(f[3]) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if (flags & RTF_UP) == 0 || f[1] != "00000000" || f[7] != "00000000" {
+            continue
+        }
+        let metric: i64 = try {
+            std.num.parse_i64(f[6])?
+        } catch {
+            std.Malformed { .. } => fail LinkError.BadRouteMetric { raw: f[6].clone() },
+            std.Overflow { .. } => fail LinkError.BadRouteMetric { raw: f[6].clone() },
+        }
+        if !has_best || metric < best_metric {
+            best = f[0].clone()
+            best_metric = metric
+            has_best = true
+        }
+    }
+    if !has_best || best.is_empty() {
+        fail LinkError.NoDefaultRoute
+    }
+    best
+}
+
+/// Selects the best live IPv4 route interface in `/proc/net/route` for `target`:
+/// longest matching prefix mask wins, breaking ties by lowest metric.
+/// Loopback `127.0.0.0/8` resolves to `"lo"` when no more specific route is present.
+pub fn proc_route_for_ipv4(route_text: str, target: std.sys.Ipv4Addr) -> str fails { LinkError } {
+    let target_bits: u32 = target.bits()
+    let lines: Vec<str> = route_text.lines()
+    let best: str = ""
+    let has_best: bool = false
+    let best_prefix: u32 = 0u32
+    let best_metric: i64 = 0
+    for i in 0..lines.len() {
+        if i == 0 { continue }
+        let f: Vec<str> = split_ascii_fields(lines[i])
+        if f.len() < 8 { continue }
+        let flags: u64 = match parse_hex_u64(f[3]) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if (flags & RTF_UP) == 0 { continue }
+        let dest: u32 = match proc_hex_ipv4_bits(f[1]) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let mask: u32 = match proc_hex_ipv4_bits(f[7]) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if (target_bits & mask) != (dest & mask) {
+            continue
+        }
+        let metric: i64 = try {
+            std.num.parse_i64(f[6])?
+        } catch {
+            std.Malformed { .. } => fail LinkError.BadRouteMetric { raw: f[6].clone() },
+            std.Overflow { .. } => fail LinkError.BadRouteMetric { raw: f[6].clone() },
+        }
+        let prefix: u32 = popcount_u32(mask)
+        if !has_best || prefix > best_prefix || (prefix == best_prefix && metric < best_metric) {
+            best = f[0].clone()
+            best_prefix = prefix
+            best_metric = metric
+            has_best = true
+        }
+    }
+    // Loopback (127.0.0.0/8) lives in Linux's local routing table rather than /proc/net/route.
+    if (target_bits & 0xFF00_0000u32) == 0x7F00_0000u32 && (!has_best || best_prefix < 8u32) {
+        return "lo"
+    }
+    if !has_best || best.is_empty() {
+        fail LinkError.NoDefaultRoute
+    }
+    best
+}

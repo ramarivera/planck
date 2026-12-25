@@ -1,0 +1,332 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// Wire messages and Go-compatible JSON codecs for `planck.discovery` (`planck-disc-v1`).
+namespace planck.discovery
+
+/// Default UDP discovery port (matches `planck.config.DEFAULT_DISCOVERY_PORT`).
+pub const DEFAULT_PORT: u16 = 41000u16
+
+/// Media payload that fits a Tailscale 1280-byte MTU after IPv6, UDP, AEAD, and media headers.
+pub const SAFE_SHARD_PAYLOAD: i64 = 1152
+
+/// Wire protocol version tag carried in `"v"`.
+pub const PROTOCOL_VERSION: str = "planck-disc-v1"
+
+/// Maximum wire datagram length in bytes (`SAFE_SHARD_PAYLOAD`).
+pub const MAX_MESSAGE_LEN: u64 = 1152
+
+/// Discovery message kind (`"t"` on the wire).
+@derive(Copy, std.Eq, std.Show)
+pub enum MsgType {
+    Beacon
+    Probe
+    Reply
+}
+
+pub fn MsgType.as_str(t: MsgType) -> str {
+    match t {
+        .Beacon => "beacon",
+        .Probe => "probe",
+        .Reply => "reply",
+    }
+}
+
+/// Errors returned by discovery operations.
+@derive(std.Eq, std.Show)
+pub enum DiscoveryError {
+    NotPlanck
+    MessageTooLarge { len: u64, limit: u64 }
+    NoCandidates
+    DeadlineRequired
+    Timeout
+    Cancelled
+    AllPathsFailed { detail: str }
+    Tailscale { message: str }
+    Io { message: str }
+}
+
+/// What a Planck host advertises about itself on LAN/tailnet discovery.
+@derive(std.Eq, std.Show)
+pub struct Beacon {
+    pub host_id: str = ""
+    pub name: str = ""
+    pub control_port: u16 = 0u16
+    pub cert_fingerprint: str = ""
+    pub os: str = ""
+    pub gpus: Vec<str> = []
+    pub tailscale_ip: str = ""
+}
+
+/// Wire JSON envelope (`v`, `t`, optional `n`, optional `b`).
+@derive(std.Eq, std.Show)
+pub struct Message {
+    pub version: str = PROTOCOL_VERSION
+    pub kind: MsgType = MsgType.Probe
+    pub nonce: u64 = 0
+    pub beacon: Option<Beacon> = .None
+}
+
+@derive(Copy)
+priv struct ObjReader {
+    at: u64
+    next_depth: u64
+    empty: bool
+    was_null: bool
+}
+
+priv fn obj_enter(bytes: [u8], mut at: u64, depth: u64, expected: str) -> ObjReader fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let e: u64 = p
+        if std.json.lex(bytes, mut e) is .Null {
+            at = e
+            return ObjReader { at: e, next_depth: depth, empty: true, was_null: true }
+        }
+    }
+    if p < bytes.len() && bytes[p] == '{' {
+        if depth >= std.json.MAX_DEPTH {
+            fail std.json.Bad { at: p, field: .None, expected: "nesting depth <= ${std.json.MAX_DEPTH}", found: .Open }
+        }
+        let inner: u64 = std.json.skip_ws(bytes, p + 1)
+        if inner < bytes.len() && bytes[inner] == '}' {
+            at = inner + 1
+            return ObjReader { at: inner + 1, next_depth: depth + 1, empty: true, was_null: false }
+        }
+        return ObjReader { at: p + 1, next_depth: depth + 1, empty: false, was_null: false }
+    }
+    let tok_at: u64 = p
+    let tok: std.json.Token = std.json.lex(bytes, mut tok_at)
+    at = p
+    fail std.json.Bad { at: p, field: .None, expected: expected.clone(), found: tok }
+}
+
+priv fn obj_next_key(bytes: [u8], mut r: ObjReader) -> Option<str> fails { std.json.Bad } {
+    if r.empty { return .None }
+    let ks: u64 = std.json.skip_ws(bytes, r.at)
+    let key_at: u64 = ks
+    let key: str = std.json.get_str(bytes, mut key_at)?
+    let colon: u64 = std.json.skip_ws(bytes, key_at)
+    if colon >= bytes.len() || bytes[colon] != ':' {
+        let tok_at: u64 = colon
+        let tok: std.json.Token = std.json.lex(bytes, mut tok_at)
+        r.at = colon
+        fail std.json.Bad { at: colon, field: .None, expected: "`:`", found: tok }
+    }
+    r.at = colon + 1
+    .Some(key)
+}
+
+priv fn obj_after_value(bytes: [u8], mut r: ObjReader) -> bool fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, r.at)
+    if p < bytes.len() && bytes[p] == ',' {
+        r.at = p + 1
+        return true
+    }
+    if p < bytes.len() && bytes[p] == '}' {
+        r.at = p + 1
+        r.empty = true
+        return false
+    }
+    let tok_at: u64 = p
+    let tok: std.json.Token = std.json.lex(bytes, mut tok_at)
+    r.at = p
+    fail std.json.Bad { at: p, field: .None, expected: "`,` or `}`", found: tok }
+}
+
+priv fn read_str_or_null(bytes: [u8], mut at: u64, depth: u64) -> str fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let e: u64 = p
+        if std.json.lex(bytes, mut e) is .Null { at = e; return "" }
+    }
+    std.Json.from_json_at<str>(bytes, mut at, depth)?
+}
+
+priv fn read_u16_or_null(bytes: [u8], mut at: u64, depth: u64) -> u16 fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let e: u64 = p
+        if std.json.lex(bytes, mut e) is .Null { at = e; return 0u16 }
+    }
+    std.Json.from_json_at<u16>(bytes, mut at, depth)?
+}
+
+priv fn read_u64_or_null(bytes: [u8], mut at: u64, depth: u64) -> u64 fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let e: u64 = p
+        if std.json.lex(bytes, mut e) is .Null { at = e; return 0 }
+    }
+    std.Json.from_json_at<u64>(bytes, mut at, depth)?
+}
+
+priv fn read_str_vec_or_null(bytes: [u8], mut at: u64, depth: u64) -> Vec<str> fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let e: u64 = p
+        if std.json.lex(bytes, mut e) is .Null { at = e; return [] }
+    }
+    std.Json.from_json_at<Vec<str>>(bytes, mut at, depth)?
+}
+
+impl std.Json for Beacon {
+    fn to_json(b: Beacon, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("hostID", b.host_id)
+        w.field_str("name", b.name)
+        w.field_u64("controlPort", b.control_port.to_u64())
+        w.field_str("certFingerprint", b.cert_fingerprint)
+        w.field_str("os", b.os)
+        if !b.gpus.is_empty() {
+            w.field<Vec<str>>("gpus", b.gpus)
+        }
+        if !b.tailscale_ip.is_empty() {
+            w.field_str("tailscaleIP", b.tailscale_ip)
+        }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Beacon fails { std.json.Bad } {
+        std.Json.from_json_at<Beacon>(bytes, mut at, 0)?
+    }
+
+    fn absent() -> Beacon fails { std.json.Bad } { Beacon {} }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Beacon fails { std.json.Bad } {
+        let r: ObjReader = obj_enter(bytes, mut at, depth, "Beacon object")?
+        let b: Beacon = Beacon {}
+        if r.was_null { return b }
+        while obj_next_key(bytes, mut r)? is .Some(key) {
+            match key {
+                "hostID" => b.host_id = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+                "name" => b.name = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+                "controlPort" => b.control_port = read_u16_or_null(bytes, mut r.at, r.next_depth)?,
+                "certFingerprint" => b.cert_fingerprint = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+                "os" => b.os = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+                "gpus" => b.gpus = read_str_vec_or_null(bytes, mut r.at, r.next_depth)?,
+                "tailscaleIP" => b.tailscale_ip = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+                _ => std.json.skip_value_at(bytes, mut r.at, r.next_depth)?,
+            }
+            if !obj_after_value(bytes, mut r)? { break }
+        }
+        at = r.at
+        b
+    }
+}
+
+impl std.Json for Message {
+    fn to_json(m: Message, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("v", m.version)
+        w.field_str("t", m.kind.as_str())
+        if m.nonce != 0 {
+            w.field_u64("n", m.nonce)
+        }
+        if m.beacon is .Some(b) {
+            w.field<Beacon>("b", b)
+        }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Message fails { std.json.Bad } {
+        std.Json.from_json_at<Message>(bytes, mut at, 0)?
+    }
+
+    fn absent() -> Message fails { std.json.Bad } { Message {} }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Message fails { std.json.Bad } {
+        let r: ObjReader = obj_enter(bytes, mut at, depth, "Message object")?
+        let ver: str = ""
+        let kind_str: str = ""
+        let nonce: u64 = 0
+        let beacon: Option<Beacon> = .None
+        if r.was_null {
+            fail std.json.Bad { at, field: .None, expected: "Message object", found: .Null }
+        }
+        while obj_next_key(bytes, mut r)? is .Some(key) {
+            match key {
+                "v" => ver = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+                "t" => kind_str = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+                "n" => nonce = read_u64_or_null(bytes, mut r.at, r.next_depth)?,
+                "b" => {
+                    let p: u64 = std.json.skip_ws(bytes, r.at)
+                    if p < bytes.len() && bytes[p] == 'n' {
+                        let e: u64 = p
+                        if std.json.lex(bytes, mut e) is .Null {
+                            r.at = e
+                            beacon = .None
+                        } else {
+                            beacon = .Some(std.Json.from_json_at<Beacon>(bytes, mut r.at, r.next_depth)?)
+                        }
+                    } else {
+                        beacon = .Some(std.Json.from_json_at<Beacon>(bytes, mut r.at, r.next_depth)?)
+                    }
+                }
+                _ => std.json.skip_value_at(bytes, mut r.at, r.next_depth)?,
+            }
+            if !obj_after_value(bytes, mut r)? { break }
+        }
+        at = r.at
+        let kind: MsgType = match kind_str {
+            "beacon" => MsgType.Beacon,
+            "probe" => MsgType.Probe,
+            "reply" => MsgType.Reply,
+            _ => fail std.json.Bad { at, field: .Some("t"), expected: "beacon|probe|reply", found: .Str },
+        }
+        Message { version: ver, kind, nonce, beacon }
+    }
+}
+
+/// Encodes `m` with `PROTOCOL_VERSION` and verifies it fits within `MAX_MESSAGE_LEN` (1152 bytes).
+pub fn encode_message(m: Message) -> Vec<u8> fails { DiscoveryError } {
+    let wire_msg: Message = Message {
+        version: PROTOCOL_VERSION,
+        kind: m.kind,
+        nonce: m.nonce,
+        beacon: m.beacon.clone(),
+    }
+    let text: str = std.json.encode<Message>(wire_msg)
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    if bytes.len() > MAX_MESSAGE_LEN {
+        fail DiscoveryError.MessageTooLarge { len: bytes.len(), limit: MAX_MESSAGE_LEN }
+    }
+    bytes
+}
+
+/// Decodes and validates a `planck-disc-v1` wire datagram.
+pub fn decode_message(raw: [u8]) -> Message fails { DiscoveryError } {
+    if raw.len() > MAX_MESSAGE_LEN {
+        fail DiscoveryError.NotPlanck
+    }
+    let at: u64 = 0
+    let m: Message = try {
+        let parsed: Message = std.Json.from_json_at<Message>(raw, mut at, 0)?
+        let p: u64 = std.json.skip_ws(raw, at)
+        if p < raw.len() {
+            let tok_at: u64 = p
+            let tok: std.json.Token = std.json.lex(raw, mut tok_at)
+            fail std.json.Bad { at: p, field: .None, expected: "end of input", found: tok }
+        }
+        parsed
+    } catch {
+        _ => fail DiscoveryError.NotPlanck,
+    }
+    if m.version != PROTOCOL_VERSION {
+        fail DiscoveryError.NotPlanck
+    }
+    match m.kind {
+        .Probe => m,
+        .Beacon | .Reply => {
+            let .Some(b) = m.beacon else {
+                fail DiscoveryError.NotPlanck
+            }
+            if b.host_id.is_empty() {
+                fail DiscoveryError.NotPlanck
+            }
+            m
+        }
+    }
+}

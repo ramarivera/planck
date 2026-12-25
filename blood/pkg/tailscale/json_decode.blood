@@ -1,0 +1,365 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// JSON decoders for Tailscale LocalAPI `/localapi/v0/status` and `/localapi/v0/whois`.
+namespace planck.tailscale
+
+@derive(Copy)
+priv struct ObjReader {
+    at: u64
+    next_depth: u64
+    empty: bool
+    was_null: bool
+}
+
+priv fn obj_enter(bytes: [u8], mut at: u64, depth: u64, expected: str) -> ObjReader fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let end_tok: u64 = p
+        let tok: std.json.Token = std.json.lex(bytes, mut end_tok)
+        if tok is .Null {
+            at = end_tok
+            return ObjReader { at: end_tok, next_depth: depth, empty: true, was_null: true }
+        }
+    }
+    if p < bytes.len() && bytes[p] == '{' {
+        if depth >= std.json.MAX_DEPTH {
+            fail std.json.Bad { at: p, field: .None, expected: "nesting depth <= ${std.json.MAX_DEPTH}", found: .Open }
+        }
+        let inner: u64 = std.json.skip_ws(bytes, p + 1)
+        if inner < bytes.len() && bytes[inner] == '}' {
+            at = inner + 1
+            return ObjReader { at: inner + 1, next_depth: depth + 1, empty: true, was_null: false }
+        }
+        return ObjReader { at: p + 1, next_depth: depth + 1, empty: false, was_null: false }
+    }
+    let tok_at: u64 = p
+    let tok: std.json.Token = std.json.lex(bytes, mut tok_at)
+    at = p
+    fail std.json.Bad { at: p, field: .None, expected: expected.clone(), found: tok }
+}
+
+priv fn obj_next_key(bytes: [u8], mut r: ObjReader) -> Option<str> fails { std.json.Bad } {
+    if r.empty { return .None }
+    let ks: u64 = std.json.skip_ws(bytes, r.at)
+    let key_at: u64 = ks
+    let key: str = std.json.get_str(bytes, mut key_at)?
+    let colon: u64 = std.json.skip_ws(bytes, key_at)
+    if colon >= bytes.len() || bytes[colon] != ':' {
+        let tok_at: u64 = colon
+        let tok: std.json.Token = std.json.lex(bytes, mut tok_at)
+        r.at = colon
+        fail std.json.Bad { at: colon, field: .None, expected: "`:`", found: tok }
+    }
+    r.at = colon + 1
+    .Some(key)
+}
+
+priv fn obj_after_value(bytes: [u8], mut r: ObjReader) -> bool fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, r.at)
+    if p < bytes.len() && bytes[p] == ',' {
+        r.at = p + 1
+        return true
+    }
+    if p < bytes.len() && bytes[p] == '}' {
+        r.at = p + 1
+        r.empty = true
+        return false
+    }
+    let tok_at: u64 = p
+    let tok: std.json.Token = std.json.lex(bytes, mut tok_at)
+    r.at = p
+    fail std.json.Bad { at: p, field: .None, expected: "`,` or `}`", found: tok }
+}
+
+priv fn check_trailing_ws(bytes: [u8], at: u64) fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() {
+        let tok_at: u64 = p
+        let tok: std.json.Token = std.json.lex(bytes, mut tok_at)
+        fail std.json.Bad { at: p, field: .None, expected: "end of input", found: tok }
+    }
+}
+
+priv fn read_str_or_null(bytes: [u8], mut at: u64, depth: u64) -> str fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let e: u64 = p
+        if std.json.lex(bytes, mut e) is .Null { at = e; return "" }
+    }
+    std.Json.from_json_at<str>(bytes, mut at, depth)?
+}
+
+priv fn read_i64_or_null(bytes: [u8], mut at: u64, depth: u64) -> i64 fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let e: u64 = p
+        if std.json.lex(bytes, mut e) is .Null { at = e; return 0 }
+    }
+    std.Json.from_json_at<i64>(bytes, mut at, depth)?
+}
+
+priv fn read_bool_or_null(bytes: [u8], mut at: u64, depth: u64) -> bool fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let e: u64 = p
+        if std.json.lex(bytes, mut e) is .Null { at = e; return false }
+    }
+    std.Json.from_json_at<bool>(bytes, mut at, depth)?
+}
+
+priv fn read_str_vec_or_null(bytes: [u8], mut at: u64, depth: u64) -> Vec<str> fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let e: u64 = p
+        if std.json.lex(bytes, mut e) is .Null { at = e; return [] }
+    }
+    std.Json.from_json_at<Vec<str>>(bytes, mut at, depth)?
+}
+
+priv struct RawPeer {
+    id: str = ""
+    host_name: str = ""
+    dns_name: str = ""
+    os: str = ""
+    user_id: i64 = 0
+    tailscale_ips: Vec<str> = []
+    online: bool = false
+    cur_addr: str = ""
+    relay: str = ""
+}
+
+priv fn decode_raw_peer(bytes: [u8], mut at: u64, depth: u64) -> Option<RawPeer> fails { std.json.Bad } {
+    let r: ObjReader = obj_enter(bytes, mut at, depth, "object or null")?
+    if r.was_null { return .None }
+    let p: RawPeer = RawPeer {}
+    while obj_next_key(bytes, mut r)? is .Some(key) {
+        match key {
+            "ID" => p.id = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+            "HostName" => p.host_name = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+            "DNSName" => p.dns_name = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+            "OS" => p.os = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+            "UserID" => p.user_id = read_i64_or_null(bytes, mut r.at, r.next_depth)?,
+            "TailscaleIPs" => p.tailscale_ips = read_str_vec_or_null(bytes, mut r.at, r.next_depth)?,
+            "Online" => p.online = read_bool_or_null(bytes, mut r.at, r.next_depth)?,
+            "CurAddr" => p.cur_addr = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+            "Relay" => p.relay = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+            _ => std.json.skip_value_at(bytes, mut r.at, r.next_depth)?,
+        }
+        if !obj_after_value(bytes, mut r)? { break }
+    }
+    at = r.at
+    .Some(p)
+}
+
+priv fn decode_user_login(bytes: [u8], mut at: u64, depth: u64) -> str fails { std.json.Bad } {
+    let r: ObjReader = obj_enter(bytes, mut at, depth, "object or null")?
+    if r.was_null { return "" }
+    let login: str = ""
+    while obj_next_key(bytes, mut r)? is .Some(key) {
+        match key {
+            "LoginName" => login = read_str_or_null(bytes, mut r.at, r.next_depth)?,
+            _ => std.json.skip_value_at(bytes, mut r.at, r.next_depth)?,
+        }
+        if !obj_after_value(bytes, mut r)? { break }
+    }
+    at = r.at
+    login
+}
+
+priv fn raw_peer_to_node(p: RawPeer, logins: Map<i64, str>) -> Node {
+    let ips: Vec<std.sys.IpAddr> = []
+    for s in p.tailscale_ips {
+        if (try std.sys.IpAddr.parse(s)) is .Ok(ip) {
+            ips.push(ip)
+        }
+    }
+    let user_login: str = logins.lookup(p.user_id) ?? ""
+    let is_direct: bool = !p.cur_addr.is_empty()
+    Node {
+        id: p.id.clone(),
+        host_name: p.host_name.clone(),
+        dns_name: p.dns_name.clone(),
+        os: p.os.clone(),
+        user_id: p.user_id,
+        user_login,
+        tailscale_ips: ips,
+        online: p.online,
+        cur_addr: p.cur_addr.clone(),
+        relay: p.relay.clone(),
+        direct: is_direct,
+    }
+}
+
+priv fn compare_str_lex(a: str, b: str) -> Ordering {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Parses a Tailscale `/localapi/v0/status` (or `tailscale status --json`) JSON payload.
+/// Rejects non-Running states or a missing `Self` node with `TailscaleError.NotRunning`.
+/// Peers are returned sorted lexicographically by `dns_name`.
+pub fn parse_status_json(raw: [u8]) -> Status fails { TailscaleError } {
+    let backend_state: str = ""
+    let self_opt: Option<RawPeer> = .None
+    let raw_peers: Vec<RawPeer> = []
+    let logins: Map<i64, str> = Map.new()
+
+    let at: u64 = 0
+    try {
+        let r: ObjReader = obj_enter(raw, mut at, 0, "status object")?
+        if r.was_null {
+            fail std.json.Bad { at, field: .None, expected: "status object", found: .Null }
+        }
+        while obj_next_key(raw, mut r)? is .Some(key) {
+            match key {
+                "BackendState" => backend_state = read_str_or_null(raw, mut r.at, r.next_depth)?,
+                "Self" => self_opt = decode_raw_peer(raw, mut r.at, r.next_depth)?,
+                "Peer" => {
+                    let pr: ObjReader = obj_enter(raw, mut r.at, r.next_depth, "peer map or null")?
+                    if !pr.was_null {
+                        while obj_next_key(raw, mut pr)? is .Some(_) {
+                            if decode_raw_peer(raw, mut pr.at, pr.next_depth)? is .Some(rp) {
+                                raw_peers.push(move rp)
+                            }
+                            if !obj_after_value(raw, mut pr)? { break }
+                        }
+                        r.at = pr.at
+                    }
+                }
+                "User" => {
+                    let ur: ObjReader = obj_enter(raw, mut r.at, r.next_depth, "user map or null")?
+                    if !ur.was_null {
+                        while obj_next_key(raw, mut ur)? is .Some(uid_str) {
+                            let login: str = decode_user_login(raw, mut ur.at, ur.next_depth)?
+                            let uid_opt: Option<i64> = try std.num.parse_i64(uid_str)
+                            if uid_opt is .Some(uid) {
+                                logins.insert(uid, move login)
+                            }
+                            if !obj_after_value(raw, mut ur)? { break }
+                        }
+                        r.at = ur.at
+                    }
+                }
+                _ => std.json.skip_value_at(raw, mut r.at, r.next_depth)?,
+            }
+            if !obj_after_value(raw, mut r)? { break }
+        }
+        check_trailing_ws(raw, r.at)?
+    } catch {
+        bad => fail TailscaleError.Decode { path: "/localapi/v0/status", message: bad.format() },
+    }
+
+    if backend_state != "Running" {
+        fail TailscaleError.NotRunning { detail: "backend state \"$backend_state\"" }
+    }
+    let .Some(self_raw) = self_opt else {
+        fail TailscaleError.NotRunning { detail: "backend state \"$backend_state\" (missing Self)" }
+    }
+
+    let self_node: Node = raw_peer_to_node(self_raw, logins)
+    let peers: Vec<Node> = []
+    for rp in raw_peers {
+        peers.push(raw_peer_to_node(rp, logins))
+    }
+    peers.sort_by { a, b => compare_str_lex(a.dns_name, b.dns_name) }
+
+    Status {
+        backend_state,
+        self_node,
+        peers,
+    }
+}
+
+priv struct RawWhoIs {
+    stable_id: str = ""
+    name: str = ""
+    computed_name: str = ""
+    hostname: str = ""
+    user_id: i64 = 0
+    login_name: str = ""
+}
+
+/// Parses a Tailscale `/localapi/v0/whois` JSON payload and computes `is_same_user`
+/// (`user_id != 0 && user_id == self_user_id`; tagged devices never match).
+pub fn parse_whois_json(raw: [u8], self_user_id: i64) -> PeerIdentity fails { TailscaleError } {
+    let w: RawWhoIs = RawWhoIs {}
+    let at: u64 = 0
+    try {
+        let r: ObjReader = obj_enter(raw, mut at, 0, "whois object")?
+        if r.was_null {
+            fail std.json.Bad { at, field: .None, expected: "whois object", found: .Null }
+        }
+        while obj_next_key(raw, mut r)? is .Some(key) {
+            match key {
+                "Node" => {
+                    let nr: ObjReader = obj_enter(raw, mut r.at, r.next_depth, "node object or null")?
+                    if !nr.was_null {
+                        while obj_next_key(raw, mut nr)? is .Some(nk) {
+                            match nk {
+                                "StableID" => w.stable_id = read_str_or_null(raw, mut nr.at, nr.next_depth)?,
+                                "Name" => w.name = read_str_or_null(raw, mut nr.at, nr.next_depth)?,
+                                "ComputedName" => w.computed_name = read_str_or_null(raw, mut nr.at, nr.next_depth)?,
+                                "Hostinfo" => {
+                                    let hr: ObjReader = obj_enter(raw, mut nr.at, nr.next_depth, "hostinfo or null")?
+                                    if !hr.was_null {
+                                        while obj_next_key(raw, mut hr)? is .Some(hk) {
+                                            match hk {
+                                                "Hostname" => w.hostname = read_str_or_null(raw, mut hr.at, hr.next_depth)?,
+                                                _ => std.json.skip_value_at(raw, mut hr.at, hr.next_depth)?,
+                                            }
+                                            if !obj_after_value(raw, mut hr)? { break }
+                                        }
+                                        nr.at = hr.at
+                                    }
+                                }
+                                _ => std.json.skip_value_at(raw, mut nr.at, nr.next_depth)?,
+                            }
+                            if !obj_after_value(raw, mut nr)? { break }
+                        }
+                        r.at = nr.at
+                    }
+                }
+                "UserProfile" => {
+                    let ur: ObjReader = obj_enter(raw, mut r.at, r.next_depth, "user profile or null")?
+                    if !ur.was_null {
+                        while obj_next_key(raw, mut ur)? is .Some(uk) {
+                            match uk {
+                                "ID" => w.user_id = read_i64_or_null(raw, mut ur.at, ur.next_depth)?,
+                                "LoginName" => w.login_name = read_str_or_null(raw, mut ur.at, ur.next_depth)?,
+                                _ => std.json.skip_value_at(raw, mut ur.at, ur.next_depth)?,
+                            }
+                            if !obj_after_value(raw, mut ur)? { break }
+                        }
+                        r.at = ur.at
+                    }
+                }
+                _ => std.json.skip_value_at(raw, mut r.at, r.next_depth)?,
+            }
+            if !obj_after_value(raw, mut r)? { break }
+        }
+        check_trailing_ws(raw, r.at)?
+    } catch {
+        bad => fail TailscaleError.Decode { path: "/localapi/v0/whois", message: bad.format() },
+    }
+
+    let host: str = if w.hostname.is_empty() { w.computed_name } else { w.hostname }
+    PeerIdentity {
+        node_id: w.stable_id,
+        host_name: host,
+        dns_name: w.name,
+        user_id: w.user_id,
+        login_name: w.login_name,
+        is_same_user: w.user_id != 0 && w.user_id == self_user_id,
+    }
+}

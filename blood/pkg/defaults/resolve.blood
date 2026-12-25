@@ -1,0 +1,1187 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+// Port of pkg/defaults/resolve.go.
+// Resolve is pure: no I/O, no clock, no map iteration.
+namespace planck.defaults
+
+priv const PYRO_BPP_420: f64 = 1.6
+priv const PYRO_444_FACTOR: f64 = 1.18
+priv const PYRO_SERIAL_BUDGET: f64 = 0.20
+priv const HEVC_LAN_BPP: f64 = 0.20
+priv const HEVC_KNEE_PIXEL_RATE: f64 = 221184000.0 // 2560 * 1440 * 60
+priv const HEVC_FALLOFF: f64 = 0.75
+priv const MIN_WAN_BPP: f64 = 0.05
+priv const LAN_CEILING_KBPS: i64 = 300000
+priv const LAN_LINK_SHARE: f64 = 0.5
+priv const LAN_UNKNOWN_LINK_KBPS: i64 = 150000
+priv const TAILSCALE_DIRECT_KBPS: i64 = 100000
+priv const WAN_KBPS: i64 = 20000
+priv const HEVC_444_FACTOR: f64 = 1.25
+priv const AUTO_HEADROOM: f64 = 1.2
+priv const PYRO_PROBED_SHARE: f64 = 0.8
+priv const MAX_AUTO_FPS: i64 = 240
+priv const LAN_DATAGRAM: i64 = 1452
+priv const DEFAULT_DATAGRAM: i64 = 1152
+
+priv fn seed_pixel_rate(e: EncoderCap, split: bool) -> i64 {
+    if e.max_pixel_rate > 0 {
+        return e.max_pixel_rate
+    }
+    if e.api == API_NVENC {
+        if split && e.engines >= 2 {
+            return 2000000000
+        }
+        return 1000000000
+    }
+    if e.api == API_VIDEOTOOLBOX {
+        return 1000000000
+    }
+    500000000
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn quote_str(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+priv fn on_off(b: bool) -> str {
+    if b { "on" } else { "off" }
+}
+
+priv fn chroma_str(b: bool) -> str {
+    if b { "444" } else { "420" }
+}
+
+priv fn size_string(w: i64, h: i64) -> str {
+    "${w}x${h}"
+}
+
+priv fn fmt_fixed(v: f64, decimals: u64) -> str {
+    let neg: bool = v < 0.0
+    let x: f64 = if neg { -v } else { v }
+    let scale: f64 = if decimals == 1 { 10.0 }
+        else if decimals == 2 { 100.0 }
+        else { 1000.0 }
+    let div: i64 = if decimals == 1 { 10 }
+        else if decimals == 2 { 100 }
+        else { 1000 }
+    let scaled: i64 = std.f64.round(x * scale).to_i64()
+    let whole: i64 = scaled / div
+    let frac: i64 = scaled % div
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if neg { b.push_byte('-') }
+    b.push_i64(whole)
+    b.push_byte('.')
+    if decimals == 3 && frac < 100 { b.push_byte('0') }
+    if decimals >= 2 && frac < 10 { b.push_byte('0') }
+    b.push_i64(frac)
+    b.to_str() ?? "0.0"
+}
+
+priv fn mbps_str(kbps: i64) -> str {
+    "${fmt_fixed(kbps.to_f64() / 1000.0, 1)} Mbps"
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let n: u64 = std.num.min<u64>(na, nb)
+    for i in 0..n {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    cmp_u64(na, nb)
+}
+
+priv fn vendor_rank(v: u32) -> i64 {
+    if v == VENDOR_NVIDIA { return 0 }
+    if v == VENDOR_AMD { return 1 }
+    if v == VENDOR_INTEL { return 2 }
+    if v == VENDOR_APPLE { return 3 }
+    4
+}
+
+priv fn preset_size(pref: str) -> Option<(i64, i64)> {
+    if pref == "1080p" { return .Some((1920, 1080)) }
+    if pref == "1440p" { return .Some((2560, 1440)) }
+    if pref == "4k" { return .Some((3840, 2160)) }
+    .None
+}
+
+priv fn parse_codec_pref(pref: str) -> Codec {
+    if pref == "pyrowave" { return .PyroWave }
+    if pref == "hevc" { return .HEVC }
+    if pref == "av1" { return .AV1 }
+    if pref == "h264" { return .H264 }
+    .None
+}
+
+/// Auto LAN HEVC/AV1/H.264 bitrate target in kbps: 0.20 bpp up to 1440p60,
+/// growing as pixel_rate^0.75 past the knee.
+pub fn hevc_target_kbps(pixel_rate: i64) -> i64 {
+    let px: f64 = pixel_rate.to_f64()
+    if px > HEVC_KNEE_PIXEL_RATE {
+        px = HEVC_KNEE_PIXEL_RATE * std.f64.pow(px / HEVC_KNEE_PIXEL_RATE, HEVC_FALLOFF)
+    }
+    (px * HEVC_LAN_BPP / 1000.0).to_i64()
+}
+
+priv fn find_cap(caps: [CodecCap], c: Codec, w: i64, h: i64) -> Option<CodecCap> {
+    for cc in caps {
+        if cc.codec == c && (cc.max_width == 0 || w <= cc.max_width) && (cc.max_height == 0 || h <= cc.max_height) {
+            return .Some(cc)
+        }
+    }
+    .None
+}
+
+priv enum SplitOutcome {
+    Decide { value: str, src: Source, why: str },
+    Fallback { asked: str, value: str, why: str },
+}
+
+priv struct Resolver {
+    host: HostCapabilities,
+    client: ClientCapabilities,
+    route: RouteInfo,
+
+    user: UserOverrides,
+    forced: UserOverrides,
+    o: UserOverrides,
+
+    p: ResolvedProfile,
+    encoders: Vec<EncoderCap>,
+    enc: EncoderCap,
+    has_enc: bool,
+    pyro_idx: Option<u64>,
+    display_idx: Option<u64>,
+
+    res_idx: u64,
+    fps_idx: u64,
+    step_w: i64,
+    step_h: i64,
+}
+
+/// Pure session profile resolver. Precedence per knob: host.forced > client overrides > auto.
+/// An override the hardware or route cannot honour falls back to the auto value with a
+/// Source.Fallback decision and a warning.
+pub fn resolve(
+    host: HostCapabilities,
+    client: ClientCapabilities,
+    route: RouteInfo,
+    overrides: UserOverrides,
+) -> ResolvedProfile {
+    let user_n: UserOverrides = overrides.normalize()
+    let forced_n: UserOverrides = host.forced.normalize()
+    let merged: UserOverrides = merge(user_n, forced_n).normalize()
+
+    let r: Resolver = Resolver {
+        host: host.clone(),
+        client: client.clone(),
+        route,
+        user: move user_n,
+        forced: move forced_n,
+        o: move merged,
+        p: ResolvedProfile {},
+        encoders: [],
+        enc: EncoderCap {},
+        has_enc: false,
+        pyro_idx: .None,
+        display_idx: .None,
+        res_idx: 0,
+        fps_idx: 0,
+        step_w: 0,
+        step_h: 0,
+    }
+    r.resolve_route_info()
+    r.resolve_encode_adapter()
+    r.resolve_virtual_display()
+    r.resolve_size_and_fps()
+    r.resolve_codec()
+    r.resolve_depth_and_chroma()
+    r.resolve_hdr10()
+    r.resolve_bitrate()
+    r.resolve_split_and_slices()
+    r.resolve_present()
+    r.resolve_fec()
+    r.p
+}
+
+priv fn source_of(forced_val: str, user_val: str) -> Source {
+    if !is_auto(forced_val) { return .Host }
+    if !is_auto(user_val) { return .User }
+    .Auto
+}
+
+priv fn Resolver.decide_idx(mut r: Resolver, knob: str, value: str, src: Source, why: str) -> u64 {
+    r.p.decisions.push(Decision { knob: knob.clone(), value: value.clone(), source: src, why: why.clone() })
+    r.p.decisions.len() - 1
+}
+
+priv fn Resolver.decide(mut r: Resolver, knob: str, value: str, src: Source, why: str) {
+    let _ = r.decide_idx(knob, value, src, why)
+}
+
+priv fn Resolver.fallback_idx(mut r: Resolver, knob: str, asked: str, value: str, why: str) -> u64 {
+    r.p.warnings.push("${knob} ${asked}: ${why}; using ${value}")
+    r.decide_idx(knob, value, .Fallback, why)
+}
+
+priv fn Resolver.fallback(mut r: Resolver, knob: str, asked: str, value: str, why: str) {
+    let _ = r.fallback_idx(knob, asked, value, why)
+}
+
+priv fn Resolver.warn(mut r: Resolver, msg: str) {
+    r.p.warnings.push(msg.clone())
+}
+
+// 2. Route.
+priv fn Resolver.resolve_route_info(mut r: Resolver) {
+    let kind: RouteKind = match r.route.kind {
+        .LAN => .LAN,
+        .TailscaleDirect => .TailscaleDirect,
+        .WAN | .Unspecified => .WAN,
+    }
+    r.p.route = kind
+    r.p.max_datagram = DEFAULT_DATAGRAM
+    if kind == .LAN && r.route.lan_datagram {
+        r.p.max_datagram = LAN_DATAGRAM
+    }
+    let h: i64 = r.host.link.speed_mbps
+    let c: i64 = r.client.link.speed_mbps
+    if h > 0 && c > 0 {
+        r.p.link_mbps = std.num.min<i64>(h, c)
+    }
+    r.p.wired = r.host.link.wired && r.client.link.wired
+    if r.o.route_policy == "lan" && kind != .LAN {
+        r.warn("routePolicy lan: the session runs over ${kind.as_str()}")
+    } else if r.o.route_policy == "tailscale" && kind == .LAN {
+        r.warn("routePolicy tailscale: the session runs over ${kind.as_str()}")
+    }
+}
+
+priv fn Resolver.find_host_display_idx(r: Resolver, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    for i in 0..r.host.displays.len() {
+        if r.host.displays[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Resolver.picked_display_idx(r: Resolver) -> Option<u64> {
+    if !r.host.pinned_display.is_empty() {
+        return .None
+    }
+    r.find_host_display_idx(r.o.display)
+}
+
+priv fn Resolver.capture_display_idx(r: Resolver) -> Option<u64> {
+    if r.find_host_display_idx(r.host.pinned_display) is .Some(i) {
+        return .Some(i)
+    }
+    if r.picked_display_idx() is .Some(i) {
+        return .Some(i)
+    }
+    for i in 0..r.host.displays.len() {
+        if r.host.displays[i].primary {
+            return .Some(i)
+        }
+    }
+    if !r.host.displays.is_empty() {
+        return .Some(0)
+    }
+    .None
+}
+
+priv fn Resolver.vdd_possible(r: Resolver) -> bool {
+    r.o.virtual_display != TOGGLE_OFF
+        && r.host.vdd.available
+        && r.host.pinned_display.is_empty()
+        && r.picked_display_idx().is_none()
+}
+
+priv fn Resolver.vdd_on_adapter(r: Resolver, a: Adapter) -> bool {
+    if r.host.vdd.can_set_render_adapter {
+        return true
+    }
+    let g: str = r.host.vdd.registry_gpu
+    !g.is_empty() && ascii_lower(a.name).contains(ascii_lower(g))
+}
+
+// 3. Encode adapter.
+priv fn Resolver.resolve_encode_adapter(mut r: Resolver) {
+    r.encoders = r.host.encoders.clone()
+    r.encoders.sort_by({ a, b =>
+        let c1: Ordering = cmp_u64(a.adapter.luid, b.adapter.luid)
+        if !(c1 is .Equal) { return c1 }
+        let c2: Ordering = cmp_str(a.api, b.api)
+        if !(c2 is .Equal) { return c2 }
+        cmp_str(a.adapter.name, b.adapter.name)
+    })
+
+    let hw: Vec<EncoderCap> = []
+    for e in r.encoders {
+        if e.api != API_PYROWAVE {
+            hw.push(e.clone())
+        }
+    }
+    r.display_idx = r.capture_display_idx()
+
+    let chosen: Option<u64> = .None
+    let src: Source = source_of(r.forced.virtual_display_gpu, r.user.virtual_display_gpu)
+    let want: str = r.o.virtual_display_gpu
+    if !is_auto(want) {
+        let want_lo: str = ascii_lower(want)
+        for i in 0..hw.len() {
+            if ascii_lower(hw[i].adapter.name).contains(want_lo) {
+                chosen = .Some(i)
+                break
+            }
+        }
+        if chosen is .Some(ci) {
+            r.decide("encodeAdapter", hw[ci].adapter.name.clone(), src, "virtualDisplayGPU ${quote_str(want)}")
+        }
+    }
+
+    if chosen.is_none() && !hw.is_empty() {
+        let cands: Vec<u64> = []
+        for i in 0..hw.len() {
+            let match_vdd: bool = r.vdd_possible() && r.vdd_on_adapter(hw[i].adapter)
+            let match_disp: bool = match r.display_idx {
+                .Some(di) => hw[i].adapter.luid == r.host.displays[di].adapter,
+                .None => false,
+            }
+            if match_vdd || match_disp {
+                cands.push(i)
+            }
+        }
+        if cands.is_empty() {
+            for i in 0..hw.len() {
+                cands.push(i)
+            }
+        }
+        let best: u64 = cands[0]
+        for k in 1..cands.len() {
+            let cur: u64 = cands[k]
+            if encoder_better(hw[cur], cur, hw[best], best) {
+                best = cur
+            }
+        }
+        chosen = .Some(best)
+        let why: str = "only candidate"
+        if cands.len() > 1 {
+            why = "fastest encoder"
+            let p50: i64 = hw[best].encode_p50_micros
+            if p50 > 0 {
+                why = "fastest encoder: p50 ${fmt_fixed(p50.to_f64() / 1000.0, 2)} ms"
+            }
+        }
+        if !is_auto(r.o.virtual_display_gpu) {
+            r.fallback(
+                "encodeAdapter",
+                quote_str(r.o.virtual_display_gpu),
+                hw[best].adapter.name.clone(),
+                "no encoder on a matching GPU",
+            )
+        } else {
+            r.decide("encodeAdapter", hw[best].adapter.name.clone(), .Auto, why)
+        }
+    }
+
+    if chosen is .Some(ci) {
+        r.enc = hw[ci].clone()
+        r.has_enc = true
+    }
+    r.p.encode_adapter = r.enc.adapter.clone()
+    r.p.encoder_api = r.enc.api.clone()
+    if !r.has_enc {
+        return
+    }
+    for i in 0..r.encoders.len() {
+        if r.encoders[i].api == API_PYROWAVE && r.encoders[i].adapter.luid == r.enc.adapter.luid {
+            r.pyro_idx = .Some(i)
+            break
+        }
+    }
+}
+
+priv fn encoder_better(a: EncoderCap, idx_a: u64, b: EncoderCap, idx_b: u64) -> bool {
+    let pa: i64 = a.encode_p50_micros
+    let pb: i64 = b.encode_p50_micros
+    if (pa == 0) != (pb == 0) {
+        return pa != 0
+    }
+    if pa != pb { return pa < pb }
+    let ra: i64 = vendor_rank(a.adapter.vendor)
+    let rb: i64 = vendor_rank(b.adapter.vendor)
+    if ra != rb { return ra < rb }
+    idx_a < idx_b
+}
+
+// 4. Virtual display.
+priv fn Resolver.resolve_virtual_display(mut r: Resolver) {
+    let on: bool = r.vdd_possible() && r.vdd_on_adapter(r.enc.adapter)
+    r.p.virtual_display = on
+    if !on {
+        if r.display_idx is .Some(di) {
+            r.p.capture_display = r.host.displays[di].id.clone()
+        }
+    }
+    let src: Source = source_of(r.forced.virtual_display, r.user.virtual_display)
+    let value: str = on_off(on)
+    if r.o.virtual_display == TOGGLE_ON && !on {
+        let why: str = if !r.host.vdd.available {
+            "no virtual display driver"
+        } else if !r.host.pinned_display.is_empty() {
+            "the host pins display ${r.host.pinned_display}"
+        } else if r.picked_display_idx().is_some() {
+            "the client picked display ${r.o.display}"
+        } else {
+            "the driver cannot render on ${r.enc.adapter.name}"
+        }
+        r.fallback("virtualDisplay", "on", value, why)
+        r.resolve_display_decision()
+        return
+    }
+    let why: str = if src != .Auto {
+        "override"
+    } else if on {
+        "renders at the client's size"
+    } else if r.picked_display_idx().is_some() {
+        "the client picked display ${r.o.display}"
+    } else if !r.host.pinned_display.is_empty() {
+        "the host pins display ${r.host.pinned_display}"
+    } else if !r.host.vdd.available {
+        "no virtual display driver"
+    } else {
+        "the driver cannot render on ${r.enc.adapter.name}"
+    }
+    r.decide("virtualDisplay", value, src, why)
+    r.resolve_display_decision()
+}
+
+priv fn Resolver.resolve_display_decision(mut r: Resolver) {
+    let src: Source = source_of(r.forced.display, r.user.display)
+    let picked: bool = !is_auto(r.o.display)
+    if r.p.virtual_display {
+        r.decide("display", "virtual", .Auto, "a virtual display at the client's size")
+        return
+    }
+    match r.display_idx {
+        .None => {
+            if picked {
+                r.fallback("display", quote_str(r.o.display), "none", "the host lists no displays")
+            }
+        }
+        .Some(di) => {
+            let disp_id: str = r.host.displays[di].id.clone()
+            if picked && disp_id == r.o.display {
+                r.decide("display", disp_id, src, "override")
+            } else if picked && !r.host.pinned_display.is_empty() {
+                r.fallback("display", quote_str(r.o.display), disp_id, "the host pins display ${r.host.pinned_display}")
+            } else if picked {
+                r.fallback("display", quote_str(r.o.display), disp_id, "the host has no such display")
+            } else if !r.host.pinned_display.is_empty() {
+                r.decide("display", disp_id, .Host, "the host pins it")
+            } else {
+                r.decide("display", disp_id, .Auto, "the host's primary display")
+            }
+        }
+    }
+}
+
+priv fn Resolver.width_at(r: Resolver, lines: i64) -> i64 {
+    let cw: i64 = r.client.display.width_px
+    let ch: i64 = r.client.display.height_px
+    let aw: i64 = if cw <= 0 || ch <= 0 { 16 } else { cw }
+    let ah: i64 = if cw <= 0 || ch <= 0 { 9 } else { ch }
+    let raw: i64 = (lines * aw) / ah
+    raw - (raw % 2)
+}
+
+priv fn Resolver.step_width_at(r: Resolver, lines: i64) -> i64 {
+    if r.step_w > 0 && r.step_h > 0 {
+        let raw: i64 = (lines * r.step_w) / r.step_h
+        return raw - (raw % 2)
+    }
+    r.width_at(lines)
+}
+
+priv fn Resolver.pixel_rate(r: Resolver) -> i64 {
+    r.p.width * r.p.height * r.p.fps
+}
+
+priv fn Resolver.step_down(mut r: Resolver) -> bool {
+    let lines_ladder: [i64; 4] = [2160, 1440, 1080, 720]
+    let fps_ladder: [i64; 4] = [240, 144, 120, 60]
+    if r.p.virtual_display {
+        for l in lines_ladder {
+            if l < r.p.height {
+                r.p.width = r.step_width_at(l)
+                r.p.height = l
+                return true
+            }
+        }
+    }
+    for f in fps_ladder {
+        if f < r.p.fps {
+            r.p.fps = f
+            return true
+        }
+    }
+    false
+}
+
+priv fn Resolver.asked_size(r: Resolver, w: i64, h: i64) -> bool {
+    if preset_size(r.o.resolution) is .Some(sz) {
+        return sz.0 == w && sz.1 == h
+    }
+    r.o.resolution == "custom" && r.o.custom_width == w && r.o.custom_height == h
+}
+
+priv fn Resolver.split_possible(r: Resolver) -> bool {
+    r.p.route == .LAN && r.enc.api == API_NVENC && r.enc.engines >= 2 && r.o.nvenc_2engine_split != TOGGLE_OFF
+}
+
+priv fn parse_i64_or_zero(s: str) -> i64 {
+    std.num.parse_i64(s) catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+// 5. Size and FPS.
+priv fn Resolver.resolve_size_and_fps(mut r: Resolver) {
+    let max_hz: i64 = if r.client.display.max_hz > 0 { r.client.display.max_hz } else { 60 }
+    let res_src: Source = source_of(r.forced.resolution, r.user.resolution)
+    let fps_src: Source = source_of(r.forced.fps, r.user.fps)
+    let res_why: str = ""
+    let res_fallback: str = ""
+    let fps_ceil: i64 = 0
+
+    if r.p.virtual_display {
+        if r.client.display.width_px > 0 && r.client.display.height_px > 0 {
+            r.p.width = r.client.display.width_px
+            r.p.height = r.client.display.height_px
+        } else {
+            r.p.width = 1920
+            r.p.height = 1080
+        }
+        res_why = "client native"
+        let vw: i64 = r.client.display.view_width_px
+        let vh: i64 = r.client.display.view_height_px
+        if vw > 0 && vh > 0 && is_auto(r.o.resolution) {
+            let sz: (i64, i64) = view_size(vw, vh)
+            r.p.width = sz.0
+            r.p.height = sz.1
+            r.step_w = sz.0
+            r.step_h = sz.1
+            res_why = "client window"
+        }
+        fps_ceil = std.num.min<i64>(max_hz, MAX_AUTO_FPS)
+        if preset_size(r.o.resolution) is .Some(sz) {
+            r.p.width = sz.0
+            r.p.height = sz.1
+            r.step_w = sz.0
+            r.step_h = sz.1
+            res_why = "override"
+        } else if r.o.resolution == "custom" {
+            let w: i64 = r.o.custom_width
+            let h: i64 = r.o.custom_height
+            if valid_custom_size(w, h) {
+                r.p.width = w
+                r.p.height = h
+                r.step_w = w
+                r.step_h = h
+                res_why = "override"
+            } else {
+                res_fallback = "invalid custom size ${size_string(w, h)}"
+            }
+        }
+    } else {
+        r.p.width = 1920
+        r.p.height = 1080
+        fps_ceil = std.num.min<i64>(max_hz, 60)
+        if r.display_idx is .Some(di) {
+            let d: HostDisplay = r.host.displays[di].clone()
+            r.p.width = d.width
+            r.p.height = d.height
+            if d.refresh_hz > 0 {
+                fps_ceil = std.num.min<i64>(max_hz, d.refresh_hz)
+            }
+        }
+        res_why = "capture display size"
+        if !is_auto(r.o.resolution) {
+            if r.asked_size(r.p.width, r.p.height) {
+                res_why = "override, the capture display's size"
+            } else {
+                res_fallback = "needs a virtual display"
+            }
+        }
+    }
+
+    r.p.fps = fps_ceil
+    let fps_why: str = if r.p.virtual_display { "client refresh" } else { "min of client and display refresh" }
+    let fps_fallback: str = ""
+    if !is_auto(r.o.fps) {
+        let n: i64 = parse_i64_or_zero(r.o.fps)
+        if n > 0 && n <= fps_ceil {
+            r.p.fps = n
+            fps_why = "override"
+        } else {
+            fps_fallback = "clamped to ${fps_ceil} Hz"
+        }
+    }
+
+    let rate: i64 = seed_pixel_rate(r.enc, r.split_possible())
+    let w0: i64 = r.p.width
+    let h0: i64 = r.p.height
+    let f0: i64 = r.p.fps
+    while r.pixel_rate() > rate && r.step_down() {}
+    if r.p.width != w0 || r.p.height != h0 {
+        let why: str = "encoder sustains ${rate / 1000000} Mpx/s"
+        if res_src != .Auto && res_fallback.is_empty() {
+            res_fallback = why
+        } else {
+            res_why = why
+        }
+    }
+    if r.p.fps != f0 {
+        let why: str = "encoder sustains ${rate / 1000000} Mpx/s"
+        if fps_src != .Auto && fps_fallback.is_empty() {
+            fps_fallback = why
+        } else {
+            fps_why = why
+        }
+    }
+
+    let size: str = size_string(r.p.width, r.p.height)
+    if !res_fallback.is_empty() {
+        let asked: str = if r.o.resolution == "custom" {
+            size_string(r.o.custom_width, r.o.custom_height)
+        } else {
+            r.o.resolution.clone()
+        }
+        r.res_idx = r.fallback_idx("resolution", asked, size, res_fallback)
+    } else {
+        r.res_idx = r.decide_idx("resolution", size, res_src, res_why)
+    }
+    let fps_s: str = "${r.p.fps}"
+    if !fps_fallback.is_empty() {
+        r.fps_idx = r.fallback_idx("fps", r.o.fps.clone(), fps_s, fps_fallback)
+    } else {
+        r.fps_idx = r.decide_idx("fps", fps_s, fps_src, fps_why)
+    }
+}
+
+priv fn Resolver.enc_cap(r: Resolver, c: Codec) -> Option<CodecCap> {
+    if c == .PyroWave {
+        match r.pyro_idx {
+            .None => return .None,
+            .Some(pi) => return find_cap(r.encoders[pi].codecs, c, r.p.width, r.p.height),
+        }
+    }
+    find_cap(r.enc.codecs, c, r.p.width, r.p.height)
+}
+
+priv fn Resolver.dec_cap(r: Resolver, c: Codec) -> Option<CodecCap> {
+    find_cap(r.client.decoders, c, r.p.width, r.p.height)
+}
+
+priv fn Resolver.common_codec(r: Resolver, c: Codec) -> bool {
+    r.enc_cap(c).is_some() && r.dec_cap(c).is_some()
+}
+
+priv fn Resolver.dec_ten_bit(r: Resolver, c: Codec) -> bool {
+    match r.dec_cap(c) {
+        .Some(dc) => dc.ten_bit,
+        .None => false,
+    }
+}
+
+priv fn Resolver.pyro_req_kbps(r: Resolver, chroma444: bool) -> i64 {
+    let bpp: f64 = if chroma444 { PYRO_BPP_420 * PYRO_444_FACTOR } else { PYRO_BPP_420 }
+    (r.pixel_rate().to_f64() * bpp / 1000.0).to_i64()
+}
+
+priv fn Resolver.pyro_fits(r: Resolver, kbps: i64) -> (bool, str) {
+    if r.p.link_mbps <= 0 {
+        return (false, "link speed unknown")
+    }
+    let budget: f64 = PYRO_SERIAL_BUDGET * r.p.link_mbps.to_f64() * 1000.0
+    if kbps.to_f64() > budget {
+        let frame_ms: f64 = kbps.to_f64() / r.p.fps.to_f64() / (r.p.link_mbps * 1000).to_f64() * 1000.0
+        let budget_ms: f64 = PYRO_SERIAL_BUDGET * 1000.0 / r.p.fps.to_f64()
+        return (false, "serialization ${fmt_fixed(frame_ms, 1)} ms > ${fmt_fixed(budget_ms, 1)} ms budget")
+    }
+    if r.route.probed_mbps > 0 && kbps.to_f64() > PYRO_PROBED_SHARE * r.route.probed_mbps.to_f64() * 1000.0 {
+        let pct: i64 = std.f64.round(PYRO_PROBED_SHARE * 100.0).to_i64()
+        return (false, "needs ${kbps / 1000} Mbps > ${pct}% of probed ${r.route.probed_mbps} Mbps")
+    }
+    (true, "")
+}
+
+priv fn Resolver.pyro_auto_eligible(r: Resolver) -> (bool, str) {
+    if r.p.route != .LAN || r.p.max_datagram != LAN_DATAGRAM {
+        return (false, "PyroWave needs a LAN route with 1452-byte datagrams")
+    }
+    if !r.p.wired {
+        return (false, "PyroWave needs a wired link on both ends")
+    }
+    if !r.common_codec(.PyroWave) {
+        return (false, "PyroWave not available on both ends")
+    }
+    let fits: (bool, str) = r.pyro_fits(r.pyro_req_kbps(false))
+    if !fits.0 {
+        return (false, fits.1)
+    }
+    let pyro_rate: i64 = match r.pyro_idx {
+        .Some(pi) => r.encoders[pi].max_pixel_rate,
+        .None => 0,
+    }
+    if pyro_rate <= 0 {
+        return (false, "PyroWave encoder rate not probed")
+    }
+    if r.pixel_rate() > pyro_rate {
+        return (false, "PyroWave encoder sustains ${pyro_rate / 1000000} Mpx/s")
+    }
+    (true, "PyroWave fits the wired LAN")
+}
+
+// 6. Codec.
+priv fn Resolver.resolve_codec(mut r: Resolver) {
+    let src: Source = source_of(r.forced.codec, r.user.codec)
+    let pyro: (bool, str) = r.pyro_auto_eligible()
+    let pyro_ok: bool = pyro.0
+    let pyro_why: str = pyro.1
+
+    let auto_c: Codec = .HEVC
+    let auto_why: str = "no common codec; HEVC is always tried"
+    let av1_10: bool = match r.enc_cap(.AV1) {
+        .Some(ea) => ea.ten_bit && r.dec_ten_bit(.AV1),
+        .None => false,
+    }
+
+    if pyro_ok {
+        auto_c = .PyroWave
+        auto_why = pyro_why.clone()
+    } else if r.p.route == .WAN && av1_10 {
+        auto_c = .AV1
+        auto_why = "AV1 10-bit on both ends: more quality per bit on WAN"
+    } else if r.common_codec(.HEVC) {
+        auto_c = .HEVC
+        auto_why = "HEVC on both ends"
+    } else if r.common_codec(.AV1) {
+        auto_c = .AV1
+        auto_why = "AV1 on both ends"
+    } else if r.common_codec(.H264) {
+        auto_c = .H264
+        auto_why = "H.264 is the only common codec"
+    }
+    if auto_c == .HEVC && !pyro_ok && r.p.route == .LAN && r.pyro_idx.is_some() {
+        auto_why = "HEVC; ${pyro_why}"
+    }
+
+    let want: Codec = parse_codec_pref(r.o.codec)
+    if want == .None {
+        r.p.codec = auto_c
+        r.decide("codec", auto_c.as_str(), .Auto, auto_why)
+    } else if want == .PyroWave && r.p.route != .LAN {
+        r.p.codec = auto_c
+        r.fallback("codec", "pyrowave", auto_c.as_str(), "PyroWave runs on LAN routes only")
+    } else if !r.common_codec(want) {
+        r.p.codec = auto_c
+        r.fallback("codec", want.as_str(), auto_c.as_str(), "${want.as_str()} not available on both ends")
+    } else {
+        r.p.codec = want
+        r.decide("codec", want.as_str(), src, "override")
+        if want == .PyroWave && !r.p.wired {
+            r.warn("codec pyrowave: the link is not wired on both ends; expect loss bursts")
+        }
+    }
+    if r.p.codec == .PyroWave {
+        r.p.encoder_api = API_PYROWAVE
+    }
+}
+
+priv fn Resolver.ceiling_kbps(r: Resolver) -> i64 {
+    match r.p.route {
+        .LAN => {
+            if r.p.link_mbps <= 0 {
+                return LAN_UNKNOWN_LINK_KBPS
+            }
+            std.num.min<i64>(LAN_CEILING_KBPS, (LAN_LINK_SHARE * r.p.link_mbps.to_f64() * 1000.0).to_i64())
+        }
+        .TailscaleDirect => TAILSCALE_DIRECT_KBPS,
+        .WAN | .Unspecified => WAN_KBPS,
+    }
+}
+
+priv fn Resolver.target_kbps(r: Resolver) -> i64 {
+    hevc_target_kbps(r.pixel_rate())
+}
+
+// 7. Bit depth and chroma.
+priv fn Resolver.resolve_depth_and_chroma(mut r: Resolver) {
+    let c: Codec = r.p.codec
+    let ec: CodecCap = r.enc_cap(c) ?? CodecCap {}
+    let dc: CodecCap = r.dec_cap(c) ?? CodecCap {}
+
+    let ten_ok: bool = if c == .PyroWave { r.client.present_10bit } else { ec.ten_bit && dc.ten_bit }
+    let no_ten: str = if c == .PyroWave {
+        "the client cannot present 10-bit"
+    } else {
+        "10-bit ${c.as_str()} not on both ends"
+    }
+
+    let auto_depth: i64 = 8
+    let depth_why: str = no_ten.clone()
+    if ten_ok && c != .PyroWave && r.enc.api == API_AMF {
+        depth_why = "AMF Main10 from BGRA capture is unmeasured"
+    } else if ten_ok && c != .PyroWave && r.enc.api == API_VAAPI {
+        depth_why = "VA-API Main10 from BGRA capture is unmeasured"
+    } else if ten_ok {
+        auto_depth = 10
+        depth_why = "10-bit on both ends"
+    }
+
+    r.p.bit_depth = auto_depth
+    let depth_src: Source = source_of(r.forced.bit_depth, r.user.bit_depth)
+    if r.o.bit_depth == "8" {
+        r.p.bit_depth = 8
+        r.decide("bitDepth", "8", depth_src, "override")
+    } else if r.o.bit_depth == "10" {
+        if ten_ok {
+            r.p.bit_depth = 10
+            r.decide("bitDepth", "10", depth_src, "override")
+        } else {
+            r.fallback("bitDepth", "10", "${auto_depth}", no_ten)
+        }
+    } else {
+        r.decide("bitDepth", "${auto_depth}", .Auto, depth_why)
+    }
+
+    let both444: bool = ec.chroma444 && dc.chroma444
+    let auto444: bool = false
+    let why444: str = ""
+    if r.p.route != .LAN {
+        why444 = "4:4:4 only on LAN"
+    } else if !both444 {
+        why444 = "4:4:4 not on both ends"
+    } else if c == .PyroWave {
+        let fits: (bool, str) = r.pyro_fits(r.pyro_req_kbps(true))
+        auto444 = fits.0
+        why444 = if auto444 { "4:4:4 fits the serialization budget" } else { fits.1 }
+    } else {
+        let ceiling: i64 = r.ceiling_kbps()
+        let need: i64 = (r.target_kbps().to_f64() * HEVC_444_FACTOR).to_i64()
+        auto444 = need <= ceiling
+        why444 = "4:4:4 needs ${need / 1000} Mbps, ceiling ${ceiling / 1000} Mbps"
+    }
+
+    let chroma_src: Source = source_of(r.forced.chroma, r.user.chroma)
+    if r.o.chroma == "420" {
+        r.decide("chroma", "420", chroma_src, "override")
+    } else if r.o.chroma == "444" {
+        if both444 {
+            r.p.chroma444 = true
+            r.decide("chroma", "444", chroma_src, "override")
+        } else {
+            r.p.chroma444 = auto444
+            r.fallback("chroma", "444", chroma_str(auto444), "4:4:4 not on both ends")
+        }
+    } else {
+        r.p.chroma444 = auto444
+        r.decide("chroma", chroma_str(auto444), .Auto, why444)
+    }
+}
+
+priv fn Resolver.hdr_why_not(r: Resolver) -> str {
+    if !r.client.display.hdr {
+        return "the client display is not in HDR"
+    }
+    if !r.client.present_hdr10 {
+        return "the client cannot present HDR10"
+    }
+    if r.p.codec != .HEVC && r.p.codec != .AV1 {
+        return "HDR10 needs HEVC or AV1, not ${r.p.codec.as_str()}"
+    }
+    let ec: CodecCap = r.enc_cap(r.p.codec) ?? CodecCap {}
+    let dc: CodecCap = r.dec_cap(r.p.codec) ?? CodecCap {}
+    if !ec.ten_bit || !dc.ten_bit {
+        return "10-bit ${r.p.codec.as_str()} not on both ends"
+    }
+    if r.o.bit_depth == "8" {
+        return "bit depth 8 is set"
+    }
+    ""
+}
+
+// 7b. HDR10.
+priv fn Resolver.resolve_hdr10(mut r: Resolver) {
+    let src: Source = source_of(r.forced.hdr10, r.user.hdr10)
+    if r.o.hdr10 == TOGGLE_OFF {
+        r.decide("hdr10", "off", src, "override")
+        return
+    }
+    let why: str = r.hdr_why_not()
+    if !why.is_empty() {
+        r.decide("hdr10", "off", .Auto, why)
+        return
+    }
+    r.p.hdr10_allowed = true
+    if r.p.bit_depth != 10 {
+        r.p.bit_depth = 10
+        for i in 0..r.p.decisions.len() {
+            if r.p.decisions[i].knob == "bitDepth" {
+                r.p.decisions[i].value = "10"
+                r.p.decisions[i].why = "HDR10 needs 10-bit"
+            }
+        }
+    }
+    if r.p.virtual_display {
+        r.decide("hdr10", "off", .Auto, "the virtual display starts in SDR")
+        return
+    }
+    let host_hdr: bool = match r.display_idx {
+        .Some(di) => r.host.displays[di].hdr,
+        .None => false,
+    }
+    if !host_hdr {
+        r.decide("hdr10", "off", .Auto, "the host desktop is not in HDR")
+        return
+    }
+    r.p.hdr10 = true
+    r.decide("hdr10", "on", .Auto, "HDR desktop and HDR client display")
+}
+
+// 8. Bitrate.
+priv fn Resolver.resolve_bitrate(mut r: Resolver) {
+    let forced_br: str = if r.forced.bitrate_mbps == 0 { "" } else { "set" }
+    let user_br: str = if r.user.bitrate_mbps == 0 { "" } else { "set" }
+    let src: Source = source_of(forced_br, user_br)
+    let asked: str = "${r.o.bitrate_mbps} Mbps"
+
+    if r.p.codec == .PyroWave {
+        let req: i64 = r.pyro_req_kbps(r.p.chroma444)
+        r.p.bitrate_kbps = req
+        r.p.max_bitrate_kbps = req
+        let v: i64 = r.o.bitrate_mbps * 1000
+        if v == 0 {
+            r.decide("bitrate", mbps_str(req), .Auto, "PyroWave CBR budget")
+        } else if v > req {
+            r.fallback("bitrate", asked, mbps_str(req), "above the PyroWave CBR budget")
+        } else {
+            r.p.bitrate_kbps = v
+            r.p.max_bitrate_kbps = v
+            r.decide("bitrate", mbps_str(v), src, "override")
+        }
+        return
+    }
+
+    let ceiling: i64 = r.ceiling_kbps()
+    if r.p.route != .LAN && is_auto(r.o.resolution) {
+        let w0: i64 = r.p.width
+        let h0: i64 = r.p.height
+        let f0: i64 = r.p.fps
+        let low: f64 = ceiling.to_f64() * 1000.0 / r.pixel_rate().to_f64()
+        while (ceiling.to_f64() * 1000.0 / r.pixel_rate().to_f64()) < MIN_WAN_BPP && r.step_down() {}
+        let why: str = "${mbps_str(ceiling)} ceiling: ${fmt_fixed(low, 3)} bpp < ${fmt_fixed(MIN_WAN_BPP, 2)} at ${size_string(w0, h0)}@${f0}"
+        if r.p.width != w0 || r.p.height != h0 {
+            r.p.decisions[r.res_idx].value = size_string(r.p.width, r.p.height)
+            r.p.decisions[r.res_idx].why = why.clone()
+        }
+        if r.p.fps != f0 {
+            r.p.decisions[r.fps_idx].value = "${r.p.fps}"
+            r.p.decisions[r.fps_idx].why = why
+        }
+    }
+
+    let base_target: i64 = r.target_kbps()
+    let target: i64 = if r.p.chroma444 {
+        (base_target.to_f64() * HEVC_444_FACTOR).to_i64()
+    } else {
+        base_target
+    }
+    r.p.max_bitrate_kbps = ceiling
+    r.p.bitrate_kbps = std.num.min<i64>(target, ceiling)
+    let v: i64 = r.o.bitrate_mbps * 1000
+    if v == 0 {
+        r.p.max_bitrate_kbps = std.num.min<i64>(ceiling, (target.to_f64() * AUTO_HEADROOM).to_i64())
+        let bpp_val: f64 = target.to_f64() * 1000.0 / r.pixel_rate().to_f64()
+        let why: str = if target > ceiling {
+            "route ceiling ${mbps_str(ceiling)}"
+        } else {
+            "${fmt_fixed(bpp_val, 3)} bpp target, ceiling ${mbps_str(r.p.max_bitrate_kbps)}"
+        }
+        r.decide("bitrate", mbps_str(r.p.bitrate_kbps), .Auto, why)
+    } else if v > ceiling {
+        r.p.bitrate_kbps = ceiling
+        r.fallback("bitrate", asked, mbps_str(ceiling), "route ceiling ${mbps_str(ceiling)}")
+    } else {
+        r.p.bitrate_kbps = v
+        r.p.max_bitrate_kbps = v
+        r.decide("bitrate", mbps_str(v), src, "override")
+    }
+}
+
+// 9. Split and slices.
+priv fn Resolver.resolve_split_and_slices(mut r: Resolver) {
+    let split_src: Source = source_of(r.forced.nvenc_2engine_split, r.user.nvenc_2engine_split)
+    let slices_src: Source = source_of(r.forced.sub_frame_slices, r.user.sub_frame_slices)
+    if r.p.codec == .PyroWave {
+        if r.o.nvenc_2engine_split == TOGGLE_ON {
+            r.fallback("split", "on", "off", "PyroWave does not use NVENC")
+        } else {
+            r.decide("split", "off", split_src, "PyroWave does not use NVENC")
+        }
+        if !is_auto(r.o.sub_frame_slices) {
+            r.fallback("slices", r.o.sub_frame_slices.clone(), "0", "the PyroWave packetizer slices itself")
+        } else {
+            r.decide("slices", "0", .Auto, "the PyroWave packetizer slices itself")
+        }
+        return
+    }
+
+    let engines2: bool = r.enc.api == API_NVENC && r.enc.engines >= 2
+    let split_rule: bool = r.p.height >= 1440 || (r.p.height >= 1080 && r.p.fps >= 200)
+    let outcome: SplitOutcome = if r.o.nvenc_2engine_split == TOGGLE_ON {
+        if engines2 {
+            r.p.split = true
+            .Decide { value: "on", src: split_src, why: "override" }
+        } else {
+            .Fallback { asked: "on", value: "off", why: "needs NVENC with 2 encode engines" }
+        }
+    } else if r.o.nvenc_2engine_split == TOGGLE_OFF {
+        .Decide { value: "off", src: split_src, why: "override" }
+    } else {
+        let why: str = if !engines2 {
+            "needs NVENC with 2 encode engines"
+        } else if r.p.route != .LAN {
+            "split costs a third more bits; LAN only"
+        } else {
+            "split pays at >=1440 lines or >=1080 lines at >=200 fps"
+        }
+        r.p.split = engines2 && r.p.route == .LAN && split_rule
+        .Decide { value: on_off(r.p.split), src: .Auto, why }
+    }
+
+    let sub_frame_api: bool = r.enc.api == API_NVENC && r.enc.sub_frame
+    let slices_why: str = ""
+    if is_auto(r.o.sub_frame_slices) {
+        r.p.slices = 1
+        slices_why = "whole-picture encode"
+        if sub_frame_api && (r.p.codec == .HEVC || r.p.codec == .H264) && !r.p.split {
+            r.p.slices = 4
+            r.p.sub_frame = true
+            slices_why = "NVENC sub-frame slices"
+        }
+    } else {
+        r.p.slices = parse_i64_or_zero(r.o.sub_frame_slices)
+        r.p.sub_frame = r.p.slices > 1 && r.enc.sub_frame
+        slices_why = "override"
+        if r.p.slices > 1 && r.p.split {
+            r.p.split = false
+            if r.o.nvenc_2engine_split == TOGGLE_ON {
+                r.warn("split on conflicts with ${r.p.slices} slices: slices win, split off")
+                outcome = .Fallback { asked: "on", value: "off", why: "conflicts with codec slices" }
+            } else {
+                outcome = .Decide { value: "off", src: .Auto, why: "codec slices requested" }
+            }
+        }
+    }
+
+    match outcome {
+        .Decide { value, src, why } => { r.decide("split", value, src, why) }
+        .Fallback { asked, value, why } => { r.fallback("split", asked, value, why) }
+    }
+    r.decide("slices", "${r.p.slices}", slices_src, slices_why)
+}
+
+// 10. Present.
+priv fn Resolver.resolve_present(mut r: Resolver) {
+    let dir_src: Source = source_of(r.forced.metal_direct_display, r.user.metal_direct_display)
+    r.p.direct_display = r.client.direct_display && r.o.metal_direct_display != TOGGLE_OFF
+    if r.o.metal_direct_display == TOGGLE_ON && !r.client.direct_display {
+        r.fallback("directDisplay", "on", "off", "the client has no direct display path")
+    } else if dir_src != .Auto {
+        r.decide("directDisplay", on_off(r.p.direct_display), dir_src, "override")
+    } else if r.p.direct_display {
+        r.decide("directDisplay", "on", .Auto, "full screen with the drawer closed")
+    } else {
+        r.decide("directDisplay", "off", .Auto, "the client has no direct display path")
+    }
+
+    let vs_src: Source = source_of(r.forced.vsync_mode, r.user.vsync_mode)
+    let vs_why: str = "lowest latency on the LAN"
+    if vs_src != .Auto {
+        r.p.vsync = r.o.vsync_mode == TOGGLE_ON
+        vs_why = "override"
+    } else if r.p.route != .LAN {
+        r.p.vsync = true
+        vs_why = "smooth pacing over the route's jitter"
+    }
+    r.decide("vsync", on_off(r.p.vsync), vs_src, vs_why)
+
+    let pl_src: Source = source_of(r.forced.phase_lock, r.user.phase_lock)
+    r.p.phase_lock = r.o.phase_lock != TOGGLE_OFF
+    let pl_why: str = if pl_src != .Auto {
+        "override"
+    } else {
+        "frames reach the client just before its refresh, where the host's source can move them"
+    }
+    r.decide("phaseLock", on_off(r.p.phase_lock), pl_src, pl_why)
+}
+
+// 11. FEC.
+priv fn Resolver.resolve_fec(mut r: Resolver) {
+    match r.p.route {
+        .LAN => {
+            r.p.fec = FECProfile {
+                adaptive: true,
+                min_parity_percent: 0,
+                keyframe_parity_percent: 20,
+                critical_parity_percent: 25,
+            }
+        }
+        .TailscaleDirect => {
+            r.p.fec = FECProfile {
+                adaptive: true,
+                min_parity_percent: 5,
+                keyframe_parity_percent: 25,
+                critical_parity_percent: 30,
+            }
+        }
+        .WAN | .Unspecified => {
+            r.p.fec = FECProfile {
+                adaptive: true,
+                min_parity_percent: 10,
+                keyframe_parity_percent: 30,
+                critical_parity_percent: 40,
+            }
+        }
+    }
+}
