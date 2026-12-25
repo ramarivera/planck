@@ -1,0 +1,628 @@
+namespace planck.telemetry
+
+// Anonymous opt-in TelemetryDeck Ingest API v2 client mirroring Go
+// `internal/telemetry/telemetry.go`:
+// - fixed-vocabulary payloads only (zero PII, zero host/IP/PIN leakage)
+// - lowercase SHA-256 hex `clientUser` from persistent install UUID v4
+// - cross-process file locking for one-time `app.installed` claiming
+// - bounded retry queue (cap 50) with generation-guarded immediate opt-out
+
+pub const DEFAULT_APP_ID: str = ""
+pub const DEFAULT_ENDPOINT: str = "https://nom.telemetrydeck.com/v2/"
+
+pub const TYPE_INSTALLED: str = "app.installed"
+pub const TYPE_LAUNCHED: str = "app.launched"
+pub const TYPE_SESSION_STARTED: str = "session.started"
+pub const TYPE_SESSION_ENDED: str = "session.ended"
+
+pub const CHANNEL_RELEASE: str = "release"
+pub const CHANNEL_DEV: str = "dev"
+
+pub const MODE_CLIENT: str = "client"
+pub const MODE_HOST: str = "host"
+
+pub const TRANSPORT_LAN: str = "lan"
+pub const TRANSPORT_TAILSCALE_DIRECT: str = "tailscale_direct"
+pub const TRANSPORT_TAILSCALE_RELAY: str = "tailscale_relay"
+pub const TRANSPORT_UNKNOWN: str = "unknown"
+
+pub const PLATFORM_TAG: str = "desktop"
+pub const MAX_QUEUED: u64 = 50u64
+
+pub const LOCK_WAIT_NS: i64 = 2000000000i64
+pub const STALE_LOCK_NS: i64 = 10000000000i64
+pub const DEFAULT_RETRY_AFTER_NS: i64 = 60000000000i64
+pub const DEFAULT_HTTP_TIMEOUT_NS: i64 = 15000000000i64
+
+/// Go-compatible OS identifier (`"linux"`, `"darwin"`, `"windows"`, `"wasm"`).
+pub fn platform_os() -> str {
+    match std.os.target() {
+        .Linux => "linux"
+        .MacOs => "darwin"
+        .Windows => "windows"
+        .Wasm => "wasm"
+    }
+}
+
+/// Go-compatible CPU architecture identifier (`"amd64"`, `"arm64"`).
+pub fn platform_arch() -> str {
+    match std.os.host_cpu() {
+        .X86_64 => "amd64"
+        .Aarch64 => "arm64"
+    }
+}
+
+/// Configuration for a telemetry `Client`.
+@derive(Eq, Show)
+pub struct Options {
+    pub app_id: str = "",
+    pub endpoint: str = DEFAULT_ENDPOINT,
+    pub test_mode: bool = false,
+    pub state_file: str = "",
+    pub app_version: str = "",
+    pub channel: str = CHANNEL_DEV,
+    pub mode: str = "",
+    pub retry_after_ns: i64 = DEFAULT_RETRY_AFTER_NS,
+    pub http_timeout_ns: i64 = DEFAULT_HTTP_TIMEOUT_NS,
+}
+
+/// Builds `Options` for the current build, applying `PLANCK_TELEMETRY_APP_ID`,
+/// `PLANCK_TELEMETRY_ENDPOINT`, and `PLANCK_TELEMETRY_TEST_MODE`.
+/// Unofficial builds are always in test mode; the env var can only enable test mode.
+pub fn options_for_this_build(config_dir: str, version: str, official: bool, mode: str) -> Options needs { std.sys.Env } {
+    let o = Options {
+        app_id: DEFAULT_APP_ID,
+        endpoint: DEFAULT_ENDPOINT,
+        test_mode: !official,
+        state_file: std.path.join(config_dir, "telemetry.json"),
+        app_version: version.clone(),
+        channel: if official { CHANNEL_RELEASE } else { CHANNEL_DEV },
+        mode: mode.clone(),
+        retry_after_ns: DEFAULT_RETRY_AFTER_NS,
+        http_timeout_ns: DEFAULT_HTTP_TIMEOUT_NS,
+    }
+    if std.sys.Env.var("PLANCK_TELEMETRY_APP_ID") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            o.app_id = move t
+        }
+    }
+    if std.sys.Env.var("PLANCK_TELEMETRY_ENDPOINT") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            o.endpoint = move t
+        }
+    }
+    if std.sys.Env.var("PLANCK_TELEMETRY_TEST_MODE") is .Some(v) {
+        let lower = std.text.ascii_lower_str(v.trim())
+        if lower == "1" || lower == "true" {
+            o.test_mode = true
+        }
+    }
+    o
+}
+
+/// Stream session metadata; unknown values map to `"unknown"` so no PII can leak.
+@derive(Eq, Show)
+pub struct Session {
+    pub mode: str = "",
+    pub codec: str = "",
+    pub transport: str = "",
+}
+
+/// Normalizes a codec name to `h264`, `hevc`, `av1`, `pyrowave`, or `unknown`.
+pub fn codec_name(codec: str) -> str {
+    let stripped = codec.replace(".", "").replace("-", "").replace(" ", "")
+    let key = std.text.ascii_lower_str(stripped)
+    if key == "h264" || key == "avc" {
+        return "h264"
+    }
+    if key == "hevc" || key == "h265" {
+        return "hevc"
+    }
+    if key == "av1" {
+        return "av1"
+    }
+    if key == "pyrowave" {
+        return "pyrowave"
+    }
+    TRANSPORT_UNKNOWN
+}
+
+/// Normalizes a route/transport name to one of the `TRANSPORT_*` constants.
+pub fn transport_kind(path: str) -> str {
+    let key = std.text.ascii_lower_str(path.trim().replace("_", "-"))
+    if key == "lan" || key == "lan-direct" {
+        return TRANSPORT_LAN
+    }
+    if key == "tailscale-direct" {
+        return TRANSPORT_TAILSCALE_DIRECT
+    }
+    if key == "tailscale-relay" || key == "tailscale-derp" {
+        return TRANSPORT_TAILSCALE_RELAY
+    }
+    TRANSPORT_UNKNOWN
+}
+
+/// Whitelisted session payload fields (`mode`, `codec`, `transportKind`).
+pub fn Session.payload(s: Session) -> Map<str, str> {
+    let mode = if s.mode == MODE_CLIENT || s.mode == MODE_HOST {
+        s.mode.clone()
+    } else {
+        TRANSPORT_UNKNOWN
+    }
+    let m: Map<str, str> = Map.new()
+    m.insert("mode", move mode)
+    m.insert("codec", codec_name(s.codec))
+    m.insert("transportKind", transport_kind(s.transport))
+    m
+}
+
+/// Lowercase 64-character hex SHA-256 of `install_id`, matching Go `ClientUser`.
+pub fn client_user(install_id: str) -> str {
+    let bytes: [u8] = install_id
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// Generates a random RFC 4122 version 4 UUID string.
+pub fn new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16u64)?
+    let b: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        b[i] = raw[i]
+    }
+    b[6u64] = (b[6u64] & 0x0fu8) | 0x40u8
+    b[8u64] = (b[8u64] & 0x3fu8) | 0x80u8
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte(45u8)
+        }
+        out.push_hex(b[i].to_u64(), 2u64, .Lower)
+    }
+    out.into_str_lossy()
+}
+
+/// One TelemetryDeck Ingest API v2 event signal.
+@derive(Eq, Show)
+pub struct Signal {
+    pub app_id: str,
+    pub client_user: str,
+    pub session_id: str,
+    pub signal_type: str,
+    pub is_test_mode: bool,
+    pub payload: Map<str, str>,
+}
+
+priv fn push_signal_json(mut out: std.bytes.Bytes, s: Signal) {
+    let opts = std.json.PutStrOptions {}
+    out.push_str("{\"appID\":")
+    std.json.push_str_with(mut out, s.app_id, opts)
+    out.push_str(",\"clientUser\":")
+    std.json.push_str_with(mut out, s.client_user, opts)
+    out.push_str(",\"sessionID\":")
+    std.json.push_str_with(mut out, s.session_id, opts)
+    out.push_str(",\"type\":")
+    std.json.push_str_with(mut out, s.signal_type, opts)
+    out.push_str(",\"isTestMode\":")
+    if s.is_test_mode {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"payload\":{")
+    let first = true
+    let keys = s.payload.keys_view()
+    for k in keys {
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        std.json.push_str_with(mut out, k, opts)
+        out.push_byte(58u8)
+        if s.payload.get_view(k) is .Some(v) {
+            std.json.push_str_with(mut out, v, opts)
+        } else {
+            out.push_str("\"\"")
+        }
+    }
+    out.push_str("}}")
+}
+
+/// Encodes a batch of signals as a TelemetryDeck v2 JSON array.
+pub fn encode_signals_json(batch: [Signal]) -> str {
+    let out = std.bytes.Bytes.with_capacity(batch.len() * 256u64 + 2u64)
+    out.push_byte(91u8)
+    for i in 0u64..batch.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_signal_json(mut out, batch[i])
+    }
+    out.push_byte(93u8)
+    out.into_str_lossy()
+}
+
+priv fn has_type(batch: [Signal], typ: str) -> bool {
+    for s in batch {
+        if s.signal_type == typ {
+            return true
+        }
+    }
+    false
+}
+
+priv fn without_type(move batch: Vec<Signal>, typ: str) -> Vec<Signal> {
+    let out: Vec<Signal> = Vec.with_capacity<Signal>(batch.len())
+    for s in move batch {
+        if s.signal_type != typ {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+priv fn trim_queue(mut q: Vec<Signal>) {
+    if q.len() <= MAX_QUEUED {
+        return
+    }
+    let drop_n = q.len() - MAX_QUEUED
+    let kept: Vec<Signal> = Vec.with_capacity<Signal>(MAX_QUEUED)
+    let idx: u64 = 0u64
+    let old = std.mem.replace(mut q, Vec.new<Signal>())
+    for item in move old {
+        if idx >= drop_n {
+            kept.push(move item)
+        }
+        idx += 1u64
+    }
+    q = move kept
+}
+
+/// TelemetryDeck client state machine: queues signals, hashes install IDs,
+/// coordinates one-time `app.installed` claims across processes, and flushes batches.
+pub struct Client {
+    pub options: Options,
+    pub session_id: str,
+    priv enabled: bool,
+    priv launched: bool,
+    priv claimed: bool,
+    priv st: State,
+    priv queue: Vec<Signal>,
+    priv gen: u64,
+}
+
+/// Creates a new `Client` with a random session UUID and initial state loaded from `o.state_file`.
+pub fn Client.new(o: Options, enabled: bool) -> Client needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno } {
+    let opts = o.clone()
+    if opts.retry_after_ns <= 0i64 {
+        opts.retry_after_ns = DEFAULT_RETRY_AFTER_NS
+    }
+    if opts.http_timeout_ns <= 0i64 {
+        opts.http_timeout_ns = DEFAULT_HTTP_TIMEOUT_NS
+    }
+    let sid = new_uuid()?
+    let st = load_state(opts.state_file)
+    Client {
+        options: move opts,
+        session_id: move sid,
+        enabled: enabled,
+        launched: false,
+        claimed: false,
+        st: move st,
+        queue: [],
+        gen: 0u64,
+    }
+}
+
+/// True when signals may leave: telemetry is enabled and `app_id` is non-empty.
+pub fn Client.active(c: Client) -> bool {
+    c.enabled && !c.options.app_id.trim().is_empty()
+}
+
+/// Number of signals currently waiting in the send queue.
+pub fn Client.queued_len(c: Client) -> u64 {
+    c.queue.len()
+}
+
+/// Updates the opt-in setting. Turning off immediately drops queued signals and
+/// increments the generation counter so any in-flight batch is never re-queued.
+pub fn Client.set_enabled(mut c: Client, on: bool) {
+    if c.enabled == on {
+        return
+    }
+    c.enabled = on
+    if !on {
+        c.queue.clear()
+        c.gen += 1u64
+    }
+}
+
+/// Enqueues `app.launched` (preceded by `app.installed` on a fresh install) once per run.
+/// While telemetry is off, does not mark launched so re-enabling + calling `launched()` sends it.
+pub fn Client.launched(mut c: Client) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if c.launched || !c.active() {
+        return
+    }
+    c.launched = true
+    if !c.st.first_launch_sent {
+        c.enqueue(TYPE_INSTALLED, Map.new())
+    }
+    c.enqueue(TYPE_LAUNCHED, Map.new())
+}
+
+/// Enqueues a `session.started` signal with whitelisted session attributes.
+pub fn Client.session_started(mut c: Client, s: Session) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !c.active() {
+        return
+    }
+    c.enqueue(TYPE_SESSION_STARTED, s.payload())
+}
+
+/// Enqueues a `session.ended` signal with whitelisted session attributes.
+pub fn Client.session_ended(mut c: Client, s: Session) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !c.active() {
+        return
+    }
+    c.enqueue(TYPE_SESSION_ENDED, s.payload())
+}
+
+priv fn Client.update_state(mut c: Client, change: (mut State) -> bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if c.options.state_file.is_empty() {
+        let _ = change(mut c.st)
+        return true
+    }
+    let lock_path = "${c.options.state_file}.lock"
+    let locked = try { acquire_lock(lock_path)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        return false
+    }
+    defer release_lock(lock_path)
+    c.st = load_state(c.options.state_file)
+    if change(mut c.st) {
+        return try { save_state(c.options.state_file, c.st)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    true
+}
+
+priv fn Client.ensure_install_id(mut c: Client) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !c.st.install_id.is_empty() {
+        return
+    }
+    let generated = try { new_uuid()? } catch {
+        std.os.Errno { .. } => "00000000-0000-4000-8000-000000000000"
+    }
+    let _ = c.update_state() { mut s: State =>
+        if !s.install_id.is_empty() {
+            return false
+        }
+        s.install_id = generated.clone()
+        true
+    }
+    if c.st.install_id.is_empty() {
+        c.st.install_id = move generated
+        let _ = try { save_state(c.options.state_file, c.st)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+priv fn Client.enqueue(mut c: Client, typ: str, extra: Map<str, str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    c.ensure_install_id()
+    let payload: Map<str, str> = Map.new()
+    payload.insert("os", platform_os())
+    payload.insert("arch", platform_arch())
+    payload.insert("appVersion", c.options.app_version.clone())
+    payload.insert("buildChannel", c.options.channel.clone())
+    payload.insert("platform", PLATFORM_TAG.clone())
+    payload.insert("mode", c.options.mode.clone())
+    let extra_keys = extra.keys_view()
+    for k in extra_keys {
+        if extra.get_view(k) is .Some(v) {
+            payload.insert(k.clone(), v.to_owned())
+        }
+    }
+    c.queue.push(Signal {
+        app_id: c.options.app_id.clone(),
+        client_user: client_user(c.st.install_id),
+        session_id: c.session_id.clone(),
+        signal_type: typ.clone(),
+        is_test_mode: c.options.test_mode,
+        payload: move payload,
+    })
+    trim_queue(mut c.queue)
+}
+
+/// Prepared batch extracted under lock so the HTTP POST can run without holding the client mutex.
+priv struct PreparedFlush {
+    batch: Vec<Signal>,
+    gen: u64,
+    marked: bool,
+    endpoint: str,
+    timeout_ns: i64,
+}
+
+priv fn Client.prepare_flush(mut c: Client) -> Option<PreparedFlush> needs { std.sys.Fs, std.sys.Clock, EnabledCheck } {
+    if c.queue.is_empty() || !c.active() {
+        c.queue.clear()
+        return .None
+    }
+    if !EnabledCheck.is_enabled() {
+        c.set_enabled(false)
+        return .None
+    }
+    if c.queue.is_empty() || !c.active() {
+        c.queue.clear()
+        return .None
+    }
+    let batch = std.mem.replace(mut c.queue, Vec.new<Signal>())
+    let gen = c.gen
+    let marked = false
+    if !c.claimed && has_type(batch.view_of(), TYPE_INSTALLED) {
+        let did_mark = false
+        let saved_ok = c.update_state() { mut s: State =>
+            if s.first_launch_sent {
+                return false
+            }
+            s.first_launch_sent = true
+            did_mark = true
+            true
+        }
+        if did_mark && !saved_ok {
+            did_mark = false
+            c.st.first_launch_sent = false
+        }
+        if did_mark {
+            c.claimed = true
+            marked = true
+        } else {
+            batch = without_type(move batch, TYPE_INSTALLED)
+        }
+    }
+    if batch.is_empty() {
+        return .None
+    }
+    // Re-check dynamic enabled setting after waiting on the lock file.
+    if !EnabledCheck.is_enabled() {
+        if marked {
+            c.claimed = false
+            let _ = c.update_state() { mut s: State =>
+                s.first_launch_sent = false
+                true
+            }
+        }
+        c.set_enabled(false)
+        return .None
+    }
+    .Some(PreparedFlush {
+        batch: move batch,
+        gen: gen,
+        marked: marked,
+        endpoint: c.options.endpoint.clone(),
+        timeout_ns: c.options.http_timeout_ns,
+    })
+}
+
+priv fn Client.finish_flush(
+    mut c: Client,
+    move batch: Vec<Signal>,
+    gen: u64,
+    marked: bool,
+    err_opt: Option<TransportError>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let is_refused = match err_opt {
+        .Some(.Status { .. }) => true
+        _ => false
+    }
+    if marked && is_refused {
+        c.claimed = false
+        let _ = c.update_state() { mut s: State =>
+            s.first_launch_sent = false
+            true
+        }
+    }
+    if gen != c.gen || !c.active() {
+        return true
+    }
+    if err_opt is .Some(_) {
+        // Requeue failed batch ahead of signals added meanwhile, capping at MAX_QUEUED.
+        let newer = std.mem.replace(mut c.queue, Vec.new<Signal>())
+        let combined: Vec<Signal> = Vec.with_capacity<Signal>(batch.len() + newer.len())
+        for item in move batch {
+            combined.push(move item)
+        }
+        for item in move newer {
+            combined.push(move item)
+        }
+        trim_queue(mut combined)
+        c.queue = move combined
+        return false
+    }
+    true
+}
+
+/// Flushes queued signals in a single POST request. Returns `true` when nothing
+/// needs a retry (sent, empty, or disabled), `false` when the batch was re-queued.
+pub fn Client.flush(mut c: Client) -> bool needs { std.sys.Fs, std.sys.Clock, Transport, EnabledCheck } {
+    let prep = c.prepare_flush()
+    match move prep {
+        .None => true
+        .Some(p) => {
+            let body = encode_signals_json(p.batch.view_of())
+            let body_bytes: [u8] = body
+            let err_opt = try {
+                Transport.post(p.endpoint, "application/json; charset=utf-8", body_bytes, p.timeout_ns)?
+                Option<TransportError>.None
+            } catch {
+                e => Option<TransportError>.Some(move e)
+            }
+            c.finish_flush(move p.batch, p.gen, p.marked, err_opt)
+        }
+    }
+}
+
+/// Thread-safe synchronized client wrapper so concurrent callers or background tasks can
+/// enqueue, disable mid-flight, and flush without holding the mutex across HTTP I/O.
+pub linear struct SharedClient {
+    priv inner: std.sync.Mutex<Client>,
+}
+
+pub fn SharedClient.new(o: Options, enabled: bool) -> SharedClient needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno } {
+    let c = Client.new(o, enabled)?
+    SharedClient { inner: std.sync.Mutex.new<Client>(move c) }
+}
+
+pub fn SharedClient.release(move s: SharedClient) {
+    let SharedClient { inner } = move s
+    let _ = std.sync.Mutex.into_inner(move inner)
+}
+
+pub fn SharedClient.active(s: SharedClient) -> bool {
+    s.inner.with { mut c => c.active() }
+}
+
+pub fn SharedClient.queued_len(s: SharedClient) -> u64 {
+    s.inner.with { mut c => c.queued_len() }
+}
+
+pub fn SharedClient.set_enabled(s: SharedClient, on: bool) {
+    s.inner.with { mut c => c.set_enabled(on) }
+}
+
+pub fn SharedClient.launched(s: SharedClient) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    s.inner.with { mut c => c.launched() }
+}
+
+pub fn SharedClient.session_started(s: SharedClient, sess: Session) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    s.inner.with { mut c => c.session_started(sess) }
+}
+
+pub fn SharedClient.session_ended(s: SharedClient, sess: Session) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    s.inner.with { mut c => c.session_ended(sess) }
+}
+
+/// Flushes queued signals while releasing the mutex during the network POST so
+/// `set_enabled(false)` can race cleanly with an in-flight request.
+pub fn SharedClient.flush(s: SharedClient) -> bool needs { std.sys.Fs, std.sys.Clock, Transport, EnabledCheck } {
+    let prep = s.inner.with { mut c => c.prepare_flush() }
+    match move prep {
+        .None => true
+        .Some(p) => {
+            let body = encode_signals_json(p.batch.view_of())
+            let body_bytes: [u8] = body
+            let err_opt = try {
+                Transport.post(p.endpoint, "application/json; charset=utf-8", body_bytes, p.timeout_ns)?
+                Option<TransportError>.None
+            } catch {
+                e => Option<TransportError>.Some(move e)
+            }
+            s.inner.with { mut c =>
+                c.finish_flush(move p.batch, p.gen, p.marked, err_opt)
+            }
+        }
+    }
+}

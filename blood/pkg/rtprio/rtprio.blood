@@ -1,0 +1,248 @@
+namespace planck.rtprio
+
+// Raises the scheduling class of media-path threads (receive, decode, present
+// on the client; receive and encode on the host), mirroring Go `internal/rtprio/`.
+
+/// Modest real-time priority: preempts ordinary threads, stays below kernel RT work.
+pub const FIFO_PRIORITY: i32 = 10i32
+
+/// High-priority nice value requested when SCHED_FIFO is unavailable.
+pub const NICE_LEVEL: i32 = -15i32
+
+/// Captured OS thread scheduling parameters used by `BoostGuard` to restore state.
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct SavedSched {
+    pub valid: i32 = 0i32,
+    pub tid: i32 = 0i32,
+    pub policy: i32 = 0i32,
+    pub prio: i32 = 0i32,
+    pub nice: i32 = 0i32,
+}
+
+/// Low-level OS scheduling FFI service (`sched_setscheduler`, `pthread_setschedparam`,
+/// `setpriority`, RealtimeKit D-Bus, and thread snapshot/restore).
+/// Provide at `main` or test roots via `provide { planck.rtprio.RtPrioSys } { ... }`.
+pub shareable extern service RtPrioSys {
+    fn gettid() -> i32 = "planck_rtprio_gettid";
+    fn set_fifo(tid: i32, prio: i32) -> i32 fails { std.os.Errno } = "planck_rtprio_set_fifo";
+    fn set_pthread_fifo(prio: i32) -> i32 fails { std.os.Errno } = "planck_rtprio_set_pthread_fifo";
+    fn set_nice(tid: i32, nice: i32) -> i32 fails { std.os.Errno } = "planck_rtprio_set_nice";
+    fn rtkit_high_priority(tid: i32, nice: i32) -> i32 fails { std.os.Errno } = "planck_rtprio_rtkit_high_priority";
+    fn snapshot(mut out: SavedSched) -> i32 fails { std.os.Errno } = "planck_rtprio_snapshot";
+    fn restore(saved: SavedSched) -> i32 fails { std.os.Errno } = "planck_rtprio_restore";
+}
+
+/// Which OS mechanism raised the thread's scheduling priority.
+@derive(Copy, Eq, Show)
+pub enum BoostMethod {
+    Fifo,
+    Nice,
+    RealtimeKit,
+    None,
+}
+
+/// Canonical mechanism name matching Go's `boostThread` return strings.
+pub fn BoostMethod.as_str(m: BoostMethod) -> str {
+    match m {
+        .Fifo => "SCHED_FIFO"
+        .Nice => "nice"
+        .RealtimeKit => "RealtimeKit"
+        .None => ""
+    }
+}
+
+/// Outcome of a single priority-raising attempt (for deterministic testing and dispatch).
+@derive(Copy, Eq, Show)
+pub enum OpOutcome {
+    Ok,
+    Unavailable,
+    Denied { code: i32 },
+}
+
+/// Aggregated failure returned when every available boost mechanism failed.
+@derive(Eq, Show)
+pub struct BoostError {
+    pub errors: Vec<str>,
+    pub codes: Vec<i32>,
+}
+
+/// Injectable priority-escalation operations (defaults to `BoostOps.Live`).
+pub shareable service BoostOps default BoostOps.Live {
+    fn set_fifo(tid: i32, prio: i32) -> OpOutcome;
+    fn set_nice(tid: i32, nice: i32) -> OpOutcome;
+    fn set_rtkit_nice(tid: i32, nice: i32) -> OpOutcome;
+}
+
+/// Live Linux/macOS OS implementation of `BoostOps`.
+pub layer BoostOps.Live: BoostOps needs { RtPrioSys } {
+    fn set_fifo(tid: i32, prio: i32) -> OpOutcome {
+        try { let _ = RtPrioSys.set_fifo(tid, prio)?; OpOutcome.Ok } catch {
+            std.os.Errno { code } => {
+                if tid == RtPrioSys.gettid() {
+                    try { let _ = RtPrioSys.set_pthread_fifo(prio)?; OpOutcome.Ok } catch {
+                        std.os.Errno { .. } => OpOutcome.Denied { code: code }
+                    }
+                } else {
+                    OpOutcome.Denied { code: code }
+                }
+            }
+        }
+    }
+
+    fn set_nice(tid: i32, nice: i32) -> OpOutcome {
+        try { let _ = RtPrioSys.set_nice(tid, nice)?; OpOutcome.Ok } catch {
+            std.os.Errno { code } => OpOutcome.Denied { code: code }
+        }
+    }
+
+    fn set_rtkit_nice(tid: i32, nice: i32) -> OpOutcome {
+        try { let _ = RtPrioSys.rtkit_high_priority(tid, nice)?; OpOutcome.Ok } catch {
+            std.os.Errno { code } => OpOutcome.Denied { code: code }
+        }
+    }
+}
+
+/// Returns the calling OS thread's kernel thread ID (`gettid()` on Linux).
+pub fn current_tid() -> i32 needs { RtPrioSys } {
+    RtPrioSys.gettid()
+}
+
+/// Captures the calling OS thread's current scheduling policy, priority, and nice value.
+pub fn snapshot_current() -> SavedSched needs { RtPrioSys } {
+    let saved = SavedSched {}
+    let _ = try { let _ = RtPrioSys.snapshot(mut saved)?; 0i32 } catch {
+        std.os.Errno { .. } => -1i32
+    }
+    saved
+}
+
+/// Raises `tid` by the strongest means allowed in exact Go order:
+/// 1. `SCHED_FIFO` at `FIFO_PRIORITY` (10)
+/// 2. `setpriority` at `NICE_LEVEL` (-15)
+/// 3. RealtimeKit `MakeThreadHighPriority` at `NICE_LEVEL` (-15)
+///
+/// `attempt` receives `(method, tid, value)` for each step in priority order.
+/// If all steps return `.Unavailable`, succeeds with `BoostMethod.None`.
+/// If one or more steps were denied and none succeeded, fails with `BoostError`.
+pub fn boost_thread_with(
+    tid: i32,
+    attempt: (BoostMethod, i32, i32) -> OpOutcome,
+) -> BoostMethod fails { BoostError } {
+    let errors: Vec<str> = []
+    let codes: Vec<i32> = []
+
+    match attempt(.Fifo, tid, FIFO_PRIORITY) {
+        .Ok => return .Fifo
+        .Unavailable => ()
+        .Denied { code } => {
+            errors.push("SCHED_FIFO: errno $code")
+            codes.push(code)
+        }
+    }
+
+    match attempt(.Nice, tid, NICE_LEVEL) {
+        .Ok => return .Nice
+        .Unavailable => ()
+        .Denied { code } => {
+            errors.push("setpriority: errno $code")
+            codes.push(code)
+        }
+    }
+
+    match attempt(.RealtimeKit, tid, NICE_LEVEL) {
+        .Ok => return .RealtimeKit
+        .Unavailable => ()
+        .Denied { code } => {
+            errors.push("RealtimeKit: errno $code")
+            codes.push(code)
+        }
+    }
+
+    if errors.is_empty() {
+        return .None
+    }
+    fail BoostError { errors: move errors, codes: move codes }
+}
+
+/// Raises `tid` using the active `BoostOps` service layer.
+pub fn boost_thread(tid: i32) -> BoostMethod needs { BoostOps } fails { BoostError } {
+    boost_thread_with(tid) { (m: BoostMethod, t: i32, v: i32) -> OpOutcome =>
+        match m {
+            .Fifo => BoostOps.set_fifo(t, v)
+            .Nice => BoostOps.set_nice(t, v)
+            .RealtimeKit => BoostOps.set_rtkit_nice(t, v)
+            .None => .Unavailable
+        }
+    }?
+}
+
+/// Best-effort priority boost for the calling OS thread, mirroring Go `rtprio.Boost()`.
+/// On an unprivileged Linux desktop without `CAP_SYS_NICE` or RealtimeKit, leaves the
+/// thread at its normal class and returns `BoostMethod.None`.
+pub fn boost() -> BoostMethod needs { RtPrioSys } {
+    let tid = current_tid()
+    provide { BoostOps.Live } {
+        try { boost_thread(tid)? } catch { BoostError { .. } => BoostMethod.None }
+    }
+}
+
+/// Linear RAII guard that snapshots the calling thread's scheduling state before
+/// boosting and restores it on `restore(move guard)` (or keeps it elevated via
+/// `release_without_restore(move guard)` for dedicated media threads that exit).
+pub linear struct BoostGuard {
+    priv saved: SavedSched,
+    priv method: BoostMethod,
+}
+
+/// Snapshots the calling OS thread's scheduling state and boosts it best-effort.
+pub fn BoostGuard.acquire() -> BoostGuard needs { RtPrioSys } {
+    let saved = snapshot_current()
+    let method = boost()
+    BoostGuard { saved: saved, method: method }
+}
+
+/// Snapshots the calling thread and boosts it via the provided `BoostOps` service.
+pub fn BoostGuard.acquire_with_ops() -> BoostGuard needs { RtPrioSys, BoostOps } {
+    let saved = snapshot_current()
+    let tid = current_tid()
+    let method = try { boost_thread(tid)? } catch { BoostError { .. } => BoostMethod.None }
+    BoostGuard { saved: saved, method: method }
+}
+
+/// Returns the scheduling boost method that took effect when this guard was acquired.
+@inline
+pub fn BoostGuard.method(g: BoostGuard) -> BoostMethod {
+    g.method
+}
+
+/// Returns the kernel thread ID captured when this guard was acquired.
+@inline
+pub fn BoostGuard.tid(g: BoostGuard) -> i32 {
+    g.saved.tid
+}
+
+/// Returns the pre-boost scheduling snapshot captured when this guard was acquired.
+@inline
+pub fn BoostGuard.saved(g: BoostGuard) -> SavedSched {
+    g.saved
+}
+
+/// Consumes the guard and restores the thread's original scheduling parameters (best-effort).
+/// Returns `true` if restoration succeeded (or no restoration was needed).
+pub fn BoostGuard.restore(move g: BoostGuard) -> bool needs { RtPrioSys } {
+    let saved = g.saved
+    let method = g.method
+    let BoostGuard { saved: _, method: _ } = move g
+    if method is .None || saved.valid == 0i32 {
+        return true
+    }
+    try { let _ = RtPrioSys.restore(saved)?; true } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// Consumes the guard without restoring scheduling parameters (for dedicated media threads).
+pub fn BoostGuard.release_without_restore(move g: BoostGuard) {
+    let BoostGuard { saved: _, method: _ } = move g
+}

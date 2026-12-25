@@ -1,0 +1,586 @@
+namespace planck.telemetry
+
+// Comprehensive test suite mirroring Go `internal/telemetry/telemetry_test.go`,
+// using both an in-process mock `Transport` layer AND a real loopback TCP HTTP/1.1
+// server on `127.0.0.1:0` (never contacting external endpoints).
+
+// --- Mock sink state & layer for deterministic unit tests ---
+
+priv struct RecordedRequest {
+    endpoint: str,
+    content_type: str,
+    body: str,
+}
+
+priv struct MockSinkState {
+    requests: Vec<RecordedRequest>,
+    next_status: u16,
+    fail_network: bool,
+    enabled_check: bool,
+}
+
+priv shareable service MockSinkCtrl {
+    fn record(endpoint: str, ct: str, body: str) -> (u16, bool);
+    fn requests() -> Vec<RecordedRequest>;
+    fn set_status(code: u16);
+    fn set_fail_network(fail_net: bool);
+    fn set_enabled_check(on: bool);
+    fn is_enabled_check() -> bool;
+    fn clear_requests();
+}
+
+priv layer MockTransport: Transport needs { MockSinkCtrl } {
+    fn post(endpoint: str, content_type: str, body: [u8], _timeout_ns: i64) fails { TransportError } {
+        let body_str = std.text.from_utf8_lossy(body)
+        let (status, fail_net) = MockSinkCtrl.record(endpoint, content_type, body_str)
+        if fail_net {
+            fail TransportError.Network { message: "simulated timeout" }
+        }
+        if status / 100u16 != 2u16 {
+            fail TransportError.Status { code: status }
+        }
+    }
+}
+
+priv layer MockEnabledCheck: EnabledCheck needs { MockSinkCtrl } {
+    fn is_enabled() -> bool {
+        MockSinkCtrl.is_enabled_check()
+    }
+}
+
+priv fn make_mock_sink() -> std.sync.Mutex<MockSinkState> {
+    std.sync.Mutex.new(MockSinkState {
+        requests: [],
+        next_status: 200u16,
+        fail_network: false,
+        enabled_check: true,
+    })
+}
+
+priv layer MockSinkLayer(move st: std.sync.Mutex<MockSinkState>): MockSinkCtrl {
+    fn record(endpoint: str, ct: str, body: str) -> (u16, bool) {
+        st.with { mut s =>
+            s.requests.push(RecordedRequest {
+                endpoint: endpoint.clone(),
+                content_type: ct.clone(),
+                body: body.clone(),
+            })
+            (s.next_status, s.fail_network)
+        }
+    }
+
+    fn requests() -> Vec<RecordedRequest> {
+        st.with { mut s => s.requests.clone() }
+    }
+
+    fn set_status(code: u16) {
+        st.with { mut s => s.next_status = code }
+    }
+
+    fn set_fail_network(fail_net: bool) {
+        st.with { mut s => s.fail_network = fail_net }
+    }
+
+    fn set_enabled_check(on: bool) {
+        st.with { mut s => s.enabled_check = on }
+    }
+
+    fn is_enabled_check() -> bool {
+        st.with { mut s => s.enabled_check }
+    }
+
+    fn clear_requests() {
+        st.with { mut s => s.requests.clear() }
+    }
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(fv) {
+        if fv.as_str() is .Some(s) {
+            return move s
+        }
+    }
+    ""
+}
+
+priv fn field_bool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(fv) {
+        if fv.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    false
+}
+
+priv fn is_hex64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let b: [u8] = s
+    for i in 0u64..64u64 {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_uuid4(s: str) -> bool {
+    if s.len() != 36u64 {
+        return false
+    }
+    let b: [u8] = s
+    for i in 0u64..36u64 {
+        let c = b[i]
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if c != 45u8 {
+                return false
+            }
+        } else if i == 14u64 {
+            if c != 52u8 {
+                return false
+            }
+        } else if i == 19u64 {
+            if c != 56u8 && c != 57u8 && c != 97u8 && c != 98u8 {
+                return false
+            }
+        } else {
+            let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn extract_signal_types(reqs: [RecordedRequest]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in reqs {
+        let arr = try { std.json.Value.parse(r.body)? } catch {
+            std.json.Bad { .. } => continue
+        }
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(ev) {
+                let ts = field_str(ev, "type")
+                if !ts.is_empty() {
+                    out.push(move ts)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn test_options(state_file: str) -> Options {
+    Options {
+        app_id: "APP-ID",
+        endpoint: "http://127.0.0.1:9/v2/",
+        test_mode: true,
+        state_file: state_file.clone(),
+        app_version: "1.2.3",
+        channel: CHANNEL_DEV,
+        mode: MODE_CLIENT,
+        retry_after_ns: 20000000i64,
+        http_timeout_ns: 5000000000i64,
+    }
+}
+
+test "client_user SHA-256 and UUID v4 format" {
+    assert client_user("test") == "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    assert is_hex64(client_user("6f1c2a52-6f0e-4c1e-9a43-0d5f7a3b9e21"))
+
+    provide { std.sys.Random.Live } {
+        let u1 = new_uuid()?
+        let u2 = new_uuid()?
+        assert is_uuid4(u1)
+        assert is_uuid4(u2)
+        assert u1 != u2
+    }
+}
+
+test "codec_name and transport_kind match Go TestTransportKindAndCodecName" {
+    assert transport_kind("lan") == "lan"
+    assert transport_kind("lan-direct") == "lan"
+    assert transport_kind("tailscale-direct") == "tailscale_direct"
+    assert transport_kind("tailscale_relay") == "tailscale_relay"
+    assert transport_kind("tailscale-derp") == "tailscale_relay"
+    assert transport_kind("PathKind(9)") == "unknown"
+    assert transport_kind("") == "unknown"
+
+    assert codec_name("H.264") == "h264"
+    assert codec_name("avc") == "h264"
+    assert codec_name("HEVC") == "hevc"
+    assert codec_name("h265") == "hevc"
+    assert codec_name("hevc") == "hevc"
+    assert codec_name("AV1") == "av1"
+    assert codec_name("PyroWave") == "pyrowave"
+    assert codec_name("vp9") == "unknown"
+}
+
+test "options_for_this_build env overrides and official test_mode rule" {
+    provide { std.sys.Env.Test } {
+        let dev = options_for_this_build("/data", "0.1.0", false, MODE_CLIENT)
+        assert dev.test_mode
+        assert dev.channel == CHANNEL_DEV
+        assert dev.app_id == DEFAULT_APP_ID
+        assert dev.endpoint == DEFAULT_ENDPOINT
+        assert dev.state_file == "/data/telemetry.json"
+        assert dev.app_version == "0.1.0"
+        assert dev.mode == MODE_CLIENT
+
+        let rel = options_for_this_build("/data", "0.1.0", true, MODE_CLIENT)
+        assert !rel.test_mode
+        assert rel.channel == CHANNEL_RELEASE
+
+        std.sys.Env.Test.set("PLANCK_TELEMETRY_APP_ID", "QA-ID")
+        std.sys.Env.Test.set("PLANCK_TELEMETRY_ENDPOINT", "http://127.0.0.1:9/v2/")
+        std.sys.Env.Test.set("PLANCK_TELEMETRY_TEST_MODE", "1")
+        let qa = options_for_this_build("/data", "0.1.0", true, MODE_CLIENT)
+        assert qa.app_id == "QA-ID"
+        assert qa.endpoint == "http://127.0.0.1:9/v2/"
+        assert qa.test_mode
+        assert qa.channel == CHANNEL_RELEASE
+
+        std.sys.Env.Test.set("PLANCK_TELEMETRY_TEST_MODE", "false")
+        assert options_for_this_build("/data", "0.1.0", false, MODE_CLIENT).test_mode
+        assert !options_for_this_build("/data", "0.1.0", true, MODE_CLIENT).test_mode
+    }
+}
+
+test "signals follow TelemetryDeck v2 schema and strip PII" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, EnabledCheck.Always, MockSinkLayer(move make_mock_sink()), MockTransport } {
+        let o = test_options("/cfg/telemetry.json")
+        let c = Client.new(o, true)?
+        c.launched()
+        c.session_started(Session { mode: MODE_HOST, codec: "HEVC", transport: "tailscale-derp" })
+        c.session_started(Session { mode: "alice@example.com", codec: "Steam - Big Picture", transport: "100.101.102.103" })
+        c.session_ended(Session { mode: MODE_CLIENT, codec: "H.264", transport: "tailscale-direct" })
+        assert c.flush()
+
+        let reqs = MockSinkCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].content_type == "application/json; charset=utf-8"
+
+        assert !reqs[0u64].body.contains("alice@example.com")
+        assert !reqs[0u64].body.contains("Steam - Big Picture")
+        assert !reqs[0u64].body.contains("100.101.102.103")
+
+        let st = load_state("/cfg/telemetry.json")
+        assert is_uuid4(st.install_id)
+        assert st.first_launch_sent
+
+        let arr = std.json.Value.parse(reqs[0u64].body)?
+        assert arr.len() == 5u64
+        let typs = extract_signal_types(reqs.view_of())
+        assert typs[0u64] == TYPE_INSTALLED
+        assert typs[1u64] == TYPE_LAUNCHED
+        assert typs[2u64] == TYPE_SESSION_STARTED
+        assert typs[3u64] == TYPE_SESSION_STARTED
+        assert typs[4u64] == TYPE_SESSION_ENDED
+
+        let want_cu = client_user(st.install_id)
+        for i in 0u64..5u64 {
+            let sig = arr.at_view(i)
+            assert sig is .Some(_)
+            if sig is .Some(sv) {
+                assert field_str(sv, "appID") == "APP-ID"
+                assert field_bool(sv, "isTestMode")
+                assert field_str(sv, "clientUser") == want_cu
+                assert field_str(sv, "sessionID") == c.session_id
+                let p_opt = sv.get_view("payload")
+                assert p_opt is .Some(_)
+                if p_opt is .Some(p) {
+                    assert field_str(p, "os") == platform_os()
+                    assert field_str(p, "arch") == platform_arch()
+                    assert field_str(p, "appVersion") == "1.2.3"
+                    assert field_str(p, "buildChannel") == CHANNEL_DEV
+                    assert field_str(p, "platform") == PLATFORM_TAG
+                }
+            }
+        }
+        if arr.at_view(2u64) is .Some(s2) {
+            if s2.get_view("payload") is .Some(p2) {
+                assert field_str(p2, "mode") == "host"
+                assert field_str(p2, "codec") == "hevc"
+                assert field_str(p2, "transportKind") == "tailscale_relay"
+            }
+        }
+        if arr.at_view(3u64) is .Some(s3) {
+            if s3.get_view("payload") is .Some(p3) {
+                assert field_str(p3, "mode") == "unknown"
+                assert field_str(p3, "codec") == "unknown"
+                assert field_str(p3, "transportKind") == "unknown"
+            }
+        }
+        if arr.at_view(4u64) is .Some(s4) {
+            if s4.get_view("payload") is .Some(p4) {
+                assert field_str(p4, "mode") == "client"
+                assert field_str(p4, "codec") == "h264"
+                assert field_str(p4, "transportKind") == "tailscale_direct"
+            }
+        }
+    }
+}
+
+test "installed sent once per install and retries on 502/503" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, EnabledCheck.Always, MockSinkLayer(move make_mock_sink()), MockTransport } {
+        let o = test_options("/cfg/telemetry.json")
+
+        MockSinkCtrl.set_status(503u16)
+        let c1 = Client.new(o, true)?
+        c1.launched()
+        c1.launched()
+        assert !c1.flush()
+        assert !load_state("/cfg/telemetry.json").first_launch_sent
+        assert c1.queued_len() == 2u64
+
+        MockSinkCtrl.set_status(200u16)
+        MockSinkCtrl.clear_requests()
+        assert c1.flush()
+        assert load_state("/cfg/telemetry.json").first_launch_sent
+        let typs1 = extract_signal_types(MockSinkCtrl.requests().view_of())
+        assert typs1.len() == 2u64
+        assert typs1[0u64] == TYPE_INSTALLED
+        assert typs1[1u64] == TYPE_LAUNCHED
+
+        let first_id = load_state("/cfg/telemetry.json").install_id
+        MockSinkCtrl.clear_requests()
+        let c2 = Client.new(o, true)?
+        c2.launched()
+        assert c2.flush()
+        let typs2 = extract_signal_types(MockSinkCtrl.requests().view_of())
+        assert typs2.len() == 1u64
+        assert typs2[0u64] == TYPE_LAUNCHED
+        assert load_state("/cfg/telemetry.json").install_id == first_id
+    }
+}
+
+test "off and empty AppID send nothing and turning back on works" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, EnabledCheck.Always, MockSinkLayer(move make_mock_sink()), MockTransport } {
+        let o = test_options("/cfg/off.json")
+        let c = Client.new(o, false)?
+        assert !c.active()
+        c.launched()
+        c.session_started(Session { mode: MODE_CLIENT, codec: "AV1", transport: "lan-direct" })
+        assert c.flush()
+        assert MockSinkCtrl.requests().is_empty()
+        assert !std.sys.Fs.exists("/cfg/off.json")?
+
+        c.set_enabled(true)
+        c.launched()
+        assert c.flush()
+        let typs = extract_signal_types(MockSinkCtrl.requests().view_of())
+        assert typs.len() == 2u64 && typs[0u64] == TYPE_INSTALLED && typs[1u64] == TYPE_LAUNCHED
+
+        MockSinkCtrl.clear_requests()
+        let empty_opts = test_options("/cfg/empty.json")
+        empty_opts.app_id = "   "
+        let ce = Client.new(empty_opts, true)?
+        assert !ce.active()
+        ce.launched()
+        assert ce.flush()
+        assert MockSinkCtrl.requests().is_empty()
+    }
+}
+
+test "network timeout keeps claim, turning off drops queued retries, queue capped at 50" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, EnabledCheck.Always, MockSinkLayer(move make_mock_sink()), MockTransport } {
+        let o = test_options("/cfg/neterr.json")
+        MockSinkCtrl.set_fail_network(true)
+        let c = Client.new(o, true)?
+        c.launched()
+        assert !c.flush()
+        assert load_state("/cfg/neterr.json").first_launch_sent
+
+        MockSinkCtrl.set_fail_network(false)
+        MockSinkCtrl.set_status(503u16)
+        assert !c.flush()
+        assert load_state("/cfg/neterr.json").first_launch_sent
+
+        c.set_enabled(false)
+        assert c.queued_len() == 0u64
+        c.set_enabled(true)
+        MockSinkCtrl.clear_requests()
+        MockSinkCtrl.set_status(200u16)
+        assert c.flush()
+        assert MockSinkCtrl.requests().is_empty()
+
+        for _ in 0u64..70u64 {
+            c.session_started(Session { mode: MODE_CLIENT, codec: "HEVC", transport: "lan" })
+        }
+        assert c.queued_len() == MAX_QUEUED
+    }
+}
+
+test "dynamic EnabledCheck turning off drops queue before send" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, MockSinkLayer(move make_mock_sink()), MockEnabledCheck, MockTransport } {
+        let o = test_options("/cfg/dyn.json")
+        MockSinkCtrl.set_status(503u16)
+        let c = Client.new(o, true)?
+        c.launched()
+        assert !c.flush()
+        assert MockSinkCtrl.requests().len() == 1u64
+
+        MockSinkCtrl.set_enabled_check(false)
+        MockSinkCtrl.set_status(200u16)
+        assert c.flush()
+        assert MockSinkCtrl.requests().len() == 1u64
+        assert !c.active()
+    }
+}
+
+test "two concurrent clients on one state file count app.installed once" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        EnabledCheck.Always,
+        MockSinkLayer(move make_mock_sink()),
+        MockTransport,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("planck-telemetry-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let state_path = tmp.join("telemetry.json")?
+
+        let (ok_a, ok_b) = scope {
+            let ta = fork {
+                let c = Client.new(test_options(state_path), true)?
+                c.launched()
+                c.flush()
+            }
+            let tb = fork {
+                let c = Client.new(test_options(state_path), true)?
+                c.launched()
+                c.flush()
+            }
+            let ra = std.tasks.Task.join(move ta)
+            let rb = std.tasks.Task.join(move tb)
+            (
+                match ra { .Ok(v) => v, .Err(_) => false },
+                match rb { .Ok(v) => v, .Err(_) => false },
+            )
+        }
+        assert ok_a
+        assert ok_b
+
+        let typs = extract_signal_types(MockSinkCtrl.requests().view_of())
+        let installed: u64 = 0u64
+        for t in typs {
+            if t == TYPE_INSTALLED {
+                installed += 1u64
+            }
+        }
+        assert installed == 1u64
+        assert typs.len() == 3u64
+        assert !std.sys.Fs.exists("${state_path}.lock")?
+        let st = std.sys.Fs.stat(state_path)?
+        if st.mode != 0u16 {
+            assert (st.mode & 0o777u16) == 0o600u16
+        }
+
+        let sc = SharedClient.new(test_options(state_path), true)?
+        defer SharedClient.release(move sc)
+        assert sc.active()
+        sc.session_started(Session { mode: MODE_CLIENT, codec: "AV1", transport: "lan" })
+        assert sc.queued_len() == 1u64
+        assert sc.flush()
+        assert sc.queued_len() == 0u64
+        sc.set_enabled(false)
+        assert !sc.active()
+    }
+}
+
+test "real HttpTransport posts to local loopback HTTP server" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.tasks.PoolTasks,
+        EnabledCheck.Always,
+        HttpTransport,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let o = test_options("/cfg/loopback.json")
+        o.endpoint = "http://127.0.0.1:$port/v2/"
+        let c = Client.new(o, true)?
+
+        let got_req = scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let buf = std.bytes.Bytes.with_capacity(2048u64)
+                while buf.len() < 65536u64 {
+                    let n = std.sys.Net.recv_upto(conn, mut buf, 2048u64)?
+                    if n == 0u64 {
+                        break
+                    }
+                }
+                let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                let reply_b: [u8] = reply
+                std.sys.Net.send(conn, reply_b)?
+                buf.into_str_lossy()
+            }
+
+            c.launched()
+            assert c.flush()
+
+            std.tasks.Task.join(move srv)
+        }
+
+        let raw_http = match move got_req {
+            .Ok(s) => move s
+            .Err(_) => {
+                std.test.fail_msg("loopback server failed")
+                ""
+            }
+        }
+        assert raw_http.starts_with("POST /v2/ HTTP/1.1\r\n")
+        assert raw_http.contains("Content-Type: application/json; charset=utf-8\r\n")
+        assert raw_http.contains("\"appID\":\"APP-ID\"")
+        assert raw_http.contains("\"type\":\"app.installed\"")
+        assert raw_http.contains("\"type\":\"app.launched\"")
+
+        let https_res = try {
+            Transport.post(DEFAULT_ENDPOINT, "application/json; charset=utf-8", std.bytes.of_str("[]").view_of(), 1000000000i64)?
+            false
+        } catch {
+            TransportError.UnsupportedScheme { scheme } => scheme == "https"
+            TransportError.InvalidUrl { .. } | TransportError.Network { .. } | TransportError.Status { .. } => false
+        }
+        assert https_res
+    }
+}
+
+test "installed is not sent when claim cannot be saved (state_file is a directory)" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        EnabledCheck.Always,
+        MockSinkLayer(move make_mock_sink()),
+        MockTransport,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("planck-telemetry-dir-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let state_path = tmp.join("telemetry.json")?
+        std.sys.Fs.make_dir_all("${state_path}/x")?
+        let o = test_options(state_path)
+        let c = Client.new(o, true)?
+        c.launched()
+        assert c.flush()
+        let typs = extract_signal_types(MockSinkCtrl.requests().view_of())
+        assert typs.len() == 1u64
+        assert typs[0u64] == TYPE_LAUNCHED
+    }
+}
