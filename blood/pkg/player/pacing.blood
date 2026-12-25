@@ -1,0 +1,198 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Present pacing mode and display refresh clock (`pkg/player/pacing.go`).
+namespace planck.player
+
+/// Controls when the present thread shows each decoded picture.
+@derive(Copy, Eq, Show)
+pub enum Pacing {
+    /// Shows each picture as soon as it is decoded; a newer picture replaces
+    /// an unshown one in the mailbox.
+    LowestLatency,
+    /// Shows one picture per display refresh in step with the locked refresh
+    /// clock, falling back to `LowestLatency` until locked or on VRR displays.
+    Smooth,
+}
+
+/// How many pictures wait for their refresh under `Pacing.Smooth`.
+pub const SMOOTH_QUEUE: u64 = 2u64
+/// Steady backlog ticks before dropping the oldest waiting picture.
+pub const CATCH_UP_TICKS: i64 = 60i64
+/// Consecutive on-grid refreshes required to lock the vsync clock.
+pub const LOCK_FITS: i64 = 8i64
+pub const FIT_TOLERANCE_NS: i64 = 500_000i64
+pub const MIN_REFRESH_NS: i64 = 2_000_000i64
+pub const MAX_REFRESH_NS: i64 = 1_000_000_000i64 / 23i64
+pub const START_LEAD_NS: i64 = 3_000_000i64
+pub const MIN_LEAD_NS: i64 = 1_000_000i64
+pub const LEAD_STEP_NS: i64 = 500_000i64
+pub const LEAD_DRIFT_NS: i64 = 20_000i64
+
+priv const TARGET_RING: u64 = 8u64
+
+@derive(Copy, Eq, Show)
+priv struct VsyncTarget {
+    tag: i64 = 0i64,
+    at: i64 = 0i64,
+}
+
+/// Display refresh estimator driven by presentation completion timestamps.
+/// Pure zero-allocation value type suitable for direct use or mutex wrapping.
+@derive(Eq, Show)
+pub struct VsyncState {
+    pub period: i64 = 0i64,
+    pub anchor: i64 = 0i64,
+    pub fits: i64 = 0i64,
+    pub lead: i64 = 0i64,
+    pub nominal: i64 = 0i64,
+    priv targets: [VsyncTarget; 8] = [VsyncTarget {}; 8],
+}
+
+pub fn VsyncState.new() -> VsyncState {
+    VsyncState {}
+}
+
+/// Sets the display's nominal refresh period in nanoseconds (`0` when unknown).
+pub fn VsyncState.set_nominal(mut c: VsyncState, ns: i64) {
+    c.nominal = ns
+    let p = c.fold(c.period)
+    if c.period > 0i64 && p != c.period {
+        c.period = 0i64
+        c.fits = 0i64
+    }
+}
+
+/// Folds a measured refresh delta `d` onto the display's nominal refresh period
+/// via `planck.phaselock.harmonic`, returning `0` when shorter than nominal.
+pub fn VsyncState.fold(c: VsyncState, d: i64) -> i64 {
+    let (p, ok) = planck.phaselock.harmonic(d, c.nominal, FIT_TOLERANCE_NS)
+    if !ok {
+        return 0i64
+    }
+    p
+}
+
+/// Shortest acceptable interval between refreshes (prevents harmonic lock at
+/// 2x/3x display rate from off-grid compositor frames).
+pub fn VsyncState.shortest(c: VsyncState) -> i64 {
+    let floor = c.nominal - FIT_TOLERANCE_NS
+    if floor > MIN_REFRESH_NS { floor } else { MIN_REFRESH_NS }
+}
+
+/// Records the timestamp `t` (ns) at which the picture tagged `tag` reached
+/// the screen, updating lead and refresh period estimate.
+pub fn VsyncState.observe(mut c: VsyncState, tag: i64, t: i64) {
+    if c.lead == 0i64 {
+        c.lead = START_LEAD_NS
+    }
+    let idx = tag.to_u64() % TARGET_RING
+    let tg = c.targets[idx]
+    if tg.at != 0i64 && tg.tag == tag && c.period > 0i64 {
+        let late = t - tg.at
+        if late > c.period / 2i64 {
+            let next_lead = c.lead + LEAD_STEP_NS
+            let cap_lead = c.period - MIN_LEAD_NS
+            c.lead = if next_lead < cap_lead { next_lead } else { cap_lead }
+        } else if late < c.period / 4i64 {
+            let next_lead = c.lead - LEAD_DRIFT_NS
+            c.lead = if next_lead > MIN_LEAD_NS { next_lead } else { MIN_LEAD_NS }
+        }
+    }
+    if t <= c.anchor {
+        return
+    }
+    if c.anchor == 0i64 {
+        c.anchor = t
+        return
+    }
+    let d = t - c.anchor
+    c.anchor = t
+    let lo = c.shortest()
+    if c.period == 0i64 {
+        if d >= lo && d <= MAX_REFRESH_NS {
+            c.period = c.fold(d)
+        }
+        return
+    }
+    let k = (d + c.period / 2i64) / c.period
+    if k < 1i64 {
+        if d >= lo {
+            c.period = c.fold(d)
+        }
+        c.fits = 0i64
+        return
+    }
+    let resid = d - k * c.period
+    if resid > FIT_TOLERANCE_NS || resid < -FIT_TOLERANCE_NS {
+        c.fits = 0i64
+        if k == 1i64 && d >= lo && d <= MAX_REFRESH_NS {
+            c.period = c.fold(d)
+        }
+        return
+    }
+    c.period += (resid / k) / 8i64
+    c.fits += 1i64
+}
+
+/// Returns `(start_ns, refresh_ns, locked)` for the first refresh achievable
+/// after `now_ns`.
+pub fn VsyncState.deadline(c: VsyncState, now_ns: i64) -> (i64, i64, bool) {
+    if c.fits < LOCK_FITS {
+        return (0i64, 0i64, false)
+    }
+    let lead = c.lead
+    let at = now_ns + lead
+    let n = (at - c.anchor + c.period - 1i64) / c.period
+    let refresh = c.anchor + n * c.period
+    (refresh - lead, refresh, true)
+}
+
+/// Returns `(period_ns, anchor_ns, locked)` of the current refresh grid.
+pub fn VsyncState.grid(c: VsyncState) -> (i64, i64, bool) {
+    (c.period, c.anchor, c.fits >= LOCK_FITS)
+}
+
+/// Records that picture `tag` is aimed at the refresh at `at_ns`.
+pub fn VsyncState.aim(mut c: VsyncState, tag: i64, at_ns: i64) {
+    let idx = tag.to_u64() % TARGET_RING
+    c.targets[idx] = VsyncTarget { tag, at: at_ns }
+}
+
+/// Thread-safe display refresh clock wrapping `VsyncState` in an inline zero-heap mutex.
+pub linear struct VsyncClock {
+    priv mu: std.sync.Mutex<VsyncState>,
+}
+
+pub fn VsyncClock.new() -> VsyncClock {
+    VsyncClock { mu: std.sync.Mutex.new(VsyncState.new()) }
+}
+
+pub fn VsyncClock.set_nominal(c: VsyncClock, ns: i64) {
+    c.mu.with { mut st => st.set_nominal(ns) }
+}
+
+pub fn VsyncClock.observe(c: VsyncClock, tag: i64, t: i64) {
+    c.mu.with { mut st => st.observe(tag, t) }
+}
+
+pub fn VsyncClock.deadline(c: VsyncClock, now_ns: i64) -> (i64, i64, bool) {
+    c.mu.with { st => st.deadline(now_ns) }
+}
+
+pub fn VsyncClock.grid(c: VsyncClock) -> (i64, i64, bool) {
+    c.mu.with { st => st.grid() }
+}
+
+pub fn VsyncClock.aim(c: VsyncClock, tag: i64, at_ns: i64) {
+    c.mu.with { mut st => st.aim(tag, at_ns) }
+}
+
+pub fn VsyncClock.snapshot(c: VsyncClock) -> VsyncState {
+    c.mu.with { st => st.clone() }
+}
+
+pub fn VsyncClock.close(move c: VsyncClock) {
+    let VsyncClock { mu } = move c
+    let _ = std.sync.Mutex.into_inner(move mu)
+}

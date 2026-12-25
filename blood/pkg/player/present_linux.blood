@@ -1,0 +1,448 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Linux GPU DMA-BUF + EGL/GLES2/GBM headless/offscreen presenter and FFI
+/// bindings (`pkg/player/present_linux.go`).
+namespace planck.player
+
+/// Native FFI service for the Linux EGL/GLES2+GBM presenter shim.
+/// All extern symbols are `priv` and wrapped by safe Blood methods below.
+pub shareable extern service Native {
+    priv fn mono_ns() -> u64 = "planck_present_mono_ns"
+    priv fn sleep_ns(ns: u64) = "planck_present_sleep_ns"
+
+    priv fn dmabuf_abi_info(
+        mut fourccs: [u32],
+        mut layout: [u64],
+    ) -> i32 = "planck_present_dmabuf_abi_info"
+
+    priv fn open(
+        render_node: [u8],
+        width: u32,
+        height: u32,
+        scale: f64,
+        mut caps: u32,
+        mut err_out: [u8],
+    ) -> Option<std.ffi.MutPtr<u8>> = "planck_present_open"
+
+    priv fn resize(
+        ctx: std.ffi.MutPtr<u8>,
+        width: u32,
+        height: u32,
+        mut err_out: [u8],
+    ) -> i32 = "planck_present_resize"
+
+    priv fn set_overlay_atlas(
+        ctx: std.ffi.MutPtr<u8>,
+        pix: [u8],
+        w: u32,
+        h: u32,
+        mut err_out: [u8],
+    ) -> i32 = "planck_present_set_overlay_atlas"
+
+    priv fn set_overlay(
+        ctx: std.ffi.MutPtr<u8>,
+        packed_rects: [f32],
+        count: u32,
+    ) -> i32 = "planck_present_set_overlay"
+
+    priv fn present_bgra(
+        ctx: std.ffi.MutPtr<u8>,
+        pixels: [u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        pts: i64,
+        mut presented_ns: u64,
+        mut err_out: [u8],
+    ) -> i32 = "planck_present_bgra"
+
+    priv fn present_dmabuf(
+        ctx: std.ffi.MutPtr<u8>,
+        fourcc: u32,
+        modifier: u64,
+        width: u32,
+        height: u32,
+        planes: u32,
+        fds: [i32],
+        offsets: [u32],
+        pitches: [u32],
+        pts: i64,
+        mut presented_ns: u64,
+        mut err_out: [u8],
+    ) -> i32 = "planck_present_dmabuf"
+
+    priv fn present_test_gbm_dmabuf(
+        ctx: std.ffi.MutPtr<u8>,
+        width: u32,
+        height: u32,
+        r: u8,
+        g: u8,
+        b: u8,
+        pts: i64,
+        mut presented_ns: u64,
+        mut err_out: [u8],
+    ) -> i32 = "planck_present_test_gbm_dmabuf"
+
+    priv fn read_pixel(
+        ctx: std.ffi.MutPtr<u8>,
+        x: u32,
+        y: u32,
+        mut rgba_out: [u8],
+        mut err_out: [u8],
+    ) -> i32 = "planck_present_read_pixel"
+
+    priv fn close(ctx: std.ffi.MutPtr<u8>) = "planck_present_close"
+}
+
+priv const PRESENT_OK: i32 = 0i32
+priv const PRESENT_ERR_UNSUP: i32 = -3i32
+
+/// Error returned by `planck.player` operations.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub detail: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Closed,
+    NoFrame,
+    Unsupported,
+    Present,
+    Invalid,
+    Backend,
+}
+
+priv fn cstr_to_str(buf: [u8]) -> str {
+    let n: u64 = 0u64
+    while n < buf.len() && buf[n] != 0u8 {
+        n += 1u64
+    }
+    if n == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_lossy(buf[0u64..n])
+}
+
+/// Monotonic clock reading in nanoseconds (matching `screenNow` / `gpusurface.Now`).
+pub fn screen_now_ns() -> i64 needs { Native } {
+    Native.mono_ns().to_i64()
+}
+
+/// Sleeps for `ns` nanoseconds using POSIX `nanosleep`.
+pub fn sleep_ns(ns: u64) needs { Native } {
+    Native.sleep_ns(ns)
+}
+
+/// C-side `DmaBuf` ABI layout descriptor for verifying compatibility between
+/// `planck.capture.DmaBuf`, `drm_fourcc.h`, and the Linux GPU presenter.
+@derive(Eq, Show)
+pub struct DmaBufAbiInfo {
+    pub fourcc_nv12: u32,
+    pub fourcc_p010: u32,
+    pub fourcc_xrgb8888: u32,
+    pub fourcc_argb8888: u32,
+    pub fourcc_xbgr8888: u32,
+    pub fourcc_abgr8888: u32,
+    pub struct_size: u64,
+    pub off_fourcc: u64,
+    pub off_modifier: u64,
+    pub off_width: u64,
+    pub off_height: u64,
+    pub off_planes: u64,
+    pub off_fds: u64,
+    pub off_offsets: u64,
+    pub off_pitches: u64,
+    pub off_cpu_ptr: u64,
+    pub off_memory: u64,
+    pub off_serial: u64,
+}
+
+/// Reads the C-side `drm_fourcc.h` constants and `planck_dmabuf_c_layout`
+/// offsets from the compiled Linux presenter shim.
+pub fn dmabuf_abi_info() -> DmaBufAbiInfo needs { Native } fails { Error } {
+    let fourccs = [0u32; 6]
+    let layout = [0u64; 12]
+    let rc = Native.dmabuf_abi_info(mut fourccs, mut layout)
+    if rc != PRESENT_OK {
+        fail Error { kind: .Invalid, detail: "presenter: dmabuf_abi_info failed" }
+    }
+    DmaBufAbiInfo {
+        fourcc_nv12: fourccs[0u64],
+        fourcc_p010: fourccs[1u64],
+        fourcc_xrgb8888: fourccs[2u64],
+        fourcc_argb8888: fourccs[3u64],
+        fourcc_xbgr8888: fourccs[4u64],
+        fourcc_abgr8888: fourccs[5u64],
+        struct_size: layout[0u64],
+        off_fourcc: layout[1u64],
+        off_modifier: layout[2u64],
+        off_width: layout[3u64],
+        off_height: layout[4u64],
+        off_planes: layout[5u64],
+        off_fds: layout[6u64],
+        off_offsets: layout[7u64],
+        off_pitches: layout[8u64],
+        off_cpu_ptr: layout[9u64],
+        off_memory: layout[10u64],
+        off_serial: layout[11u64],
+    }
+}
+
+/// Capabilities reported by an open `LinuxPresenter`.
+@derive(Copy, Eq, Show)
+pub struct PresenterCaps {
+    pub using_gbm: bool,
+    pub dmabuf_import: bool,
+    pub dmabuf_modifiers: bool,
+    pub external_oes: bool,
+}
+
+/// Linear Linux EGL/GLES2+GBM GPU presenter supporting zero-copy `DmaBuf`
+/// import, BGRA CPU upload fallback, and rounded-rect / glyph-atlas HUD
+/// compositing into an offscreen GPU render target.
+pub linear struct LinuxPresenter {
+    priv ptr: std.ffi.MutPtr<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub caps: PresenterCaps,
+    priv packed_overlay: [f32; 832],
+}
+
+/// Opens a headless GBM/EGL/GLES2 presenter on `render_node` (empty string
+/// defaults to `/dev/dri/renderD128`, falling back to surfaceless Mesa).
+pub fn LinuxPresenter.open(render_node: str, width: u32, height: u32, scale: f64) -> LinuxPresenter needs { Native } fails { Error } {
+    let node_bytes: [u8] = render_node
+    let caps_bits: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let .Some(ptr) = Native.open(
+        node_bytes,
+        width,
+        height,
+        scale,
+        mut caps_bits,
+        mut err_buf.slice_mut(0u64, 256u64),
+    ) else {
+        let msg = cstr_to_str(err_buf.view_of())
+        fail Error {
+            kind: .Backend,
+            detail: if msg.is_empty() { "presenter: failed to open EGL/GBM context" } else { msg },
+        }
+    }
+    LinuxPresenter {
+        ptr,
+        width,
+        height,
+        scale: if scale > 0.0 { scale } else { 1.0 },
+        caps: PresenterCaps {
+            using_gbm: (caps_bits & 1u32) != 0u32,
+            dmabuf_import: (caps_bits & 2u32) != 0u32,
+            dmabuf_modifiers: (caps_bits & 4u32) != 0u32,
+            external_oes: (caps_bits & 8u32) != 0u32,
+        },
+        packed_overlay: [0.0f32; 832],
+    }
+}
+
+/// Resizes the presenter's GPU framebuffer.
+pub fn LinuxPresenter.resize(mut p: LinuxPresenter, width: u32, height: u32) needs { Native } fails { Error } {
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.resize(p.ptr, width, height, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != PRESENT_OK {
+        let msg = cstr_to_str(err_buf.view_of())
+        fail Error { kind: .Present, detail: if msg.is_empty() { "presenter: resize failed" } else { msg } }
+    }
+    p.width = width
+    p.height = height
+}
+
+/// Uploads the HUD R8 glyph coverage atlas (`w * h` bytes) to a GL texture.
+pub fn LinuxPresenter.set_overlay_atlas(p: LinuxPresenter, pix: [u8], w: u32, h: u32) needs { Native } fails { Error } {
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.set_overlay_atlas(p.ptr, pix, w, h, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != PRESENT_OK {
+        let msg = cstr_to_str(err_buf.view_of())
+        fail Error { kind: .Present, detail: if msg.is_empty() { "presenter: set_overlay_atlas failed" } else { msg } }
+    }
+}
+
+/// Packs and uploads `rects[0..count]` into the presenter's overlay slot with
+/// zero heap allocations.
+pub fn LinuxPresenter.set_overlay(mut p: LinuxPresenter, rects: [OverlayRect], count: u64) needs { Native } fails { Error } {
+    let n = if count > HUD_MAX_RECTS { HUD_MAX_RECTS } else { count }
+    let lim = if n > rects.len() { rects.len() } else { n }
+    for i in 0u64..lim {
+        let r = rects[i]
+        let base = i * 13u64
+        p.packed_overlay[base + 0u64] = r.x
+        p.packed_overlay[base + 1u64] = r.y
+        p.packed_overlay[base + 2u64] = r.w
+        p.packed_overlay[base + 3u64] = r.h
+        p.packed_overlay[base + 4u64] = r.radius
+        p.packed_overlay[base + 5u64] = r.color[0u64]
+        p.packed_overlay[base + 6u64] = r.color[1u64]
+        p.packed_overlay[base + 7u64] = r.color[2u64]
+        p.packed_overlay[base + 8u64] = r.color[3u64]
+        p.packed_overlay[base + 9u64] = r.uv[0u64]
+        p.packed_overlay[base + 10u64] = r.uv[1u64]
+        p.packed_overlay[base + 11u64] = r.uv[2u64]
+        p.packed_overlay[base + 12u64] = r.uv[3u64]
+    }
+    let rc = Native.set_overlay(p.ptr, p.packed_overlay, lim.to_u32())
+    if rc != PRESENT_OK {
+        fail Error { kind: .Present, detail: "presenter: set_overlay failed" }
+    }
+}
+
+/// Applies the atlas and/or overlay rects produced by a `HudLayout` update.
+pub fn LinuxPresenter.sync_hud(mut p: LinuxPresenter, hud: HudLayout, upd: HudUpdate) needs { Native } fails { Error } {
+    if upd.atlas_changed && hud.font.aw > 0i32 && hud.font.ah > 0i32 {
+        p.set_overlay_atlas(hud.font.atlas.view_of(), hud.font.aw.to_u32(), hud.font.ah.to_u32())?
+    }
+    if upd.overlay_changed {
+        p.set_overlay(hud.rects, hud.rect_count)?
+    }
+}
+
+/// Presents a CPU-resident BGRA/BGRX frame (fallback for non-DMA-BUF sources)
+/// and returns the presentation completion timestamp in nanoseconds.
+pub fn LinuxPresenter.present_bgra(
+    p: LinuxPresenter,
+    pixels: [u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    pts: i64,
+) -> i64 needs { Native } fails { Error } {
+    let presented_ns: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.present_bgra(
+        p.ptr,
+        pixels,
+        width,
+        height,
+        stride,
+        pts,
+        mut presented_ns,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != PRESENT_OK {
+        let msg = cstr_to_str(err_buf.view_of())
+        fail Error { kind: .Present, detail: if msg.is_empty() { "presenter: present_bgra failed" } else { msg } }
+    }
+    presented_ns.to_i64()
+}
+
+/// Imports and renders a zero-copy Linux `planck.capture.DmaBuf` through
+/// `EGL_LINUX_DMA_BUF_EXT` + GLES2/3 and returns the presentation timestamp.
+pub fn LinuxPresenter.present_dmabuf(
+    p: LinuxPresenter,
+    buf: planck.capture.DmaBuf,
+    pts: i64,
+) -> i64 needs { Native } fails { Error } {
+    let presented_ns: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.present_dmabuf(
+        p.ptr,
+        buf.fourcc,
+        buf.modifier,
+        buf.width,
+        buf.height,
+        buf.planes,
+        buf.fds,
+        buf.offsets,
+        buf.pitches,
+        pts,
+        mut presented_ns,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != PRESENT_OK {
+        let msg = cstr_to_str(err_buf.view_of())
+        let kind: Error.Kind = if rc == PRESENT_ERR_UNSUP { .Unsupported } else { .Present }
+        fail Error { kind, detail: if msg.is_empty() { "presenter: present_dmabuf failed" } else { msg } }
+    }
+    presented_ns.to_i64()
+}
+
+/// Presents a `planck.decode_vaapi.DecodedFrame` by attempting zero-copy
+/// DMA-BUF export first and falling back to BGRA CPU readback when DMA-BUF
+/// import is unsupported.
+pub fn LinuxPresenter.present_vaapi_frame(
+    p: LinuxPresenter,
+    mut dec: planck.decode_vaapi.Decoder,
+    f: planck.decode_vaapi.DecodedFrame,
+    mut scratch_bgra: std.bytes.Bytes,
+) -> i64 needs { Native, planck.decode_vaapi.Native } fails { Error } {
+    if p.caps.dmabuf_import {
+        let exp = try dec.export_dmabuf(f)
+        if exp is .Ok(dmabuf) {
+            if dmabuf.has_fds() {
+                let pres = try p.present_dmabuf(dmabuf, f.pts)
+                if pres is .Ok(ts) {
+                    return ts
+                }
+            }
+        }
+    }
+    scratch_bgra.clear()
+    let rb = try dec.readback_bgra(f, mut scratch_bgra)
+    if rb is .Err(e) {
+        fail Error { kind: .Present, detail: e.detail }
+    }
+    p.present_bgra(scratch_bgra.view_of(), f.width, f.height, f.width * 4u32, f.pts)?
+}
+
+/// Allocates a real GBM buffer object on the active DRM render node, writes a
+/// solid `(r, g, b)` frame, exports its DMA-BUF fd, and presents it through
+/// `present_dmabuf` (with active HUD overlay).
+pub fn LinuxPresenter.present_gbm_solid(
+    p: LinuxPresenter,
+    width: u32,
+    height: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    pts: i64,
+) -> i64 needs { Native } fails { Error } {
+    let presented_ns: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.present_test_gbm_dmabuf(
+        p.ptr,
+        width,
+        height,
+        r,
+        g,
+        b,
+        pts,
+        mut presented_ns,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != PRESENT_OK {
+        let msg = cstr_to_str(err_buf.view_of())
+        let kind: Error.Kind = if rc == PRESENT_ERR_UNSUP { .Unsupported } else { .Present }
+        fail Error { kind, detail: if msg.is_empty() { "presenter: GBM DMA-BUF present failed" } else { msg } }
+    }
+    presented_ns.to_i64()
+}
+
+/// Reads the RGBA pixel at top-down coordinates `(x, y)` from the presenter's
+/// offscreen framebuffer (used by headless verification tests).
+pub fn LinuxPresenter.read_pixel(p: LinuxPresenter, x: u32, y: u32) -> [u8; 4] needs { Native } fails { Error } {
+    let rgba = [0u8; 4]
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.read_pixel(p.ptr, x, y, mut rgba, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != PRESENT_OK {
+        let msg = cstr_to_str(err_buf.view_of())
+        fail Error { kind: .Present, detail: if msg.is_empty() { "presenter: read_pixel failed" } else { msg } }
+    }
+    rgba
+}
+
+/// Releases GL/EGL/GBM resources and closes the DRM render node fd.
+pub fn LinuxPresenter.close(move p: LinuxPresenter) needs { Native } {
+    let LinuxPresenter { ptr, .. } = move p
+    Native.close(ptr)
+}

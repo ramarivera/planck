@@ -1,0 +1,690 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Decoupled video player mailbox, phase/pacing coordinator, and concurrent
+/// present-worker runtime (`pkg/player/player.go`).
+namespace planck.player
+
+/// Ready-timestamp ring capacity matching `pkg/player.readyRing`.
+pub const READY_RING: u64 = 64u64
+/// Settle window (500 ms) after `reset_phase` before new screen times count.
+pub const PHASE_SETTLE_NS: i64 = 500_000_000i64
+
+/// One picture's decode and present timings in nanoseconds.
+@derive(Copy, Eq, Show)
+pub struct Timing {
+    pub pts: i64 = 0i64,
+    pub decode_ns: i64 = 0i64,
+    pub present_ns: i64 = 0i64,
+}
+
+/// Counters tracking player decode, mailbox superseding, and present work.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub pictures: i64 = 0i64,
+    pub no_picture: i64 = 0i64,
+    pub format_changes: i64 = 0i64,
+    pub presented: i64 = 0i64,
+    pub superseded: i64 = 0i64,
+    pub present_errors: i64 = 0i64,
+}
+
+/// Decoded picture handle carried through the player's mailbox to the present
+/// thread (`surface == 0` represents an empty slot).
+@derive(Copy, Eq, Show)
+pub struct PlayerFrame {
+    pub surface: u64 = 0u64,
+    pub ref_id: u64 = 0u64,
+    pub slot: u32 = 0u32,
+    pub format: planck.capture.Format = .Nv12,
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub pts: i64 = 0i64,
+    pub latency_ns: i64 = 0i64,
+}
+
+pub fn PlayerFrame.empty() -> PlayerFrame {
+    PlayerFrame {}
+}
+
+pub fn PlayerFrame.is_present(f: PlayerFrame) -> bool {
+    f.surface != 0u64
+}
+
+/// Wraps a `planck.decode_vaapi.DecodedFrame` into a `PlayerFrame`.
+pub fn PlayerFrame.from_decoded(f: planck.decode_vaapi.DecodedFrame) -> PlayerFrame {
+    PlayerFrame {
+        surface: f.surface_id.to_u64() + 1u64,
+        ref_id: f.slot.to_u64() + 1u64,
+        slot: f.slot,
+        format: f.format,
+        width: f.width,
+        height: f.height,
+        pts: f.pts,
+        latency_ns: f.latency_ns.to_i64(),
+    }
+}
+
+/// Converts a `PlayerFrame` back into a `planck.decode_vaapi.DecodedFrame` for
+/// release or DMA-BUF export on the decoder.
+pub fn PlayerFrame.to_decoded(f: PlayerFrame) -> planck.decode_vaapi.DecodedFrame {
+    planck.decode_vaapi.DecodedFrame {
+        surface_id: if f.surface > 0u64 { (f.surface - 1u64).to_u32() } else { 0u32 },
+        slot: f.slot,
+        format: f.format,
+        width: f.width,
+        height: f.height,
+        pts: f.pts,
+        latency_ns: if f.latency_ns > 0i64 { f.latency_ns.to_u64() } else { 0u64 },
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct ReadySlot {
+    pts: i64 = 0i64,
+    at: i64 = 0i64,
+}
+
+/// Zero-allocation result of pushing a decoded frame into `Mailbox`.
+@derive(Eq, Show)
+pub struct PushResult {
+    pub accepted: bool = false,
+    pub superseded_count: u64 = 0u64,
+    pub superseded: [PlayerFrame; 2] = [PlayerFrame {}; 2],
+}
+
+/// Zero-allocation result of taking a frame (or draining on close) from `Mailbox`.
+@derive(Eq, Show)
+pub struct PopResult {
+    pub frame: PlayerFrame = PlayerFrame {},
+    pub dropped_count: u64 = 0u64,
+    pub dropped: [PlayerFrame; 2] = [PlayerFrame {}; 2],
+}
+
+/// Fixed-capacity decoupled mailbox holding at most `SMOOTH_QUEUE` (2) pictures
+/// (or 1 in `Pacing.LowestLatency`), a 64-entry ready-timestamp ring, and a
+/// pre-allocated circular timing buffer. All hot-path operations allocate zero
+/// heap memory.
+@derive(Eq, Show)
+pub struct Mailbox {
+    pub queue: [PlayerFrame; 2],
+    pub queued: u64,
+    pub closed: bool,
+    pub stats: Stats,
+    pub backlog: i64,
+    pub format: planck.capture.Format,
+    pub width: u32,
+    pub height: u32,
+    pub has_format: bool,
+    priv ready: [ReadySlot; 64],
+    priv timings: Vec<Timing>,
+    priv timings_cap: u64,
+    priv timings_next: u64,
+}
+
+/// Creates a `Mailbox` keeping up to `keep` recent `Timing` samples.
+pub fn Mailbox.new(keep: u64) -> Mailbox {
+    Mailbox {
+        queue: [PlayerFrame {}; 2],
+        queued: 0u64,
+        closed: false,
+        stats: Stats {},
+        backlog: 0i64,
+        format: .Nv12,
+        width: 0u32,
+        height: 0u32,
+        has_format: false,
+        ready: [ReadySlot {}; 64],
+        timings: Vec.with_capacity(keep),
+        timings_cap: keep,
+        timings_next: 0u64,
+    }
+}
+
+priv fn pop_oldest_raw(mut m: Mailbox) -> PlayerFrame {
+    let f = m.queue[0u64]
+    if m.queued > 1u64 {
+        m.queue[0u64] = m.queue[1u64]
+    }
+    m.queued -= 1u64
+    m.queue[m.queued] = PlayerFrame.empty()
+    f
+}
+
+/// Records an access unit that produced no picture in time.
+pub fn Mailbox.record_no_picture(mut m: Mailbox) {
+    m.stats.no_picture += 1i64
+}
+
+/// Inserts `f` into the mailbox, returning any superseded pictures for the
+/// caller to release back to the decoder. Performs zero heap allocations.
+pub fn Mailbox.push(mut m: Mailbox, f: PlayerFrame, smooth: bool, now_ns: i64) -> PushResult {
+    if !m.has_format || f.format != m.format || f.width != m.width || f.height != m.height {
+        m.has_format = true
+        m.format = f.format
+        m.width = f.width
+        m.height = f.height
+        m.stats.format_changes += 1i64
+    }
+    if m.closed {
+        return PushResult { accepted: false }
+    }
+    let room: u64 = if smooth { SMOOTH_QUEUE } else { 1u64 }
+    let old = [PlayerFrame {}; 2]
+    let n: u64 = 0u64
+    while m.queued >= room {
+        old[n] = pop_oldest_raw(mut m)
+        n += 1u64
+    }
+    m.queue[m.queued] = f
+    m.queued += 1u64
+    m.ready[f.pts.to_u64() % READY_RING] = ReadySlot { pts: f.pts, at: now_ns }
+    m.stats.pictures += 1i64
+    m.stats.superseded += n.to_i64()
+    PushResult {
+        accepted: true,
+        superseded_count: n,
+        superseded: old,
+    }
+}
+
+/// Takes the newest waiting picture (LowestLatency mode) and returns any older
+/// queued pictures in `dropped[0..dropped_count]` for release. Zero allocations.
+pub fn Mailbox.take_newest(mut m: Mailbox) -> PopResult {
+    let old = [PlayerFrame {}; 2]
+    let n: u64 = 0u64
+    while m.queued > 1u64 {
+        old[n] = pop_oldest_raw(mut m)
+        n += 1u64
+    }
+    let f = if m.queued == 1u64 { pop_oldest_raw(mut m) } else { PlayerFrame.empty() }
+    m.stats.superseded += n.to_i64()
+    m.backlog = 0i64
+    PopResult {
+        frame: f,
+        dropped_count: n,
+        dropped: old,
+    }
+}
+
+/// Takes the oldest waiting picture (Smooth mode), dropping one extra picture
+/// after `CATCH_UP_TICKS` consecutive backlogged refreshes. Zero allocations.
+pub fn Mailbox.take_oldest(mut m: Mailbox) -> PopResult {
+    if m.queued == 0u64 {
+        return PopResult {}
+    }
+    let f = pop_oldest_raw(mut m)
+    let dropped = [PlayerFrame {}; 2]
+    let dn: u64 = 0u64
+    if m.queued > 0u64 {
+        m.backlog += 1i64
+        if m.backlog >= CATCH_UP_TICKS {
+            dropped[0u64] = pop_oldest_raw(mut m)
+            dn = 1u64
+            m.stats.superseded += 1i64
+            m.backlog = 0i64
+        }
+    } else {
+        m.backlog = 0i64
+    }
+    PopResult {
+        frame: f,
+        dropped_count: dn,
+        dropped,
+    }
+}
+
+/// Marks the mailbox closed and returns all unshown queued pictures to release.
+pub fn Mailbox.drain_close(mut m: Mailbox) -> PopResult {
+    m.closed = true
+    let left = [PlayerFrame {}; 2]
+    let n: u64 = 0u64
+    while m.queued > 0u64 {
+        left[n] = pop_oldest_raw(mut m)
+        n += 1u64
+    }
+    PopResult {
+        frame: PlayerFrame.empty(),
+        dropped_count: n,
+        dropped: left,
+    }
+}
+
+/// Records the outcome of presenting a picture into `stats` and the circular
+/// `timings` buffer. Zero heap allocations once `Mailbox.new(keep)` is created.
+pub fn Mailbox.record_present(mut m: Mailbox, t: Timing, ok: bool) {
+    if !ok {
+        m.stats.present_errors += 1i64
+        return
+    }
+    m.stats.presented += 1i64
+    if m.timings_cap == 0u64 {
+        return
+    }
+    if m.timings.len() < m.timings_cap {
+        m.timings.push(t)
+        return
+    }
+    m.timings[m.timings_next] = t
+    m.timings_next = (m.timings_next + 1u64) % m.timings_cap
+}
+
+/// Returns the recorded timings oldest-first.
+pub fn Mailbox.timings(m: Mailbox) -> Vec<Timing> {
+    let n = m.timings.len()
+    let out: Vec<Timing> = Vec.with_capacity(n)
+    if n == 0u64 {
+        return out
+    }
+    for i in m.timings_next..n {
+        out.push(m.timings[i])
+    }
+    for i in 0u64..m.timings_next {
+        out.push(m.timings[i])
+    }
+    out
+}
+
+/// Looks up the decode-ready timestamp for `pts`, falling back to `submitted`.
+pub fn Mailbox.ready_at(m: Mailbox, pts: i64, submitted: i64) -> i64 {
+    let r = m.ready[pts.to_u64() % READY_RING]
+    if r.pts == pts && r.at != 0i64 && r.at <= submitted {
+        return r.at
+    }
+    submitted
+}
+
+/// Core player state combining the mailbox, vsync refresh estimator,
+/// `planck.phaselock.Estimator`, and fixed-buffer HUD layout engine.
+pub struct PlayerCore {
+    pub mailbox: Mailbox,
+    pub vsync: VsyncState,
+    pub phase_est: planck.phaselock.Estimator,
+    pub phase_from: i64,
+    pub pacing: Pacing,
+    pub hud: HudLayout,
+    pub drawable_w: i32,
+    pub drawable_h: i32,
+    pub drawable_scale: f64,
+}
+
+pub fn PlayerCore.new(keep: u64, drawable_w: i32, drawable_h: i32, scale: f64) -> PlayerCore {
+    PlayerCore {
+        mailbox: Mailbox.new(keep),
+        vsync: VsyncState.new(),
+        phase_est: planck.phaselock.Estimator.new(),
+        phase_from: 0i64,
+        pacing: .LowestLatency,
+        hud: HudLayout.new(),
+        drawable_w,
+        drawable_h,
+        drawable_scale: if scale > 0.0 { scale } else { 1.0 },
+    }
+}
+
+pub fn PlayerCore.set_nominal_period(mut p: PlayerCore, ns: i64) {
+    p.vsync.set_nominal(ns)
+    p.phase_est.set_nominal_period(ns)
+}
+
+pub fn PlayerCore.set_pacing(mut p: PlayerCore, m: Pacing) {
+    p.pacing = m
+}
+
+pub fn PlayerCore.smooth_active(p: PlayerCore, now_ns: i64) -> bool {
+    if p.pacing != .Smooth {
+        return false
+    }
+    let (_, _, ok) = p.vsync.deadline(now_ns)
+    ok
+}
+
+/// Feeds a presentation completion timestamp (`presented == 0` is ignored as a
+/// superseded/dropped frame).
+pub fn PlayerCore.on_screen(mut p: PlayerCore, pts: i64, submitted: i64, presented: i64) {
+    p.on_screen_gpu(pts, submitted, 0i64, presented)
+}
+
+/// Feeds a presentation completion timestamp together with GPU draw completion
+/// (`gpu_done == 0` when unreported), updating both `VsyncState` and
+/// `planck.phaselock.Estimator`.
+pub fn PlayerCore.on_screen_gpu(mut p: PlayerCore, pts: i64, submitted: i64, gpu_done: i64, presented: i64) {
+    if presented == 0i64 {
+        return
+    }
+    p.vsync.observe(pts, presented)
+    let (period, anchor, ok) = p.vsync.grid()
+    let g = if ok {
+        planck.phaselock.Grid { period, anchor }
+    } else {
+        planck.phaselock.Grid { period: 0i64, anchor: 0i64 }
+    }
+    if submitted >= p.phase_from {
+        let ready = p.mailbox.ready_at(pts, submitted)
+        p.phase_est.observe(
+            planck.phaselock.Sample {
+                frame: pts.to_u32(),
+                ready,
+                gpu_done,
+                glass: presented,
+            },
+            g,
+        )
+    }
+}
+
+/// Returns the current phase/scan-out report from `planck.phaselock.Estimator`.
+pub fn PlayerCore.phase(mut p: PlayerCore) -> planck.phaselock.Report {
+    p.phase_est.report()
+}
+
+/// Resets phase and scan-out classification after a present-path change,
+/// ignoring pictures presented during the 500 ms settle window.
+pub fn PlayerCore.reset_phase(mut p: PlayerCore, direct: bool, now_ns: i64) {
+    p.phase_from = now_ns + PHASE_SETTLE_NS
+    p.phase_est.set_direct_surface(direct)
+    p.phase_est.reset()
+}
+
+pub fn PlayerCore.submit_frame(mut p: PlayerCore, f: PlayerFrame, now_ns: i64) -> PushResult {
+    let smooth = p.smooth_active(now_ns)
+    p.mailbox.push(f, smooth, now_ns)
+}
+
+pub fn PlayerCore.set_hud(mut p: PlayerCore, move st: HudState, now_ns: i64) -> HudUpdate {
+    p.hud.set_hud(move st, now_ns, p.drawable_w, p.drawable_h, p.drawable_scale)
+}
+
+pub fn PlayerCore.hud_resized(mut p: PlayerCore, now_ns: i64) -> HudUpdate {
+    p.hud.hud_resized(now_ns, p.drawable_w, p.drawable_h, p.drawable_scale)
+}
+
+pub fn PlayerCore.stats(p: PlayerCore) -> Stats {
+    p.mailbox.stats
+}
+
+pub fn PlayerCore.timings(p: PlayerCore) -> Vec<Timing> {
+    p.mailbox.timings()
+}
+
+pub fn PlayerCore.format(p: PlayerCore) -> (planck.capture.Format, u32, u32) {
+    (p.mailbox.format, p.mailbox.width, p.mailbox.height)
+}
+
+/// Resize command forwarded from any caller thread to the dedicated present worker.
+@derive(Copy, Eq, Show)
+pub struct ResizeCmd {
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Linear concurrent handle held by the decode/control side to communicate
+/// with a decoupled `PlayerWorker` running on a present thread/task.
+pub linear struct PlayerHandle {
+    pub state: std.sync.Shared<std.sync.Mutex<PlayerCore>>,
+    pub wake: std.sync.Sink<u8>,
+    pub quit: std.sync.Shared<std.sync.Atomic<u8>>,
+    pub resize_req: std.sync.Sink<ResizeCmd>,
+    pub resize_done: std.sync.Channel<i32>,
+}
+
+/// Linear worker-side half driven on the dedicated present thread via
+/// `PlayerWorker.next_event` (allowing thread-local GPU/EGL handles to stay
+/// owned directly on the present thread).
+pub linear struct PlayerWorker {
+    pub state: std.sync.Shared<std.sync.Mutex<PlayerCore>>,
+    pub wake: std.sync.Channel<u8>,
+    pub quit: std.sync.Shared<std.sync.Atomic<u8>>,
+    pub resize_req: std.sync.Channel<ResizeCmd>,
+    pub resize_done: std.sync.Sink<i32>,
+}
+
+/// Boxes a `PlayerWorker` in `Shared<Mutex<Option<PlayerWorker>>>` so a `fork { ... }`
+/// task can capture the `Shareable` `Shared` handle directly and take ownership via
+/// `PlayerWorker.take_handoff`.
+pub fn PlayerWorker.into_handoff(move w: PlayerWorker) -> std.sync.Shared<std.sync.Mutex<Option<PlayerWorker>>> {
+    std.sync.Shared.new_mutex(.Some(move w))
+}
+
+/// Takes the `PlayerWorker` out of a handoff slot on the worker thread.
+pub fn PlayerWorker.take_handoff(slot: std.sync.Shared<std.sync.Mutex<Option<PlayerWorker>>>) -> Option<PlayerWorker> {
+    slot.with_mutex { mut opt => opt.take() }
+}
+
+/// Releases a worker handoff slot, closing any untaken `PlayerWorker` cleanly.
+pub fn PlayerWorker.release_handoff(move slot: std.sync.Shared<std.sync.Mutex<Option<PlayerWorker>>>) {
+    let _ = std.sync.Shared.release_with(move slot) { move m =>
+        let opt = std.sync.Mutex.into_inner(move m)
+        match opt {
+            .Some(w) => w.close()
+            .None => {}
+        }
+    }
+}
+
+/// Event yielded by `PlayerWorker.next_event` on the present thread.
+@derive(Copy, Eq, Show)
+pub enum WorkerEvent {
+    /// Shutdown requested; caller should release its `shown` frame and drain.
+    Quit,
+    /// Synchronous resize requested; caller resizes, re-presents `shown` if
+    /// present, and calls `worker.complete_resize(width, height, rc)`.
+    Resize { width: i32, height: i32 },
+    /// Frame ready to present; caller releases `dropped[0..dropped_count]`,
+    /// presents `frame`, and calls `worker.complete_present(frame, ok, dt_ns, now_ns)`.
+    Present {
+        frame: PlayerFrame,
+        dropped_count: u64,
+        dropped: [PlayerFrame; 2],
+    },
+}
+
+/// Creates a matched `(PlayerHandle, PlayerWorker)` pair sharing the player's
+/// state, 1-slot coalescing wake channel, shutdown atomic, and resize RPC channels.
+pub fn player_pair(keep: u64, drawable_w: i32, drawable_h: i32, scale: f64) -> (PlayerHandle, PlayerWorker) {
+    let state = std.sync.Shared.new_mutex(PlayerCore.new(keep, drawable_w, drawable_h, scale))
+    let wake_ch: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+    let wake_tx = wake_ch.sink()
+    let quit = std.sync.Shared.new_atomic(0u8)
+    let req_ch: std.sync.Channel<ResizeCmd> = std.sync.Channel.new(1u64)
+    let req_tx = req_ch.sink()
+    let done_ch: std.sync.Channel<i32> = std.sync.Channel.new(1u64)
+    let done_tx = done_ch.sink()
+
+    let worker = PlayerWorker {
+        state: state.share(),
+        wake: move wake_ch,
+        quit: quit.share(),
+        resize_req: move req_ch,
+        resize_done: move done_tx,
+    }
+    let handle = PlayerHandle {
+        state: move state,
+        wake: move wake_tx,
+        quit: move quit,
+        resize_req: move req_tx,
+        resize_done: move done_ch,
+    }
+    (move handle, move worker)
+}
+
+/// Submits a decoded picture into the mailbox and wakes the present worker
+/// immediately. Any superseded unshown pictures are returned for release.
+pub fn PlayerHandle.submit(h: PlayerHandle, f: PlayerFrame, now_ns: i64) -> PushResult fails { Error } {
+    let res = h.state.with_mutex { mut st => st.submit_frame(f, now_ns) }
+    if !res.accepted {
+        fail Error { kind: .Closed, detail: "player: closed" }
+    }
+    let _ = h.wake.try_send(0u8)
+    res
+}
+
+/// Sends a synchronous resize request to the present worker thread, which
+/// resizes the surface and re-presents the currently shown picture.
+pub fn PlayerHandle.resize(h: PlayerHandle, width: i32, height: i32) fails { Error } {
+    if (h.quit.with { q => q.load(.Acquire) }) != 0u8 {
+        fail Error { kind: .Closed, detail: "player: closed" }
+    }
+    let send_res = h.resize_req.send(ResizeCmd { width, height })
+    if send_res.is_err() {
+        fail Error { kind: .Closed, detail: "player: closed" }
+    }
+    let _ = h.wake.try_send(0u8)
+    let done = try h.resize_done.recv()
+    match done {
+        .Ok(rc) => {
+            if rc != 0i32 {
+                fail Error { kind: .Present, detail: "player: resize failed (rc $rc)" }
+            }
+        }
+        .Err(_) => {
+            fail Error { kind: .Closed, detail: "player: closed" }
+        }
+    }
+}
+
+pub fn PlayerHandle.stats(h: PlayerHandle) -> Stats {
+    h.state.with_mutex { st => st.stats() }
+}
+
+pub fn PlayerHandle.timings(h: PlayerHandle) -> Vec<Timing> {
+    h.state.with_mutex { st => st.timings() }
+}
+
+pub fn PlayerHandle.phase(h: PlayerHandle) -> planck.phaselock.Report {
+    h.state.with_mutex { mut st => st.phase() }
+}
+
+pub fn PlayerHandle.set_pacing(h: PlayerHandle, m: Pacing) {
+    h.state.with_mutex { mut st => st.set_pacing(m) }
+    let _ = h.wake.try_send(0u8)
+}
+
+pub fn PlayerHandle.set_nominal_period(h: PlayerHandle, ns: i64) {
+    h.state.with_mutex { mut st => st.set_nominal_period(ns) }
+}
+
+pub fn PlayerHandle.on_screen_gpu(h: PlayerHandle, pts: i64, submitted: i64, gpu_done: i64, presented: i64) {
+    h.state.with_mutex { mut st => st.on_screen_gpu(pts, submitted, gpu_done, presented) }
+}
+
+pub fn PlayerHandle.reset_phase(h: PlayerHandle, direct: bool, now_ns: i64) {
+    h.state.with_mutex { mut st => st.reset_phase(direct, now_ns) }
+}
+
+/// Signals the present worker to stop, drain all unshown/shown pictures, and exit.
+pub fn PlayerHandle.signal_close(h: PlayerHandle) {
+    h.quit.with { q => q.store(1u8, .Release) }
+    h.state.with_mutex { mut st => st.mailbox.closed = true }
+    h.resize_req.close()
+    h.wake.close()
+}
+
+/// Consumes and releases the linear synchronization handles after the present
+/// worker task has been joined.
+pub fn PlayerHandle.close(move h: PlayerHandle) {
+    let PlayerHandle { state, wake, quit, resize_req, resize_done } = move h
+    std.sync.Sink.release(move wake)
+    std.sync.Sink.release(move resize_req)
+    std.sync.Channel.release(move resize_done)
+    let _ = std.sync.Shared.release_atomic(move quit)
+    let _ = std.sync.Shared.release_mutex(move state)
+}
+
+/// Blocks on the present thread until the next shutdown, resize command, or
+/// frame-present event (respecting `Pacing.Smooth` refresh deadlines).
+pub fn PlayerWorker.next_event(w: PlayerWorker) -> WorkerEvent needs { Native } {
+    while true {
+        if (w.quit.with { q => q.load(.Acquire) }) != 0u8 {
+            return .Quit
+        }
+
+        if w.resize_req.try_recv() is .Ok(cmd) {
+            return .Resize { width: cmd.width, height: cmd.height }
+        }
+
+        let now_ns = screen_now_ns()
+        let (queued, smooth, wait_ns, target_refresh) = w.state.with_mutex { st =>
+            let q = st.mailbox.queued
+            if q > 0u64 && st.pacing == .Smooth {
+                let (start_ns, refresh_ns, locked) = st.vsync.deadline(now_ns)
+                if locked {
+                    let wait = if start_ns > now_ns { start_ns - now_ns } else { 0i64 }
+                    (q, true, wait, refresh_ns)
+                } else {
+                    (q, false, 0i64, 0i64)
+                }
+            } else {
+                (q, false, 0i64, 0i64)
+            }
+        }
+
+        if queued == 0u64 {
+            let _ = w.wake.recv_timeout(2_000_000u64)
+            continue
+        }
+
+        if smooth && wait_ns > 0i64 {
+            let sleep_dur = if wait_ns > 2_000_000i64 { 2_000_000u64 } else { wait_ns.to_u64() }
+            let _ = w.wake.recv_timeout(sleep_dur)
+            continue
+        }
+
+        let pop = w.state.with_mutex { mut st =>
+            if smooth {
+                st.mailbox.take_oldest()
+            } else {
+                st.mailbox.take_newest()
+            }
+        }
+        if !pop.frame.is_present() && pop.dropped_count == 0u64 {
+            continue
+        }
+        if smooth && pop.frame.is_present() {
+            w.state.with_mutex { mut st => st.vsync.aim(pop.frame.pts, target_refresh) }
+        }
+        return .Present {
+            frame: pop.frame,
+            dropped_count: pop.dropped_count,
+            dropped: pop.dropped,
+        }
+    }
+    .Quit
+}
+
+/// Completes a synchronous `WorkerEvent.Resize`, updating stored drawable size
+/// and unblocking the calling `PlayerHandle.resize`.
+pub fn PlayerWorker.complete_resize(w: PlayerWorker, width: i32, height: i32, rc: i32) {
+    if rc == 0i32 {
+        w.state.with_mutex { mut st =>
+            st.drawable_w = width
+            st.drawable_h = height
+        }
+    }
+    let _ = w.resize_done.try_send(rc)
+}
+
+/// Records the timing and stats for a completed present and checks for HUD resize.
+pub fn PlayerWorker.complete_present(w: PlayerWorker, f: PlayerFrame, ok: bool, present_ns: i64, now_ns: i64) {
+    let timing = Timing { pts: f.pts, decode_ns: f.latency_ns, present_ns }
+    w.state.with_mutex { mut st =>
+        st.mailbox.record_present(timing, ok)
+        let _ = st.hud_resized(now_ns)
+    }
+}
+
+/// Marks the mailbox closed and returns all unshown queued pictures to release.
+pub fn PlayerWorker.drain_close(w: PlayerWorker) -> PopResult {
+    w.state.with_mutex { mut st => st.mailbox.drain_close() }
+}
+
+/// Releases all worker-side linear handles (releasing `resize_done` closes it
+/// for any waiting `PlayerHandle.resize` caller).
+pub fn PlayerWorker.close(move w: PlayerWorker) {
+    let PlayerWorker { state, wake, quit, resize_req, resize_done } = move w
+    std.sync.Sink.release(move resize_done)
+    std.sync.Channel.release(move resize_req)
+    std.sync.Channel.release(move wake)
+    let _ = std.sync.Shared.release_atomic(move quit)
+    let _ = std.sync.Shared.release_mutex(move state)
+}

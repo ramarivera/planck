@@ -1,0 +1,443 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// HUD pill layout, coalescing, and fixed-buffer zero-allocation renderer
+/// (`pkg/player/hud.go`).
+namespace planck.player
+
+/// Stream path status displayed as the HUD pill's signal dot colour.
+@derive(Copy, Eq, Show)
+pub enum Signal {
+    None,
+    Direct,
+    Relay,
+    Fault,
+}
+
+/// Content rendered inside the HUD pill.
+@derive(Eq, Show)
+pub struct HudState {
+    pub visible: bool = false,
+    pub signal: Signal = .None,
+    pub route: str = "",
+    pub fps: f64 = 0.0,
+    pub latency_ms: f64 = 0.0,
+    pub mbps: f64 = 0.0,
+    pub codec: str = "",
+}
+
+/// One rounded rectangle or textured glyph quad submitted to the GPU surface,
+/// matching `gpusurface.OverlayRect` and `pkg/player/testdata/hud_golden.json`.
+@derive(Copy, Eq, Show)
+pub struct OverlayRect {
+    pub x: f32 = 0.0f32,
+    pub y: f32 = 0.0f32,
+    pub w: f32 = 0.0f32,
+    pub h: f32 = 0.0f32,
+    pub radius: f32 = 0.0f32,
+    pub color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    pub uv: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+}
+
+pub const HUD_PILL_TOP_PT: f64 = 12.0
+pub const HUD_PILL_HEIGHT_PT: f64 = 32.0
+pub const HUD_PILL_RADIUS_PT: f64 = 16.0
+pub const HUD_PILL_PAD_PT: f64 = 12.0
+
+pub const HUD_DOT_PT: f64 = 8.0
+pub const HUD_DOT_GAP_PT: f64 = 8.0
+pub const HUD_MAX_RECTS: u64 = 64u64
+pub const HUD_TEXT_BYTES: u64 = 128u64
+pub const HUD_INTERVAL_NS: i64 = 250_000_000i64
+pub const HUD_SEPARATOR_ALPHA: f32 = 0.45f32
+
+priv fn rgba_f32(rgb: u32, a: f32) -> [f32; 4] {
+    [
+        ((rgb >> 16u32) & 0xffu32).to_f32() / 255.0f32,
+        ((rgb >> 8u32) & 0xffu32).to_f32() / 255.0f32,
+        (rgb & 0xffu32).to_f32() / 255.0f32,
+        a,
+    ]
+}
+
+pub fn hud_color_carbon() -> [f32; 4] { rgba_f32(0x0E0F12u32, 0.85f32) }
+pub fn hud_color_bone() -> [f32; 4] { rgba_f32(0xF2EFEAu32, 1.0f32) }
+pub fn hud_color_ember() -> [f32; 4] { rgba_f32(0xFF7A1Fu32, 1.0f32) }
+pub fn hud_color_dim() -> [f32; 4] { rgba_f32(0xF2EFEAu32, HUD_SEPARATOR_ALPHA) }
+
+pub fn hud_signal_color(sig: Signal) -> [f32; 4] {
+    match sig {
+        .Direct => rgba_f32(0x4CD69Bu32, 1.0f32)
+        .Relay => rgba_f32(0xF2C94Cu32, 1.0f32)
+        .Fault | .None => rgba_f32(0xFF5A5Au32, 1.0f32)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct HudSpan {
+    pub from: u64 = 0u64,
+    pub to: u64 = 0u64,
+    pub color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+}
+
+/// Outcome of a HUD update indicating whether atlas/overlay uploads are needed.
+@derive(Copy, Eq, Show)
+pub struct HudUpdate {
+    pub atlas_changed: bool = false,
+    pub overlay_changed: bool = false,
+    pub rect_count: u64 = 0u64,
+    pub wait_ns: i64 = 0i64,
+}
+
+/// Zero-allocation HUD pill layout engine holding pre-allocated fixed arrays
+/// for composed UTF-8 text, colour spans, and up to `HUD_MAX_RECTS` quads.
+@derive(Eq, Show)
+pub struct HudLayout {
+    pub state: HudState = HudState {},
+    pub font: HudFont = HudFont.empty(),
+    pub failed: bool = false,
+    pub rects: [OverlayRect; 64] = [OverlayRect {}; 64],
+    pub rect_count: u64 = 0u64,
+    pub text: [u8; 128] = [0u8; 128],
+    pub text_len: u64 = 0u64,
+    pub spans: [HudSpan; 8] = [HudSpan {}; 8],
+    pub span_count: u64 = 0u64,
+    pub last_ns: i64 = 0i64,
+    pub has_last: bool = false,
+    pub pending: bool = false,
+    /// Packed `(w << 32) | u32(h)` of the drawable laid out for; `0` when hidden.
+    pub laid_size: u64 = 0u64,
+}
+
+pub fn HudLayout.new() -> HudLayout {
+    HudLayout {}
+}
+
+priv fn pack_drawable_size(w: i32, h: i32) -> u64 {
+    (w.to_u64() << 32u64) | h.to_u32().to_u64()
+}
+
+priv fn finite_hud_val(v: f64) -> f64 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) || v < 0.0 {
+        return 0.0
+    }
+    if v > 99999.0 { 99999.0 } else { v }
+}
+
+priv fn round_half_even_u64(v: f64) -> u64 {
+    let fl = v.to_u64()
+    let frac = v - fl.to_f64()
+    if frac > 0.5 {
+        return fl + 1u64
+    }
+    if frac < 0.5 {
+        return fl
+    }
+    if (fl & 1u64) != 0u64 { fl + 1u64 } else { fl }
+}
+
+priv fn round_half_away_u64(v: f64) -> u64 {
+    (v + 0.5).to_u64()
+}
+
+priv fn push_byte(mut buf: [u8], mut n: u64, b: u8) {
+    if n < buf.len() {
+        buf[n] = b
+        n += 1u64
+    }
+}
+
+priv fn push_u64_ascii(mut buf: [u8], mut n: u64, v: u64) {
+    if v == 0u64 {
+        push_byte(mut buf, mut n, '0')
+        return
+    }
+    let tmp = [0u8; 20]
+    let k: u64 = 0u64
+    let x = v
+    while x > 0u64 {
+        tmp[k] = (48u64 + (x % 10u64)).to_u8()
+        x /= 10u64
+        k += 1u64
+    }
+    while k > 0u64 {
+        k -= 1u64
+        push_byte(mut buf, mut n, tmp[k])
+    }
+}
+
+priv fn push_fixed_1(mut buf: [u8], mut n: u64, v: f64) {
+    let tenths = round_half_even_u64(v * 10.0)
+    push_u64_ascii(mut buf, mut n, tenths / 10u64)
+    push_byte(mut buf, mut n, '.')
+    push_byte(mut buf, mut n, (48u64 + (tenths % 10u64)).to_u8())
+}
+
+priv fn push_fixed_0(mut buf: [u8], mut n: u64, v: f64) {
+    push_u64_ascii(mut buf, mut n, round_half_even_u64(v))
+}
+
+priv fn push_clipped_str(mut buf: [u8], mut n: u64, s: str) {
+    let bytes: [u8] = s
+    let lim = if bytes.len() > 24u64 { 24u64 } else { bytes.len() }
+    for i in 0u64..lim {
+        push_byte(mut buf, mut n, bytes[i])
+    }
+}
+
+priv fn push_ascii(mut buf: [u8], mut n: u64, s: str) {
+    let bytes: [u8] = s
+    for i in 0u64..bytes.len() {
+        push_byte(mut buf, mut n, bytes[i])
+    }
+}
+
+priv fn push_sep(mut buf: [u8], mut n: u64, mut spans: [HudSpan], mut sc: u64) {
+    let from = n
+    // UTF-8 for " · " (space, U+00B7 middle dot = 0xC2 0xB7, space)
+    push_byte(mut buf, mut n, 0x20u8)
+    push_byte(mut buf, mut n, 0xc2u8)
+    push_byte(mut buf, mut n, 0xb7u8)
+    push_byte(mut buf, mut n, 0x20u8)
+    if sc < spans.len() {
+        spans[sc] = HudSpan { from, to: n, color: hud_color_dim() }
+        sc += 1u64
+    }
+}
+
+/// Composes `"LAN · 4.2 ms · 120 fps · 85 Mbps · HEVC 10-bit"` into `h.text`
+/// and `h.spans` without allocating. Returns byte length written.
+pub fn HudLayout.compose(mut h: HudLayout) -> u64 {
+    let n: u64 = 0u64
+    let sc: u64 = 0u64
+
+    push_clipped_str(mut h.text, mut n, h.state.route)
+    push_sep(mut h.text, mut n, mut h.spans, mut sc)
+
+    let lat_from = n
+    push_fixed_1(mut h.text, mut n, finite_hud_val(h.state.latency_ms))
+    if sc < h.spans.len() {
+        h.spans[sc] = HudSpan { from: lat_from, to: n, color: hud_color_ember() }
+        sc += 1u64
+    }
+    push_ascii(mut h.text, mut n, " ms")
+
+    push_sep(mut h.text, mut n, mut h.spans, mut sc)
+    push_u64_ascii(mut h.text, mut n, round_half_away_u64(finite_hud_val(h.state.fps)))
+    push_ascii(mut h.text, mut n, " fps")
+
+    push_sep(mut h.text, mut n, mut h.spans, mut sc)
+    let mbps = finite_hud_val(h.state.mbps)
+    if h.state.mbps < 10.0 {
+        push_fixed_1(mut h.text, mut n, mbps)
+    } else {
+        push_fixed_0(mut h.text, mut n, mbps)
+    }
+    push_ascii(mut h.text, mut n, " Mbps")
+
+    if !h.state.codec.is_empty() {
+        push_sep(mut h.text, mut n, mut h.spans, mut sc)
+        push_clipped_str(mut h.text, mut n, h.state.codec)
+    }
+
+    h.text_len = n
+    h.span_count = sc
+    n
+}
+
+priv fn decode_utf8_at(buf: [u8], len: u64, pos: u64) -> (u32, u64) {
+    let b0 = buf[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if (b0 & 0xe0u8) == 0xc0u8 && pos + 1u64 < len {
+        let b1 = buf[pos + 1u64]
+        let cp = (((b0 & 0x1fu8).to_u32()) << 6u32) | ((b1 & 0x3fu8).to_u32())
+        return (cp, 2u64)
+    }
+    if (b0 & 0xf0u8) == 0xe0u8 && pos + 2u64 < len {
+        let b1 = buf[pos + 1u64]
+        let b2 = buf[pos + 2u64]
+        let cp = (((b0 & 0x0fu8).to_u32()) << 12u32)
+            | (((b1 & 0x3fu8).to_u32()) << 6u32)
+            | ((b2 & 0x3fu8).to_u32())
+        return (cp, 3u64)
+    }
+    if (b0 & 0xf8u8) == 0xf0u8 && pos + 3u64 < len {
+        let b1 = buf[pos + 1u64]
+        let b2 = buf[pos + 2u64]
+        let b3 = buf[pos + 3u64]
+        let cp = (((b0 & 0x07u8).to_u32()) << 18u32)
+            | (((b1 & 0x3fu8).to_u32()) << 12u32)
+            | (((b2 & 0x3fu8).to_u32()) << 6u32)
+            | ((b3 & 0x3fu8).to_u32())
+        return (cp, 4u64)
+    }
+    (0xfffdu32, 1u64)
+}
+
+/// Lays the pill out centred at the top of a drawable `drawable_w` pixels wide
+/// into `h.rects` without allocating. Requires `h.font` to be initialized.
+pub fn HudLayout.build(mut h: HudLayout, drawable_w: i32) -> u64 {
+    if h.font.scale <= 0.0 {
+        h.rect_count = 0u64
+        return 0u64
+    }
+    let scale = h.font.scale
+    let advance = h.font.advance
+    let cap_height = h.font.cap_height
+
+    let tlen = h.compose()
+    let runes: i32 = 0i32
+    for i in 0u64..tlen {
+        // UTF-8 rune start: not 10xxxxxx (0x80..0xBF)
+        if (h.text[i] & 0xc0u8) != 0x80u8 {
+            runes += 1i32
+        }
+    }
+
+    let pad = px(HUD_PILL_PAD_PT, scale)
+    let dot = px(HUD_DOT_PT, scale)
+    let gap = px(HUD_DOT_GAP_PT, scale)
+    let pill_h = px(HUD_PILL_HEIGHT_PT, scale)
+    let pill_w = pad + dot + gap + runes * advance + pad
+    let x0 = (drawable_w - pill_w) / 2i32
+    let y0 = px(HUD_PILL_TOP_PT, scale)
+
+    let rc: u64 = 0u64
+    h.rects[rc] = OverlayRect {
+        x: x0.to_f32(),
+        y: y0.to_f32(),
+        w: pill_w.to_f32(),
+        h: pill_h.to_f32(),
+        radius: px(HUD_PILL_RADIUS_PT, scale).to_f32(),
+        color: hud_color_carbon(),
+        uv: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+    rc += 1u64
+
+    h.rects[rc] = OverlayRect {
+        x: (x0 + pad).to_f32(),
+        y: (y0 + (pill_h - dot) / 2i32).to_f32(),
+        w: dot.to_f32(),
+        h: dot.to_f32(),
+        radius: dot.to_f32() / 2.0f32,
+        color: hud_signal_color(h.state.signal),
+        uv: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+    rc += 1u64
+
+    let pen = x0 + pad + dot + gap
+    let baseline = y0 + (pill_h + cap_height) / 2i32
+    let pos: u64 = 0u64
+    let bone = hud_color_bone()
+    while pos < tlen && rc < HUD_MAX_RECTS {
+        let (cp, step) = decode_utf8_at(h.text, tlen, pos)
+        if h.font.glyph(cp) is .Some(g) {
+            let color = bone
+            for s in 0u64..h.span_count {
+                let sp = h.spans[s]
+                if pos >= sp.from && pos < sp.to {
+                    color = sp.color
+                }
+            }
+            h.rects[rc] = OverlayRect {
+                x: (pen + g.x).to_f32(),
+                y: (baseline + g.y).to_f32(),
+                w: g.w.to_f32(),
+                h: g.h.to_f32(),
+                radius: 0.0f32,
+                color,
+                uv: g.uv,
+            }
+            rc += 1u64
+        }
+        pen += advance
+        pos += step
+    }
+
+    h.rect_count = rc
+    rc
+}
+
+/// Performs an immediate HUD layout for drawable `(w, ht)` at `scale`,
+/// allocating a new font atlas only if `h.font` is absent or changed scale.
+/// Once the font matches `scale`, this performs zero heap allocations.
+pub fn HudLayout.layout_now(mut h: HudLayout, now_ns: i64, w: i32, ht: i32, scale: f64) -> HudUpdate {
+    h.pending = false
+    h.last_ns = now_ns
+    h.has_last = true
+    if !h.state.visible || h.failed {
+        h.laid_size = 0u64
+        h.rect_count = 0u64
+        return HudUpdate { overlay_changed: true, rect_count: 0u64 }
+    }
+    let atlas_changed = false
+    if h.font.scale != scale {
+        h.font = HudFont.new(scale)
+        atlas_changed = true
+    }
+    h.laid_size = pack_drawable_size(w, ht)
+    let rc = h.build(w)
+    HudUpdate {
+        atlas_changed,
+        overlay_changed: true,
+        rect_count: rc,
+    }
+}
+
+/// Applies a new `HudState` with 4 Hz coalescing (toggling `visible` takes
+/// effect immediately). Zero heap allocations once the font is built.
+pub fn HudLayout.set_hud(mut h: HudLayout, move st: HudState, now_ns: i64, w: i32, ht: i32, scale: f64) -> HudUpdate {
+    let toggled = st.visible != h.state.visible
+    h.state = st
+    if h.pending && !toggled {
+        let elapsed = now_ns - h.last_ns
+        let wait = if elapsed < HUD_INTERVAL_NS { HUD_INTERVAL_NS - elapsed } else { 0i64 }
+        return HudUpdate { wait_ns: wait }
+    }
+    if h.has_last && !toggled {
+        let wait = HUD_INTERVAL_NS - (now_ns - h.last_ns)
+        if wait > 0i64 {
+            h.pending = true
+            return HudUpdate { wait_ns: wait }
+        }
+    }
+    h.layout_now(now_ns, w, ht, scale)
+}
+
+/// Flushes a coalesced pending HUD update once `now_ns >= last_ns + HUD_INTERVAL_NS`.
+pub fn HudLayout.flush_if_due(mut h: HudLayout, now_ns: i64, w: i32, ht: i32, scale: f64) -> HudUpdate {
+    if !h.pending {
+        return HudUpdate {}
+    }
+    let wait = HUD_INTERVAL_NS - (now_ns - h.last_ns)
+    if wait > 0i64 {
+        return HudUpdate { wait_ns: wait }
+    }
+    h.layout_now(now_ns, w, ht, scale)
+}
+
+/// Re-lays the pill out if the drawable dimensions changed since the last
+/// layout. Fast-paths with zero allocations when hidden or unchanged.
+pub fn HudLayout.hud_resized(mut h: HudLayout, now_ns: i64, w: i32, ht: i32, scale: f64) -> HudUpdate {
+    let target = pack_drawable_size(w, ht)
+    if h.laid_size == 0u64 || h.laid_size == target {
+        return HudUpdate {}
+    }
+    h.layout_now(now_ns, w, ht, scale)
+}
+
+/// Stops any pending update and clears the pill.
+pub fn HudLayout.stop(mut h: HudLayout) -> HudUpdate {
+    h.pending = false
+    h.state.visible = false
+    h.laid_size = 0u64
+    h.rect_count = 0u64
+    HudUpdate { overlay_changed: true, rect_count: 0u64 }
+}
+
+/// Returns the currently composed UTF-8 pill text (for diagnostics/tests).
+pub fn HudLayout.composed_text(h: HudLayout) -> str {
+    std.text.from_utf8_lossy(h.text[0u64..h.text_len])
+}

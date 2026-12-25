@@ -1,0 +1,325 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Verification tests for `planck.player` HUD golden/geometry/atlas/zero-alloc
+/// and headless Linux GBM/EGL/GLES2 DMA-BUF presenter (`hud_test.go`,
+/// `present_linux_test.go`).
+namespace planck.player
+
+priv fn golden_state() -> HudState {
+    HudState {
+        visible: true,
+        signal: .Direct,
+        route: "LAN",
+        fps: 119.6,
+        latency_ms: 4.24,
+        mbps: 85.3,
+        codec: "HEVC 10-bit",
+    }
+}
+
+priv fn approx_f32(a: f32, b: f32) -> bool {
+    let d = if a >= b { a - b } else { b - a }
+    d <= 1e-6f32
+}
+
+priv fn parse_golden_rects(src: [u8]) -> Vec<OverlayRect> fails { std.json.Bad } {
+    let out: Vec<OverlayRect> = []
+    let cur = std.json.Cursor.new(src)
+    while cur.next_elem()? is .Some(elem) {
+        let x = elem.field("X")?.as_f64()?.to_f32()
+        let y = elem.field("Y")?.as_f64()?.to_f32()
+        let w = elem.field("W")?.as_f64()?.to_f32()
+        let h = elem.field("H")?.as_f64()?.to_f32()
+        let radius = elem.field("Radius")?.as_f64()?.to_f32()
+
+        let c_cur = elem.field("Color")?
+        let color = [0.0f32; 4]
+        for i in 0u64..4u64 {
+            let .Some(ce) = c_cur.next_elem()? else { break }
+            color[i] = ce.as_f64()?.to_f32()
+        }
+
+        let uv_cur = elem.field("UV")?
+        let uv = [0.0f32; 4]
+        for i in 0u64..4u64 {
+            let .Some(ue) = uv_cur.next_elem()? else { break }
+            uv[i] = ue.as_f64()?.to_f32()
+        }
+
+        out.push(OverlayRect { x, y, w, h, radius, color, uv })
+    }
+    out
+}
+
+test "HUD golden matches pkg/player/testdata/hud_golden.json exactly" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("pkg/player/testdata/hud_golden.json")?
+        let want = parse_golden_rects(raw.view_of())?
+
+        let h = HudLayout.new()
+        let upd = h.set_hud(golden_state(), 1_000_000_000i64, 3840i32, 2160i32, 2.0)
+        assert upd.atlas_changed
+        assert upd.overlay_changed
+        assert h.rect_count == want.len()
+
+        for i in 0u64..want.len() {
+            let got = h.rects[i]
+            let exp = want[i]
+            assert got.x == exp.x
+            assert got.y == exp.y
+            assert got.w == exp.w
+            assert got.h == exp.h
+            assert got.radius == exp.radius
+            for k in 0u64..4u64 {
+                assert approx_f32(got.color[k], exp.color[k])
+                assert approx_f32(got.uv[k], exp.uv[k])
+            }
+        }
+    }
+}
+
+test "HUD geometry holds across 3840x2160@2x, 5120x1440@1x, and 3024x1964@2x" {
+    let cases: [(i32, i32, f64); 3] = [
+        (3840i32, 2160i32, 2.0f64),
+        (5120i32, 1440i32, 1.0f64),
+        (3024i32, 1964i32, 2.0f64),
+    ]
+    for (w, ht, scale) in cases {
+        let h = HudLayout.new()
+        let st = golden_state()
+        st.signal = .Relay
+        let _ = h.set_hud(move st, 1_000_000_000i64, w, ht, scale)
+        assert h.rect_count >= 3u64
+
+        let pill = h.rects[0u64]
+        let s = scale.to_f32()
+        assert pill.y == HUD_PILL_TOP_PT.to_f32() * s
+        assert pill.h == HUD_PILL_HEIGHT_PT.to_f32() * s
+        assert pill.radius == HUD_PILL_RADIUS_PT.to_f32() * s
+
+        let left = pill.x
+        let right = w.to_f32() - pill.x - pill.w
+        assert left - right <= 1.0f32 && right - left <= 1.0f32
+
+        let dot = h.rects[1u64]
+        assert dot.color == hud_signal_color(.Relay)
+
+        for i in 2u64..h.rect_count {
+            let g = h.rects[i]
+            assert !(g.uv[0u64] == 0.0f32 && g.uv[1u64] == 0.0f32 && g.uv[2u64] == 0.0f32 && g.uv[3u64] == 0.0f32)
+            assert g.x >= pill.x + HUD_PILL_PAD_PT.to_f32() * s - 1.0f32
+            assert g.x + g.w <= pill.x + pill.w - HUD_PILL_PAD_PT.to_f32() * s + 1.0f32
+            assert g.y >= pill.y
+            assert g.y + g.h <= pill.y + pill.h
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_hud_layout_loop(mut h: HudLayout) -> u64 {
+    let total: u64 = 0u64
+    let fps: f64 = 0.0
+    for i in 0i64..100i64 {
+        fps += 1.0
+        h.state.fps = fps
+        let upd = h.layout_now(2_000_000_000i64 + i * HUD_INTERVAL_NS, 3840i32, 2160i32, 2.0)
+        total += upd.rect_count
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_hud_resized_noop_loop(mut h: HudLayout) -> u64 {
+    let changes: u64 = 0u64
+    for i in 0i64..100i64 {
+        let upd = h.hud_resized(3_000_000_000i64 + i, 5120i32, 1440i32, 1.0)
+        if upd.overlay_changed {
+            changes += 1u64
+        }
+    }
+    changes
+}
+
+test "HUD layout and hud_resized allocate zero heap" {
+    let h = HudLayout.new()
+    let _ = h.set_hud(golden_state(), 1_000_000_000i64, 3840i32, 2160i32, 2.0)
+
+    let before = std.perf.heap_allocs()
+    let total = hot_hud_layout_loop(mut h)
+    let after = std.perf.heap_allocs()
+    // 1..9 -> 34 rects (9*34=306), 10..99 -> 35 rects (90*35=3150), 100 -> 36 rects (1*36=36) = 3492
+    assert total == 3492u64
+    assert after == before
+
+    let h2 = HudLayout.new()
+    let _ = h2.set_hud(golden_state(), 1_000_000_000i64, 1920i32, 1080i32, 1.0)
+    let before_x = h2.rects[0u64].x
+    let r_upd = h2.hud_resized(2_000_000_000i64, 5120i32, 1440i32, 1.0)
+    assert r_upd.overlay_changed
+    let after_x = h2.rects[0u64].x
+    assert after_x == before_x + ((5120i32 - 1920i32) / 2i32).to_f32()
+
+    let b2 = std.perf.heap_allocs()
+    let ch = hot_hud_resized_noop_loop(mut h2)
+    let a2 = std.perf.heap_allocs()
+    assert ch == 0u64
+    assert a2 == b2
+}
+
+test "HUD coalesces rapid updates at 4 Hz and hides immediately" {
+    let h = HudLayout.new()
+    let now: i64 = 1_000_000_000i64
+    let sets: i64 = 0i64
+    for i in 0i64..20i64 {
+        let st = golden_state()
+        st.fps = i.to_f64()
+        let upd = h.set_hud(move st, now + i * 1_000_000i64, 1920i32, 1080i32, 1.0)
+        if upd.overlay_changed {
+            sets += 1i64
+        }
+    }
+    assert sets == 1i64
+    assert h.pending
+
+    // Before 250ms elapses, flush_if_due does not emit.
+    let early = h.flush_if_due(now + 100_000_000i64, 1920i32, 1080i32, 1.0)
+    assert !early.overlay_changed
+
+    // After 250ms, the newest state (fps = 19) flushes.
+    let flushed = h.flush_if_due(now + HUD_INTERVAL_NS + 10_000_000i64, 1920i32, 1080i32, 1.0)
+    assert flushed.overlay_changed
+    sets += 1i64
+    assert sets == 2i64
+    assert h.composed_text() == "LAN · 4.2 ms · 19 fps · 85 Mbps · HEVC 10-bit"
+
+    // Hiding takes effect immediately even within the coalesce interval.
+    let hide_st = golden_state()
+    hide_st.visible = false
+    let hide_upd = h.set_hud(move hide_st, now + HUD_INTERVAL_NS + 20_000_000i64, 1920i32, 1080i32, 1.0)
+    assert hide_upd.overlay_changed
+    assert hide_upd.rect_count == 0u64
+    assert h.rect_count == 0u64
+    let _ = h.stop()
+}
+
+test "HUD atlas glyphs all hold ink and no two glyphs collide" {
+    for scale in [1.0f64, 2.0f64, 1.5f64] {
+        let f = HudFont.new(scale)
+        let seen: Set<str> = Set.new()
+        for cp in HUD_GLYPHS.chars() {
+            let .Some(g) = f.glyph(cp) else {
+                assert false
+                continue
+            }
+            let x0 = (g.uv[0u64] * f.aw.to_f32() + 0.5f32).to_i32()
+            let y0 = (g.uv[1u64] * f.ah.to_f32() + 0.5f32).to_i32()
+            let ink: u64 = 0u64
+            let key = std.bytes.Bytes.new()
+            key.push_i64(g.x.to_i64())
+            key.push_byte(':')
+            key.push_i64(g.y.to_i64())
+            key.push_byte(':')
+            key.push_i64(g.w.to_i64())
+            key.push_byte(':')
+            key.push_i64(g.h.to_i64())
+            key.push_byte(':')
+            for row in y0..(y0 + g.h) {
+                for col in x0..(x0 + g.w) {
+                    let b = f.atlas[row.to_u64() * f.aw.to_u64() + col.to_u64()]
+                    ink += b.to_u64()
+                    key.push_u64(b.to_u64())
+                    key.push_byte(',')
+                }
+            }
+            assert ink > 0u64
+            let kstr = key.to_str()?
+            assert !seen.contains(kstr)
+            let inserted = seen.insert(move kstr)
+            assert inserted
+        }
+        assert seen.len() == 68u64
+    }
+}
+
+// --- Linux DMA-BUF ABI & headless GBM/EGL/GLES2 presenter tests ---
+
+test "DmaBuf ABI layout and DRM fourcc constants match planck.capture.DmaBuf" {
+    provide { Native } {
+        let info = dmabuf_abi_info()?
+        assert info.fourcc_nv12 == planck.capture.FOURCC_NV12
+        assert info.fourcc_p010 == planck.capture.FOURCC_P010
+        assert info.fourcc_xrgb8888 == planck.capture.FOURCC_XRGB8888
+        assert info.fourcc_argb8888 == planck.capture.FOURCC_ARGB8888
+        assert info.fourcc_xbgr8888 == planck.capture.FOURCC_XBGR8888
+        assert info.fourcc_abgr8888 == planck.capture.FOURCC_ABGR8888
+        // Strictly ordered non-overlapping layout matching gpusurface.DMABuf.
+        assert info.off_fourcc == 0u64
+        assert info.off_modifier == 8u64
+        assert info.off_width == 16u64
+        assert info.off_height == 20u64
+        assert info.off_planes == 24u64
+        assert info.off_fds == 28u64
+        assert info.off_offsets == 44u64
+        assert info.off_pitches == 60u64
+        assert info.off_cpu_ptr == 80u64
+        assert info.off_memory == 88u64
+        assert info.off_serial == 96u64
+        assert info.struct_size == 104u64
+    }
+}
+
+test "headless Linux GBM/EGL/GLES2 presenter renders BGRA, DMA-BUF, HUD, and resize without windows" {
+    provide { Native } {
+        let p = LinuxPresenter.open("", 640u32, 360u32, 1.0)?
+        defer p.close()
+
+        // 1. Lay out golden HUD at 1x on 640x360 and sync atlas + rects to GL.
+        let hud = HudLayout.new()
+        let upd = hud.set_hud(golden_state(), 1_000_000_000i64, 640i32, 360i32, 1.0)
+        assert upd.atlas_changed && upd.overlay_changed
+        p.sync_hud(hud, upd)?
+
+        // 2. Present a solid BGRA blue-green test frame (B=40, G=180, R=220, X=255).
+        let w: u32 = 64u32
+        let h: u32 = 64u32
+        let bgra: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+        for i in 0u64..(w.to_u64() * h.to_u64()) {
+            bgra[i * 4u64 + 0u64] = 40u8
+            bgra[i * 4u64 + 1u64] = 180u8
+            bgra[i * 4u64 + 2u64] = 220u8
+            bgra[i * 4u64 + 3u64] = 255u8
+        }
+        let ts1 = p.present_bgra(bgra.view_of(), w, h, w * 4u32, 1i64)?
+        assert ts1 > 0i64
+
+        // Bottom corner (outside HUD pill) must show the BGRA->RGBA swizzled video colour.
+        let bg = p.read_pixel(10u32, 300u32)?
+        assert bg[0u64] >= 210u8 && bg[0u64] <= 230u8
+        assert bg[1u64] >= 170u8 && bg[1u64] <= 190u8
+        assert bg[2u64] >= 30u8 && bg[2u64] <= 50u8
+
+        // Inside the HUD pill background (top-center y = 20, x = 320) must be darkened by carbon 0.85 alpha.
+        let pill_px = p.read_pixel(320u32, 15u32)?
+        assert pill_px[0u64] < 80u8 && pill_px[1u64] < 80u8
+
+        // 3. When GBM + EGL_EXT_image_dma_buf_import is available (e.g. /dev/dri/renderD128),
+        //    prove real end-to-end GBM BO -> DMA-BUF fd -> eglCreateImageKHR -> GLES2 render.
+        if p.caps.using_gbm && p.caps.dmabuf_import {
+            let ts2 = p.present_gbm_solid(64u32, 64u32, 30u8, 210u8, 90u8, 2i64)?
+            assert ts2 >= ts1
+            let dmabuf_bg = p.read_pixel(10u32, 300u32)?
+            assert dmabuf_bg[0u64] <= 45u8
+            assert dmabuf_bg[1u64] >= 195u8 && dmabuf_bg[1u64] <= 225u8
+            assert dmabuf_bg[2u64] >= 75u8 && dmabuf_bg[2u64] <= 105u8
+        }
+
+        // 4. Resize FBO and re-present cleanly.
+        p.resize(320u32, 180u32)?
+        assert p.width == 320u32 && p.height == 180u32
+        let ts3 = p.present_bgra(bgra.view_of(), w, h, w * 4u32, 3i64)?
+        assert ts3 >= ts1
+        let resized_bg = p.read_pixel(5u32, 170u32)?
+        assert resized_bg[0u64] >= 210u8
+    }
+}
