@@ -1,0 +1,209 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Production entry point for `planck_host`: handles `-version`, `-help`,
+/// `migrate-config`, signal-safe `SIGINT`/`SIGTERM` shutdown with <1s exit,
+/// `host.ready` lifecycle, and `PLANCK_TRACE_HOST` / `PLANCK_TRACE_INPUT` flushing.
+namespace planck.host_cli
+
+priv const ACCEPT_POLL_MS: u64 = 150u64
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let s = "${line}\n"
+    let b: [u8] = s
+    match try std.sys.Stdio.write_out(b) {
+        .Ok(()) => ()
+        .Err(e) => std.sys.Stdio.eprintln("planck-host: write stdout: ${e.kind}")
+    }
+}
+
+priv fn resolve_config_dir(dir: str) -> str needs { std.sys.Env } fails { CliError } {
+    if !dir.is_empty() {
+        return dir.clone()
+    }
+    planck.config.dir() catch {
+        ce => fail CliError { message: ce.format_message() }
+    }
+}
+
+priv fn run_migrate_config(o: HostCliOptions) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let dir = resolve_config_dir(o.cfg.config_dir) catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("planck-host: $message")
+            return 1u8
+        }
+    }
+    let cfg = planck.config.load_host_config(dir) catch {
+        ce => {
+            std.sys.Stdio.eprintln("planck-host: migrate-config: ${ce.format_message()}")
+            return 1u8
+        }
+    }
+    if !o.migrate_dry_run {
+        planck.config.save_host_config(dir, cfg) catch {
+            ce => {
+                std.sys.Stdio.eprintln("planck-host: migrate-config: ${ce.format_message()}")
+                return 1u8
+            }
+        }
+    }
+    write_stdout_line("planck-host: migrated config in $dir (control=${cfg.control_port}, media=${cfg.media_port}, discovery=${cfg.discovery_port})")
+    0u8
+}
+
+priv fn run_host(o: HostCliOptions) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native,
+    planck.capture_linux.Native,
+    planck.session.SignalNative,
+    planck.session.StopFlag,
+} {
+    let _ = planck.session.install_shutdown_signals()
+
+    let cfg = o.cfg.clone()
+    let dir = resolve_config_dir(cfg.config_dir) catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("planck-host: $message")
+            return 1u8
+        }
+    }
+    cfg.config_dir = dir.clone()
+
+    // Apply -set-name into host.json or load stored host name
+    if o.set_name is .Some(new_name) {
+        let upd = try planck.config.update_host_config(dir) { mut hc =>
+            hc.name = new_name.clone()
+        }
+        if upd is .Err(ce) {
+            std.sys.Stdio.eprintln("planck-host: set-name: ${ce.format_message()}")
+            return 1u8
+        }
+        cfg.name = if new_name.is_empty() { planck.config.hostname() } else { new_name.clone() }
+    } else if cfg.name.is_empty() || cfg.name == "planck-host" {
+        let stored_name = match try planck.config.load_host_config(dir) {
+            .Ok(hc) => hc.name.clone(),
+            .Err(_) => "",
+        }
+        cfg.name = if !stored_name.is_empty() { stored_name } else { planck.config.hostname() }
+    }
+
+    // Honor trace env vars explicitly as well as inside Host.start
+    if cfg.trace_host_path.is_empty() {
+        cfg.trace_host_path = std.sys.Env.var(planck.session.TRACE_HOST_ENV) ?? ""
+    }
+    if cfg.trace_input_path.is_empty() {
+        cfg.trace_input_path = std.sys.Env.var(planck.session.TRACE_INPUT_ENV) ?? ""
+    }
+
+    let host = planck.session.Host.start(cfg) catch {
+        se => {
+            std.sys.Stdio.eprintln("planck-host: start failed: ${se.detail}")
+            return 1u8
+        }
+    }
+
+    let src_desc = if cfg.synth {
+        "synthetic ${cfg.width}x${cfg.height}@${cfg.fps}"
+    } else {
+        "display"
+    }
+    let disc_desc = if o.discovery_port > 0u16 { ":${o.discovery_port}" } else { "off" }
+    write_stdout_line("Planck host \"${cfg.name}\" (${host.host_id})")
+    write_stdout_line("  listening    ${host.local_addr()} (media port ${cfg.media_port}, discovery $disc_desc)")
+    write_stdout_line("  source       $src_desc, ${cfg.codec.label()} ${cfg.chroma.label()}, up to ${cfg.bitrate_kbps} kbps")
+    write_stdout_line("  fingerprint  ${planck.quic_mtls.fingerprint_hex(host.fingerprint())}")
+    write_stdout_line("  pairing PIN  ${host.pin()}")
+
+    // Serve sessions sequentially until SIGINT/SIGTERM arrives; short accept timeout
+    // guarantees prompt (< 200 ms) shutdown and host.ready cleanup.
+    while !planck.session.shutdown_requested() {
+        match try host.accept_and_serve_one_cancellable(ACCEPT_POLL_MS) {
+            .Ok(st) => {
+                if o.stats_every_ms > 0u64 {
+                    std.sys.Stdio.eprintln(
+                        "planck-host: session ended (${st.client} ${st.path}, ${st.frames} frames, encode p50=${st.encode_ms.p50}ms)",
+                    )
+                }
+            }
+            .Err(se) => {
+                if !(se.kind is .Timeout) && !planck.session.shutdown_requested() {
+                    std.sys.Stdio.eprintln("planck-host: session error: ${se.detail}")
+                }
+            }
+        }
+    }
+
+    write_stdout_line("planck-host: shutting down")
+    host.stop()
+    0u8
+}
+
+/// CLI entrypoint taking injected host services so tests can exercise flag paths.
+pub fn run_cli_args(args: [str]) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native,
+    planck.capture_linux.Native,
+    planck.session.SignalNative,
+    planck.session.StopFlag,
+} {
+    let o = parse_args(args) catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("planck-host: $message")
+            return 2u8
+        }
+    }
+    match o.mode {
+        .ShowHelp => {
+            std.sys.Stdio.eprintln(usage_text())
+            0u8
+        }
+        .ShowVersion => {
+            write_stdout_line("planck-host ${planck.version.full()}")
+            0u8
+        }
+        .MigrateConfig => run_migrate_config(o),
+        .Run => run_host(o),
+    }
+}
+
+/// Production binary entry point for `planck_host`.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        planck.gpu.Native,
+        planck.encode_vaapi.Native,
+        planck.encode_nvenc.Native,
+        planck.capture_linux.Native,
+        planck.session.SignalNative,
+        planck.session.StopFlag.Signal,
+    } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

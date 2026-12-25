@@ -138,6 +138,8 @@ pub linear struct Session {
     pub remote_media: Option<std.sys.SocketAddr>,
 
     priv media_sock: planck.transport_core.MediaUdpSocket,
+    priv media_poller: Option<std.sys.Poller>,
+    priv media_poll_events: Vec<std.sys.PollEvent>,
     priv sealer: planck.transport_core.Sealer,
     priv opener: planck.transport_core.Opener,
     priv encoders: Vec<planck.fec.Encoder>,
@@ -204,7 +206,34 @@ pub linear struct Session {
     priv probe_in_flight: bool,
 }
 
-priv fn session_from_init(move init: SessionInit) -> Session {
+priv fn close_media_poller_quiet(move opt: Option<std.sys.Poller>) needs { std.sys.Poll } {
+    if opt is .Some(p) {
+        let mut_p = move p
+        match try std.sys.Poll.close(mut mut_p) {
+            .Ok(()) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn open_media_poller(sock: planck.transport_core.MediaUdpSocket) -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    match try std.sys.Poll.register_fd(mut poller, sock.fd_ref(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) {
+        .Ok(()) => .Some(move poller),
+        .Err(_) => {
+            match try std.sys.Poll.close(mut poller) {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+            .None
+        }
+    }
+}
+
+priv fn session_from_init(move init: SessionInit) -> Session needs { std.sys.Poll } {
     let SessionInit {
         session_id,
         role,
@@ -244,6 +273,7 @@ priv fn session_from_init(move init: SessionInit) -> Session {
     rc.set_path(path)
 
     let max_pkt = max_datagram + 64u64
+    let media_poller = open_media_poller(media_sock)
     Session {
         session_id,
         role,
@@ -264,6 +294,8 @@ priv fn session_from_init(move init: SessionInit) -> Session {
         remote_media,
 
         media_sock: move media_sock,
+        media_poller: move media_poller,
+        media_poll_events: Vec.with_capacity(4u64),
         sealer: move sealer,
         opener: move opener,
         encoders: [planck.fec.Encoder.new(shard_size, 0u64, 0u64)],
@@ -427,6 +459,30 @@ pub fn Session.stats(s: Session) -> SessionStats {
     }
 }
 
+/// Waits up to `timeout_ms` for the UDP media socket to become readable,
+/// waking immediately when any video/ping/pong/feedback datagram arrives.
+pub fn Session.wait_media_readable(
+    mut s: Session,
+    timeout_ms: u64,
+) needs { std.sys.Poll, std.sys.Clock } {
+    if timeout_ms == 0u64 {
+        return
+    }
+    if s.media_poller.is_some() {
+        let .Some(poller) = s.media_poller.take() else { return }
+        s.media_poll_events.clear()
+        let wait_ns = timeout_ms * 1_000_000u64
+        match try std.sys.Poll.wait(mut poller, mut s.media_poll_events, .Some(wait_ns)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let old = std.mem.replace(mut s.media_poller, .Some(move poller))
+        close_media_poller_quiet(move old)
+    } else {
+        std.sys.Clock.sleep(std.time.millis(timeout_ms.to_i64()))
+    }
+}
+
 /// Gracefully closes the session: sends `Goodbye` on control (best-effort), closes the QUIC
 /// control link, wipes AEAD keys, and closes the UDP media socket.
 pub fn Session.close(
@@ -447,7 +503,8 @@ pub fn Session.close(
             }
         }
     }
-    let Session { media_sock, sealer, opener, control, .. } = move s
+    let Session { media_sock, media_poller, sealer, opener, control, .. } = move s
+    close_media_poller_quiet(move media_poller)
     sealer.wipe()
     opener.wipe()
     media_sock.close()

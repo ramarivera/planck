@@ -76,7 +76,7 @@ pub linear struct ClientVideoDecoder {
     pub pending_inv_through: u32,
     pub has_pending_inv: bool,
 
-    priv decoder: planck.decode_vaapi.Decoder,
+    priv decoder: Option<planck.decode_vaapi.Decoder>,
     priv recovery: RefRecovery,
     priv phase: planck.phaselock.Estimator,
     priv nominal_period_ns: i64,
@@ -135,12 +135,70 @@ pub fn ClientVideoDecoder.open(
         pending_inv_from: 0u32,
         pending_inv_through: 0u32,
         has_pending_inv: false,
-        decoder: move decoder,
+        decoder: .Some(move decoder),
         recovery: RefRecovery.new(),
         phase: move phase,
         nominal_period_ns: period_ns,
         phase_anchor_ns: 0i64,
         last_pli_ns: 0u64,
+    }
+}
+
+/// Opens a decoder-less client video tracker for `CalibrationMode.Network` sessions
+/// that run probe trains without opening hardware video decoders.
+pub fn ClientVideoDecoder.open_null(
+    codec: planck.encode.Codec,
+    chroma: planck.encode.Chroma,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> ClientVideoDecoder {
+    let eff_fps = if fps > 0u32 { fps } else { 60u32 }
+    let period_ns = (1_000_000_000u64 / eff_fps.to_u64()).to_i64()
+    let phase = planck.phaselock.Estimator.new()
+    phase.set_nominal_period(period_ns)
+    ClientVideoDecoder {
+        codec,
+        chroma,
+        width: if width > 0u32 { width } else { 1920u32 },
+        height: if height > 0u32 { height } else { 1080u32 },
+        fps: eff_fps,
+        frames_received: 0u64,
+        frames_decoded: 0u64,
+        frames_lost: 0u64,
+        frames_dropped: 0u64,
+        frames_partial: 0u64,
+        slices_recovered: 0u64,
+        sink_errors: 0u64,
+        keyframes: 0u64,
+        encode_win: LatencyWindow.new(LATENCY_WINDOW),
+        net_win: LatencyWindow.new(LATENCY_WINDOW),
+        decode_win: LatencyWindow.new(LATENCY_WINDOW),
+        present_win: LatencyWindow.new(LATENCY_WINDOW),
+        e2e_win: LatencyWindow.new(LATENCY_WINDOW),
+        rate: RateTracker.new(),
+        tracer: ClientTracer.from_path(""),
+        need_pli: false,
+        pending_inv_from: 0u32,
+        pending_inv_through: 0u32,
+        has_pending_inv: false,
+        decoder: .None,
+        recovery: RefRecovery.new(),
+        phase: move phase,
+        nominal_period_ns: period_ns,
+        phase_anchor_ns: 0i64,
+        last_pli_ns: 0u64,
+    }
+}
+
+priv fn put_back_vaapi_decoder(
+    mut slot: Option<planck.decode_vaapi.Decoder>,
+    move dec: planck.decode_vaapi.Decoder,
+) needs { planck.decode_vaapi.Native } {
+    let old = std.mem.replace(mut slot, .Some(move dec))
+    match old {
+        .Some(d) => d.close()
+        .None => {}
     }
 }
 
@@ -187,7 +245,10 @@ pub fn ClientVideoDecoder.decode_frame(
     }
 
     let dec_start = planck.transport_core.mono_ns().to_i64()
-    let dec_res = try v.decoder.decode(data, meta.info.capture_ts)
+    let .Some(dec) = v.decoder.take() else {
+        return
+    }
+    let dec_res = try dec.decode(data, meta.info.capture_ts)
     let done_ns = planck.transport_core.mono_ns().to_i64()
     let decode_ns = if done_ns >= dec_start { done_ns - dec_start } else { 0i64 }
 
@@ -198,7 +259,8 @@ pub fn ClientVideoDecoder.decode_frame(
                 v.width = df.width
                 v.height = df.height
             }
-            v.decoder.release(df)
+            dec.release(df)
+            put_back_vaapi_decoder(mut v.decoder, move dec)
             v.frames_decoded += 1u64
             if meta.info.keyframe {
                 v.keyframes += 1u64
@@ -211,15 +273,18 @@ pub fn ClientVideoDecoder.decode_frame(
                 v.encode_win.add(ns_to_ms(enc_ns))
             }
 
+            let local_enc_end = if meta.info.encode_ts > 0i64 { meta.info.encode_ts - clock_offset_ns } else { 0i64 }
+            let local_present = if meta.info.capture_ts > 0i64 { meta.info.capture_ts - clock_offset_ns } else { 0i64 }
+
             let arrival = if meta.arrival_ts > 0i64 { meta.arrival_ts } else { dequeue_ns }
             if meta.info.encode_ts > 0i64 {
-                let net_ns = arrival - (meta.info.encode_ts + clock_offset_ns)
+                let net_ns = arrival - local_enc_end
                 if net_ns >= 0i64 && net_ns < 5_000_000_000i64 {
                     v.net_win.add(ns_to_ms(net_ns))
                 }
             }
             if meta.info.capture_ts > 0i64 {
-                let e2e_ns = done_ns - (meta.info.capture_ts + clock_offset_ns)
+                let e2e_ns = done_ns - local_present
                 if e2e_ns >= 0i64 && e2e_ns < 5_000_000_000i64 {
                     v.e2e_win.add(ns_to_ms(e2e_ns))
                 }
@@ -243,8 +308,11 @@ pub fn ClientVideoDecoder.decode_frame(
                 grid,
             )
         }
-        .Ok(.None) => {}
+        .Ok(.None) => {
+            put_back_vaapi_decoder(mut v.decoder, move dec)
+        }
         .Err(_) => {
+            put_back_vaapi_decoder(mut v.decoder, move dec)
             decode_err = true
             v.sink_errors += 1u64
             v.need_pli = true
@@ -253,12 +321,14 @@ pub fn ClientVideoDecoder.decode_frame(
 
     if v.tracer.enabled() {
         let complete_ns = if meta.arrival_ts > 0i64 { meta.arrival_ts } else { dequeue_ns }
+        let local_present = if meta.info.capture_ts > 0i64 { meta.info.capture_ts - clock_offset_ns } else { 0i64 }
+        let local_enc_end = if meta.info.encode_ts > 0i64 { meta.info.encode_ts - clock_offset_ns } else { 0i64 }
         let _ = v.tracer.add(move ClientTraceRow {
             frame: meta.info.frame_id,
             key: meta.info.keyframe,
             bytes: meta.bytes,
-            present: meta.info.capture_ts,
-            enc_end: meta.info.encode_ts,
+            present: local_present,
+            enc_end: local_enc_end,
             first_pkt: complete_ns,
             complete: complete_ns,
             queue_len,
@@ -279,6 +349,26 @@ pub fn ClientVideoDecoder.decode_frame(
 /// Returns the current phase-lock estimator report for host feedback.
 pub fn ClientVideoDecoder.phase_report(mut v: ClientVideoDecoder) -> planck.phaselock.Report {
     v.phase.report()
+}
+
+/// Resets latency windows, frame counters, rate tracker, and phase estimator
+/// so calibration can measure a fresh steady-state window after warmup.
+pub fn ClientVideoDecoder.reset_stats(mut v: ClientVideoDecoder) {
+    v.frames_received = 0u64
+    v.frames_decoded = 0u64
+    v.frames_lost = 0u64
+    v.frames_dropped = 0u64
+    v.frames_partial = 0u64
+    v.slices_recovered = 0u64
+    v.sink_errors = 0u64
+    v.keyframes = 0u64
+    v.encode_win.reset()
+    v.net_win.reset()
+    v.decode_win.reset()
+    v.present_win.reset()
+    v.e2e_win.reset()
+    v.rate = RateTracker.new()
+    v.phase.reset()
 }
 
 /// Flushes any pending `RefInvalidate` or rate-limited `PLI` control message to `sess`.
@@ -348,5 +438,8 @@ pub fn ClientVideoDecoder.close(
             .Err(_) => (),
         }
     }
-    decoder.close()
+    match decoder {
+        .Some(dec) => dec.close()
+        .None => {}
+    }
 }

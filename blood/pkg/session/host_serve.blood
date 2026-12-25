@@ -1,0 +1,446 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Host session accept & streaming loops (`Host.accept_and_serve_one`,
+/// `Host.accept_and_serve_synth`, cancellable variants, and `CalibrationMode.Network`
+/// probe-only sessions). Split from `host.blood` to keep each file concise.
+namespace planck.session
+
+/// Cooperative shutdown service checked on every host/client session loop tick.
+/// Defaults to `StopFlag.Never` (always `false`); CLI binaries (`planck_host`,
+/// `planck_client`) override it with a signal-backed layer for clean `SIGINT`/`SIGTERM`
+/// exit and trace CSV flush.
+pub shareable service StopFlag default StopFlag.Never {
+    fn is_stopped() -> bool;
+}
+
+pub layer StopFlag.Never: StopFlag {
+    fn is_stopped() -> bool { false }
+}
+
+priv fn Host.make_hooks(h: Host) -> HostServerHooks {
+    HostServerHooks {
+        host_id: h.host_id.clone(),
+        allow_all: h.cfg.allow_all,
+        pairing: PairingStore {
+            path: h.pairing.path.clone(),
+            clients: h.pairing.clients.clone(),
+            revoked: h.pairing.revoked.clone(),
+            pending_revoked: Map.new(),
+        },
+        pin_limiter: h.pin_limiter.duplicate(),
+        host_caps: h.capabilities.clone(),
+        policy_only: h.cfg.policy.clone(),
+        forced_codec: h.cfg.codec,
+        forced_chroma: h.cfg.chroma,
+        forced_width: h.cfg.width,
+        forced_height: h.cfg.height,
+        forced_fps: h.cfg.fps,
+        forced_bitrate_kbps: h.cfg.bitrate_kbps,
+        forced_slices: h.cfg.slices,
+        link_mbps: h.capabilities.link.speed_mbps,
+    }
+}
+
+priv fn Host.apply_pairing_outcome(
+    mut h: Host,
+    hooks: HostServerHooks,
+) needs { std.sys.Fs, std.sys.Random } {
+    h.pin_limiter = hooks.pin_limiter.duplicate()
+    let pair_warn = ""
+    if hooks.last_paired_fp is .Some(fp) {
+        let cname = if hooks.last_paired_name.is_empty() { "client" } else { hooks.last_paired_name.clone() }
+        match try h.pairing.add(fp, PairedClient { name: cname, method: "pin" }) {
+            .Ok(()) => ()
+            .Err(pe) => { pair_warn = pe.detail }
+        }
+        h.server.add_trusted_fingerprint(fp)
+        if !h.cfg.fixed_pin && !h.cfg.allow_all {
+            if (try generate_pin()) is .Ok(npin) {
+                h.pin = npin.clone()
+                h.server.set_pin(npin)
+            }
+        }
+    } else if hooks.should_rotate_pin && !h.cfg.fixed_pin && !h.cfg.allow_all {
+        if (try generate_pin()) is .Ok(npin) {
+            h.pin = npin.clone()
+            h.server.set_pin(npin)
+        }
+    }
+    let _ = pair_warn
+}
+
+priv fn Host.build_video_params(
+    h: Host,
+    sess: planck.transport.Session,
+    hooks: HostServerHooks,
+    force_synth: bool,
+) -> HostVideoParams {
+    let negotiated_codec = codec_from_wire(sess.config.codec)
+    let negotiated_chroma: planck.encode.Chroma = if hooks.resolved_profile is .Some(prof) {
+        stream_chroma(prof)
+    } else {
+        h.cfg.chroma
+    }
+    let src_mode: VideoSourceMode = if force_synth || h.cfg.synth {
+        .Synth
+    } else {
+        .LiveDisplay { display_id: h.cfg.display.clone() }
+    }
+    HostVideoParams {
+        codec: negotiated_codec,
+        chroma: negotiated_chroma,
+        width: if sess.config.width > 0u16 { sess.config.width.to_u32() } else { h.cfg.width },
+        height: if sess.config.height > 0u16 { sess.config.height.to_u32() } else { h.cfg.height },
+        fps: if sess.config.fps > 0u16 { sess.config.fps.to_u32() } else { h.cfg.fps },
+        bitrate_kbps: if sess.config.bitrate_kbps > 0u32 { sess.config.bitrate_kbps } else { h.cfg.bitrate_kbps },
+        slices: if sess.config.slices > 0u8 { sess.config.slices.to_u32() } else { h.cfg.slices },
+        adapter_match: h.cfg.adapter.clone(),
+        source: move src_mode,
+    }
+}
+
+priv fn Host.run_network_calibration_session(
+    mut h: Host,
+    move sess: planck.transport.Session,
+    resolved_profile: Option<planck.defaults.ResolvedProfile>,
+) -> HostStats needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    StopFlag,
+} fails { SessionError } {
+    let events = HostSessionEvents.new(
+        false,
+        "",
+        h.cfg.gamepad,
+        "",
+    )
+    let start_ns = planck.transport_core.mono_ns()
+    let peer_name = sess.peer_name.clone()
+    let peer_addr = "${sess.remote_control_addr}"
+    let path_str = discovery_path_str(sess.path)
+
+    loop {
+        if StopFlag.is_stopped() || sess.is_closed() || events.peer_closed {
+            break
+        }
+        let now_ns = planck.transport_core.mono_ns()
+        if h.cfg.max_duration_ms > 0u64 && now_ns - start_ns >= h.cfg.max_duration_ms * 1_000_000u64 {
+            break
+        }
+        let pump_res = try sess.pump(mut events, 2u64)
+        if pump_res is .Err(te) {
+            if te.is_closed() {
+                break
+            }
+            sess.close(.ProtocolError, "pump error")
+            h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+            fail err_from_transport(te)
+        }
+    }
+
+    let tstats = sess.stats()
+    let final_stats = HostStats {
+        connected: false,
+        client: peer_name,
+        client_addr: peer_addr,
+        path: path_str,
+        target_kbps: tstats.target_kbps,
+        rtt_ms: ns_to_ms(tstats.rtt_ns),
+        fec_loss_pct: tstats.fec_loss * 100.0,
+        clipboard: h.clipboard.stats(),
+        profile: resolved_profile.clone(),
+        sessions: h.sessions_served,
+        last_error: events.goodbye_reason,
+    }
+    sess.close(.Normal, "calibration network session finished")
+    h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+    final_stats
+}
+
+priv fn Host.run_accepted_session(
+    mut h: Host,
+    move sess: planck.transport.Session,
+    move video: HostVideoPipeline,
+    resolved_profile: Option<planck.defaults.ResolvedProfile>,
+) -> HostStats needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.encode_vaapi.Native,
+    planck.capture_linux.Native,
+    StopFlag,
+} fails { SessionError } {
+    let events = HostSessionEvents.new(
+        h.cfg.file_transfer,
+        h.cfg.file_transfer_dir,
+        h.cfg.gamepad,
+        h.cfg.trace_input_path,
+    )
+
+    let start_ns = planck.transport_core.mono_ns()
+    let last_stats_sent_ns = start_ns
+    let peer_name = sess.peer_name.clone()
+    let peer_addr = "${sess.remote_control_addr}"
+    let path_str = discovery_path_str(sess.path)
+
+    loop {
+        if StopFlag.is_stopped() || sess.is_closed() || events.peer_closed {
+            break
+        }
+        let now_ns = planck.transport_core.mono_ns()
+        if h.cfg.max_frames > 0u64 && video.frames_encoded >= h.cfg.max_frames {
+            break
+        }
+        if h.cfg.max_duration_ms > 0u64 && now_ns - start_ns >= h.cfg.max_duration_ms * 1_000_000u64 {
+            break
+        }
+
+        let wait_ns = video.until_next_frame_ns(now_ns)
+        let poll_ms: u64 = if wait_ns == 0u64 {
+            0u64
+        } else {
+            let ms = wait_ns / 1_000_000u64
+            if ms == 0u64 { 1u64 } else if ms > 4u64 { 4u64 } else { ms }
+        }
+
+        let pump_res = try sess.pump(mut events, poll_ms)
+        if pump_res is .Err(te) {
+            if te.is_closed() {
+                break
+            }
+            video.close()
+            sess.close(.ProtocolError, "pump error")
+            h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+            fail err_from_transport(te)
+        }
+
+        let flush_res = try flush_host_events(mut events, mut video, mut sess, h.clipboard)
+        if flush_res is .Err(fe) {
+            if fe.kind is .Closed {
+                break
+            }
+            video.close()
+            sess.close(.ProtocolError, fe.detail)
+            h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+            fail move fe
+        }
+
+        let step_now = planck.transport_core.mono_ns()
+        let send_res = try video.step_and_send(mut sess, step_now)
+        if send_res is .Err(se) {
+            if se.kind is .Closed {
+                break
+            }
+            video.close()
+            sess.close(.ProtocolError, se.detail)
+            h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+            fail move se
+        }
+
+        if step_now - last_stats_sent_ns >= HOST_STATS_INTERVAL_NS {
+            last_stats_sent_ns = step_now
+            match try sess.send_control(.HostStats(video.host_stats_msg())) {
+                .Ok(()) => ()
+                .Err(se) => {
+                    if se.is_closed() {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let end_ns = planck.transport_core.mono_ns().to_i64()
+    let (fps, sent_kbps) = video.rate.per(end_ns)
+    let tstats = sess.stats()
+    let enc_summary = video.encode_ms.summary()
+    let final_stats = HostStats {
+        connected: false,
+        client: peer_name,
+        client_addr: peer_addr,
+        path: path_str,
+        codec: video.params.codec.label(),
+        chroma: video.params.chroma.label(),
+        width: video.params.width,
+        height: video.params.height,
+        fps,
+        sent_kbps,
+        target_kbps: tstats.target_kbps,
+        encode_ms: enc_summary,
+        rtt_ms: ns_to_ms(tstats.rtt_ns),
+        fec_loss_pct: tstats.fec_loss * 100.0,
+        frames: video.frames_encoded,
+        keyframes: video.keyframes,
+        dropped: video.dropped,
+        plis: events.plis,
+        audio_packets: events.audio_packets,
+        mic: events.mic,
+        clipboard: h.clipboard.stats(),
+        input_events: events.input_events,
+        input_errors: events.input_errors,
+        report: events.last_report,
+        profile: resolved_profile.clone(),
+        sessions: h.sessions_served,
+        last_error: events.goodbye_reason,
+    }
+
+    video.close()
+    sess.close(.Normal, "session finished")
+    h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+    final_stats
+}
+
+/// Accepts and serves one synthetic-source client session (or network calibration session),
+/// polling `StopFlag.is_stopped()` on every loop tick.
+pub fn Host.accept_and_serve_synth_cancellable(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.capture_linux.Native,
+    StopFlag,
+} fails { SessionError } {
+    let hooks = h.make_hooks()
+    let sess = h.server.accept_with(mut hooks, accept_timeout_ms) catch {
+        e => {
+            h.apply_pairing_outcome(hooks)
+            fail err_from_transport(e)
+        }
+    }
+    h.apply_pairing_outcome(hooks)
+    h.sessions_served += 1u64
+    h.clipboard.connected(sess.peer_fingerprint)
+
+    if hooks.calibrate_mode is .Network {
+        return h.run_network_calibration_session(move sess, hooks.resolved_profile)?
+    }
+
+    let vparams = h.build_video_params(sess, hooks, true)
+    let trace_path = if hooks.calibrate_mode is .None { h.cfg.trace_host_path.clone() } else { "" }
+    let video = HostVideoPipeline.open_synth(vparams, trace_path) catch {
+        e => {
+            sess.close(.ProtocolError, e.detail)
+            h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+            fail move e
+        }
+    }
+    h.run_accepted_session(move sess, move video, hooks.resolved_profile)?
+}
+
+/// Accepts and serves one synthetic-source client session without requiring `std.sys.Env`
+/// or `StopFlag` (safe to invoke directly inside `fork` tasks).
+pub fn Host.accept_and_serve_synth(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.capture_linux.Native,
+} fails { SessionError } {
+    provide { StopFlag.Never } {
+        h.accept_and_serve_synth_cancellable(accept_timeout_ms)?
+    }
+}
+
+/// Accepts one client connection, negotiates its video profile, streams live VA-API
+/// encoded video (synthetic or live display) and bidirectional control/input/clipboard/
+/// file-transfer until the client disconnects, `StopFlag.is_stopped()` becomes true,
+/// or `cfg.max_frames`/`cfg.max_duration_ms` is reached, and returns `HostStats`.
+pub fn Host.accept_and_serve_one_cancellable(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.capture_linux.Native,
+    StopFlag,
+} fails { SessionError } {
+    let hooks = h.make_hooks()
+    let sess = h.server.accept_with(mut hooks, accept_timeout_ms) catch {
+        e => {
+            h.apply_pairing_outcome(hooks)
+            fail err_from_transport(e)
+        }
+    }
+    h.apply_pairing_outcome(hooks)
+    h.sessions_served += 1u64
+    h.clipboard.connected(sess.peer_fingerprint)
+
+    if hooks.calibrate_mode is .Network {
+        return h.run_network_calibration_session(move sess, hooks.resolved_profile)?
+    }
+
+    let force_synth = hooks.calibrate_mode is .Video
+    let vparams = h.build_video_params(sess, hooks, force_synth)
+    let trace_path = if hooks.calibrate_mode is .None { h.cfg.trace_host_path.clone() } else { "" }
+    let video = if force_synth || h.cfg.synth {
+        HostVideoPipeline.open_synth(vparams, trace_path) catch {
+            e => {
+                sess.close(.ProtocolError, e.detail)
+                h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+                fail move e
+            }
+        }
+    } else {
+        HostVideoPipeline.open(vparams, trace_path) catch {
+            e => {
+                sess.close(.ProtocolError, e.detail)
+                h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+                fail move e
+            }
+        }
+    }
+    h.run_accepted_session(move sess, move video, hooks.resolved_profile)?
+}
+
+/// Accepts one client connection, negotiates its video profile, streams live VA-API
+/// encoded video (synthetic or live display) until the client disconnects or limits hit.
+pub fn Host.accept_and_serve_one(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.capture_linux.Native,
+} fails { SessionError } {
+    provide { StopFlag.Never } {
+        h.accept_and_serve_one_cancellable(accept_timeout_ms)?
+    }
+}

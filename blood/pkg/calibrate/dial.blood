@@ -1,0 +1,534 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Calibration session orchestration (`SessionDialer` for live `planck.session.Client`
+/// runs, plus `DialerService` + `run` for deterministic scripted testing).
+/// Port of Go `internal/calibrate/dial.go` and `calibrate.go:Run`.
+namespace planck.calibrate
+
+/// Service abstraction used by `run` so scripted unit tests can drive all three
+/// calibration phases deterministically without real sockets or VA-API hardware.
+pub service DialerService {
+    fn open_session(
+        mode: planck.session.CalibrationMode,
+        overrides: planck.defaults.UserOverrides,
+        display: bool,
+    ) fails { CalibrateError };
+    fn close_session();
+    fn stats() -> planck.session.ClientStats;
+    fn reset_stats();
+    fn host_capabilities() -> Option<planck.defaults.HostCapabilities>;
+    fn probe(spec: planck.transport.ProbeSpec) -> planck.transport.ProbeTrain fails { CalibrateError };
+    fn ping(n: u64, every_ms: u64) -> Vec<i64> fails { CalibrateError };
+    fn pump_once(timeout_ms: u64) -> bool fails { CalibrateError };
+    fn sleep_ms(ms: u64) fails { CalibrateError };
+    fn is_cancelled() -> bool;
+    fn display_hints() -> Option<DisplayHints>;
+}
+
+priv fn should_abort_err(e: CalibrateError) -> bool {
+    match e {
+        .Cancelled | .CalibrationUnsupported | .AuthDenied { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn measure_video_service(
+    overrides: planck.defaults.UserOverrides,
+    display: bool,
+    timing: Timing,
+    measure_ms: u64,
+) -> (planck.session.ClientStats, Option<DisplayHints>) needs { DialerService, std.sys.Clock } fails { CalibrateError } {
+    if DialerService.is_cancelled() {
+        fail .Cancelled
+    }
+    DialerService.open_session(.Video, overrides, display)?
+    defer { DialerService.close_session() }
+
+    let warmup_end = std.sys.Clock.now() + timing.warmup_ms * 1_000_000u64
+    while DialerService.stats().frames_received == 0u64 {
+        if DialerService.is_cancelled() {
+            fail .Cancelled
+        }
+        if std.sys.Clock.now() >= warmup_end {
+            fail CalibrateError.Other { detail: "no picture arrived" }
+        }
+        let _ = DialerService.pump_once(20u64)?
+        if DialerService.stats().frames_received == 0u64 {
+            DialerService.sleep_ms(20u64)?
+        }
+    }
+
+    if timing.ramp_up_ms > 0u64 {
+        DialerService.sleep_ms(timing.ramp_up_ms)?
+    }
+    DialerService.reset_stats()
+    if measure_ms > 0u64 {
+        DialerService.sleep_ms(measure_ms)?
+    }
+    let st = DialerService.stats()
+    if !st.connected {
+        fail CalibrateError.Other { detail: "the stream ended" }
+    }
+    let hints: Option<DisplayHints> = if display { DialerService.display_hints() } else { .None }
+    (st, hints)
+}
+
+/// Runs all three calibration phases (network, codec, display) against `DialerService`,
+/// invoking `progress` on each step.
+pub fn run(
+    o: Options,
+    progress: (Progress) -> (),
+) -> CalibrationResult needs { DialerService, std.sys.Clock } fails { CalibrateError } {
+    let timing = match o.timing {
+        .Some(t) => t,
+        .None => default_timing(),
+    }
+    let start_ns = std.sys.Clock.now()
+    let res = CalibrationResult { best: -1i64, display: DisplayProbe { best: -1i64 } }
+
+    // Phase 1: Network
+    progress(make_progress(res, .Network, "connecting", 0i64))
+    if DialerService.is_cancelled() {
+        fail .Cancelled
+    }
+    let host_caps: planck.defaults.HostCapabilities = {
+        DialerService.open_session(.Network, o.user, false)?
+        defer { DialerService.close_session() }
+        let st = DialerService.stats()
+        let .Some(caps) = DialerService.host_capabilities() else {
+            fail .NoHostCapabilities
+        }
+        res.host_id = st.host_id.clone()
+        res.host_name = st.host_name.clone()
+        res.addr = st.addr.clone()
+
+        let net = NetworkPhase.new(st, timing)
+        loop {
+            if DialerService.is_cancelled() {
+                fail .Cancelled
+            }
+            match net.next_action() {
+                .Ping { count, every_ms, step, percent } => {
+                    progress(make_progress(res, .Network, step, percent))
+                    let rtts = DialerService.ping(count, every_ms)?
+                    net.on_pings(rtts)
+                }
+                .Probe { spec, step, percent } => {
+                    if !step.is_empty() {
+                        progress(make_progress(res, .Network, step, percent))
+                    }
+                    let tr = DialerService.probe(spec)?
+                    net.on_probe(tr)
+                }
+                .Sleep { ms } => {
+                    if ms > 0u64 {
+                        DialerService.sleep_ms(ms)?
+                    }
+                    net.on_slept()
+                }
+                .Done { step, percent } => {
+                    res.link = net.link.clone()
+                    for w in net.warnings {
+                        res.warnings.push(w.clone())
+                    }
+                    progress(make_progress(res, .Network, step, percent))
+                    break
+                }
+            }
+        }
+        caps
+    }
+
+    // Phase 2: Codecs
+    let cs = candidates(host_caps, o.client, res.link.route, o.user)
+    let n_cs = cs.len().to_i64()
+    for i in 0u64..cs.len() {
+        let pct = 25i64 + (50i64 * i.to_i64()) / std.num.max(n_cs, 1i64)
+        progress(make_progress(res, .Codec, cs[i].name.clone(), pct))
+        let cand = cs[i].clone()
+        let merged = planck.defaults.merge(cand.overrides, o.user)
+        match try measure_video_service(merged, false, timing, timing.measure_ms) {
+            .Ok((st, _)) => {
+                cand.fill(st, timing.measure_ms)
+                let why = mismatch(cand.overrides, st.profile)
+                if !why.is_empty() {
+                    cand.err = why
+                }
+            }
+            .Err(ce) => {
+                if should_abort_err(ce) {
+                    fail move ce
+                }
+                cand.err = ce.message()
+            }
+        }
+        if cand.viable() {
+            cand.score = score(cand)
+        }
+        res.candidates.push(move cand)
+    }
+    res.best = pick(res.candidates)
+    progress(make_progress(res, .Codec, "compared", 75i64))
+
+    // Phase 3: Display
+    if !o.display {
+        res.display.status = .Skipped
+        res.display.note = "headless: no window shows the stream, so present to glass was not measured"
+    } else if res.best < 0i64 {
+        res.display.status = .Skipped
+        res.display.note = "no candidate streamed to show"
+    } else {
+        let pick_ov = res.candidates[res.best.to_u64()].overrides.clone()
+        let vs = display_variants(o.user)
+        let n_vs = vs.len().to_i64()
+        for i in 0u64..vs.len() {
+            let pct = 75i64 + (25i64 * i.to_i64()) / std.num.max(n_vs, 1i64)
+            progress(make_progress(res, .Display, vs[i].name.clone(), pct))
+            let v = vs[i].clone()
+            let merged = planck.defaults.merge(planck.defaults.merge(pick_ov, v.overrides), o.user)
+            match try measure_video_service(merged, true, timing, timing.display_measure_ms) {
+                .Ok((st, hints)) => {
+                    v.fill(st, hints)
+                }
+                .Err(ce) => {
+                    if should_abort_err(ce) {
+                        fail move ce
+                    }
+                    v.err = ce.message()
+                }
+            }
+            res.display.variants.push(move v)
+        }
+        res.display.best = pick_display_variant(res.display.variants)
+        if res.display.best < 0i64 {
+            res.display.status = .Unavailable
+            res.display.note = "this window does not report when pictures reach the screen"
+        } else {
+            res.display.status = .Measured
+            let best_v = res.display.variants[res.display.best.to_u64()].clone()
+            for w in display_warnings(best_v, best_v.hints) {
+                res.warnings.push(w.clone())
+            }
+        }
+    }
+
+    let elapsed_s = (std.sys.Clock.now() - start_ns).to_f64() / 1_000_000_000.0
+    finish_result(mut res, elapsed_s)
+    progress(make_progress(res, .Done, "done", 100i64))
+    res
+}
+
+/// Dials each calibration session as a live `planck.session.Client` to `target`.
+/// Clears `config.pin` after the first session pairs so subsequent sessions use
+/// the paired certificate (the host rotates its PIN after pairing).
+pub struct SessionDialer {
+    pub config: planck.session.ClientConfig,
+    pub target: std.sys.SocketAddr,
+}
+
+priv fn SessionDialer.connect_one(
+    mut d: SessionDialer,
+    mode: planck.session.CalibrationMode,
+    overrides: planck.defaults.UserOverrides,
+    client_caps: planck.defaults.ClientCapabilities,
+) -> planck.session.Client needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+} fails { CalibrateError } {
+    let cfg = d.config.clone()
+    cfg.calibrate = mode
+    cfg.overrides = overrides.clone()
+    cfg.disable_files = true
+    cfg.trace_client_path = ""
+    cfg.target_frames = 0u64
+    cfg.max_duration_ms = 0u64
+    if !client_caps.decoders.is_empty() {
+        cfg.client_caps_override = .Some(client_caps.clone())
+    }
+    let used_pin = !cfg.pin.is_empty()
+    let c = planck.session.Client.connect(d.target, cfg) catch {
+        se => fail err_from_session(se)
+    }
+    if used_pin {
+        d.config.pin = ""
+        d.config.host_policy = planck.quic_mtls.HostPolicy.pinned(c.peer_fingerprint())
+    }
+    c
+}
+
+priv fn sleep_checked_ms(
+    ms: u64,
+) needs { std.sys.Clock, planck.session.StopFlag } fails { CalibrateError } {
+    if ms == 0u64 {
+        return
+    }
+    let end_ns = std.sys.Clock.now() + ms * 1_000_000u64
+    while std.sys.Clock.now() < end_ns {
+        if planck.session.StopFlag.is_stopped() {
+            fail .Cancelled
+        }
+        let rem_ns = end_ns - std.sys.Clock.now()
+        let step_ns = std.num.min(rem_ns, 10_000_000u64)
+        std.sys.Clock.sleep(std.time.nanos(step_ns))
+    }
+}
+
+priv fn pump_client_for_ms(
+    mut c: planck.session.Client,
+    ms: u64,
+) needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.decode_vaapi.Native,
+    planck.session.StopFlag,
+} fails { CalibrateError } {
+    if ms == 0u64 {
+        return
+    }
+    let end_ns = std.sys.Clock.now() + ms * 1_000_000u64
+    while std.sys.Clock.now() < end_ns {
+        if planck.session.StopFlag.is_stopped() {
+            fail .Cancelled
+        }
+        let alive = c.pump_once(5u64) catch { se => fail err_from_session(se) }
+        if !alive {
+            break
+        }
+    }
+}
+
+priv fn SessionDialer.measure_live_video(
+    mut d: SessionDialer,
+    overrides: planck.defaults.UserOverrides,
+    client_caps: planck.defaults.ClientCapabilities,
+    timing: Timing,
+    measure_ms: u64,
+) -> planck.session.ClientStats needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+    planck.session.StopFlag,
+} fails { CalibrateError } {
+    if planck.session.StopFlag.is_stopped() {
+        fail .Cancelled
+    }
+    let c = d.connect_one(.Video, overrides, client_caps)?
+    let out: Result<planck.session.ClientStats, CalibrateError> = try {
+        let warmup_end = std.sys.Clock.now() + timing.warmup_ms * 1_000_000u64
+        while c.stats().frames_received == 0u64 {
+            if planck.session.StopFlag.is_stopped() {
+                fail .Cancelled
+            }
+            if std.sys.Clock.now() >= warmup_end {
+                fail CalibrateError.Other { detail: "no picture arrived" }
+            }
+            let alive = c.pump_once(10u64) catch { se => fail err_from_session(se) }
+            if !alive {
+                fail CalibrateError.Other { detail: "the stream ended" }
+            }
+        }
+        pump_client_for_ms(mut c, timing.ramp_up_ms)?
+        c.reset_stats()
+        pump_client_for_ms(mut c, measure_ms)?
+        let st = c.stats()
+        if !st.connected {
+            fail CalibrateError.Other { detail: "the stream ended" }
+        }
+        .Ok(move st)
+    } catch {
+        e => .Err(move e),
+    }
+    c.close()
+    match move out {
+        .Ok(st) => st,
+        .Err(e) => fail move e,
+    }
+}
+
+/// Runs full live calibration against `d.target` using real `planck.session.Client`
+/// sessions (Phase 1 network probe trains, Phase 2 synthetic codec candidates, and
+/// Phase 3 display phase when `o.display == true`).
+pub fn SessionDialer.run(
+    mut d: SessionDialer,
+    o: Options,
+    progress: (Progress) -> (),
+) -> CalibrationResult needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+    planck.session.StopFlag,
+} fails { CalibrateError } {
+    let timing = match o.timing {
+        .Some(t) => t,
+        .None => default_timing(),
+    }
+    let start_ns = std.sys.Clock.now()
+    let res = CalibrationResult { best: -1i64, display: DisplayProbe { best: -1i64 } }
+
+    // Phase 1: Network on one CalibrateNetwork session
+    progress(make_progress(res, .Network, "connecting", 0i64))
+    if planck.session.StopFlag.is_stopped() {
+        fail .Cancelled
+    }
+    let net_client = d.connect_one(.Network, o.user, o.client)?
+    let net_out: Result<planck.defaults.HostCapabilities, CalibrateError> = try {
+        let st = net_client.stats()
+        let .Some(caps) = net_client.host_capabilities() else {
+            fail .NoHostCapabilities
+        }
+        res.host_id = st.host_id.clone()
+        res.host_name = st.host_name.clone()
+        res.addr = st.addr.clone()
+
+        let net = NetworkPhase.new(st, timing)
+        loop {
+            if planck.session.StopFlag.is_stopped() {
+                fail .Cancelled
+            }
+            match net.next_action() {
+                .Ping { count, every_ms, step, percent } => {
+                    progress(make_progress(res, .Network, step, percent))
+                    let rtts = net_client.ping(count, every_ms, 2_000u64) catch {
+                        se => fail err_from_session(se)
+                    }
+                    net.on_pings(rtts)
+                }
+                .Probe { spec, step, percent } => {
+                    if !step.is_empty() {
+                        progress(make_progress(res, .Network, step, percent))
+                    }
+                    let tr = net_client.probe(spec, 5_000u64) catch {
+                        se => fail err_from_session(se)
+                    }
+                    net.on_probe(tr)
+                }
+                .Sleep { ms } => {
+                    sleep_checked_ms(ms)?
+                    net.on_slept()
+                }
+                .Done { step, percent } => {
+                    res.link = net.link.clone()
+                    for w in net.warnings {
+                        res.warnings.push(w.clone())
+                    }
+                    progress(make_progress(res, .Network, step, percent))
+                    break
+                }
+            }
+        }
+        .Ok(move caps)
+    } catch {
+        e => .Err(move e),
+    }
+    net_client.close()
+    let host_caps = match move net_out {
+        .Ok(c) => c,
+        .Err(e) => fail move e,
+    }
+
+    // Phase 2: Codecs on CalibrateVideo sessions
+    let cs = candidates(host_caps, o.client, res.link.route, o.user)
+    let n_cs = cs.len().to_i64()
+    for i in 0u64..cs.len() {
+        let pct = 25i64 + (50i64 * i.to_i64()) / std.num.max(n_cs, 1i64)
+        progress(make_progress(res, .Codec, cs[i].name.clone(), pct))
+        let cand = cs[i].clone()
+        let merged = planck.defaults.merge(cand.overrides, o.user)
+        match try d.measure_live_video(merged, o.client, timing, timing.measure_ms) {
+            .Ok(st) => {
+                cand.fill(st, timing.measure_ms)
+                let why = mismatch(cand.overrides, st.profile)
+                if !why.is_empty() {
+                    cand.err = why
+                }
+            }
+            .Err(ce) => {
+                if should_abort_err(ce) {
+                    fail move ce
+                }
+                cand.err = ce.message()
+            }
+        }
+        if cand.viable() {
+            cand.score = score(cand)
+        }
+        res.candidates.push(move cand)
+    }
+    res.best = pick(res.candidates)
+    progress(make_progress(res, .Codec, "compared", 75i64))
+
+    // Phase 3: Display (skipped in headless mode)
+    if !o.display {
+        res.display.status = .Skipped
+        res.display.note = "headless: no window shows the stream, so present to glass was not measured"
+    } else if res.best < 0i64 {
+        res.display.status = .Skipped
+        res.display.note = "no candidate streamed to show"
+    } else {
+        let pick_ov = res.candidates[res.best.to_u64()].overrides.clone()
+        let vs = display_variants(o.user)
+        let n_vs = vs.len().to_i64()
+        for i in 0u64..vs.len() {
+            let pct = 75i64 + (25i64 * i.to_i64()) / std.num.max(n_vs, 1i64)
+            progress(make_progress(res, .Display, vs[i].name.clone(), pct))
+            let v = vs[i].clone()
+            let merged = planck.defaults.merge(planck.defaults.merge(pick_ov, v.overrides), o.user)
+            match try d.measure_live_video(merged, o.client, timing, timing.display_measure_ms) {
+                .Ok(st) => {
+                    v.fill(st, .None)
+                }
+                .Err(ce) => {
+                    if should_abort_err(ce) {
+                        fail move ce
+                    }
+                    v.err = ce.message()
+                }
+            }
+            res.display.variants.push(move v)
+        }
+        res.display.best = pick_display_variant(res.display.variants)
+        if res.display.best < 0i64 {
+            res.display.status = .Unavailable
+            res.display.note = "this window does not report when pictures reach the screen"
+        } else {
+            res.display.status = .Measured
+            let best_v = res.display.variants[res.display.best.to_u64()].clone()
+            for w in display_warnings(best_v, best_v.hints) {
+                res.warnings.push(w.clone())
+            }
+        }
+    }
+
+    let elapsed_s = (std.sys.Clock.now() - start_ns).to_f64() / 1_000_000_000.0
+    finish_result(mut res, elapsed_s)
+    progress(make_progress(res, .Done, "done", 100i64))
+    res
+}

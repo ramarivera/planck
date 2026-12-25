@@ -1,0 +1,444 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Production entry point for `planck_client`: headless VA-API streaming with
+/// `-json` summary & `PLANCK_TRACE_CLIENT` CSV flush, `-calibrate`/`-apply`/`-reset`
+/// via `planck.calibrate`, LAN discovery target resolution, and documented desktop
+/// UI mode notice per `docs/blood-port/gaps/ui-desktop.md`.
+namespace planck.client_cli
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let s = "${line}\n"
+    let b: [u8] = s
+    match try std.sys.Stdio.write_out(b) {
+        .Ok(()) => ()
+        .Err(e) => std.sys.Stdio.eprintln("planck-client: write stdout: ${e.kind}")
+    }
+}
+
+priv fn resolve_config_dir(dir: str) -> str needs { std.sys.Env } fails { CliError } {
+    if !dir.is_empty() {
+        return dir.clone()
+    }
+    planck.config.dir() catch {
+        ce => fail CliError { message: ce.format_message() }
+    }
+}
+
+priv fn resolve_device_name(dir: str, flag_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !flag_name.is_empty() {
+        return flag_name.clone()
+    }
+    if (try planck.config.load_client_config(dir)) is .Ok(c) && !c.device_name.is_empty() {
+        return c.device_name
+    }
+    planck.config.hostname()
+}
+
+/// Builds headless client capabilities with `display.max_hz = 240` so no screen refresh
+/// caps 120fps / 240fps headless benchmarks (matching Go `headlessCapabilities()`).
+pub fn headless_capabilities() -> planck.defaults.ClientCapabilities needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+} {
+    let caps = planck.session.probe_linux_client_capabilities()
+    caps.display.max_hz = 240i64
+    caps
+}
+
+priv fn path_allowed(m: PathMode, path: str) -> bool {
+    match m {
+        .Auto => true,
+        .Lan => path == planck.discovery.PathKind.LanDirect.as_str(),
+        .Tailscale => {
+            path == planck.discovery.PathKind.TailscaleDirect.as_str()
+                || path == planck.discovery.PathKind.TailscaleDerp.as_str()
+        }
+    }
+}
+
+priv fn reset_routes(m: PathMode) -> Vec<str> {
+    match m {
+        .Lan => [planck.discovery.PathKind.LanDirect.as_str()],
+        .Tailscale => [
+            planck.discovery.PathKind.TailscaleDirect.as_str(),
+            planck.discovery.PathKind.TailscaleDerp.as_str(),
+        ],
+        .Auto => [],
+    }
+}
+
+/// Resolves `-connect` or `-discover` into a `(SocketAddr, host_key)` target pair.
+priv fn resolve_target(
+    o: ClientCliOptions,
+) -> (std.sys.SocketAddr, str) needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+} fails { CliError } {
+    if !o.connect.is_empty() {
+        let addr = parse_connect_addr(o.connect)?
+        return (addr, "addr:${addr}")
+    }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+
+    // Probe explicit discovery addresses if provided, otherwise broadcast on LAN discovery port
+    let targets: Vec<std.sys.SocketAddr> = if !o.discovery_addrs.is_empty() {
+        o.discovery_addrs.clone()
+    } else {
+        match try std.sys.SocketAddr.parse("255.255.255.255:${o.discovery_port}") {
+            .Ok(bcast) => [bcast],
+            .Err(_) => [],
+        }
+    }
+    let timeout_ns = std.num.max(o.timeout_ms, 1_000u64) * 1_000_000u64
+    for taddr in targets {
+        match try planck.discovery.probe(taddr, timeout_ns, cancel) {
+            .Ok((beacon, _)) => {
+                if o.discover == beacon.name || o.discover == beacon.host_id || o.discover == "*" {
+                    let port = if beacon.control_port > 0u16 {
+                        beacon.control_port
+                    } else {
+                        planck.config.DEFAULT_CONTROL_PORT
+                    }
+                    let ctrl = std.sys.SocketAddr.from_ip(taddr.ip(), port)
+                    let key = if !beacon.host_id.is_empty() { beacon.host_id } else { "addr:${ctrl}" }
+                    return (ctrl, key)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    fail CliError { message: "discovery did not find host \"${o.discover}\"" }
+}
+
+/// JSON envelope emitted by `-calibrate` / `-reset` with `-json` (matching Go `calibrateOutput`).
+@derive(Show)
+pub struct CalibrateOutput {
+    pub host_key: str = "",
+    pub reset: Vec<str> = [],
+    pub applied: bool = false,
+    pub result: Option<planck.calibrate.CalibrationResult> = .None,
+}
+
+impl std.Json for CalibrateOutput {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("hostKey", x.host_key)
+        if !x.reset.is_empty() { w.field("reset", x.reset) }
+        w.field_bool("applied", x.applied)
+        if x.result is .Some(r) { w.field("result", r) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> CalibrateOutput fails { std.json.Bad } {
+        std.Json.from_json_at<CalibrateOutput>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CalibrateOutput fails { std.json.Bad } {
+        std.json.skip_value_at(bytes, mut at, depth)?
+        CalibrateOutput {}
+    }
+    fn absent() -> CalibrateOutput fails { std.json.Bad } { CalibrateOutput {} }
+}
+
+priv fn print_headless_summary(s: planck.session.HeadlessSummary) needs { std.sys.Stdio } {
+    write_stdout_line("host      ${s.host} (${s.host_id}) at ${s.addr} via ${s.path_kind}")
+    write_stdout_line("stream    ${s.codec} ${s.chroma} ${s.width}x${s.height}, ${s.fps} fps, ${s.bitrate_mbps} Mbps")
+    write_stdout_line("frames    decoded ${s.frames_decoded}, lost ${s.frames_lost}, dropped ${s.frames_dropped}, sink_errors ${s.sink_errors}")
+    write_stdout_line("encode    p50 ${s.encode_ms.p50} ms, p95 ${s.encode_ms.p95} ms, p99 ${s.encode_ms.p99} ms")
+    write_stdout_line("decode    p50 ${s.decode_ms.p50} ms, p95 ${s.decode_ms.p95} ms, p99 ${s.decode_ms.p99} ms")
+    write_stdout_line("e2e       p50 ${s.e2e_ms.p50} ms, p95 ${s.e2e_ms.p95} ms, p99 ${s.e2e_ms.p99} ms")
+}
+
+priv fn print_calibration_summary(out: CalibrateOutput) needs { std.sys.Stdio } {
+    if !out.reset.is_empty() {
+        write_stdout_line("reset     ${out.host_key}")
+    }
+    let .Some(r) = out.result else { return }
+    write_stdout_line("host      ${r.host_name} (${out.host_key}) at ${r.addr} over ${r.link.route}, ${planck.calibrate.fmt_f64_1(r.seconds)} s")
+    write_stdout_line("rtt       p50 ${r.link.rtt.p50} ms, p99 ${r.link.rtt.p99} ms, jitter ${r.link.jitter_ms} ms")
+    write_stdout_line("link      ${planck.calibrate.fmt_f64_0(r.link.bandwidth_mbps)} Mbps, ${planck.calibrate.fmt_f64_1(r.link.loss_pct)}% loss, ${r.link.datagram_bytes}-byte datagrams")
+    for i in 0u64..r.candidates.len() {
+        let c = r.candidates[i]
+        let mark = if i.to_i64() == r.best { "*" } else { " " }
+        if !c.err.is_empty() {
+            write_stdout_line("  $mark ${c.name}: ${c.err}")
+        } else {
+            write_stdout_line("  $mark ${c.name}: ${c.codec} ${c.bit_depth}-bit ${c.width}x${c.height}@${c.fps} total=${c.total.p50}/${c.total.p99}ms frames=${c.frames} score=${c.score}")
+        }
+    }
+    write_stdout_line("picked    ${std.json.encode(r.recommended)}, ${r.before_ms} ms before, ${r.after_ms} ms after")
+    for w in r.warnings {
+        write_stdout_line("warning   $w")
+    }
+    if out.applied {
+        write_stdout_line("applied   kept in client.json for ${out.host_key} on ${r.link.route}")
+    }
+}
+
+priv fn run_headless(o: ClientCliOptions) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+    planck.session.SignalNative,
+    planck.session.StopFlag,
+} {
+    let _ = planck.session.install_shutdown_signals()
+    let dir = resolve_config_dir(o.config_dir) catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("planck-client: $message")
+            return 1u8
+        }
+    }
+    let (target_addr, _) = resolve_target(o) catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("planck-client: $message")
+            return 1u8
+        }
+    }
+    let trace_path = std.sys.Env.var(planck.session.TRACE_CLIENT_ENV) ?? ""
+    let cfg = planck.session.ClientConfig {
+        config_dir: dir.clone(),
+        name: resolve_device_name(dir, o.name),
+        quality: o.quality,
+        overrides: o.overrides.clone(),
+        pin: o.pin.clone(),
+        host_policy: .AnyVerifiedPeer,
+        adapter: o.adapter.clone(),
+        trace_client_path: trace_path,
+        handshake_timeout_ms: o.timeout_ms,
+        media_timeout_ms: std.num.min(o.timeout_ms, 5_000u64),
+        disable_files: o.disable_files,
+        lan_path: !(o.path_mode is .Tailscale),
+        max_duration_ms: o.duration_ms,
+        client_caps_override: .Some(headless_capabilities()),
+    }
+
+    let client = planck.session.Client.connect(target_addr, cfg) catch {
+        se => {
+            if (se.kind is .AuthDenied) && o.pin.is_empty() {
+                std.sys.Stdio.eprintln("planck-client: ${se.detail}: pass the PIN planck-host shows with -pin")
+            } else {
+                std.sys.Stdio.eprintln("planck-client: ${se.detail}")
+            }
+            return 1u8
+        }
+    }
+
+    let st0 = client.stats()
+    if !path_allowed(o.path_mode, st0.path) {
+        client.close()
+        std.sys.Stdio.eprintln("planck-client: connected over ${st0.path}, but -path-mode is ${o.path_mode.as_str()}")
+        return 1u8
+    }
+
+    let run_res = try client.run_cancellable()
+    client.close()
+
+    let result = match move run_res {
+        .Ok(r) => r,
+        .Err(se) => {
+            std.sys.Stdio.eprintln("planck-client: ${se.detail}")
+            return 1u8
+        }
+    }
+
+    if o.json_out {
+        write_stdout_line(result.summary_json)
+    } else {
+        print_headless_summary(result.summary)
+    }
+
+    if result.summary.frames_decoded == 0u64 {
+        std.sys.Stdio.eprintln("planck-client: no frame decoded")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn run_calibrate(o: ClientCliOptions) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+    planck.session.SignalNative,
+    planck.session.StopFlag,
+} {
+    let _ = planck.session.install_shutdown_signals()
+    let dir = resolve_config_dir(o.config_dir) catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("planck-client: $message")
+            return 1u8
+        }
+    }
+    let (target_addr, host_key) = resolve_target(o) catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("planck-client: $message")
+            return 1u8
+        }
+    }
+
+    let out = CalibrateOutput { host_key: host_key.clone() }
+    if o.reset {
+        let routes = reset_routes(o.path_mode)
+        let upd = try planck.config.update_client_config(dir.clone()) { mut cfg =>
+            if routes.is_empty() {
+                cfg.reset_calibration(host_key.clone(), "")
+            } else {
+                for r in routes {
+                    cfg.reset_calibration(host_key.clone(), r)
+                }
+            }
+        }
+        if upd is .Err(ce) {
+            std.sys.Stdio.eprintln("planck-client: reset calibration: ${ce.format_message()}")
+            return 1u8
+        }
+        out.reset = if routes.is_empty() { ["all"] } else { move routes }
+        std.sys.Stdio.eprintln("planck: calibration of ${out.host_key} forgotten")
+    }
+
+    if o.calibrate {
+        let stored_user = match try planck.config.load_client_config(dir) {
+            .Ok(c) => c.overrides_for(out.host_key),
+            .Err(_) => planck.defaults.UserOverrides {},
+        }
+        let user = planck.defaults.merge(stored_user, o.overrides)
+        let caps = headless_capabilities()
+        let dialer = planck.calibrate.SessionDialer {
+            config: planck.session.ClientConfig {
+                config_dir: dir.clone(),
+                name: resolve_device_name(dir, o.name),
+                pin: o.pin.clone(),
+                host_policy: .AnyVerifiedPeer,
+                adapter: o.adapter.clone(),
+                handshake_timeout_ms: o.timeout_ms,
+                media_timeout_ms: std.num.min(o.timeout_ms, 5_000u64),
+                lan_path: !(o.path_mode is .Tailscale),
+            },
+            target: target_addr,
+        }
+        let last_step = ""
+        let cal_res = dialer.run(planck.calibrate.Options { client: caps, user }) { p =>
+            if p.step != last_step {
+                last_step = p.step.clone()
+                std.sys.Stdio.eprintln("planck: calibrate ${p.percent}% ${p.phase.as_str()}: ${p.step}")
+            }
+        } catch {
+            ce => {
+                std.sys.Stdio.eprintln("planck-client: calibration: ${ce.message()}")
+                return 1u8
+            }
+        }
+
+        out.host_key = cal_res.host_key()
+        if !path_allowed(o.path_mode, cal_res.link.route) {
+            std.sys.Stdio.eprintln("planck-client: calibrated over ${cal_res.link.route}, but -path-mode is ${o.path_mode.as_str()}")
+            return 1u8
+        }
+        if o.apply {
+            let hk = out.host_key.clone()
+            let rk = cal_res.link.route.clone()
+            let stored = cal_res.stored()
+            let upd = try planck.config.update_client_config(dir) { mut cfg =>
+                cfg.apply_calibration(hk.clone(), rk.clone(), stored.clone())?
+            }
+            if upd is .Err(ce) {
+                std.sys.Stdio.eprintln("planck-client: apply calibration: ${ce.format_message()}")
+                return 1u8
+            }
+            out.applied = true
+        }
+        out.result = .Some(move cal_res)
+    }
+
+    if o.json_out {
+        write_stdout_line(std.json.encode(out))
+    } else {
+        print_calibration_summary(out)
+    }
+    0u8
+}
+
+priv fn run_desktop_mode() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "planck-client: desktop UI (`planck.ui_app`) cannot link natively on Linux in Blood 0.0.22 due to `-fno-gnu-inline-asm` vs `pkg/ui/linux/ui_linux.h` (`UI_LINUX_DEP_LIB`). See docs/blood-port/gaps/ui-desktop.md (Section 0). Use `-headless` or `-calibrate` on Linux.",
+    )
+    1u8
+}
+
+/// CLI entrypoint taking injected host services so tests can exercise flag paths.
+pub fn run_cli_args(args: [str]) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+    planck.session.SignalNative,
+    planck.session.StopFlag,
+} {
+    let o = parse_args(args) catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("planck-client: $message")
+            return 2u8
+        }
+    }
+    match o.mode {
+        .ShowHelp => {
+            std.sys.Stdio.eprintln(usage_text())
+            0u8
+        }
+        .ShowVersion => {
+            write_stdout_line("planck-client ${planck.version.full()}")
+            0u8
+        }
+        .Headless => run_headless(o),
+        .Calibrate => run_calibrate(o),
+        .Desktop => run_desktop_mode(),
+    }
+}
+
+/// Production binary entry point for `planck_client`.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        planck.gpu.Native,
+        planck.decode_vaapi.Native,
+        planck.decode_nvdec.Native,
+        planck.session.SignalNative,
+        planck.session.StopFlag.Signal,
+    } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
