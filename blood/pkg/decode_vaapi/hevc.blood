@@ -1,0 +1,461 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// HEVC DPB/RPS tracking and VA-API picture/slice buffer packing (matching
+/// `vaapi_dec_shim.c` and `<va/va_dec_hevc.h>`).
+namespace planck.decode_vaapi
+
+priv const VA_PIC_HEVC_INVALID: u32 = 0x00000001u32
+priv const VA_PIC_HEVC_LONG_TERM: u32 = 0x00000008u32
+priv const VA_PIC_HEVC_ST_CURR_BEFORE: u32 = 0x00000010u32
+priv const VA_PIC_HEVC_ST_CURR_AFTER: u32 = 0x00000020u32
+priv const VA_PIC_HEVC_LT_CURR: u32 = 0x00000040u32
+
+priv const HEVC_SLICE_STRIDE: u64 = 228u64
+
+@overflow(wrap)
+priv fn u32_bits_to_i32(v: u32) -> i32 {
+    if v <= 0x7fffffffu32 {
+        v.to_i32()
+    } else {
+        0i32 - (0u32 - v).to_i32()
+    }
+}
+
+priv fn bit_flag(b: bool, shift: u32) -> u32 {
+    if b { 1u32 << shift } else { 0u32 }
+}
+
+/// Active reference picture set resolved to decoder surface slot indices.
+priv struct HevcRefSet {
+    pub st_before: Vec<u32>,
+    pub st_after: Vec<u32>,
+    pub lt_curr: Vec<u32>,
+    pub foll: Vec<u32>,
+}
+
+/// Applies the HEVC Reference Picture Set (ITU-T H.265 8.3.2) to the surface
+/// pool, dropping unreferenced pictures from the DPB and returning the active
+/// reference slot lists.
+priv fn apply_hevc_rps(
+    mut surfaces: [SurfaceSlot],
+    h: planck.codec_hevc.SliceHeader,
+    s: planck.codec_hevc.Sps,
+    poc: i32,
+    irap_no_rasl: bool,
+) -> HevcRefSet fails { Error } {
+    let rs = HevcRefSet {
+        st_before: [],
+        st_after: [],
+        lt_curr: [],
+        foll: [],
+    }
+    if irap_no_rasl {
+        for sf in mut surfaces {
+            sf.dpb = false
+        }
+        return rs
+    }
+
+    let keep: Vec<bool> = Vec.with_capacity(surfaces.len())
+    for _ in 0u64..surfaces.len() {
+        keep.push(false)
+    }
+
+    let mask: i32 = (1i32 << s.log2_max_poc_lsb.to_i32()) - 1i32
+    let max_lsb: i32 = 1i32 << s.log2_max_poc_lsb.to_i32()
+    let missing = false
+
+    let st = h.short_term
+    for i in 0u32..st.num_negative {
+        let want = poc + st.delta_poc_s0[i.to_u64()]
+        let found = find_dpb_poc(surfaces, want, false, mask)
+        if found < 0i32 {
+            if st.used_s0[i.to_u64()] {
+                missing = true
+            }
+        } else {
+            let idx = found.to_u64()
+            if st.used_s0[i.to_u64()] {
+                rs.st_before.push(found.to_u32())
+            } else {
+                rs.foll.push(found.to_u32())
+            }
+            keep[idx] = true
+            surfaces[idx].long_term = false
+        }
+    }
+
+    for i in 0u32..st.num_positive {
+        let want = poc + st.delta_poc_s1[i.to_u64()]
+        let found = find_dpb_poc(surfaces, want, false, mask)
+        if found < 0i32 {
+            if st.used_s1[i.to_u64()] {
+                missing = true
+            }
+        } else {
+            let idx = found.to_u64()
+            if st.used_s1[i.to_u64()] {
+                rs.st_after.push(found.to_u32())
+            } else {
+                rs.foll.push(found.to_u32())
+            }
+            keep[idx] = true
+            surfaces[idx].long_term = false
+        }
+    }
+
+    for i in 0u32..h.num_long_term {
+        let iu = i.to_u64()
+        let want = h.lt_poc[iu]
+        let lsb_only = true
+        if h.lt_msb_present[iu] {
+            want = poc - h.lt_msb_cycle[iu] * max_lsb - (h.poc_lsb.to_i32() - h.lt_poc[iu])
+            lsb_only = false
+        }
+        let found = find_dpb_poc(surfaces, want, lsb_only, mask)
+        if found < 0i32 {
+            if h.lt_used_by_curr[iu] {
+                missing = true
+            }
+        } else {
+            let idx = found.to_u64()
+            if h.lt_used_by_curr[iu] {
+                rs.lt_curr.push(found.to_u32())
+            } else {
+                rs.foll.push(found.to_u32())
+            }
+            keep[idx] = true
+            surfaces[idx].long_term = true
+        }
+    }
+
+    if missing {
+        let near: i32 = -1i32
+        let near_poc: i32 = 0i32
+        for i in 0u64..surfaces.len() {
+            if surfaces[i].dpb && (near < 0i32 || surfaces[i].poc > near_poc) {
+                near = i.to_i32()
+                near_poc = surfaces[i].poc
+            }
+        }
+        if near < 0i32 {
+            fail Error { kind: .Syntax, detail: "vaapi-dec: HEVC picture references pictures never decoded" }
+        }
+        keep[near.to_u64()] = true
+        if rs.st_before.is_empty() && rs.st_after.is_empty() && rs.lt_curr.is_empty() {
+            rs.st_before.push(near.to_u32())
+        }
+    }
+
+    for i in 0u64..surfaces.len() {
+        if surfaces[i].dpb && !keep[i] {
+            surfaces[i].dpb = false
+        }
+    }
+
+    rs
+}
+
+priv fn find_dpb_poc(surfaces: [SurfaceSlot], want: i32, lsb_only: bool, mask: i32) -> i32 {
+    for i in 0u64..surfaces.len() {
+        if !surfaces[i].dpb {
+            continue
+        }
+        if lsb_only {
+            if (surfaces[i].poc & mask) == want {
+                return i.to_i32()
+            }
+        } else if surfaces[i].poc == want {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+/// Packs `VAPictureParameterBufferHEVC`, tile arrays, and optional `VAIQMatrixBufferHEVC`
+/// into the flat FFI buffers expected by `planck_va_dec_render_hevc`.
+/// Returns the 15-entry mapping `ref_slots[i]` (surface slot index or -1).
+priv fn pack_hevc_picture(
+    surfaces: [SurfaceSlot],
+    s: planck.codec_hevc.Sps,
+    p: planck.codec_hevc.Pps,
+    first: planck.codec_hevc.SliceHeader,
+    all_intra: bool,
+    cur_slot: u32,
+    poc: i32,
+    rs: HevcRefSet,
+    mut pic_i32: Vec<i32>,
+    mut tile_u16: Vec<u16>,
+    mut iq_bytes: Vec<u8>,
+) -> [i32; 15] {
+    pic_i32.clear()
+    for _ in 0u64..81u64 {
+        pic_i32.push(0i32)
+    }
+
+    pic_i32[0u64] = cur_slot.to_i32()
+    pic_i32[1u64] = poc
+
+    let ref_slots: [i32; 15] = [-1i32; 15]
+    let ref_pocs: [i32; 15] = [0i32; 15]
+    let ref_flags: [u32; 15] = [VA_PIC_HEVC_INVALID; 15]
+    let pos: u64 = 0u64
+
+    for sl in rs.st_before {
+        if pos < 15u64 {
+            let sf = surfaces[sl.to_u64()]
+            ref_slots[pos] = sl.to_i32()
+            ref_pocs[pos] = sf.poc
+            ref_flags[pos] = VA_PIC_HEVC_ST_CURR_BEFORE | (if sf.long_term { VA_PIC_HEVC_LONG_TERM } else { 0u32 })
+            pos += 1u64
+        }
+    }
+    for sl in rs.st_after {
+        if pos < 15u64 {
+            let sf = surfaces[sl.to_u64()]
+            ref_slots[pos] = sl.to_i32()
+            ref_pocs[pos] = sf.poc
+            ref_flags[pos] = VA_PIC_HEVC_ST_CURR_AFTER | (if sf.long_term { VA_PIC_HEVC_LONG_TERM } else { 0u32 })
+            pos += 1u64
+        }
+    }
+    for sl in rs.lt_curr {
+        if pos < 15u64 {
+            let sf = surfaces[sl.to_u64()]
+            ref_slots[pos] = sl.to_i32()
+            ref_pocs[pos] = sf.poc
+            ref_flags[pos] = VA_PIC_HEVC_LT_CURR | (if sf.long_term { VA_PIC_HEVC_LONG_TERM } else { 0u32 })
+            pos += 1u64
+        }
+    }
+    for sl in rs.foll {
+        if pos < 15u64 {
+            let sf = surfaces[sl.to_u64()]
+            ref_slots[pos] = sl.to_i32()
+            ref_pocs[pos] = sf.poc
+            ref_flags[pos] = if sf.long_term { VA_PIC_HEVC_LONG_TERM } else { 0u32 }
+            pos += 1u64
+        }
+    }
+
+    for i in 0u64..15u64 {
+        pic_i32[2u64 + i * 3u64] = ref_slots[i]
+        pic_i32[2u64 + i * 3u64 + 1u64] = ref_pocs[i]
+        pic_i32[2u64 + i * 3u64 + 2u64] = u32_bits_to_i32(ref_flags[i])
+    }
+
+    let pic_fields: u32 = s.chroma_format_idc
+        | bit_flag(s.separate_colour_plane, 2u32)
+        | bit_flag(s.pcm, 3u32)
+        | bit_flag(s.scaling_list_enabled, 4u32)
+        | bit_flag(p.transform_skip, 5u32)
+        | bit_flag(s.amp, 6u32)
+        | bit_flag(s.strong_intra_smoothing, 7u32)
+        | bit_flag(p.sign_data_hiding, 8u32)
+        | bit_flag(p.constrained_intra_pred, 9u32)
+        | bit_flag(p.cu_qp_delta_enabled, 10u32)
+        | bit_flag(p.weighted_pred, 11u32)
+        | bit_flag(p.weighted_bipred, 12u32)
+        | bit_flag(p.transquant_bypass, 13u32)
+        | bit_flag(p.tiles, 14u32)
+        | bit_flag(p.entropy_coding_sync, 15u32)
+        | bit_flag(p.loop_filter_across_slices, 16u32)
+        | bit_flag(p.loop_filter_across_tiles, 17u32)
+        | bit_flag(s.pcm_loop_filter_disabled, 18u32)
+        | bit_flag(s.max_num_reorder == 0u32, 19u32)
+
+    let slice_parsing: u32 = bit_flag(p.lists_modification_present, 0u32)
+        | bit_flag(s.long_term_refs_present, 1u32)
+        | bit_flag(s.temporal_mvp, 2u32)
+        | bit_flag(p.cabac_init_present, 3u32)
+        | bit_flag(p.output_flag_present, 4u32)
+        | bit_flag(p.dependent_slice_segments, 5u32)
+        | bit_flag(p.slice_chroma_qp_offsets_present, 6u32)
+        | bit_flag(s.sao, 7u32)
+        | bit_flag(p.deblocking_override_enabled, 8u32)
+        | bit_flag(p.deblocking_disabled, 9u32)
+        | bit_flag(p.slice_segment_header_extension_present, 10u32)
+        | bit_flag(planck.codec_hevc.is_irap(first.nal_type), 11u32)
+        | bit_flag(planck.codec_hevc.is_idr(first.nal_type), 12u32)
+        | bit_flag(all_intra, 13u32)
+
+    pic_i32[47u64] = s.width.to_i32()
+    pic_i32[48u64] = s.height.to_i32()
+    pic_i32[49u64] = u32_bits_to_i32(pic_fields)
+    pic_i32[50u64] = s.max_dec_pic_buffering_minus1.to_i32()
+    pic_i32[51u64] = s.bit_depth_luma.to_i32()
+    pic_i32[52u64] = s.bit_depth_chroma.to_i32()
+    pic_i32[53u64] = s.pcm_bit_depth_luma.to_i32()
+    pic_i32[54u64] = s.pcm_bit_depth_chroma.to_i32()
+    pic_i32[55u64] = s.log2_min_cb_minus3.to_i32()
+    pic_i32[56u64] = s.log2_diff_max_min_cb.to_i32()
+    pic_i32[57u64] = s.log2_min_tb_minus2.to_i32()
+    pic_i32[58u64] = s.log2_diff_max_min_tb.to_i32()
+    pic_i32[59u64] = s.log2_min_pcm_minus3.to_i32()
+    pic_i32[60u64] = s.log2_diff_max_min_pcm.to_i32()
+    pic_i32[61u64] = s.max_th_depth_intra.to_i32()
+    pic_i32[62u64] = s.max_th_depth_inter.to_i32()
+    pic_i32[63u64] = p.init_qp_minus26
+    pic_i32[64u64] = p.diff_cu_qp_delta_depth.to_i32()
+    pic_i32[65u64] = p.cb_qp_offset
+    pic_i32[66u64] = p.cr_qp_offset
+    pic_i32[67u64] = p.log2_parallel_merge_level_minus2.to_i32()
+    pic_i32[68u64] = if p.tiles { p.num_tile_columns_minus1.to_i32() } else { 0i32 }
+    pic_i32[69u64] = if p.tiles { p.num_tile_rows_minus1.to_i32() } else { 0i32 }
+    pic_i32[70u64] = u32_bits_to_i32(slice_parsing)
+    pic_i32[71u64] = (s.log2_max_poc_lsb - 4u32).to_i32()
+    pic_i32[72u64] = s.short_term_rps.len().to_i32()
+    pic_i32[73u64] = s.lt_ref_pic_poc_lsb.len().to_i32()
+    pic_i32[74u64] = p.num_ref_idx_l0_default_minus1.to_i32()
+    pic_i32[75u64] = p.num_ref_idx_l1_default_minus1.to_i32()
+    pic_i32[76u64] = p.beta_offset_div2
+    pic_i32[77u64] = p.tc_offset_div2
+    pic_i32[78u64] = p.num_extra_slice_header_bits.to_i32()
+    pic_i32[79u64] = if !first.short_term_in_sps { first.short_term_bits.to_i32() } else { 0i32 }
+    pic_i32[80u64] = if s.scaling_list_enabled { 1i32 } else { 0i32 }
+
+    tile_u16.clear()
+    for _ in 0u64..40u64 {
+        tile_u16.push(0u16)
+    }
+    if p.tiles {
+        let (cols, rows) = p.tile_sizes(s)
+        for k in 0u64..cols.len() {
+            if k < 19u64 {
+                tile_u16[k] = cols[k].to_u16()
+            }
+        }
+        for k in 0u64..rows.len() {
+            if k < 21u64 {
+                tile_u16[19u64 + k] = rows[k].to_u16()
+            }
+        }
+    }
+
+    iq_bytes.clear()
+    if s.scaling_list_enabled {
+        let sl = if p.scaling_list_present { p.scaling_list } else { s.scaling_list }
+        for k in 0u64..96u64 { iq_bytes.push(sl.list4[k]) }
+        for k in 0u64..384u64 { iq_bytes.push(sl.list8[k]) }
+        for k in 0u64..384u64 { iq_bytes.push(sl.list16[k]) }
+        for k in 0u64..64u64 { iq_bytes.push(sl.list32[k]) }
+        for k in 0u64..64u64 { iq_bytes.push(sl.list32[3u64 * 64u64 + k]) }
+        for k in 0u64..6u64 { iq_bytes.push(sl.dc16[k]) }
+        iq_bytes.push(sl.dc32[0u64])
+        iq_bytes.push(sl.dc32[3u64])
+    } else {
+        iq_bytes.push(0u8)
+    }
+
+    ref_slots
+}
+
+priv fn find_hevc_ref_index(ref_slots: [i32; 15], slot: u32) -> u8 {
+    let target = slot.to_i32()
+    for i in 0u64..15u64 {
+        if ref_slots[i] == target {
+            return i.to_u8()
+        }
+    }
+    0xffu8
+}
+
+priv fn build_hevc_ref_list(base: [u8], n: u32, mod_flag: bool, entries: [u32; 16]) -> [u8; 15] {
+    let out: [u8; 15] = [0xffu8; 15]
+    if base.len() == 0u64 || n == 0u32 {
+        return out
+    }
+    let total: u64 = if n.to_u64() > base.len() { n.to_u64() } else { base.len() }
+    let temp: Vec<u8> = Vec.with_capacity(total + base.len())
+    while temp.len() < total {
+        for v in base {
+            temp.push(v)
+        }
+    }
+    let limit = if n < 15u32 { n.to_u64() } else { 15u64 }
+    for i in 0u64..limit {
+        if mod_flag && entries[i].to_u64() < temp.len() {
+            out[i] = temp[entries[i].to_u64()]
+        } else {
+            out[i] = temp[i]
+        }
+    }
+    out
+}
+
+/// Appends one HEVC slice's 228-entry parameter block into `slice_i32`.
+priv fn pack_hevc_slice(
+    h: planck.codec_hevc.SliceHeader,
+    nal_off: u32,
+    nal_len: u32,
+    last: bool,
+    list0_base: [u8],
+    list1_base: [u8],
+    mut slice_i32: Vec<i32>,
+) {
+    let base = slice_i32.len()
+    for _ in 0u64..HEVC_SLICE_STRIDE {
+        slice_i32.push(0i32)
+    }
+
+    let rpl0: [u8; 15] = if h.slice_type != planck.codec_hevc.SLICE_I {
+        build_hevc_ref_list(list0_base, h.num_ref_idx_l0, h.list_mod_l0, h.list_entry_l0)
+    } else {
+        [0xffu8; 15]
+    }
+    let rpl1: [u8; 15] = if h.slice_type == planck.codec_hevc.SLICE_B {
+        build_hevc_ref_list(list1_base, h.num_ref_idx_l1, h.list_mod_l1, h.list_entry_l1)
+    } else {
+        [0xffu8; 15]
+    }
+
+    let long_flags: u32 = bit_flag(last, 0u32)
+        | bit_flag(h.dependent, 1u32)
+        | (h.slice_type.to_u32() << 2u32)
+        | (h.colour_plane_id << 4u32)
+        | bit_flag(h.sao_luma, 6u32)
+        | bit_flag(h.sao_chroma, 7u32)
+        | bit_flag(h.mvd_l1_zero, 8u32)
+        | bit_flag(h.cabac_init, 9u32)
+        | bit_flag(h.temporal_mvp, 10u32)
+        | bit_flag(h.deblocking_disabled, 11u32)
+        | bit_flag(h.colloc_from_l0, 12u32)
+        | bit_flag(h.loop_filter_across_slices, 13u32)
+
+    slice_i32[base + 0u64] = nal_off.to_i32()
+    slice_i32[base + 1u64] = nal_len.to_i32()
+    slice_i32[base + 2u64] = h.data_offset.to_i32()
+    slice_i32[base + 3u64] = h.segment_address.to_i32()
+    slice_i32[base + 4u64] = u32_bits_to_i32(long_flags)
+    slice_i32[base + 5u64] = h.colloc_ref_idx.to_i32()
+    slice_i32[base + 6u64] = if h.num_ref_idx_l0 > 0u32 { (h.num_ref_idx_l0 - 1u32).to_i32() } else { 0i32 }
+    slice_i32[base + 7u64] = if h.num_ref_idx_l1 > 0u32 { (h.num_ref_idx_l1 - 1u32).to_i32() } else { 0i32 }
+    slice_i32[base + 8u64] = h.qp_delta
+    slice_i32[base + 9u64] = h.cb_qp_offset
+    slice_i32[base + 10u64] = h.cr_qp_offset
+    slice_i32[base + 11u64] = h.beta_offset_div2
+    slice_i32[base + 12u64] = h.tc_offset_div2
+    slice_i32[base + 13u64] = h.luma_log2_weight_denom.to_i32()
+    slice_i32[base + 14u64] = h.chroma_log2_weight_denom
+    slice_i32[base + 15u64] = h.five_minus_max_merge_cand.to_i32()
+    slice_i32[base + 16u64] = h.num_entry_point_offsets.to_i32()
+    slice_i32[base + 17u64] = h.epb_in_header.to_i32()
+
+    for k in 0u64..15u64 {
+        slice_i32[base + 18u64 + k] = rpl0[k].to_i32()
+        slice_i32[base + 33u64 + k] = rpl1[k].to_i32()
+        slice_i32[base + 48u64 + k] = h.luma_weight_l0[k]
+        slice_i32[base + 63u64 + k] = h.luma_offset_l0[k]
+        slice_i32[base + 78u64 + k * 2u64] = h.chroma_weight_l0[k * 2u64]
+        slice_i32[base + 78u64 + k * 2u64 + 1u64] = h.chroma_weight_l0[k * 2u64 + 1u64]
+        slice_i32[base + 108u64 + k * 2u64] = h.chroma_offset_l0[k * 2u64]
+        slice_i32[base + 108u64 + k * 2u64 + 1u64] = h.chroma_offset_l0[k * 2u64 + 1u64]
+        slice_i32[base + 138u64 + k] = h.luma_weight_l1[k]
+        slice_i32[base + 153u64 + k] = h.luma_offset_l1[k]
+        slice_i32[base + 168u64 + k * 2u64] = h.chroma_weight_l1[k * 2u64]
+        slice_i32[base + 168u64 + k * 2u64 + 1u64] = h.chroma_weight_l1[k * 2u64 + 1u64]
+        slice_i32[base + 198u64 + k * 2u64] = h.chroma_offset_l1[k * 2u64]
+        slice_i32[base + 198u64 + k * 2u64 + 1u64] = h.chroma_offset_l1[k * 2u64 + 1u64]
+    }
+}

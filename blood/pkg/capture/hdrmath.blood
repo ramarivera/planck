@@ -1,0 +1,139 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Reference HDR color math: scRGB, sRGB, and HDR10 (BT.2020 SMPTE ST 2084 PQ)
+/// conversions matching `pkg/capture/hdrmath/hdrmath.go`.
+namespace planck.capture
+
+/// How a pixel's values map to light.
+@derive(Copy, Eq, Show)
+pub enum Encoding {
+    /// Linear BT.709 where 1.0 is 80 nits (FP16 desktop surfaces).
+    ScRgb,
+    /// BT.709 with the sRGB transfer curve, where 1.0 is SDR white.
+    SRgb,
+    /// BT.2020 with the SMPTE ST 2084 PQ curve, where 1.0 is 10,000 nits.
+    Pq,
+}
+
+/// Linear or encoded 3-channel RGB triple.
+@derive(Copy, Show)
+pub struct Rgb {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+pub fn Rgb.new(r: f64, g: f64, b: f64) -> Rgb { Rgb { r, g, b } }
+
+priv const SCRGB_NITS: f64 = 80.0
+priv const PQ_MAX_NITS: f64 = 10000.0
+
+priv const PQ_M1: f64 = 2610.0 / 16384.0
+priv const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0
+priv const PQ_C1: f64 = 3424.0 / 4096.0
+priv const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0
+priv const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0
+
+/// ITU-R BT.2087 linear RGB matrix: Rec. 709 -> Rec. 2020.
+pub fn rec709_to_2020(c: Rgb) -> Rgb {
+    Rgb {
+        r: 0.6274040 * c.r + 0.3292820 * c.g + 0.0433136 * c.b,
+        g: 0.0690970 * c.r + 0.9195400 * c.g + 0.0113612 * c.b,
+        b: 0.0163916 * c.r + 0.0880132 * c.g + 0.8955950 * c.b,
+    }
+}
+
+/// ITU-R BT.2087 linear RGB matrix: Rec. 2020 -> Rec. 709.
+pub fn rec2020_to_709(c: Rgb) -> Rgb {
+    Rgb {
+        r: 1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+        g: -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+        b: -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b,
+    }
+}
+
+/// SMPTE ST 2084 inverse EOTF: linear nits -> PQ signal in `[0, 1]`.
+pub fn pq_encode(nits: f64) -> f64 {
+    let y = std.f64.max(nits, 0.0) / PQ_MAX_NITS
+    let ym = std.f64.pow(y, PQ_M1)
+    std.f64.pow((PQ_C1 + PQ_C2 * ym) / (1.0 + PQ_C3 * ym), PQ_M2)
+}
+
+/// SMPTE ST 2084 EOTF: PQ signal in `[0, 1]` -> linear nits.
+pub fn pq_decode(v: f64) -> f64 {
+    let vp = std.f64.pow(std.f64.max(v, 0.0), 1.0 / PQ_M2)
+    PQ_MAX_NITS * std.f64.pow(std.f64.max(vp - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * vp), 1.0 / PQ_M1)
+}
+
+/// sRGB transfer curve for linear `l` in `[0, 1]`.
+pub fn srgb_encode(l: f64) -> f64 {
+    if l <= 0.0031308 {
+        return 12.92 * l
+    }
+    1.055 * std.f64.pow(l, 1.0 / 2.4) - 0.055
+}
+
+/// Inverse sRGB transfer curve.
+pub fn srgb_decode(v: f64) -> f64 {
+    if v <= 0.04045 {
+        return v / 12.92
+    }
+    std.f64.pow((v + 0.055) / 1.055, 2.4)
+}
+
+/// Converts `c` from `enc` to linear BT.709 light in nits.
+pub fn to_nits(enc: Encoding, c: Rgb, sdr_white: f64) -> Rgb {
+    match enc {
+        .ScRgb => Rgb { r: c.r * SCRGB_NITS, g: c.g * SCRGB_NITS, b: c.b * SCRGB_NITS }
+        .SRgb => Rgb {
+            r: srgb_decode(c.r) * sdr_white,
+            g: srgb_decode(c.g) * sdr_white,
+            b: srgb_decode(c.b) * sdr_white,
+        }
+        .Pq => rec2020_to_709(Rgb {
+            r: pq_decode(c.r),
+            g: pq_decode(c.g),
+            b: pq_decode(c.b),
+        })
+    }
+}
+
+/// Encodes linear BT.709 nits `n` into `out` (`Pq` or `SRgb`), values in `[0, 1]`.
+/// SDR preserves hue by scaling highlights down uniformly rather than per-channel clipping.
+pub fn from_nits(out: Encoding, n: Rgb, sdr_white: f64) -> Rgb {
+    if out is .Pq {
+        let c = rec709_to_2020(n)
+        return Rgb {
+            r: pq_encode(std.f64.min(c.r, PQ_MAX_NITS)),
+            g: pq_encode(std.f64.min(c.g, PQ_MAX_NITS)),
+            b: pq_encode(std.f64.min(c.b, PQ_MAX_NITS)),
+        }
+    }
+    let r = std.f64.max(n.r / sdr_white, 0.0)
+    let g = std.f64.max(n.g / sdr_white, 0.0)
+    let b = std.f64.max(n.b / sdr_white, 0.0)
+    let m = std.f64.max(r, std.f64.max(g, b))
+    if m > 1.0 {
+        r = r / m
+        g = g / m
+        b = b / m
+    }
+    Rgb {
+        r: srgb_encode(r),
+        g: srgb_encode(g),
+        b: srgb_encode(b),
+    }
+}
+
+/// Converts `c` from `in_enc` to `out_enc`.
+pub fn convert(in_enc: Encoding, out_enc: Encoding, c: Rgb, sdr_white: f64) -> Rgb {
+    from_nits(out_enc, to_nits(in_enc, c, sdr_white), sdr_white)
+}
+
+/// Quantizes `v` in `[0, 1]` to an unsigned normalized integer of `bits` width.
+pub fn quantize(v: f64, bits: u32) -> u32 {
+    let top = ((1u64 << bits.to_u64()) - 1u64).to_f64()
+    let clamped = std.f64.min(std.f64.max(v, 0.0), 1.0)
+    std.f64.round(clamped * top).to_u32()
+}

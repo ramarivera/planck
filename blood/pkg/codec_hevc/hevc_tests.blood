@@ -1,0 +1,239 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace planck.codec_hevc
+
+priv fn sample_stream() -> Stream {
+    Stream {
+        profile_idc: 2u32,
+        level_idc: 153u32,
+        width: 1920u32,
+        height: 1088u32,
+        visible_width: 1920u32,
+        visible_height: 1080u32,
+        bit_depth_minus8: 2u32,
+        log2_max_poc_lsb: 16u32,
+        log2_min_cb_minus3: 0u32,
+        log2_diff_max_min_cb: 3u32,
+        log2_min_tb_minus2: 0u32,
+        log2_diff_max_min_tb: 3u32,
+        max_th_depth_inter: 2u32,
+        max_th_depth_intra: 2u32,
+        amp: false,
+        sao: true,
+        temporal_mvp: true,
+        strong_intra_smoothing: false,
+        init_qp_minus26: 4i32,
+        sign_data_hiding: false,
+        constrained_intra_pred: false,
+        transform_skip: false,
+        cu_qp_delta: true,
+        loop_filter_across_slices: true,
+        five_minus_max_merge_cand: 0u32,
+        colour: .Some(Colour { primaries: 9u8, transfer: 16u8, matrix: 9u8 }),
+        max_dec_pic_buffering_minus1: 1u32,
+    }
+}
+
+priv fn read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1u64].to_u32() << 16u32)
+        | (b[at + 2u64].to_u32() << 8u32)
+        | b[at + 3u64].to_u32()
+}
+
+test "exp-golomb ue and se decoding" {
+    // 1, 010, 011, 00100, 00101 -> ue 0, 1, 2, 3, 4; then se of 00110 (5) = 3.
+    let raw: [u8; 3] = [0xa6u8, 0x42u8, 0x98u8]
+    let r = BitReader.from_slice(raw, 0u64)
+    for want in 0u32..5u32 {
+        assert r.ue() == want
+    }
+    assert r.se() == 3i32
+    assert !r.failed
+}
+
+test "rbsp removes emulation prevention and records offsets" {
+    let raw: [u8; 9] = [0x40u8, 0x01u8, 0x00u8, 0x00u8, 0x03u8, 0x01u8, 0x00u8, 0x00u8, 0x03u8]
+    let res = rbsp(raw)
+    assert res.bytes.len() == 7u64
+    assert res.bytes[0u64] == 0x40u8
+    assert res.bytes[4u64] == 0x01u8
+    assert res.bytes[6u64] == 0x00u8
+    assert res.epb.len() == 2u64
+    assert res.epb[0u64] == 4u64
+    assert res.epb[1u64] == 8u64
+}
+
+test "escape and rbsp round trip" {
+    let orig: [u8; 10] = [0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 5u8]
+    let empty: [u8; 0] = []
+    let got = escape(empty, orig)
+    let want: [u8; 13] = [0u8, 0u8, 3u8, 1u8, 0u8, 0u8, 3u8, 0u8, 0u8, 3u8, 0u8, 3u8, 5u8]
+    assert got.len() == 13u64
+    for i in 0u64..13u64 {
+        assert got[i] == want[i]
+    }
+    let back = rbsp(got.view_of())
+    assert back.bytes.len() == 10u64
+    for i in 0u64..10u64 {
+        assert back.bytes[i] == orig[i]
+    }
+}
+
+test "uniform tile sizes match HEVC 6.5.1" {
+    let st = sample_stream()
+    let sps = parse_sps(st.sps().view_of())?
+    let pps = parse_pps(st.pps().view_of())?
+    pps.tiles = true
+    pps.uniform_spacing = true
+    pps.num_tile_columns_minus1 = 3u32
+    pps.num_tile_rows_minus1 = 1u32
+    let sizes = pps.tile_sizes(sps)
+    let cols = sizes.0
+    let rows = sizes.1
+    assert cols.len() == 4u64
+    assert rows.len() == 2u64
+    let sum_c: u32 = 0u32
+    for c in cols { sum_c += c + 1u32 }
+    let sum_r: u32 = 0u32
+    for row in rows { sum_r += row + 1u32 }
+    assert sum_c == 30u32
+    assert sum_r == 17u32
+}
+
+test "written VPS, SPS, and PPS parse back identically" {
+    let st = sample_stream()
+    let vps_nal = st.vps()
+    let sps_nal = st.sps()
+    let pps_nal = st.pps()
+    assert nal_type(vps_nal.view_of()) == NAL_VPS
+    assert nal_type(sps_nal.view_of()) == NAL_SPS
+    assert nal_type(pps_nal.view_of()) == NAL_PPS
+
+    let vps = parse_vps(vps_nal.view_of())?
+    assert vps.id == 0u32
+    assert vps.profile_idc == 2u32
+    assert vps.level_idc == 153u32
+    assert vps.max_dec_pic_buffering_minus1 == 1u32
+
+    let sps = parse_sps(sps_nal.view_of())?
+    let vis = sps.visible_size()
+    assert vis.0 == 1920u32 && vis.1 == 1080u32
+    assert sps.width == 1920u32 && sps.height == 1088u32
+    assert sps.bit_depth_luma == 2u32 && sps.bit_depth_chroma == 2u32
+    assert sps.log2_max_poc_lsb == 16u32
+    assert sps.max_dec_pic_buffering_minus1 == 1u32
+    assert sps.ctb_log2() == 6u32
+    assert sps.log2_diff_max_min_tb == 3u32
+    assert sps.max_th_depth_inter == 2u32
+    assert !sps.amp && sps.sao && sps.temporal_mvp
+    assert sps.short_term_rps.is_empty()
+
+    let pps = parse_pps(pps_nal.view_of())?
+    assert pps.init_qp_minus26 == 4i32
+    assert pps.cu_qp_delta_enabled
+    assert pps.loop_filter_across_slices
+    assert !pps.tiles && !pps.cabac_init_present
+}
+
+test "written slice headers parse back identically" {
+    let st = sample_stream()
+    let sps = parse_sps(st.sps().view_of())?
+    let pps = parse_pps(st.pps().view_of())?
+    let sps_map: Map<u32, Sps> = Map.new()
+    let pps_map: Map<u32, Pps> = Map.new()
+    sps_map.insert(0u32, move sps)
+    pps_map.insert(0u32, move pps)
+
+    let cases: Vec<Slice> = [
+        Slice { idr: true, slice_type: SLICE_I, address: 0u32, poc_lsb: 0u32, qp_delta: 0i32, sao_luma: true, sao_chroma: true, temporal_mvp: false },
+        Slice { idr: false, slice_type: SLICE_P, address: 150u32, poc_lsb: 7u32, qp_delta: -3i32, sao_luma: false, sao_chroma: false, temporal_mvp: true },
+        Slice { idr: false, slice_type: SLICE_B, address: 0u32, poc_lsb: 65535u32, qp_delta: 5i32, sao_luma: true, sao_chroma: false, temporal_mvp: false },
+    ]
+    for c in cases {
+        let nal = st.slice_header(c)
+        let h = parse_slice_header(nal.view_of(), sps_map, pps_map, .None)?
+        assert is_idr(h.nal_type) == c.idr
+        assert h.slice_type == c.slice_type
+        assert h.segment_address == c.address
+        assert h.qp_delta == c.qp_delta
+        assert h.sao_luma == c.sao_luma
+        assert h.sao_chroma == c.sao_chroma
+        assert h.data_offset == nal.len()
+        if !c.idr {
+            assert h.poc_lsb == c.poc_lsb
+            assert h.temporal_mvp == c.temporal_mvp
+            assert h.short_term.num_negative == 1u32
+            assert h.short_term.delta_poc_s0[0u64] == -1i32
+            assert h.short_term.used_s0[0u64]
+            assert h.num_ref_idx_l0 == 1u32
+        }
+    }
+}
+
+test "parse real 45-frame NVENC clip (hevc_refinv_640x360.bin)" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("pkg/decode/vt/testdata/hevc_refinv_640x360.bin")?
+        let raw = data.view_of()
+        let sps_map: Map<u32, Sps> = Map.new()
+        let pps_map: Map<u32, Pps> = Map.new()
+        let poc = PocTracker.new()
+        let seen: Set<i32> = Set.new()
+        let last: i32 = -1i32
+        let pictures: u32 = 0u32
+        let pos: u64 = 0u64
+
+        while pos + 8u64 <= raw.len() {
+            let _frame_idx = read_u32_be(raw, pos)
+            let au_len = read_u32_be(raw, pos + 4u64).to_u64()
+            let au = raw[pos + 8u64..pos + 8u64 + au_len]
+            pos += 8u64 + au_len
+
+            let prev: Option<SliceHeader> = .None
+            for sp in nal_spans(au) {
+                let nal = au[sp.start..sp.end]
+                if nal.len() < 2u64 {
+                    continue
+                }
+                let typ = nal_type(nal)
+                if typ == NAL_VPS {
+                    let _ = parse_vps(nal)?
+                } else if typ == NAL_SPS {
+                    let s = parse_sps(nal)?
+                    let vis = s.visible_size()
+                    assert vis.0 == 640u32 && vis.1 == 360u32
+                    sps_map.insert(s.id, move s)
+                } else if typ == NAL_PPS {
+                    let p = parse_pps(nal)?
+                    pps_map.insert(p.id, move p)
+                } else if typ < NAL_VPS {
+                    let h = parse_slice_header(nal, sps_map, pps_map, prev)?
+                    if h.first_slice_segment_in_pic {
+                        let .Some(p_view) = pps_map.get_view(h.pps_id) else {
+                            assert false
+                            return
+                        }
+                        let .Some(s_view) = sps_map.get_view(p_view.sps_id) else {
+                            assert false
+                            return
+                        }
+                        pictures += 1u32
+                        let cur = poc.next(h, s_view, is_idr(h.nal_type) || !poc.seen())
+                        assert cur > last
+                        for i in 0u32..h.short_term.num_negative {
+                            if h.short_term.used_s0[i.to_u64()] {
+                                assert seen.contains(cur + h.short_term.delta_poc_s0[i.to_u64()])
+                            }
+                        }
+                        assert h.data_offset > 2u64 && h.data_offset < nal.len()
+                        let _ = seen.insert(cur)
+                        last = cur
+                    }
+                    prev = .Some(move h)
+                }
+            }
+        }
+        assert pictures == 45u32
+    }
+}
