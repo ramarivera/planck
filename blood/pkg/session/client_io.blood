@@ -1,0 +1,124 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Client-side `planck.transport.SessionHandler` implementation with recycled
+/// zero-allocation video frame hand-off buffers, FEC frame-stats forwarding,
+/// audio/rumble/cursor/clipboard/file-transfer/stream-switch state collection.
+namespace planck.session
+
+priv const MAX_RECYCLED_FRAME_BUFS: u64 = 8u64
+
+/// One received encoded video frame queued from `SessionHandler.on_video_frame`
+/// to `ClientVideoDecoder.decode_frame`.
+pub struct QueuedVideoFrame {
+    pub meta: planck.transport.VideoFrameMeta,
+    pub data: std.bytes.Bytes,
+}
+
+/// Client-side `SessionHandler` collecting incoming media & control events cleanly
+/// across Blood's effect boundary (no VA-API / filesystem side effects inside callbacks).
+pub struct ClientSessionEvents {
+    pub pending_frames: Vec<QueuedVideoFrame> = [],
+    pub free_bufs: Vec<std.bytes.Bytes> = [],
+    pub pending_frame_stats: Vec<planck.fec.FrameStats> = [],
+    pub pending_clips: Vec<planck.wire.Clip> = [],
+    pub audio_packets: u64 = 0u64,
+    pub last_host_stats: planck.wire.HostStats = planck.wire.HostStats {},
+    pub last_cursor: Option<planck.wire.CursorState> = .None,
+    pub last_cursor_shape: Option<planck.wire.CursorShape> = .None,
+    pub cursor_cache: ShapeCache = ShapeCache.new(),
+    pub gamepads: GamepadClientState = GamepadClientState.new(),
+    pub last_rumble: Option<planck.wire.Rumble> = .None,
+    pub peer_state: planck.wire.PeerState = planck.wire.PeerState {},
+    pub last_file_decision: Option<planck.wire.FileDecision> = .None,
+    pub last_file_progress: Option<planck.wire.FileProgress> = .None,
+    pub pending_stream: Option<planck.wire.Stream> = .None,
+    pub peer_closed: bool = false,
+    pub goodbye_reason: str = "",
+}
+
+pub fn ClientSessionEvents.new() -> ClientSessionEvents {
+    let free_bufs: Vec<std.bytes.Bytes> = Vec.with_capacity(MAX_RECYCLED_FRAME_BUFS)
+    for _ in 0u64..4u64 {
+        free_bufs.push(std.bytes.Bytes.with_capacity(256u64 * 1024u64))
+    }
+    ClientSessionEvents {
+        free_bufs: move free_bufs,
+        cursor_cache: ShapeCache.new(),
+        gamepads: GamepadClientState.new(),
+    }
+}
+
+/// Returns a decoded frame buffer back to `free_bufs` for zero-allocation reuse.
+pub fn ClientSessionEvents.recycle(mut ev: ClientSessionEvents, move buf: std.bytes.Bytes) {
+    if ev.free_bufs.len() < MAX_RECYCLED_FRAME_BUFS {
+        buf.clear()
+        ev.free_bufs.push(move buf)
+    }
+}
+
+impl planck.transport.SessionHandler for ClientSessionEvents {
+    fn on_video_frame(mut h: Self, meta: planck.transport.VideoFrameMeta, data: [u8]) {
+        let buf: std.bytes.Bytes = match try h.free_bufs.pop() {
+            .Ok(b) => b,
+            .Err(_) => std.bytes.Bytes.with_capacity(std.num.max(data.len(), 65_536u64)),
+        }
+        buf.clear()
+        buf.push_bytes(data)
+        h.pending_frames.push(QueuedVideoFrame { meta, data: move buf })
+    }
+
+    fn on_frame_stats(mut h: Self, stats: planck.fec.FrameStats) {
+        h.pending_frame_stats.push(stats)
+    }
+
+    fn on_audio(mut h: Self, hdr: planck.wire.AudioHeader, payload: [u8]) {
+        let _ = hdr
+        let _ = payload
+        h.audio_packets += 1u64
+    }
+
+    fn on_rumble(mut h: Self, rumble: planck.wire.Rumble) {
+        if h.gamepads.accept_rumble(rumble) {
+            h.last_rumble = .Some(rumble)
+        }
+    }
+
+    fn on_clipboard(mut h: Self, clip: planck.wire.Clip) {
+        h.pending_clips.push(clip.clone())
+    }
+
+    fn on_stream_switch(mut h: Self, stream: planck.wire.Stream) {
+        h.pending_stream = .Some(stream.clone())
+    }
+
+    fn on_control(mut h: Self, msg: planck.wire.Message) {
+        match msg {
+            .HostStats(hs) => {
+                h.last_host_stats = hs
+            }
+            .CursorState(cs) => {
+                h.last_cursor = .Some(cs)
+            }
+            .CursorShape(sh) => {
+                if h.cursor_cache.resolve(sh) is .Some(full) {
+                    h.last_cursor_shape = .Some(move full)
+                }
+            }
+            .PeerState(ps) => {
+                h.peer_state = ps.clone()
+            }
+            .FileDecision(fd) => {
+                h.last_file_decision = .Some(fd.clone())
+            }
+            .FileProgress(fp) => {
+                h.last_file_progress = .Some(fp.clone())
+            }
+            _ => {}
+        }
+    }
+
+    fn on_goodbye(mut h: Self, goodbye: planck.wire.Goodbye) {
+        h.peer_closed = true
+        h.goodbye_reason = goodbye.message.clone()
+    }
+}

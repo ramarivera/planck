@@ -1,0 +1,356 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Safe session file transfer validation, offer/progress state machine, and
+/// collision-free staging storage (port of Go `internal/session/filetransfer*.go`
+/// and `file_safety_test.go`).
+namespace planck.session
+
+pub const FILE_DESTINATION: str = "Downloads/Planck"
+pub const FILES_DISABLED_MSG: str = "File transfers are disabled on this host"
+pub const FILES_UNAVAILABLE_MSG: str = "This host does not support file transfers"
+pub const FILE_INVALID_MSG: str = "Invalid file or transfer limit exceeded"
+pub const FILE_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// Client-visible progress snapshot for an active or completed batch transfer.
+@derive(Eq, Show)
+pub struct FileStatus {
+    pub id: u64 = 0u64,
+    pub total: u64 = 0u64,
+    pub received: u64 = 0u64,
+    pub count: u64 = 0u64,
+    pub completed: u64 = 0u64,
+    pub done: bool = false,
+    pub error: str = "",
+}
+
+/// Returns why file transfer cannot be started against a peer advertising `peer_features`,
+/// or `""` if supported and enabled.
+pub fn file_refusal(peer_features: u32, connected: bool) -> str {
+    if connected && (peer_features & planck.wire.FEATURE_FILES_DISABLED) != 0u32 {
+        return FILES_DISABLED_MSG
+    }
+    if !connected || (peer_features & planck.wire.FEATURE_FILE_TRANSFER) == 0u32 {
+        return FILES_UNAVAILABLE_MSG
+    }
+    ""
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn is_reserved_windows_device(raw_base: str) -> bool {
+    // Trim trailing spaces
+    let end = raw_base.len()
+    while end > 0u64 && raw_base.byte(end - 1u64) == ' ' {
+        end -= 1u64
+    }
+    let base: view str = raw_base[0u64..end]
+    let n = base.len()
+    if n < 3u64 || n > 6u64 {
+        return false
+    }
+    let up = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        up.push_byte(ascii_upper_byte(base.byte(i)))
+    }
+    let u = up.to_str() ?? ""
+    if u == "CON" || u == "PRN" || u == "AUX" || u == "NUL" || u == "CONIN$" || u == "CONOUT$" {
+        return true
+    }
+    if n == 4u64 && (u.starts_with("COM") || u.starts_with("LPT")) {
+        let d = u.byte(3u64)
+        if d >= '1' && d <= '9' {
+            return true
+        }
+    }
+    // Check UTF-8 superscript digits ¹ (0xC2 0xB9), ² (0xC2 0xB2), ³ (0xC2 0xB3)
+    if n == 5u64 && (u.starts_with("COM") || u.starts_with("LPT")) {
+        let b3 = u.byte(3u64)
+        let b4 = u.byte(4u64)
+        if b3 == 0xC2u8 && (b4 == 0xB9u8 || b4 == 0xB2u8 || b4 == 0xB3u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_bidi_or_control(ch: u32) -> bool {
+    // ASCII C0 controls, DEL, C1 controls (U+0080..=U+009F)
+    if ch <= 0x1Fu32 || (ch >= 0x7Fu32 && ch <= 0x9Fu32) {
+        return true
+    }
+    // Unicode Bidi_Control code points:
+    // U+061C, U+200E..=U+200F, U+202A..=U+202E, U+2066..=U+2069
+    ch == 0x061Cu32
+        || (ch >= 0x200Eu32 && ch <= 0x200Fu32)
+        || (ch >= 0x202Au32 && ch <= 0x202Eu32)
+        || (ch >= 0x2066u32 && ch <= 0x2069u32)
+}
+
+priv fn starts_with_planck_part_ci(part: str) -> bool {
+    let prefix = ".planck-part-"
+    if part.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        let a = part.byte(i)
+        let lo = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        if lo != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a relative file transfer path strictly against traversal, control/bidi
+/// chars, Windows-illegal characters, reserved device names, depth >= 16, and
+/// partial staging names (matches Go `validFilePath` + `file_safety_test.go`).
+pub fn valid_file_path(name: str) -> bool {
+    if name.is_empty() || name == "." || name.len() > planck.wire.MAX_FILE_PATH {
+        return false
+    }
+    if name.starts_with("/") || name.ends_with("/") {
+        return false
+    }
+    let slashes: u64 = 0u64
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '/' {
+            slashes += 1u64
+        } else if b == '\\' || b == ':' || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
+            return false
+        }
+    }
+    if slashes >= 16u64 {
+        return false
+    }
+    for ch in name.chars() {
+        if is_bidi_or_control(ch) {
+            return false
+        }
+    }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.len() > 255u64 {
+            return false
+        }
+        if part.ends_with(".") || part.ends_with(" ") {
+            return false
+        }
+        if starts_with_planck_part_ci(part) {
+            return false
+        }
+        let dot = try { part.find(".")? } catch { NotFound => part.len() }
+        let base_slice: view str = part[0u64..dot]
+        if is_reserved_windows_device(base_slice.to_owned()) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a `wire.FileOffer` against file count, path safety, per-file size,
+/// and total batch size invariants (matches Go `validOffer`).
+pub fn valid_file_offer(offer: planck.wire.FileOffer) -> bool {
+    if offer.transfer_id == 0u64 || offer.files.is_empty() || offer.files.len() > planck.wire.MAX_FILES {
+        return false
+    }
+    let total: u64 = 0u64
+    for f in offer.files {
+        if !valid_file_path(f.path) || f.size > planck.wire.MAX_FILE_BYTES {
+            return false
+        }
+        if f.size > planck.wire.MAX_BATCH_BYTES - total {
+            return false
+        }
+        total += f.size
+    }
+    total == offer.total_bytes && total <= planck.wire.MAX_BATCH_BYTES
+}
+
+/// Computes a collision-free filename inside `parent_dir` (`foo.txt`, `foo (1).txt`, ...).
+pub fn choose_unique_dest(parent_dir: str, base_name: str) -> str needs { std.sys.Fs } fails { SessionError } {
+    let ext_idx: i64 = -1i64
+    let i = base_name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if base_name.byte(i) == '.' {
+            ext_idx = i.to_i64()
+            break
+        }
+    }
+    let stem: str = if ext_idx > 0i64 { base_name[0u64..ext_idx.to_u64()].clone() } else { base_name.clone() }
+    let ext: str = if ext_idx > 0i64 { base_name[ext_idx.to_u64()..base_name.len()].clone() } else { "" }
+    let first = std.path.join(parent_dir, base_name)
+    let first_exists = std.sys.Fs.exists(first) catch { e => fail err_from_io(e, "file exists") }
+    if !first_exists {
+        return first
+    }
+    for n in 1u64..10_000u64 {
+        let candidate = "$stem ($n)$ext"
+        let full = std.path.join(parent_dir, candidate)
+        let exists = std.sys.Fs.exists(full) catch { e => fail err_from_io(e, "file exists") }
+        if !exists {
+            return full
+        }
+    }
+    fail err(.FileTransfer, FILE_INVALID_MSG)
+}
+
+/// Host-side receiver state machine for one active incoming file transfer batch.
+pub struct IncomingFileState {
+    pub allowed: bool = false,
+    pub active_offer: Option<planck.wire.FileOffer> = .None,
+    pub next_index: u32 = 0u32,
+    pub bytes_received: u64 = 0u64,
+    pub dest_dir: str = "",
+}
+
+pub fn IncomingFileState.new(allowed: bool, dest_dir: str) -> IncomingFileState {
+    IncomingFileState {
+        allowed,
+        active_offer: .None,
+        next_index: 0u32,
+        bytes_received: 0u64,
+        dest_dir: dest_dir.clone(),
+    }
+}
+
+pub fn IncomingFileState.set_allowed(mut st: IncomingFileState, allow: bool) {
+    st.allowed = allow
+    if !allow {
+        st.cancel()
+    }
+}
+
+pub fn IncomingFileState.cancel(mut st: IncomingFileState) {
+    st.active_offer = .None
+    st.next_index = 0u32
+    st.bytes_received = 0u64
+}
+
+/// Evaluates an incoming `FileOffer` and returns the `FileDecision` to reply with.
+pub fn IncomingFileState.handle_offer(
+    mut st: IncomingFileState,
+    offer: planck.wire.FileOffer,
+) -> planck.wire.FileDecision {
+    if !st.allowed {
+        return planck.wire.FileDecision {
+            transfer_id: offer.transfer_id,
+            accepted: false,
+            reason: FILES_DISABLED_MSG,
+        }
+    }
+    if st.active_offer.is_some() {
+        return planck.wire.FileDecision {
+            transfer_id: offer.transfer_id,
+            accepted: false,
+            reason: "A transfer is already in progress",
+        }
+    }
+    if !valid_file_offer(offer) {
+        return planck.wire.FileDecision {
+            transfer_id: offer.transfer_id,
+            accepted: false,
+            reason: FILE_INVALID_MSG,
+        }
+    }
+    let tid = offer.transfer_id
+    st.active_offer = .Some(offer.clone())
+    st.next_index = 0u32
+    st.bytes_received = 0u64
+    planck.wire.FileDecision {
+        transfer_id: tid,
+        accepted: true,
+        destination: FILE_DESTINATION,
+    }
+}
+
+pub fn IncomingFileState.handle_cancel(mut st: IncomingFileState, c: planck.wire.FileCancel) {
+    if st.active_offer is .Some(off) && off.transfer_id == c.transfer_id {
+        st.cancel()
+    }
+}
+
+/// Persists one SHA-256-verified `ReceivedFile` from the transport layer into
+/// `dest_dir` with path validation and collision-free naming, returning the
+/// `FileProgress` message to send back to the client.
+pub fn IncomingFileState.save_received(
+    mut st: IncomingFileState,
+    rf: planck.transport.ReceivedFile,
+) -> Option<planck.wire.FileProgress> needs { std.sys.Fs } {
+    let .Some(offer) = st.active_offer.clone() else { return .None }
+    if rf.header.transfer_id != offer.transfer_id || rf.header.file_index != st.next_index {
+        return .None
+    }
+    let idx = st.next_index.to_u64()
+    if idx >= offer.files.len() {
+        return .None
+    }
+    let entry = offer.files[idx]
+    if rf.header.declared_size != entry.size || rf.data.len() != entry.size || !valid_file_path(entry.path) {
+        st.cancel()
+        return .Some(planck.wire.FileProgress {
+            transfer_id: offer.transfer_id,
+            bytes_received: st.bytes_received,
+            files_completed: st.next_index,
+            done: true,
+            error: "Host could not verify or save the file",
+        })
+    }
+    let write_res: Result<(), SessionError> = try {
+        let base_dir = if st.dest_dir.is_empty() { "." } else { st.dest_dir }
+        let parts = entry.path.split("/")
+        let cur_dir = base_dir.clone()
+        let p_i: u64 = 0u64
+        while p_i + 1u64 < parts.len() {
+            cur_dir = std.path.join(cur_dir, parts[p_i])
+            p_i += 1u64
+        }
+        std.sys.Fs.make_dir_all(cur_dir) catch { e => fail err_from_io(e, "filetransfer mkdir") }
+        let leaf = parts[parts.len() - 1u64]
+        let final_path = choose_unique_dest(cur_dir, leaf)?
+        let tmp_name = ".planck-part-${rf.header.transfer_id}-${rf.header.file_index}"
+        let tmp_path = std.path.join(cur_dir, tmp_name)
+        std.sys.Fs.write(tmp_path, rf.data) catch { e => fail err_from_io(e, "filetransfer write tmp") }
+        std.sys.Fs.rename(tmp_path, final_path) catch {
+            e => {
+                let removed = try_remove_file(tmp_path)
+                let _ = removed
+                fail err_from_io(e, "filetransfer publish")
+            }
+        }
+        .Ok(())
+    } catch { e => .Err(move e) }
+    match write_res {
+        .Err(_) => {
+            let tid = offer.transfer_id
+            let br = st.bytes_received
+            let fc = st.next_index
+            st.cancel()
+            .Some(planck.wire.FileProgress {
+                transfer_id: tid,
+                bytes_received: br,
+                files_completed: fc,
+                done: true,
+                error: "Host could not verify or save the file",
+            })
+        }
+        .Ok(()) => {
+            st.bytes_received += rf.header.declared_size
+            st.next_index += 1u32
+            let done = st.next_index.to_u64() == offer.files.len()
+            let prog = planck.wire.FileProgress {
+                transfer_id: offer.transfer_id,
+                bytes_received: st.bytes_received,
+                files_completed: st.next_index,
+                done,
+                error: "",
+            }
+            if done {
+                st.cancel()
+            }
+            .Some(prog)
+        }
+    }
+}

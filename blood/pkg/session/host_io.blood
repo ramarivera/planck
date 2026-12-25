@@ -1,0 +1,207 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Host-side non-video session event handler (`planck.transport.SessionHandler`),
+/// bridging PLI, ref invalidation, dynamic bitrate updates, input/gamepad events,
+/// clipboard echo suppression, file transfers, display phase reports, and probes.
+namespace planck.session
+
+/// Host-side per-session event collector & state machine implementing `planck.transport.SessionHandler`.
+pub struct HostSessionEvents {
+    pub keyframe_requested: bool = false,
+    pub recovery_requested: bool = false,
+    pub pending_bitrate_kbps: i64 = 0i64,
+    pub plis: u64 = 0u64,
+    pub ref_invalidations: u64 = 0u64,
+    pub input_events: u64 = 0u64,
+    pub input_errors: u64 = 0u64,
+    pub audio_packets: u64 = 0u64,
+    pub mic: MicStats = MicStats {},
+    pub last_report: planck.wire.StatsReport = planck.wire.StatsReport {},
+    pub pending_phase: Option<planck.wire.DisplayPhase> = .None,
+    pub pending_resize: Option<planck.wire.Resize> = .None,
+    pub pending_probe: Option<planck.wire.ProbeRequest> = .None,
+    pub pending_controls: Vec<planck.wire.Message> = [],
+    pub pending_files: Vec<planck.transport.ReceivedFile> = [],
+    pub pending_clips: Vec<planck.wire.Clip> = [],
+    pub peer_closed: bool = false,
+    pub goodbye_reason: str = "",
+
+    pub held: planck.input.Held = planck.input.Held.new(),
+    pub files: IncomingFileState = IncomingFileState.new(false, ""),
+    pub gamepads: GamepadHostState = GamepadHostState.new(GamepadHostSettings {}),
+    pub cursor_report: CursorReport = CursorReport.new(),
+    pub cursor_cache: ShapeCache = ShapeCache.new(),
+    pub warp_capture: WarpCapture = WarpCapture.new(),
+    pub input_tracer: InputTracer = InputTracer.from_path(""),
+    pub last_abs_seq: u32 = 0u32,
+    pub last_abs_x: u16 = 0u16,
+    pub last_abs_y: u16 = 0u16,
+}
+
+pub fn HostSessionEvents.new(
+    file_transfer: bool,
+    file_transfer_dir: str,
+    gamepad_settings: GamepadHostSettings,
+    input_trace_path: str,
+) -> HostSessionEvents {
+    HostSessionEvents {
+        held: planck.input.Held.new(),
+        files: IncomingFileState.new(file_transfer, file_transfer_dir),
+        gamepads: GamepadHostState.new(gamepad_settings),
+        cursor_report: CursorReport.new(),
+        cursor_cache: ShapeCache.new(),
+        warp_capture: WarpCapture.new(),
+        input_tracer: InputTracer.from_path(input_trace_path),
+    }
+}
+
+impl planck.transport.SessionHandler for HostSessionEvents {
+    fn on_pli(mut h: Self) {
+        h.plis += 1u64
+        h.keyframe_requested = true
+    }
+
+    fn on_ref_invalidate(mut h: Self, inv: planck.wire.RefInvalidate) {
+        let _ = inv
+        h.ref_invalidations += 1u64
+        h.keyframe_requested = true
+        h.recovery_requested = true
+    }
+
+    fn on_bitrate(mut h: Self, target_kbps: i64, request_keyframe: bool) {
+        if target_kbps > 0i64 {
+            h.pending_bitrate_kbps = target_kbps
+        }
+        if request_keyframe {
+            h.keyframe_requested = true
+        }
+    }
+
+    fn on_audio(mut h: Self, hdr: planck.wire.AudioHeader, payload: [u8]) {
+        let _ = payload
+        if hdr.flow is .Mic {
+            h.mic.active = true
+            h.mic.muted = false
+            h.mic.packets += 1u64
+        }
+    }
+
+    fn on_input(mut h: Self, input: planck.wire.Input) {
+        match try planck.input.Event.from_wire(input) {
+            .Ok(ev) => {
+                h.input_events += 1u64
+                h.held.note(ev)
+                if ev.kind is .MouseMoveAbs {
+                    h.last_abs_seq = input.seq
+                    h.last_abs_x = ev.mouse_abs.x
+                    h.last_abs_y = ev.mouse_abs.y
+                }
+            }
+            .Err(_) => {
+                h.input_errors += 1u64
+            }
+        }
+    }
+
+    fn on_clipboard(mut h: Self, clip: planck.wire.Clip) {
+        h.pending_clips.push(clip.clone())
+    }
+
+    fn on_file(mut h: Self, file: planck.transport.ReceivedFile) {
+        h.pending_files.push(file.clone())
+    }
+
+    fn on_control(mut h: Self, msg: planck.wire.Message) {
+        match msg {
+            .StatsReport(sr) => {
+                h.last_report = sr
+            }
+            .DisplayPhase(dp) => {
+                h.pending_phase = .Some(dp)
+            }
+            .Resize(rz) => {
+                h.pending_resize = .Some(rz)
+            }
+            .ProbeRequest(pr) => {
+                h.pending_probe = .Some(pr)
+            }
+            .FileOffer(off) => {
+                let dec = h.files.handle_offer(off)
+                h.pending_controls.push(.FileDecision(move dec))
+            }
+            .FileCancel(fc) => {
+                h.files.handle_cancel(fc)
+            }
+            _ => {}
+        }
+    }
+
+    fn on_goodbye(mut h: Self, goodbye: planck.wire.Goodbye) {
+        h.peer_closed = true
+        h.goodbye_reason = goodbye.message.clone()
+    }
+}
+
+/// Applies all queued host-side events (PLI/recovery, bitrate changes, phase reports,
+/// file saves, probe replies, clipboard sync, and queued control replies) against `sess`
+/// and `video`.
+pub fn flush_host_events(
+    mut ev: HostSessionEvents,
+    mut video: HostVideoPipeline,
+    mut sess: planck.transport.Session,
+    clip: SessionClipboard,
+) needs {
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Fs,
+} fails { SessionError } {
+    if ev.keyframe_requested {
+        video.request_keyframe(ev.recovery_requested)
+        ev.keyframe_requested = false
+        ev.recovery_requested = false
+    }
+    if ev.pending_bitrate_kbps > 0i64 {
+        video.apply_bitrate(ev.pending_bitrate_kbps, false)
+        ev.pending_bitrate_kbps = 0i64
+    }
+    if ev.pending_phase is .Some(dp) {
+        video.on_display_phase(dp)
+        ev.pending_phase = .None
+    }
+
+    // Persist any completed incoming files and enqueue FileProgress replies
+    if !ev.pending_files.is_empty() {
+        let received = std.mem.replace(mut ev.pending_files, [])
+        for rf in received {
+            if ev.files.save_received(rf) is .Some(prog) {
+                ev.pending_controls.push(.FileProgress(move prog))
+            }
+        }
+    }
+
+    // Apply incoming clipboard items through echo-suppression guard
+    if !ev.pending_clips.is_empty() {
+        let clips = std.mem.replace(mut ev.pending_clips, [])
+        for c in clips {
+            let _ = clip.apply_incoming(c) { _ => () }
+        }
+    }
+
+    // Answer any calibration probe burst requested by the client
+    if ev.pending_probe is .Some(pr) {
+        ev.pending_probe = .None
+        let done = sess.send_probe_train(pr) catch { e => fail err_from_transport(e) }
+        ev.pending_controls.push(.ProbeDone(done))
+    }
+
+    // Flush queued control messages (FileDecision, FileProgress, ProbeDone, etc.)
+    if !ev.pending_controls.is_empty() {
+        let msgs = std.mem.replace(mut ev.pending_controls, [])
+        for m in msgs {
+            sess.send_control(m) catch { e => fail err_from_transport(e) }
+        }
+    }
+}

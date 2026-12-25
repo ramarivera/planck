@@ -1,0 +1,312 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Live end-to-end VA-API loopback streaming tests (`Host` + `Client` over localhost
+/// mTLS QUIC + AEAD UDP `planck.transport`) at 1080p60 for both HEVC and H.264,
+/// validating real hardware encode/decode/E2E latencies, zero frame loss, pairing
+/// (PIN and paired cert), live input delivery, `HeadlessSummary` JSON, and
+/// `PLANCK_TRACE_HOST` / `PLANCK_TRACE_CLIENT` CSV via `planck.trace_cli.summarize`.
+namespace planck.session
+
+priv fn vaapi_hw_available() -> bool needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.decode_vaapi.Native,
+} {
+    let enc_ok = match try planck.encode_vaapi.adapters() {
+        .Ok(ads) => !ads.is_empty(),
+        .Err(_) => false,
+    }
+    let dec_ok = match try planck.decode_vaapi.adapters() {
+        .Ok(ads) => !ads.is_empty(),
+        .Err(_) => false,
+    }
+    enc_ok && dec_ok
+}
+
+test "live vaapi 1080p60 hevc e2e loopback pin pairing and trace csv" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        planck.gpu.Native,
+        planck.encode_vaapi.Native,
+        planck.encode_nvenc.Native,
+        planck.decode_vaapi.Native,
+        planck.decode_nvdec.Native,
+        planck.capture_linux.Native,
+    } {
+        if !vaapi_hw_available() {
+            return
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("planck-e2e-hevc-")?
+        defer { let _ = try dir.close() }
+        let host_cfg_dir = std.path.join(dir.path(), "host-cfg")
+        let host_trace = std.path.join(dir.path(), "host-hevc.csv")
+        let client_trace = std.path.join(dir.path(), "client-hevc.csv")
+        let ready_path = std.path.join(host_cfg_dir, READY_FILE)
+
+        let host_id = planck.quic_mtls.Identity.generate("e2e-hevc-host")?
+        let host_fp = host_id.fingerprint()
+        let host_pin = generate_pin()?
+        assert host_pin.len() == 6u64
+
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+
+        let cli_res: Result<ClientRunResult, SessionError> = .Err(err(.Closed, "uninitialized"))
+        let host_res: Result<HostStats, SessionError> = scope {
+            let server_task = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+
+                let h_res = try Host.start_synth(HostConfig {
+                    config_dir: host_cfg_dir.clone(),
+                    name: "e2e-hevc-host",
+                    listen_addr: std.sys.SocketAddr.localhost(0u16),
+                    codec: .Hevc,
+                    chroma: .Nv12,
+                    width: 1920u32,
+                    height: 1080u32,
+                    fps: 60u32,
+                    bitrate_kbps: 20_000u32,
+                    slices: 1u32,
+                    synth: true,
+                    pin: host_pin.clone(),
+                    identity: .Some(host_id.clone()),
+                    trace_host_path: host_trace.clone(),
+                    max_frames: 90u64,
+                    max_duration_ms: 8_000u64,
+                    handshake_timeout_ms: 5_000u64,
+                    media_timeout_ms: 5_000u64,
+                })
+                let out: Result<HostStats, SessionError> = match move h_res {
+                    .Err(e) => {
+                        let _ = port_tx.send(std.u64.MAX)
+                        .Err(move e)
+                    }
+                    .Ok(host) => {
+                        let _ = port_tx.send(host.local_addr().port().to_u64())
+                        let res: Result<HostStats, SessionError> = try host.accept_and_serve_synth(6_000u64)
+                        host.stop()
+                        res
+                    }
+                }
+                out
+            }
+
+            errdefer { let _ = server_task.join_ok() }
+            let srv_port = port_ch.recv()?
+            assert srv_port != std.u64.MAX
+            assert std.sys.Fs.exists(ready_path)?
+            let host_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            let client = Client.connect(host_addr, ClientConfig {
+                name: "e2e-hevc-client",
+                quality: Quality {
+                    codec: .Hevc,
+                    chroma: .Nv12,
+                    width: 1920u32,
+                    height: 1080u32,
+                    fps: 60u32,
+                    bitrate_kbps: 20_000u32,
+                    slices: 1u32,
+                },
+                overrides: planck.defaults.UserOverrides {
+                    codec: "hevc",
+                    fps: "60",
+                    bitrate_mbps: 20i64,
+                },
+                pin: host_pin.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                trace_client_path: client_trace.clone(),
+                handshake_timeout_ms: 5_000u64,
+                media_timeout_ms: 5_000u64,
+                target_frames: 65u64,
+                max_duration_ms: 8_000u64,
+            })?
+
+            let cr: Result<ClientRunResult, SessionError> = try client.run()
+            client.close()
+            cli_res = move cr
+
+            server_task.join_ok()
+        }
+
+        let hs = host_res?
+        let cr = cli_res?
+
+        assert !(std.sys.Fs.exists(ready_path)?)
+        assert hs.frames >= 60u64
+        assert cr.stats.frames_decoded >= 60u64
+        assert cr.stats.frames_lost == 0u64
+        assert cr.stats.sink_errors == 0u64
+        assert cr.stats.width == 1920u32 && cr.stats.height == 1080u32
+        assert cr.stats.codec == "HEVC"
+        assert cr.summary.encode_ms.p50 > 0.0
+        assert cr.summary.decode_ms.p50 > 0.0
+        assert cr.summary.e2e_ms.p50 > 0.0
+        assert cr.summary_json.contains("\"codec\":\"HEVC\"")
+        assert cr.summary_json.contains("\"width\":1920")
+        assert cr.summary_json.contains("\"height\":1080")
+        assert cr.summary_json.contains("\"frames_lost\":0")
+        assert cr.summary_json.contains("\"encode_ms\":")
+        assert cr.summary_json.contains("\"decode_ms\":")
+        assert cr.summary_json.contains("\"e2e_ms\":")
+
+        let report = planck.trace_cli.summarize(host_trace, client_trace, 0i64, "vaapi-hevc-1080p60")?
+        assert report.contains("host: encode")
+        assert report.contains("client: decode")
+        assert report.contains("E2E: host present -> client Submit done")
+        std.sys.Stdio.eprintln(
+            "[E2E HEVC 1080p60] decoded=${cr.stats.frames_decoded} lost=${cr.stats.frames_lost} enc_p50=${cr.summary.encode_ms.p50}ms dec_p50=${cr.summary.decode_ms.p50}ms e2e_p50=${cr.summary.e2e_ms.p50}ms fps=${cr.summary.fps}",
+        )
+    }
+}
+
+test "live vaapi 1080p60 h264 e2e loopback paired auth input and trace csv" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        planck.gpu.Native,
+        planck.encode_vaapi.Native,
+        planck.encode_nvenc.Native,
+        planck.decode_vaapi.Native,
+        planck.decode_nvdec.Native,
+        planck.capture_linux.Native,
+    } {
+        if !vaapi_hw_available() {
+            return
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("planck-e2e-h264-")?
+        defer { let _ = try dir.close() }
+        let host_trace = std.path.join(dir.path(), "host-h264.csv")
+        let client_trace = std.path.join(dir.path(), "client-h264.csv")
+
+        let host_id = planck.quic_mtls.Identity.generate("e2e-h264-host")?
+        let host_fp = host_id.fingerprint()
+        let client_id = planck.quic_mtls.Identity.generate("e2e-h264-client")?
+        let client_fp = client_id.fingerprint()
+
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+
+        let cli_res: Result<ClientRunResult, SessionError> = .Err(err(.Closed, "uninitialized"))
+        let host_res: Result<HostStats, SessionError> = scope {
+            let server_task = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+
+                let h_res = try Host.start_synth(HostConfig {
+                    name: "e2e-h264-host",
+                    listen_addr: std.sys.SocketAddr.localhost(0u16),
+                    codec: .H264,
+                    chroma: .Nv12,
+                    width: 1920u32,
+                    height: 1080u32,
+                    fps: 60u32,
+                    bitrate_kbps: 20_000u32,
+                    slices: 1u32,
+                    synth: true,
+                    identity: .Some(host_id.clone()),
+                    trusted_fingerprints: [client_fp],
+                    trace_host_path: host_trace.clone(),
+                    max_frames: 90u64,
+                    max_duration_ms: 8_000u64,
+                    handshake_timeout_ms: 5_000u64,
+                    media_timeout_ms: 5_000u64,
+                })
+                let out: Result<HostStats, SessionError> = match move h_res {
+                    .Err(e) => {
+                        let _ = port_tx.send(std.u64.MAX)
+                        .Err(move e)
+                    }
+                    .Ok(host) => {
+                        let _ = port_tx.send(host.local_addr().port().to_u64())
+                        let res: Result<HostStats, SessionError> = try host.accept_and_serve_synth(6_000u64)
+                        host.stop()
+                        res
+                    }
+                }
+                out
+            }
+
+            errdefer { let _ = server_task.join_ok() }
+            let srv_port = port_ch.recv()?
+            assert srv_port != std.u64.MAX
+            let host_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            let client = Client.connect(host_addr, ClientConfig {
+                name: "e2e-h264-client",
+                identity: .Some(move client_id),
+                quality: Quality {
+                    codec: .H264,
+                    chroma: .Nv12,
+                    width: 1920u32,
+                    height: 1080u32,
+                    fps: 60u32,
+                    bitrate_kbps: 20_000u32,
+                    slices: 1u32,
+                },
+                overrides: planck.defaults.UserOverrides {
+                    codec: "h264",
+                    fps: "60",
+                    bitrate_mbps: 20i64,
+                },
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                trace_client_path: client_trace.clone(),
+                handshake_timeout_ms: 5_000u64,
+                media_timeout_ms: 5_000u64,
+                target_frames: 65u64,
+                max_duration_ms: 8_000u64,
+            })?
+
+            let cr: Result<ClientRunResult, SessionError> = try {
+                // Send live input events from client to host over AEAD UDP
+                client.send_input(planck.input.Event {
+                    kind: .MouseMoveAbs,
+                    mouse_abs: planck.input.MouseMoveAbs { x: 32768u16, y: 32768u16 },
+                })?
+                client.send_input(planck.input.Event {
+                    kind: .Key,
+                    key: planck.input.KeyEvent { usage: 0x04u16, pressed: true },
+                })?
+                .Ok(client.run()?)
+            } catch { e => .Err(move e) }
+            client.close()
+            cli_res = move cr
+
+            server_task.join_ok()
+        }
+
+        let hs = host_res?
+        let cr = cli_res?
+
+        assert hs.frames >= 60u64
+        assert hs.input_events >= 2u64
+        assert cr.stats.frames_decoded >= 60u64
+        assert cr.stats.frames_lost == 0u64
+        assert cr.stats.sink_errors == 0u64
+        assert cr.stats.width == 1920u32 && cr.stats.height == 1080u32
+        assert cr.stats.codec == "H.264"
+        assert cr.stats.input_sent == 2u64
+        assert cr.summary.encode_ms.p50 > 0.0
+        assert cr.summary.decode_ms.p50 > 0.0
+        assert cr.summary.e2e_ms.p50 > 0.0
+        assert cr.summary_json.contains("\"codec\":\"H.264\"")
+        assert cr.summary_json.contains("\"frames_lost\":0")
+
+        let report = planck.trace_cli.summarize(host_trace, client_trace, 0i64, "vaapi-h264-1080p60")?
+        assert report.contains("host: encode")
+        assert report.contains("client: decode")
+        assert report.contains("E2E: host present -> client Submit done")
+        std.sys.Stdio.eprintln(
+            "[E2E H.264 1080p60] decoded=${cr.stats.frames_decoded} lost=${cr.stats.frames_lost} enc_p50=${cr.summary.encode_ms.p50}ms dec_p50=${cr.summary.decode_ms.p50}ms e2e_p50=${cr.summary.e2e_ms.p50}ms fps=${cr.summary.fps} input_rx=${hs.input_events}",
+        )
+    }
+}

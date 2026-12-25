@@ -1,0 +1,435 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Paired client persistence (`paired-clients.json`), 6-digit PIN generation &
+/// exponential rate-limiting, LAN address classification, and `host.ready` marker.
+/// Port of Go `internal/session/pairing.go` and `cmd/planck-host/ready.go`.
+namespace planck.session
+
+pub const PAIRED_CLIENTS_FILE: str = "paired-clients.json"
+pub const READY_FILE: str = "host.ready"
+
+/// One client certificate trusted by a host.
+@derive(Eq, Show)
+pub struct PairedClient {
+    pub name: str = "",
+    pub method: str = "",
+    pub paired_at: str = "",
+    pub last_seen: str = "",
+}
+
+pub fn PairedClient.trusted_via_tailnet(c: PairedClient) -> bool {
+    c.method.starts_with("tailscale:")
+}
+
+impl std.Json for PairedClient {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("name", x.name)
+        w.field_str("method", x.method)
+        w.field_str("pairedAt", x.paired_at)
+        if !x.last_seen.is_empty() {
+            w.field_str("lastSeen", x.last_seen)
+        }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PairedClient fails { std.json.Bad } {
+        std.Json.from_json_at<PairedClient>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PairedClient fails { std.json.Bad } {
+        let cur = std.json.Cursor.new(bytes[at..bytes.len()])
+        let pc = PairedClient {}
+        if (try cur.field("name")) is .Ok(f) { if (try f.as_str()) is .Ok(s) { pc.name = s } }
+        if (try cur.field("method")) is .Ok(f) { if (try f.as_str()) is .Ok(s) { pc.method = s } }
+        if (try cur.field("pairedAt")) is .Ok(f) { if (try f.as_str()) is .Ok(s) { pc.paired_at = s } }
+        if (try cur.field("lastSeen")) is .Ok(f) { if (try f.as_str()) is .Ok(s) { pc.last_seen = s } }
+        std.json.skip_value_at(bytes, mut at, depth)?
+        pc
+    }
+    fn absent() -> PairedClient fails { std.json.Bad } { PairedClient {} }
+}
+
+@derive(Eq, Show)
+priv struct PairingFile {
+    pub clients: Map<str, PairedClient> = Map.new(),
+    pub revoked: Map<str, bool> = Map.new(),
+}
+
+impl std.Json for PairingFile {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field("clients", x.clients)
+        if x.revoked.len() > 0u64 {
+            w.field("revoked", x.revoked)
+        }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PairingFile fails { std.json.Bad } {
+        std.Json.from_json_at<PairingFile>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PairingFile fails { std.json.Bad } {
+        let pf = PairingFile {}
+        let start = at
+        let r = session_obj_enter(bytes, mut at, depth, "PairingFile")?
+        defer { at = r.at }
+        if r.empty { return pf }
+        let has_struct = false
+        loop {
+            match session_obj_next_key(bytes, mut r)? {
+                .Some(key) => {
+                    let vat: u64 = r.at
+                    if key == "clients" {
+                        has_struct = true
+                        pf.clients = std.Json.from_json_at<Map<str, PairedClient>>(bytes, mut vat, r.next_depth)?
+                    } else if key == "revoked" {
+                        has_struct = true
+                        pf.revoked = std.Json.from_json_at<Map<str, bool>>(bytes, mut vat, r.next_depth)?
+                    } else {
+                        std.json.skip_value_at(bytes, mut vat, r.next_depth)?
+                    }
+                    r.at = vat
+                    if session_obj_after_value(bytes, mut r)? { continue }
+                    break
+                }
+                .None => break,
+            }
+        }
+        if !has_struct {
+            let p: u64 = start
+            if (try std.Json.from_json_at<Map<str, PairedClient>>(bytes, mut p, depth)) is .Ok(m) {
+                pf.clients = move m
+            }
+        }
+        pf
+    }
+    fn absent() -> PairingFile fails { std.json.Bad } { PairingFile {} }
+}
+
+/// Host's trusted client store persisted as `paired-clients.json` (or in-memory when `path == ""`).
+pub struct PairingStore {
+    pub path: str,
+    pub clients: Map<str, PairedClient>,
+    pub revoked: Map<str, bool>,
+    priv pending_revoked: Map<str, bool>,
+}
+
+pub fn PairingStore.in_memory() -> PairingStore {
+    PairingStore {
+        path: "",
+        clients: Map.new(),
+        revoked: Map.new(),
+        pending_revoked: Map.new(),
+    }
+}
+
+pub fn PairingStore.load(path: str) -> PairingStore needs { std.sys.Fs } fails { SessionError } {
+    let store = PairingStore {
+        path: path.clone(),
+        clients: Map.new(),
+        revoked: Map.new(),
+        pending_revoked: Map.new(),
+    }
+    store.reload()?
+    store
+}
+
+pub fn PairingStore.reload(mut s: PairingStore) needs { std.sys.Fs } fails { SessionError } {
+    if s.path.is_empty() {
+        return
+    }
+    let exists = std.sys.Fs.exists(s.path) catch { e => fail err_from_io(e, "pairing exists") }
+    if !exists {
+        return
+    }
+    let raw = std.sys.Fs.read(s.path) catch { e => fail err_from_io(e, "pairing read") }
+    let at: u64 = 0u64
+    let disk = std.Json.from_json_at<PairingFile>(raw.view_of(), mut at, 0u64) catch {
+        std.json.Bad { .. } => fail err(.Config, "session: malformed ${s.path}")
+    }
+    let pkeys = s.pending_revoked.keys_view()
+    for k in pkeys {
+        disk.revoked.insert(k.clone(), true)
+    }
+    let rkeys = disk.revoked.keys_view()
+    for k in rkeys {
+        let _ = disk.clients.remove(k)
+    }
+    s.clients = move disk.clients
+    s.revoked = move disk.revoked
+}
+
+pub fn PairingStore.is_trusted(s: PairingStore, fp: [u8; 32]) -> bool {
+    let key = planck.quic_mtls.fingerprint_hex(fp)
+    s.clients.contains(key)
+}
+
+pub fn PairingStore.lookup(s: PairingStore, fp: [u8; 32]) -> Option<PairedClient> {
+    let key = planck.quic_mtls.fingerprint_hex(fp)
+    s.clients.lookup(key)
+}
+
+pub fn PairingStore.trusted_fingerprints(s: PairingStore) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    for k in s.clients.keys_view() {
+        if (try planck.quic_mtls.parse_fingerprint_hex(k)) is .Ok(fp) {
+            out.push(fp)
+        }
+    }
+    out
+}
+
+pub fn PairingStore.add(
+    mut s: PairingStore,
+    fp: [u8; 32],
+    client: PairedClient,
+) needs { std.sys.Fs } fails { SessionError } {
+    let key = planck.quic_mtls.fingerprint_hex(fp)
+    if s.revoked.contains(key) && client.method != "pin" {
+        fail err(.AuthDenied, "device revoked: enter the host's PIN")
+    }
+    s.clients.insert(key.clone(), client.clone())
+    let _ = s.revoked.remove(key)
+    let _ = s.pending_revoked.remove(key)
+    s.save()?
+}
+
+pub fn PairingStore.revoke(
+    mut s: PairingStore,
+    fp_hex: str,
+) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let key = ascii_lower_hex(fp_hex)
+    let existed = s.clients.remove(key).is_some()
+    if existed {
+        s.revoked.insert(key.clone(), true)
+        s.pending_revoked.insert(key, true)
+        s.save()?
+    }
+    existed
+}
+
+pub fn PairingStore.revoke_all(mut s: PairingStore) needs { std.sys.Fs } fails { SessionError } {
+    let keys = s.clients.keys_view()
+    let to_revoke: Vec<str> = []
+    for k in keys {
+        to_revoke.push(k.clone())
+    }
+    for k in to_revoke {
+        let _ = s.clients.remove(k)
+        s.revoked.insert(k.clone(), true)
+        s.pending_revoked.insert(k.clone(), true)
+    }
+    if !to_revoke.is_empty() {
+        s.save()?
+    }
+}
+
+priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn PairingStore.save(mut s: PairingStore) needs { std.sys.Fs } fails { SessionError } {
+    if s.path.is_empty() {
+        s.pending_revoked = Map.new()
+        return
+    }
+    if (try std.path.parent(s.path)) is .Ok(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch { e => fail err_from_io(e, "pairing mkdir") }
+    }
+    let pf = PairingFile {
+        clients: s.clients.clone(),
+        revoked: s.revoked.clone(),
+    }
+    let encoded = std.json.encode(pf)
+    let out = std.bytes.Bytes.with_capacity(encoded.len() + 1u64)
+    out.push_str(encoded)
+    out.push_byte('\n')
+    let tmp = "${s.path}.tmp"
+    let data = std.bytes.Bytes.into_vec(move out)
+    std.sys.Fs.write(tmp, data) catch { e => fail err_from_io(e, "pairing write tmp") }
+    std.sys.Fs.rename(tmp, s.path) catch {
+        e => {
+            let removed = try_remove_file(tmp)
+            let _ = removed
+            fail err_from_io(e, "pairing rename")
+        }
+    }
+    s.pending_revoked = Map.new()
+}
+
+priv fn ascii_lower_hex(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Generates a uniformly random 6-digit decimal pairing PIN (using rejection sampling).
+pub fn generate_pin() -> str needs { std.sys.Random } fails { SessionError } {
+    let limit: u64 = 4_294_000_000u64 // largest multiple of 1_000_000 below 2^32
+    loop {
+        let raw = std.sys.Random.bytes(4u64) catch { _ => fail err(.Io, "session: random PIN failed") }
+        let v: u64 = raw[0u64].to_u64()
+            | (raw[1u64].to_u64() << 8u64)
+            | (raw[2u64].to_u64() << 16u64)
+            | (raw[3u64].to_u64() << 24u64)
+        if v < limit {
+            let n = v % 1_000_000u64
+            let buf = std.bytes.Bytes.with_capacity(6u64)
+            buf.push_byte((48u64 + (n / 100_000u64) % 10u64).to_u8())
+            buf.push_byte((48u64 + (n / 10_000u64) % 10u64).to_u8())
+            buf.push_byte((48u64 + (n / 1_000u64) % 10u64).to_u8())
+            buf.push_byte((48u64 + (n / 100u64) % 10u64).to_u8())
+            buf.push_byte((48u64 + (n / 10u64) % 10u64).to_u8())
+            buf.push_byte((48u64 + n % 10u64).to_u8())
+            return buf.to_str() ?? "000000"
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PinFailure {
+    count: u32 = 0u32,
+    until_ns: u64 = 0u64,
+}
+
+/// Rate-limits failed PIN guesses (3rd failure backs off 1s, 4th 2s, 5th rotates PIN
+/// and locks globally for 60s, matching Go `Host.checkPIN`).
+pub struct PinLimiter {
+    priv per_ip: Map<str, PinFailure>,
+    priv global: PinFailure,
+}
+
+pub fn PinLimiter.new() -> PinLimiter {
+    PinLimiter { per_ip: Map.new(), global: PinFailure {} }
+}
+
+pub fn PinLimiter.duplicate(l: PinLimiter) -> PinLimiter {
+    PinLimiter { per_ip: l.per_ip.clone(), global: l.global }
+}
+
+/// Evaluates one PIN attempt at monotonic time `now_ns`. Returns `(allowed, should_rotate_pin)`.
+pub fn PinLimiter.check(
+    mut l: PinLimiter,
+    ip_key: str,
+    pin_valid: bool,
+    now_ns: u64,
+) -> (bool, bool) {
+    let local = l.per_ip.lookup(ip_key) ?? PinFailure {}
+    if now_ns < l.global.until_ns || now_ns < local.until_ns {
+        return (false, false)
+    }
+    if pin_valid {
+        let _ = l.per_ip.remove(ip_key)
+        l.global = PinFailure {}
+        return (true, false)
+    }
+    local.count += 1u32
+    local.until_ns = now_ns
+    l.global.count += 1u32
+    if local.count >= 3u32 {
+        let shift = std.num.min(local.count - 3u32, 10u32)
+        local.until_ns = now_ns + (1_000_000_000u64 << shift.to_u64())
+    }
+    l.per_ip.insert(ip_key.clone(), local)
+    if local.count >= 5u32 || l.global.count >= 5u32 {
+        l.global = PinFailure { count: 0u32, until_ns: now_ns + 60_000_000_000u64 }
+        l.per_ip = Map.new()
+        return (false, true)
+    }
+    (false, false)
+}
+
+/// Reports whether `ip` is a private or link-local LAN address (excluding Tailscale ULA `fd7a:115c:a1e0::/48`).
+pub fn is_lan_addr(ip: std.sys.IpAddr) -> bool {
+    let clean = planck.linkinfo.unmap_ip(ip)
+    match clean {
+        .V4(v4) => {
+            let o = v4.octets()
+            let b0 = o[0u64]
+            let b1 = o[1u64]
+            b0 == 10u8
+                || (b0 == 172u8 && b1 >= 16u8 && b1 <= 31u8)
+                || (b0 == 192u8 && b1 == 168u8)
+                || (b0 == 169u8 && b1 == 254u8)
+                || b0 == 127u8
+        }
+        .V6(v6) => {
+            let o = v6.octets()
+            // Exclude Tailscale ULA fd7a:115c:a1e0::/48
+            if o[0u64] == 0xfdu8
+                && o[1u64] == 0x7au8
+                && o[2u64] == 0x11u8
+                && o[3u64] == 0x5cu8
+                && o[4u64] == 0xa1u8
+                && o[5u64] == 0xe0u8
+            {
+                return false
+            }
+            // Private fc00::/7 or link-local fe80::/10 or loopback ::1
+            let is_lo = o[0u64] == 0u8 && o[1u64] == 0u8 && o[2u64] == 0u8 && o[3u64] == 0u8
+                && o[4u64] == 0u8 && o[5u64] == 0u8 && o[6u64] == 0u8 && o[7u64] == 0u8
+                && o[8u64] == 0u8 && o[9u64] == 0u8 && o[10u64] == 0u8 && o[11u64] == 0u8
+                && o[12u64] == 0u8 && o[13u64] == 0u8 && o[14u64] == 0u8 && o[15u64] == 1u8
+            (o[0u64] & 0xfeu8) == 0xfcu8
+                || (o[0u64] == 0xfeu8 && (o[1u64] & 0xc0u8) == 0x80u8)
+                || is_lo
+        }
+    }
+}
+
+/// Atomic `host.ready` file marker in `config_dir` (matches Go `cmd/planck-host/ready.go`).
+pub struct ReadyMarker {
+    pub path: str,
+    pub tag: str,
+}
+
+pub fn ReadyMarker.for_dir(dir: str, tag: str) -> ReadyMarker {
+    ReadyMarker {
+        path: if dir.is_empty() { "" } else { std.path.join(dir, READY_FILE) },
+        tag: tag.clone(),
+    }
+}
+
+pub fn ReadyMarker.set(m: ReadyMarker) needs { std.sys.Fs } fails { SessionError } {
+    if m.path.is_empty() {
+        return
+    }
+    if (try std.path.parent(m.path)) is .Ok(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch { e => fail err_from_io(e, "ready mkdir") }
+    }
+    let tmp = "${m.path}.tmp"
+    let content = std.bytes.of_str("${m.tag}\n")
+    std.sys.Fs.write(tmp, content) catch { e => fail err_from_io(e, "ready write") }
+    std.sys.Fs.rename(tmp, m.path) catch {
+        e => {
+            let removed = try_remove_file(tmp)
+            let _ = removed
+            fail err_from_io(e, "ready rename")
+        }
+    }
+}
+
+pub fn ReadyMarker.clear(m: ReadyMarker) needs { std.sys.Fs } {
+    if m.path.is_empty() {
+        return
+    }
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(m.path)
+    if txt_opt is .Some(txt) {
+        if txt.trim() == m.tag {
+            let removed = try_remove_file(m.path)
+            let _ = removed
+        }
+    }
+}

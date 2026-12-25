@@ -1,0 +1,199 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Session-level gamepad host & client state machines (virtual pad slot mapping,
+/// rumble sequence deduplication, repeat-on-idle throttling). Port of Go
+/// `internal/session/{gamepad_host.go,gamepad_client.go}`.
+namespace planck.session
+
+pub const PAD_REPEATS: u32 = 3u32
+pub const PAD_REPEAT_EVERY_NS: u64 = 16_000_000u64
+
+/// Host policy for client gamepads (matches Go `GamepadHostSettings`).
+@derive(Copy, Eq, Show)
+pub struct GamepadHostSettings {
+    pub allow: bool = true,
+    pub pad_type: planck.gamepad.PadType = .Xbox360,
+}
+
+/// Parses a `GamepadHostSettings` from stored `pad_type` name (`"xbox360"`, `"ds4"`).
+pub fn gamepad_host_settings(allow: bool, virtual_type: str) -> GamepadHostSettings {
+    let t: planck.gamepad.PadType = match (try planck.gamepad.parse_pad_type(virtual_type)) {
+        .Ok(v) => v,
+        .Err(_) => .Xbox360,
+    }
+    GamepadHostSettings { allow, pad_type: t }
+}
+
+/// Host-side gamepad virtual slot tracker and rumble sequence generator.
+pub struct GamepadHostState {
+    pub settings: GamepadHostSettings,
+    pub pads: planck.gamepad.VirtualPads,
+    pub rumble_seq: u32,
+}
+
+pub fn GamepadHostState.new(settings: GamepadHostSettings) -> GamepadHostState {
+    GamepadHostState {
+        settings,
+        pads: planck.gamepad.VirtualPads.new(settings.pad_type),
+        rumble_seq: 0u32,
+    }
+}
+
+pub fn GamepadHostState.slots(s: GamepadHostState) -> [i32; 4] {
+    s.pads.slots()
+}
+
+pub fn GamepadHostState.set_settings(
+    mut s: GamepadHostState,
+    next: GamepadHostSettings,
+) needs { planck.gamepad.PadBus } fails { SessionError } {
+    let prev = s.settings
+    s.settings = next
+    s.pads.set_type(next.pad_type)
+    if prev.pad_type != next.pad_type || (prev.allow && !next.allow) {
+        s.pads.reset_slots() catch { _ => fail err(.Input, "session: reset virtual gamepad slots failed") }
+    }
+}
+
+pub fn GamepadHostState.submit_event(
+    mut s: GamepadHostState,
+    ev: planck.input.GamepadState,
+) -> bool needs { planck.gamepad.PadBus } fails { SessionError } {
+    if !s.settings.allow {
+        return false
+    }
+    let st = planck.gamepad.State {
+        buttons: ev.buttons,
+        lt: ev.left_trigger,
+        rt: ev.right_trigger,
+        lx: ev.left_x,
+        ly: ev.left_y,
+        rx: ev.right_x,
+        ry: ev.right_y,
+    }
+    s.pads.submit(ev.index, st) catch { _ => fail err(.Input, "session: virtual gamepad submit failed") }
+    true
+}
+
+pub fn GamepadHostState.reorder_slot(
+    mut s: GamepadHostState,
+    from: u64,
+    to: u64,
+) needs { planck.gamepad.PadBus } fails { SessionError } {
+    s.pads.reorder_slot(from, to) catch { _ => fail err(.Input, "session: reorder gamepad slot failed") }
+}
+
+pub fn GamepadHostState.reset_slots(
+    mut s: GamepadHostState,
+) needs { planck.gamepad.PadBus } fails { SessionError } {
+    s.pads.reset_slots() catch { _ => fail err(.Input, "session: reset gamepad slots failed") }
+}
+
+/// Converts a host virtual pad motor update into a sequenced `wire.Rumble` datagram.
+pub fn GamepadHostState.make_rumble(
+    mut s: GamepadHostState,
+    pad: u8,
+    large: u8,
+    small: u8,
+) -> planck.wire.Rumble {
+    s.rumble_seq = s.rumble_seq.wrapping_add(1u32)
+    planck.wire.Rumble {
+        pad,
+        seq: s.rumble_seq,
+        low: large.to_u16() * 257u16,
+        high: small.to_u16() * 257u16,
+        duration_ms: 0u16,
+    }
+}
+
+/// Per-slot client outbound state tracking for repeat-on-idle deduplication.
+@derive(Copy, Eq, Show)
+pub struct PadOutSlot {
+    pub sent: bool = false,
+    pub state: planck.gamepad.State = planck.gamepad.State {},
+    pub repeats: u32 = 0u32,
+    pub last_sent_ns: u64 = 0u64,
+}
+
+/// Client-side gamepad send/rumble filter tracking up to 4 controller slots.
+pub struct GamepadClientState {
+    pub out: [PadOutSlot; 4],
+    pub has_rumble: [bool; 4],
+    pub rumble_seq: [u32; 4],
+    pub last_rumble: [planck.wire.Rumble; 4],
+}
+
+pub fn GamepadClientState.new() -> GamepadClientState {
+    GamepadClientState {
+        out: [PadOutSlot {}; 4],
+        has_rumble: [false; 4],
+        rumble_seq: [0u32; 4],
+        last_rumble: [planck.wire.Rumble {}; 4],
+    }
+}
+
+/// Evaluates whether a controller state on `slot` should be transmitted now (changed
+/// or due for one of its `PAD_REPEATS` reliability resends).
+pub fn GamepadClientState.poll_send(
+    mut c: GamepadClientState,
+    slot: u64,
+    st: planck.gamepad.State,
+    now_ns: u64,
+) -> Option<planck.input.Event> {
+    if slot >= 4u64 {
+        return .None
+    }
+    let o = c.out[slot]
+    if !o.sent || o.state != st {
+        c.out[slot] = PadOutSlot {
+            sent: true,
+            state: st,
+            repeats: PAD_REPEATS,
+            last_sent_ns: now_ns,
+        }
+        return .Some(gamepad_input_event(slot.to_u8(), st))
+    }
+    if o.repeats > 0u32 && now_ns >= o.last_sent_ns + PAD_REPEAT_EVERY_NS {
+        c.out[slot].repeats = o.repeats - 1u32
+        c.out[slot].last_sent_ns = now_ns
+        return .Some(gamepad_input_event(slot.to_u8(), st))
+    }
+    .None
+}
+
+/// Filters an incoming host `wire.Rumble`, dropping out-of-order packets older
+/// than the newest sequence number already accepted for that pad.
+@overflow(wrap)
+pub fn GamepadClientState.accept_rumble(
+    mut c: GamepadClientState,
+    r: planck.wire.Rumble,
+) -> bool {
+    let idx = r.pad.to_u64()
+    if idx >= 4u64 {
+        return false
+    }
+    if c.has_rumble[idx] && (r.seq - c.rumble_seq[idx]).to_i32() < 0i32 {
+        return false
+    }
+    c.has_rumble[idx] = true
+    c.rumble_seq[idx] = r.seq
+    c.last_rumble[idx] = r
+    true
+}
+
+/// Wraps a calibrated `gamepad.State` into an `input.Event`.
+pub fn gamepad_input_event(slot: u8, s: planck.gamepad.State) -> planck.input.Event {
+    planck.input.Event {
+        kind: .Gamepad,
+        gamepad: planck.input.GamepadState {
+            index: slot,
+            buttons: s.buttons,
+            left_trigger: s.lt,
+            right_trigger: s.rt,
+            left_x: s.lx,
+            left_y: s.ly,
+            right_x: s.rx,
+            right_y: s.ry,
+        },
+    }
+}
