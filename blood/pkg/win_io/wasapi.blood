@@ -1,0 +1,721 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// Windows WASAPI loopback/microphone capture, float32 audio render sink,
+/// endpoint device enumeration, Toolhelp32 process enumeration, output mute
+/// guard, and Planck Virtual Audio (`PlanckVAD`) detection.
+///
+/// Ported from `pkg/audio/wasapi_windows.go`, `pkg/audio/devices_windows.go`,
+/// and `pkg/audio/vdriver_windows.go`.
+namespace planck.win_io
+
+/// Windows process loopback excludes one process tree (Planck's own), so
+/// excluding arbitrary extra PIDs via `CaptureOptions.exclude_pids` is unsupported.
+pub const CAN_EXCLUDE_PROCESSES: bool = false
+
+/// Guidance shown on Windows when Planck Virtual Audio (`PlanckVAD`) is not installed.
+pub const VDRIVER_INSTALL_HINT: str = "Install Planck Virtual Audio (drivers/audio/windows) so apps here hear a client's microphone."
+
+/// Guidance shown on Windows when `PlanckVAD` is registered in SCM/registry but
+/// its speaker endpoint is not currently active.
+pub const VDRIVER_INACTIVE_HINT: str = "Planck Virtual Audio is installed but its speaker is not active. Check it in Device Manager or Sound settings, or restart this PC."
+
+/// Windows registry key checked for Planck Virtual Audio service presence.
+pub const PLANCK_VAD_REG_PATH: str = "SYSTEM\\CurrentControlSet\\Services\\PlanckVAD"
+
+/// Windows WASAPI constants matching `pkg/audio/wasapi_windows.go`.
+pub const AUDCLNT_SHAREMODE_SHARED: u32 = 0u32
+pub const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x00020000u32
+pub const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x00040000u32
+pub const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x80000000u32
+pub const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x08000000u32
+pub const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x00000002u32
+
+pub const WAVE_FORMAT_PCM: u16 = 1u16
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 3u16
+
+/// Shared-mode WASAPI engine buffer duration in 100 ns `REFERENCE_TIME` units (20 ms).
+pub const WASAPI_BUFFER_DURATION_100NS: u64 = 200_000u64
+
+/// Default WASAPI sink ring queue capacity in milliseconds (60 ms).
+pub const WASAPI_SINK_QUEUE_MS: u32 = 60u32
+
+/// Process-loopback activation path (Windows 10 build 20348+).
+pub const PROCESS_LOOPBACK_PATH: str = "VAD\\Process_Loopback"
+pub const ACTIVATION_TYPE_PROCESS_LOOPBACK: u32 = 1u32
+pub const LOOPBACK_MODE_EXCLUDE_TREE: u32 = 1u32
+
+/// `WAVEFORMATEX` parameters used to initialize WASAPI capture/render streams.
+@derive(Copy, Eq, Show)
+pub struct WaveFormatEx {
+    pub format_tag: u16 = WAVE_FORMAT_PCM,
+    pub channels: u16 = 2u16,
+    pub samples_per_sec: u32 = 48_000u32,
+    pub avg_bytes_per_sec: u32 = 192_000u32,
+    pub block_align: u16 = 4u16,
+    pub bits_per_sample: u16 = 16u16,
+    pub cb_size: u16 = 0u16,
+}
+
+/// Builds the 48 kHz 16-bit PCM `WaveFormatEx` for WASAPI capture (`pcmFormat`).
+pub fn wasapi_pcm_format(channels: u16) -> WaveFormatEx fails { Error } {
+    if channels == 0u16 || channels > 8u16 {
+        fail Error.InvalidArg { detail: "audio: invalid WASAPI channel count $channels" }
+    }
+    let ch32 = channels.to_u32()
+    let sr = planck.audio.SAMPLE_RATE.to_u32()
+    let block_align = (channels.to_u32() * 2u32).to_u16()
+    WaveFormatEx {
+        format_tag: WAVE_FORMAT_PCM,
+        channels,
+        samples_per_sec: sr,
+        avg_bytes_per_sec: sr * ch32 * 2u32,
+        block_align,
+        bits_per_sample: 16u16,
+        cb_size: 0u16,
+    }
+}
+
+/// Builds the 48 kHz 32-bit float `WaveFormatEx` for WASAPI render (`renderLoop`).
+pub fn wasapi_float_format(channels: u16) -> WaveFormatEx fails { Error } {
+    if channels == 0u16 || channels > 8u16 {
+        fail Error.InvalidArg { detail: "audio: invalid WASAPI channel count $channels" }
+    }
+    let ch32 = channels.to_u32()
+    let sr = planck.audio.SAMPLE_RATE.to_u32()
+    let block_align = (channels.to_u32() * 4u32).to_u16()
+    WaveFormatEx {
+        format_tag: WAVE_FORMAT_IEEE_FLOAT,
+        channels,
+        samples_per_sec: sr,
+        avg_bytes_per_sec: sr * ch32 * 4u32,
+        block_align,
+        bits_per_sample: 32u16,
+        cb_size: 0u16,
+    }
+}
+
+/// Computes `IAudioClient::Initialize` stream flags for a capture/render stream.
+@inline
+pub fn wasapi_stream_flags(loopback: bool) -> u32 {
+    let base = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+    if loopback { base | AUDCLNT_STREAMFLAGS_LOOPBACK } else { base }
+}
+
+/// Shared-mode WASAPI endpoint mix format and volume state.
+@derive(Copy, Eq, Show)
+pub struct EndpointState {
+    pub channels: u32 = 0u32,
+    pub sample_rate: u32 = 0u32,
+    pub level_db: f32 = 0.0f32,
+    pub muted: bool = false,
+}
+
+pub fn endpoint_state_from_c(c: CEndpointState) -> EndpointState {
+    EndpointState {
+        channels: c.channels,
+        sample_rate: c.sample_rate,
+        level_db: c.level_db,
+        muted: c.muted != 0u32,
+    }
+}
+
+/// Capture path opened by `WasapiCapturer`.
+@derive(Copy, Eq, Show)
+pub enum CaptureMode {
+    ProcessLoopback,
+    EndpointLoopback,
+    Microphone,
+}
+
+pub fn CaptureMode.as_str(m: CaptureMode) -> str {
+    match m {
+        .ProcessLoopback => planck.audio.MODE_PROCESS_LOOPBACK,
+        .EndpointLoopback => planck.audio.MODE_ENDPOINT_LOOPBACK,
+        .Microphone => planck.audio.MODE_MICROPHONE,
+    }
+}
+
+pub fn CaptureMode.from_code(code: u32) -> CaptureMode {
+    if code == 1u32 {
+        return .ProcessLoopback
+    }
+    if code == 3u32 {
+        return .Microphone
+    }
+    .EndpointLoopback
+}
+
+/// Inputs for `select_capture_mode` (grouped into a struct to prevent flag transposition).
+@derive(Eq, Show)
+pub struct CaptureSelectSpec {
+    pub is_mic: bool = false,
+    pub endpoint_only: bool = false,
+    pub device_id: str = "",
+    pub process_loopback_ok: bool = true,
+}
+
+/// Pure-Blood capture path selection matching `WASAPICapturer.openClient`:
+/// - mic mode always captures the capture endpoint in mono
+/// - desktop mode prefers process loopback when `!endpoint_only && device_id.is_empty()`
+///   and `process_loopback_ok` is true
+/// - otherwise falls back to render endpoint loopback in stereo
+pub fn select_capture_mode(spec: CaptureSelectSpec) -> (CaptureMode, u64, bool) {
+    if spec.is_mic {
+        return (.Microphone, planck.audio.MIC_CHANNELS, false)
+    }
+    if !spec.endpoint_only && spec.device_id.is_empty() && spec.process_loopback_ok {
+        return (.ProcessLoopback, planck.audio.CHANNELS, true)
+    }
+    (.EndpointLoopback, planck.audio.CHANNELS, true)
+}
+
+/// Computes linear attenuation factor for a virtual mic sink (`10^(-input_gain_db/20)`
+/// when `is_mic && input_gain_db > 0`, otherwise `1.0`), matching `wasapiSink.renderLoop`.
+pub fn compute_sink_gain(is_mic: bool, input_gain_db: f32) -> f32 {
+    if is_mic && input_gain_db > 0.0f32 {
+        std.f64.pow(10.0, -(input_gain_db.to_f64()) / 20.0).to_f32()
+    } else {
+        1.0f32
+    }
+}
+
+/// Scales interleaved `i16` PCM into `f32` render samples (`sample / 32768.0 * gain`),
+/// matching `wasapiSink.renderLoop`. Returns samples converted.
+pub fn scale_pcm16_to_float32(pcm: [i16], gain: f32, mut out: [f32]) -> u64 {
+    let n = if pcm.len() < out.len() { pcm.len() } else { out.len() }
+    for i in 0u64..n {
+        out[i] = (pcm[i].to_f32() / 32768.0f32) * gain
+    }
+    n
+}
+
+/// Converts a WASAPI `qpcPosition` (in 100 ns units) to nanoseconds, falling
+/// back to `fallback_now_ns` when `qpc_pos_100ns == 0`.
+@inline
+pub fn wasapi_pts_ns(qpc_pos_100ns: u64, fallback_now_ns: i64) -> i64 {
+    if qpc_pos_100ns == 0u64 {
+        return fallback_now_ns
+    }
+    (qpc_pos_100ns * 100u64).to_i64()
+}
+
+/// Pure-Blood silence gap tracker matching `WASAPICapturer.captureLoop`:
+/// loopback delivers nothing while no app is playing; once `now_ns` exceeds
+/// `last_data_ns + 2 * frame_ns`, emit one silence frame per `frame_ns` step.
+@derive(Copy, Eq, Show)
+pub struct SilenceGapTracker {
+    pub last_data_ns: i64 = 0i64,
+    pub frame_ns: i64 = 10_000_000i64,
+}
+
+pub fn SilenceGapTracker.new(start_ns: i64, frame_ns: i64) -> SilenceGapTracker {
+    let eff = if frame_ns > 0i64 { frame_ns } else { planck.audio.DEFAULT_FRAME_DURATION_NS.to_i64() }
+    SilenceGapTracker { last_data_ns: start_ns, frame_ns: eff }
+}
+
+/// Updates tracker with `got_packet` at `now_ns` and returns how many silence
+/// frames should be emitted to keep stream cadence.
+pub fn SilenceGapTracker.advance(mut t: SilenceGapTracker, got_packet: bool, now_ns: i64) -> u64 {
+    if got_packet {
+        t.last_data_ns = now_ns
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let step = t.frame_ns
+    let two_steps = step * 2i64
+    while t.last_data_ns + two_steps <= now_ns {
+        t.last_data_ns += step
+        count += 1u64
+    }
+    count
+}
+
+/// Strips a trailing case-insensitive `".exe"` suffix from a Windows process
+/// image name, matching `pkg/audio/devices_windows.go:RunningApps`.
+pub fn strip_exe_suffix(name: str) -> str {
+    let bytes: [u8] = name
+    let n = bytes.len()
+    if n <= 4u64 {
+        return name.clone()
+    }
+    let b0 = bytes[n - 4u64]
+    let b1 = bytes[n - 3u64]
+    let b2 = bytes[n - 2u64]
+    let b3 = bytes[n - 1u64]
+    let is_dot = b0 == 46u8
+    let is_e1 = b1 == 101u8 || b1 == 69u8
+    let is_x = b2 == 120u8 || b2 == 88u8
+    let is_e2 = b3 == 101u8 || b3 == 69u8
+    if is_dot && is_e1 && is_x && is_e2 {
+        return name[0u64..(n - 4u64)].clone()
+    }
+    name.clone()
+}
+
+/// Parses tab-separated endpoint lines (`<0|1>\t<id>\t<name>\n`) into
+/// `Vec<planck.audio.Device>`.
+pub fn parse_device_lines(raw: str) -> Vec<planck.audio.Device> {
+    let out: Vec<planck.audio.Device> = []
+    if raw.is_empty() {
+        return out
+    }
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let cols: Vec<str> = trimmed.split("\t")
+        if cols.len() < 3u64 {
+            continue
+        }
+        let is_default = cols[0u64] == "1"
+        let id = cols[1u64].clone()
+        let name = cols[2u64].clone()
+        if !id.is_empty() {
+            out.push(planck.audio.Device { id, name, is_default })
+        }
+    }
+    out
+}
+
+/// Parses tab-separated process lines (`<pid>\t<exe_name>\n`) into
+/// `Vec<planck.audio.App>`, stripping trailing `.exe` and skipping PID 0 or empty names.
+pub fn parse_running_apps_lines(raw: str) -> Vec<planck.audio.App> {
+    let out: Vec<planck.audio.App> = []
+    if raw.is_empty() {
+        return out
+    }
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let cols: Vec<str> = trimmed.split("\t")
+        if cols.len() < 2u64 {
+            continue
+        }
+        let pid_u64: u64 = try {
+            std.num.parse_u64(cols[0u64].trim())?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => continue
+        }
+        if pid_u64 == 0u64 || pid_u64 > 2_147_483_647u64 {
+            continue
+        }
+        let name = strip_exe_suffix(cols[1u64].trim())
+        if !name.is_empty() {
+            out.push(planck.audio.App { pid: pid_u64.to_i32(), name })
+        }
+    }
+    out
+}
+
+/// Computes Windows `planck.audio.VirtualAudioStatus` from `installed` (registry
+/// key `PlanckVAD` present) and active render endpoint names.
+pub fn virtual_audio_status_win(installed: bool, outputs: [str]) -> planck.audio.VirtualAudioStatus {
+    let device_name = ""
+    let driver_name = ""
+    if planck.audio.pick_virtual_mic(outputs, "") is .Some(idx) {
+        device_name = outputs[idx].clone()
+        let known = planck.audio.known_virtual_mics()
+        for k in known {
+            if outputs[idx].contains(k) {
+                driver_name = k.clone()
+                break
+            }
+        }
+    }
+    let active = driver_name == planck.audio.PLANCK_VIRTUAL_AUDIO
+    let is_installed = installed || active
+    let install_hint = if active {
+        ""
+    } else if is_installed {
+        VDRIVER_INACTIVE_HINT
+    } else {
+        VDRIVER_INSTALL_HINT
+    }
+    planck.audio.VirtualAudioStatus {
+        installed: is_installed,
+        active,
+        device_name,
+        driver_name,
+        install_hint,
+    }
+}
+
+/// Pairs a Windows virtual mic playback endpoint with its matching capture input,
+/// records the input side's gain in dB, and validates passthrough format compatibility
+/// (catching Steam Streaming Microphone rate/channel mismatches).
+pub fn prepare_virtual_mic_pure(
+    mut dev: planck.audio.VirtualMic,
+    inputs: [planck.audio.Device],
+    out_state: EndpointState,
+    in_state: EndpointState,
+) fails { Error } {
+    let names: Vec<str> = Vec.with_capacity(inputs.len())
+    for d in inputs {
+        names.push(d.name.clone())
+    }
+    let .Some(idx) = planck.audio.paired_input(dev.name, names.view_of()) else {
+        return
+    }
+    dev.input = inputs[idx].name.clone()
+    dev.input_gain_db = in_state.level_db
+    let fmt_res = try planck.audio.passthrough_format_err(
+        dev.name,
+        dev.input,
+        out_state.channels.to_u64(),
+        out_state.sample_rate.to_u64(),
+        in_state.channels.to_u64(),
+        in_state.sample_rate.to_u64(),
+    )
+    if fmt_res is .Err(e) {
+        fail Error.InvalidFormat { detail: "$e" }
+    }
+}
+
+/// Lists active Windows audio output (render) endpoints.
+pub fn output_devices() -> Vec<planck.audio.Device> needs { Native } fails { Error } {
+    list_endpoints_native(0u32)?
+}
+
+/// Lists active Windows audio input (capture) endpoints.
+pub fn input_devices() -> Vec<planck.audio.Device> needs { Native } fails { Error } {
+    list_endpoints_native(1u32)?
+}
+
+priv fn list_endpoints_native(is_input: u32) -> Vec<planck.audio.Device> needs { Native } fails { Error } {
+    let cap: u64 = 8192u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let needed = std.ffi.CSize.from_u64(0u64)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.audio_list_devices(
+        is_input,
+        mut buf.slice_mut(0u64, cap),
+        mut needed,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc == RC_ERR_TOO_LARGE && needed.to_u64() > cap {
+        let big_cap = needed.to_u64() + 16u64
+        let big_buf = std.bytes.Bytes.zeroed(big_cap)
+        let rc2 = Native.audio_list_devices(
+            is_input,
+            mut big_buf.slice_mut(0u64, big_cap),
+            mut needed,
+            mut err_buf.slice_mut(0u64, 256u64),
+        )
+        if rc2 != RC_OK {
+            fail error_from_rc(rc2, "audio_list_devices", err_buf.view_of())
+        }
+        return parse_device_lines(cstr_to_str(big_buf.view_of()))
+    }
+    if rc != RC_OK {
+        fail error_from_rc(rc, "audio_list_devices", err_buf.view_of())
+    }
+    parse_device_lines(cstr_to_str(buf.view_of()))
+}
+
+/// Lists running Windows processes via `CreateToolhelp32Snapshot`, stripping `.exe`.
+pub fn running_apps() -> Vec<planck.audio.App> needs { Native } fails { Error } {
+    let cap: u64 = 16384u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let needed = std.ffi.CSize.from_u64(0u64)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.audio_running_apps(
+        mut buf.slice_mut(0u64, cap),
+        mut needed,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc == RC_ERR_TOO_LARGE && needed.to_u64() > cap {
+        let big_cap = needed.to_u64() + 64u64
+        let big_buf = std.bytes.Bytes.zeroed(big_cap)
+        let rc2 = Native.audio_running_apps(
+            mut big_buf.slice_mut(0u64, big_cap),
+            mut needed,
+            mut err_buf.slice_mut(0u64, 256u64),
+        )
+        if rc2 != RC_OK {
+            fail error_from_rc(rc2, "audio_running_apps", err_buf.view_of())
+        }
+        return parse_running_apps_lines(cstr_to_str(big_buf.view_of()))
+    }
+    if rc != RC_OK {
+        fail error_from_rc(rc, "audio_running_apps", err_buf.view_of())
+    }
+    parse_running_apps_lines(cstr_to_str(buf.view_of()))
+}
+
+/// Checks whether the `PlanckVAD` service registry key exists on Windows.
+pub fn planck_driver_installed() -> bool needs { Native } fails { Error } {
+    let installed: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.audio_planck_driver_installed(
+        mut installed,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "audio_planck_driver_installed", err_buf.view_of())
+    }
+    installed != 0u32
+}
+
+/// Queries live Windows render endpoints and registry state for `VirtualAudioStatus`.
+pub fn virtual_audio() -> planck.audio.VirtualAudioStatus needs { Native } fails { Error } {
+    let devs = output_devices()?
+    let names: Vec<str> = Vec.with_capacity(devs.len())
+    for d in devs {
+        names.push(d.name.clone())
+    }
+    let installed = planck_driver_installed()?
+    virtual_audio_status_win(installed, names.view_of())
+}
+
+/// Reads an endpoint's shared-mode mix format and master volume/mute state.
+pub fn read_endpoint(device_id: str) -> EndpointState needs { Native } fails { Error } {
+    let id_bytes: [u8] = device_id
+    let c_state = CEndpointState {}
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.audio_read_endpoint(
+        id_bytes,
+        mut c_state,
+        mut hr,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_sys(rc, hr, "audio_read_endpoint", err_buf.view_of())
+    }
+    endpoint_state_from_c(c_state)
+}
+
+/// Linear guard holding the prior mute state of the default render endpoint.
+pub linear struct OutputMuteGuard {
+    pub device_id: str,
+    pub was_muted: bool,
+    priv restored: bool,
+}
+
+/// Mutes the default Windows render endpoint and returns a guard that restores
+/// its prior mute state.
+pub fn mute_output() -> OutputMuteGuard needs { Native } fails { Error } {
+    let id_buf = std.bytes.Bytes.zeroed(256u64)
+    let id_len = std.ffi.CSize.from_u64(0u64)
+    let was_muted: u32 = 0u32
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.audio_mute_default_output(
+        mut id_buf.slice_mut(0u64, 256u64),
+        mut id_len,
+        mut was_muted,
+        mut hr,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_sys(rc, hr, "audio_mute_default_output", err_buf.view_of())
+    }
+    OutputMuteGuard {
+        device_id: fixed_cstr(id_buf.view_of(), id_len.to_u64()),
+        was_muted: was_muted != 0u32,
+        restored: false,
+    }
+}
+
+/// Restores the muted endpoint early (idempotent).
+pub fn OutputMuteGuard.restore(mut g: OutputMuteGuard) needs { Native } fails { Error } {
+    if g.restored {
+        return
+    }
+    g.restored = true
+    let id_bytes: [u8] = g.device_id
+    let mute_flag: u32 = if g.was_muted { 1u32 } else { 0u32 }
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.audio_set_mute(id_bytes, mute_flag, mut hr, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_sys(rc, hr, "audio_set_mute", err_buf.view_of())
+    }
+}
+
+/// Restores mute state if needed and consumes the linear guard.
+pub fn OutputMuteGuard.close(move g: OutputMuteGuard) needs { Native } {
+    let OutputMuteGuard { device_id, was_muted, restored } = move g
+    if !restored {
+        let id_bytes: [u8] = device_id
+        let mute_flag: u32 = if was_muted { 1u32 } else { 0u32 }
+        let hr: u32 = 0u32
+        let err_buf = std.bytes.Bytes.zeroed(256u64)
+        let _ = Native.audio_set_mute(id_bytes, mute_flag, mut hr, mut err_buf.slice_mut(0u64, 256u64))
+    }
+}
+
+/// Linear handle owning an active WASAPI capture stream (process loopback,
+/// endpoint loopback, or microphone).
+pub linear struct WasapiCapturer {
+    priv ptr: std.ffi.MutPtr<u8>,
+    pub mode: CaptureMode,
+    pub channels: u64,
+}
+
+/// Opens a desktop WASAPI capturer. Fails with `Error.Unsupported` if
+/// `opts.exclude_pids` is non-empty (process loopback excludes Planck's tree only).
+pub fn WasapiCapturer.open_desktop(
+    opts: planck.audio.CaptureOptions,
+    endpoint_only: bool,
+) -> WasapiCapturer needs { Native } fails { Error } {
+    if !opts.exclude_pids.is_empty() {
+        fail Error.Unsupported {
+            detail: "audio: excluding extra processes is unsupported on Windows (process loopback excludes Planck's process tree only)",
+        }
+    }
+    open_capturer_native(0u32, if endpoint_only { 1u32 } else { 0u32 }, opts.device_id)?
+}
+
+/// Opens a mono microphone WASAPI capturer on `device_id` (empty = default).
+pub fn WasapiCapturer.open_mic(device_id: str) -> WasapiCapturer needs { Native } fails { Error } {
+    open_capturer_native(1u32, 0u32, device_id)?
+}
+
+priv fn open_capturer_native(
+    is_mic: u32,
+    endpoint_only: u32,
+    device_id: str,
+) -> WasapiCapturer needs { Native } fails { Error } {
+    let id_bytes: [u8] = device_id
+    let mode_code: u32 = 0u32
+    let ch: u32 = 0u32
+    let err_code: i32 = 0i32
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let opt = Native.audio_capture_open(
+        is_mic,
+        endpoint_only,
+        id_bytes,
+        mut mode_code,
+        mut ch,
+        mut err_code,
+        mut hr,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    let .Some(ptr) = opt else {
+        fail error_from_sys(err_code, hr, "audio_capture_open", err_buf.view_of())
+    }
+    WasapiCapturer {
+        ptr,
+        mode: CaptureMode.from_code(mode_code),
+        channels: ch.to_u64(),
+    }
+}
+
+/// Reads the next PCM16 chunk into `pcm_out`, returning `(samples_read, pts_ns)`.
+pub fn WasapiCapturer.read(
+    c: WasapiCapturer,
+    mut pcm_out: [i16],
+    timeout_ms: u32,
+) -> (u64, i64) needs { Native } fails { Error } {
+    let pts: i64 = 0i64
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let n = Native.audio_capture_read(
+        c.ptr,
+        mut pcm_out,
+        mut pts,
+        timeout_ms,
+        mut hr,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if n < 0i32 {
+        fail error_from_sys(n, hr, "audio_capture_read", err_buf.view_of())
+    }
+    (n.to_u64(), pts)
+}
+
+pub fn WasapiCapturer.stop(c: WasapiCapturer) needs { Native } {
+    Native.audio_capture_stop(c.ptr)
+}
+
+pub fn WasapiCapturer.close(move c: WasapiCapturer) needs { Native } {
+    let WasapiCapturer { ptr, mode: _, channels: _ } = move c
+    Native.audio_capture_close(ptr)
+}
+
+/// Linear handle owning an active WASAPI float32 render sink (virtual mic or output player).
+pub linear struct WasapiSink {
+    priv ptr: std.ffi.MutPtr<u8>,
+    pub device_name: str,
+    pub channels: u64,
+}
+
+/// Opens a mono virtual-microphone render sink on `dev` (unmutes while open and
+/// applies `-dev.input_gain_db` attenuation).
+pub fn WasapiSink.open_mic_sink(dev: planck.audio.VirtualMic) -> WasapiSink needs { Native } fails { Error } {
+    open_sink_native(dev.id, dev.input, planck.audio.MIC_CHANNELS, true, dev.input_gain_db, WASAPI_SINK_QUEUE_MS)?
+}
+
+/// Opens a stereo output playback sink on `dev`.
+pub fn WasapiSink.open_output(
+    dev: planck.audio.Device,
+    cfg: planck.audio.PlayerConfig,
+) -> WasapiSink needs { Native } fails { Error } {
+    let max_q_ms: u32 = if cfg.max_queue_ns > 0u64 {
+        (cfg.max_queue_ns / planck.audio.NS_PER_MS).to_u32()
+    } else {
+        WASAPI_SINK_QUEUE_MS
+    }
+    open_sink_native(dev.id, dev.name, planck.audio.CHANNELS, false, 0.0f32, max_q_ms)?
+}
+
+priv fn open_sink_native(
+    device_id: str,
+    display_name: str,
+    channels: u64,
+    is_mic: bool,
+    input_gain_db: f32,
+    max_queue_ms: u32,
+) -> WasapiSink needs { Native } fails { Error } {
+    let id_bytes: [u8] = device_id
+    let err_code: i32 = 0i32
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let opt = Native.audio_sink_open(
+        id_bytes,
+        channels.to_u32(),
+        if is_mic { 1u32 } else { 0u32 },
+        input_gain_db,
+        max_queue_ms,
+        mut err_code,
+        mut hr,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    let .Some(ptr) = opt else {
+        fail error_from_sys(err_code, hr, "audio_sink_open", err_buf.view_of())
+    }
+    WasapiSink { ptr, device_name: display_name.clone(), channels }
+}
+
+pub fn WasapiSink.write(s: WasapiSink, pcm: [i16]) needs { Native } fails { Error } {
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.audio_sink_write(s.ptr, pcm, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_rc(rc, "audio_sink_write", err_buf.view_of())
+    }
+}
+
+pub fn WasapiSink.stats(s: WasapiSink) -> planck.audio.PlayerStats needs { Native } fails { Error } {
+    let queued: u64 = 0u64
+    let dropped: u64 = 0u64
+    let stopped: u32 = 0u32
+    let rc = Native.audio_sink_stats(s.ptr, mut queued, mut dropped, mut stopped)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "audio_sink_stats", [])
+    }
+    let ch = if s.channels > 0u64 { s.channels } else { 1u64 }
+    let queued_ns = (queued / ch) * planck.audio.NS_PER_SEC / planck.audio.SAMPLE_RATE
+    planck.audio.PlayerStats { queued_ns, dropped }
+}
+
+pub fn WasapiSink.close(move s: WasapiSink) needs { Native } {
+    let WasapiSink { ptr, device_name: _, channels: _ } = move s
+    Native.audio_sink_close(ptr)
+}
