@@ -14,6 +14,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <mach/mach_time.h>
 #import <pthread.h>
+#include <stdatomic.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
