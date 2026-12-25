@@ -1,0 +1,163 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Byte-rate packet pacer and frame-spread pacing model.
+/// Exact port of Planck Go `pkg/transport/pacer.go`.
+namespace planck.transport_core
+
+/// Fraction of a LAN path's slowest link used as the floor pacing rate (`0.8`).
+priv const LINK_SHARE: f64 = 0.8
+
+@inline
+priv fn f64_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn f64_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+/// Receiver queue capacity and drain rate below the socket buffer.
+/// A frame of `bytes + x` is spread over at least the time `drain_mbps` takes to drain `x`.
+@derive(Copy, Eq, Show)
+pub struct ReceiveQueue {
+    pub bytes: u64,
+    pub drain_mbps: u64,
+}
+
+/// Wired-Ethernet macOS client receive queue (`112 * 1452` bytes, `175` Mbit/s drain),
+/// matching Go `transport.MacReceiveQueue`.
+pub fn mac_receive_queue() -> ReceiveQueue {
+    ReceiveQueue { bytes: 112u64 * 1452u64, drain_mbps: 175u64 }
+}
+
+/// Frame-level pacing policy converting frame size, keyframe flag, FPS, and rate-controller
+/// target bitrate into a byte-per-second pacing rate (`0.0` = unpaced).
+@derive(Copy)
+pub struct Pacing {
+    pub share: f64,
+    pub key_share: f64,
+    pub min_rate: f64,
+    pub link_mbps: u64,
+    pub burst_datagrams: u64,
+    pub queue: ReceiveQueue,
+}
+
+/// Zero/unpaced `Pacing` configuration.
+pub fn unpaced_pacing() -> Pacing {
+    Pacing {
+        share: 0.0,
+        key_share: 0.0,
+        min_rate: 0.0,
+        link_mbps: 0u64,
+        burst_datagrams: 0u64,
+        queue: ReceiveQueue { bytes: 0u64, drain_mbps: 0u64 },
+    }
+}
+
+/// Production default pacing (`Share = 0.35`, `KeyShare = 0.8`, `MinRate = 1.5`,
+/// `BurstDatagrams = 16`), matching Go `transport.DefaultPacing`.
+pub fn default_pacing() -> Pacing {
+    Pacing {
+        share: 0.35,
+        key_share: 0.8,
+        min_rate: 1.5,
+        link_mbps: 0u64,
+        burst_datagrams: 16u64,
+        queue: ReceiveQueue { bytes: 0u64, drain_mbps: 0u64 },
+    }
+}
+
+/// `default_pacing()` on a LAN whose slowest link is `link_mbps` (`0` defaults to `1000` Mbit/s),
+/// matching Go `transport.LANPacing`.
+pub fn lan_pacing(link_mbps: u64) -> Pacing {
+    let p = default_pacing()
+    p.link_mbps = if link_mbps == 0u64 { 1000u64 } else { link_mbps }
+    p
+}
+
+/// Computes the pacing rate in bytes/second for a frame of `size` bytes at `fps` with the rate
+/// controller at `target_kbps`. Returns `0.0` when unpaced (`share <= 0` or `fps == 0`).
+pub fn Pacing.rate(
+    pc: Pacing,
+    size: u64,
+    keyframe: bool,
+    fps: u64,
+    target_kbps: u64,
+) -> f64 {
+    let share = if keyframe { pc.key_share } else { pc.share }
+    if share <= 0.0 || fps == 0u64 {
+        return 0.0
+    }
+    // Parity and headers add about a tenth on the wire.
+    let wire = size.to_f64() * 1.1
+    let r = wire * fps.to_f64() / share
+    let min_floor = pc.min_rate * target_kbps.to_f64() * 1000.0 / 8.0
+    let link_floor = LINK_SHARE * pc.link_mbps.to_f64() * 1_000_000.0 / 8.0
+    r = f64_max(r, f64_max(min_floor, link_floor))
+    if pc.queue.bytes > 0u64 && pc.queue.drain_mbps > 0u64 && wire > pc.queue.bytes.to_f64() {
+        let spread = (wire - pc.queue.bytes.to_f64()) / (pc.queue.drain_mbps.to_f64() * 1_000_000.0 / 8.0)
+        r = f64_min(r, wire / spread)
+    }
+    r
+}
+
+/// Spaces outgoing packets at a configured byte rate while letting up to a burst of bytes leave
+/// back to back. Single-threaded; zero heap allocations.
+@derive(Copy)
+pub struct Pacer {
+    priv ns_per_byte: f64,
+    priv burst_ns: u64,
+    priv next_ns: u64,
+}
+
+/// Creates a `Pacer` with zero burst at `bytes_per_sec` (`<= 0.0` sends immediately).
+pub fn Pacer.new(bytes_per_sec: f64) -> Pacer {
+    let p = Pacer { ns_per_byte: 0.0, burst_ns: 0u64, next_ns: 0u64 }
+    p.set_rate(bytes_per_sec, 0u64)
+    p
+}
+
+/// Updates the pacing rate and burst budget; packets already booked keep their place.
+pub fn Pacer.set_rate(mut p: Pacer, bytes_per_sec: f64, burst_bytes: u64) {
+    if bytes_per_sec <= 0.0 {
+        p.ns_per_byte = 0.0
+        p.burst_ns = 0u64
+        return
+    }
+    p.ns_per_byte = 1_000_000_000.0 / bytes_per_sec
+    p.burst_ns = (burst_bytes.to_f64() * p.ns_per_byte).to_u64()
+}
+
+/// Books `n` bytes at explicit monotonic timestamp `now_ns` and returns the deadline to sleep
+/// until before sending (`0` to send immediately). Deterministic and zero-allocation.
+@inline
+pub fn Pacer.reserve_at(mut p: Pacer, n: u64, now_ns: u64) -> u64 {
+    if p.ns_per_byte == 0.0 {
+        return 0u64
+    }
+    if p.next_ns < now_ns {
+        p.next_ns = now_ns
+    }
+    let until: u64 = 0u64
+    if p.next_ns - now_ns > p.burst_ns {
+        until = p.next_ns - (p.burst_ns / 2u64)
+    }
+    let add_ns = (n.to_f64() * p.ns_per_byte).to_u64()
+    p.next_ns = std.u64.saturating_add(p.next_ns, add_ns)
+    until
+}
+
+/// Books `n` bytes against `mono_ns()` and returns the deadline to sleep until (`0` = send now).
+@inline
+pub fn Pacer.reserve(mut p: Pacer, n: u64) -> u64 {
+    p.reserve_at(n, mono_ns())
+}
+
+/// Blocks until a packet of `n` bytes may be sent at the configured rate.
+pub fn Pacer.wait(mut p: Pacer, n: u64) needs { std.sys.Clock } {
+    let until = p.reserve(n)
+    if until > 0u64 {
+        sleep_until_mono(until)
+    }
+}

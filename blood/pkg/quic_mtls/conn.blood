@@ -1,0 +1,800 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+// Portions adapted from anomalyco/blood pkg/quic/conn.blood, Copyright (c) 2026 Anomaly (MIT License).
+
+/// Capability-free sans-I/O mTLS QUIC v1 connection and reusable TLS 1.3 contexts.
+namespace planck.quic_mtls
+
+/// Reusable, immutable client mTLS TLS 1.3 context.
+pub linear struct ClientTlsCtx {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// Reusable, immutable server mTLS TLS 1.3 context.
+pub linear struct ServerTlsCtx {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+/// Sans-I/O mTLS QUIC v1 connection handle (RFC 9000 / 9001 / 9002).
+pub linear struct Connection {
+    priv ptr: std.ffi.MutPtr<u8>,
+    priv role: Role,
+    priv max_udp_payload_size: u64,
+}
+
+/// Packet batch returned by `Connection.write_packets_batch`.
+@derive(Copy, Eq, Show)
+pub struct PacketBatch {
+    pub packet_count: u64,
+    pub total_bytes: u64,
+}
+
+priv fn validate_client_alpn(offered: Vec<str>, negotiated: Option<str>) fails { Error } {
+    if offered.len() == 0u64 { return }
+    let .Some(proto) = negotiated else {
+        fail Error.TlsError { detail: "server did not negotiate a client-offered ALPN protocol" }
+    }
+    for candidate in offered {
+        if candidate == proto { return }
+    }
+    fail Error.TlsError { detail: "server negotiated an unoffered ALPN protocol" }
+}
+
+priv fn initial_dcid_valid_for_new_server(dcid: ConnectionId) -> bool {
+    dcid.len() >= 8u64
+}
+
+priv fn validate_server_initial_packet(initial_pkt: [u8]) fails { Error } {
+    if initial_pkt.len() < MIN_INITIAL_UDP_PAYLOAD {
+        fail Error.ProtocolError { detail: "QUIC v1 Initial packet must be at least 1200 bytes (RFC 9000 s. 14.1)" }
+    }
+    let hdr = parse_packet_header(initial_pkt, 0u64)?
+    if !(hdr.kind is .Initial) || hdr.version != VERSION_1 {
+        fail Error.ProtocolError { detail: "new server connection requires a QUIC v1 client Initial packet" }
+    }
+    if !initial_dcid_valid_for_new_server(hdr.dcid) {
+        fail Error.ProtocolError { detail: "QUIC v1 client Initial DCID must be at least 8 bytes (RFC 9000 s. 7.2)" }
+    }
+}
+
+/// Builds a reusable client mTLS TLS 1.3 context presenting `config.identity`.
+pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { Native } fails { Error } {
+    validate_transport_config(config.transport)?
+    if config.identity.cert_pem_buf.len() == 0 || config.identity.key_pem_buf.len() == 0 {
+        fail Error.InvalidConfig { detail: "client identity cert_pem and key_pem must not be empty" }
+    }
+    let alpn_wire = encode_alpn_wire(config.alpn)?
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.tls_client_new(
+        config.identity.cert_pem_buf.view_of(),
+        config.identity.key_pem_buf.view_of(),
+        1u32,
+        alpn_wire.view_of(),
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    ) else {
+        let msg = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "client TLS setup failed")
+        fail Error.TlsError { detail: msg }
+    }
+    ClientTlsCtx { ptr }
+}
+
+/// Internal helper creating a client TLS context WITHOUT a client certificate, used only in tests
+/// to verify that `Server` enforces `SSL_VERIFY_FAIL_IF_NO_PEER_CERT`.
+priv fn client_tls_without_cert(alpn: Vec<str>) -> ClientTlsCtx needs { Native } fails { Error } {
+    let alpn_wire = encode_alpn_wire(alpn)?
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.tls_client_new(
+        b"",
+        b"",
+        0u32,
+        alpn_wire.view_of(),
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    ) else {
+        let msg = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "client TLS setup failed")
+        fail Error.TlsError { detail: msg }
+    }
+    ClientTlsCtx { ptr }
+}
+
+/// Releases the native client TLS 1.3 context.
+pub fn ClientTlsCtx.close(move ctx: ClientTlsCtx) needs { Native } {
+    let ClientTlsCtx { ptr } = move ctx
+    if !ptr.is_null() {
+        Native.tls_free(ptr)
+    }
+}
+
+/// Builds a reusable server mTLS TLS 1.3 context from `config`.
+pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { Native } fails { Error } {
+    validate_transport_config(config.transport)?
+    if config.identity.cert_pem_buf.len() == 0 || config.identity.key_pem_buf.len() == 0 {
+        fail Error.InvalidConfig { detail: "server identity cert_pem and key_pem must not be empty" }
+    }
+    let alpn_wire = encode_alpn_wire(config.alpn)?
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.tls_server_new(
+        config.identity.cert_pem_buf.view_of(),
+        config.identity.key_pem_buf.view_of(),
+        alpn_wire.view_of(),
+        if config.require_client_cert { 1u32 } else { 0u32 },
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    ) else {
+        let msg = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "server TLS setup failed")
+        fail Error.TlsError { detail: msg }
+    }
+    ServerTlsCtx { ptr }
+}
+
+/// Releases the native server TLS 1.3 context.
+pub fn ServerTlsCtx.close(move ctx: ServerTlsCtx) needs { Native } {
+    let ServerTlsCtx { ptr } = move ctx
+    if !ptr.is_null() {
+        Native.tls_free(ptr)
+    }
+}
+
+/// Opens a sans-I/O mTLS QUIC v1 client connection using a pre-built `ClientTlsCtx`.
+pub fn Connection.client_with_tls(
+    tls: ClientTlsCtx,
+    host_policy: HostPolicy,
+    server_name: str,
+    transport: TransportConfig,
+    local_addr: std.sys.SocketAddr,
+    remote_addr: std.sys.SocketAddr,
+    now_ns: u64,
+) -> Connection needs { Native } fails { Error } {
+    validate_transport_config(transport)?
+    let sni_bytes = bytes_from_str(server_name)
+    let has_pin: u32 = 0u32
+    let pin_buf = std.bytes.Bytes.with_capacity(32)
+    if host_policy is .Pinned { fingerprint } {
+        has_pin = 1u32
+        for i in 0..32u64 {
+            pin_buf.push_byte(fingerprint[i])
+        }
+    } else {
+        pin_buf.resize(32, 0u8)
+    }
+    let laddr = raw_addr_of(local_addr)
+    let raddr = raw_addr_of(remote_addr)
+    let rcfg = raw_transport_cfg(transport)
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.conn_client_new(
+        tls.ptr,
+        sni_bytes.view_of(),
+        has_pin,
+        pin_buf.view_of(),
+        mut laddr,
+        mut raddr,
+        mut rcfg,
+        now_ns,
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    ) else {
+        let msg = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "failed to create client connection")
+        fail Error.TlsError { detail: msg }
+    }
+    Connection { ptr, role: .Client, max_udp_payload_size: transport.max_udp_payload_size }
+}
+
+/// Opens a sans-I/O mTLS QUIC v1 server connection from the client's first Initial packet (`>= 1200B`).
+pub fn Connection.server_with_tls(
+    tls: ServerTlsCtx,
+    initial_pkt: [u8],
+    transport: TransportConfig,
+    local_addr: std.sys.SocketAddr,
+    remote_addr: std.sys.SocketAddr,
+    now_ns: u64,
+) -> Connection needs { Native } fails { Error } {
+    validate_transport_config(transport)?
+    validate_server_initial_packet(initial_pkt)?
+    let laddr = raw_addr_of(local_addr)
+    let raddr = raw_addr_of(remote_addr)
+    let rcfg = raw_transport_cfg(transport)
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let .Some(ptr) = Native.conn_server_new(
+        tls.ptr,
+        initial_pkt,
+        mut laddr,
+        mut raddr,
+        mut rcfg,
+        now_ns,
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    ) else {
+        let msg = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "failed to accept server connection")
+        fail Error.ProtocolError { detail: msg }
+    }
+    Connection { ptr, role: .Server, max_udp_payload_size: transport.max_udp_payload_size }
+}
+
+/// Releases all native QUIC and TLS state owned by this connection.
+pub fn Connection.destroy(move c: Connection) needs { Native } {
+    let Connection { ptr, .. } = move c
+    if !ptr.is_null() {
+        Native.conn_free(ptr)
+    }
+}
+
+/// Returns whether this connection is a `Role.Client` or `Role.Server`.
+@inline pub fn Connection.role(c: Connection) -> Role { c.role }
+
+@inline priv fn conn_raw_ptr(c: Connection) -> std.ffi.MutPtr<u8> { c.ptr }
+
+priv fn conn_write_batch_with_remotes_into(
+    mut c: Connection,
+    mut out: std.bytes.Bytes,
+    mut lens: Vec<u32>,
+    mut remotes: [RawAddr],
+    max_packets: u64,
+    now_ns: u64,
+) -> PacketBatch needs { Native } fails { Error } {
+    if max_packets == 0 {
+        return PacketBatch { packet_count: 0, total_bytes: 0 }
+    }
+    let pkts_out = std.ffi.CSize.from_u64(0)
+    let bytes_out = std.ffi.CSize.from_u64(0)
+    let rc = Native.conn_write_batch(
+        c.ptr,
+        mut out.slice_mut(0, out.len()),
+        mut lens.slice_mut(0, max_packets),
+        mut remotes,
+        now_ns,
+        mut pkts_out,
+        mut bytes_out,
+    )
+    if rc != PQ_OK {
+        fail map_ffi_err(rc, 0)
+    }
+    PacketBatch { packet_count: pkts_out.to_u64(), total_bytes: bytes_out.to_u64() }
+}
+
+priv fn conn_write_batch_into(
+    mut c: Connection,
+    mut out: std.bytes.Bytes,
+    mut lens: Vec<u32>,
+    max_packets: u64,
+    now_ns: u64,
+) -> PacketBatch needs { Native } fails { Error } {
+    let empty_remotes: Vec<RawAddr> = []
+    conn_write_batch_with_remotes_into(mut c, mut out, mut lens, mut empty_remotes.slice_mut(0, 0), max_packets, now_ns)?
+}
+
+priv fn conn_active_remote_addr(c: Connection) -> Option<std.sys.SocketAddr> needs { Native } {
+    let raw = raw_addr_zero()
+    let rc = Native.conn_remote_addr(c.ptr, mut raw)
+    if rc != PQ_OK { return .None }
+    socket_addr_of_raw(raw)
+}
+
+priv fn conn_write_close_ccerr(
+    mut c: Connection,
+    mut out: std.bytes.Bytes,
+    now_ns: u64,
+) -> u64 needs { Native } fails { Error } {
+    let cap = c.max_udp_payload_size
+    let start = out.len()
+    out.resize(start + cap, 0u8)
+    let written = std.ffi.CSize.from_u64(0)
+    let rc = Native.conn_close_ccerr(c.ptr, mut out.slice_mut(start, start + cap), now_ns, mut written)
+    if rc != PQ_OK {
+        out.truncate(start)
+        fail map_ffi_err(rc, 0)
+    }
+    let n = written.to_u64()
+    out.truncate(start + n)
+    n
+}
+
+priv fn conn_read_packet_accepted(
+    mut c: Connection,
+    pkt: [u8],
+    local_addr: std.sys.SocketAddr,
+    remote_addr: std.sys.SocketAddr,
+    now_ns: u64,
+) -> bool needs { Native } fails { Error } {
+    if pkt.len() == 0 {
+        fail Error.InvalidArgument { detail: "empty UDP datagram" }
+    }
+    let laddr = raw_addr_of(local_addr)
+    let raddr = raw_addr_of(remote_addr)
+    let rc = Native.conn_read_pkt(c.ptr, pkt, mut laddr, mut raddr, now_ns)
+    if rc == PQ_OK { return true }
+    if rc == PQ_ERR_DISCARD { return false }
+    if rc == PQ_ERR_CLOSING || rc == PQ_ERR_DRAINING {
+        if c.close_info() is .Some(info) {
+            fail Error.Closed { is_application: info.is_application, code: info.code, reason: info.reason }
+        }
+    }
+    fail map_ffi_err(rc, 0)
+}
+
+/// Feeds one incoming UDP datagram into the QUIC state machine at timestamp `now_ns`.
+pub fn Connection.read_packet(
+    mut c: Connection,
+    pkt: [u8],
+    local_addr: std.sys.SocketAddr,
+    remote_addr: std.sys.SocketAddr,
+    now_ns: u64,
+) needs { Native } fails { Error } {
+    let _ = conn_read_packet_accepted(mut c, pkt, local_addr, remote_addr, now_ns)?
+}
+
+/// Emits up to one outgoing QUIC packet into `out`, returning bytes written (`0` if none ready).
+pub fn Connection.write_packet(
+    mut c: Connection,
+    mut out: std.bytes.Bytes,
+    now_ns: u64,
+) -> u64 needs { Native } fails { Error } {
+    let cap = c.max_udp_payload_size
+    let start = out.len()
+    out.resize(start + cap, 0u8)
+    let written = std.ffi.CSize.from_u64(0)
+    let rc = Native.conn_write_pkt(c.ptr, mut out.slice_mut(start, start + cap), now_ns, mut written)
+    if rc != PQ_OK {
+        out.truncate(start)
+        fail map_ffi_err(rc, 0)
+    }
+    let n = written.to_u64()
+    out.truncate(start + n)
+    n
+}
+
+/// Emits up to `max_packets` outgoing QUIC packets in a single native call.
+pub fn Connection.write_packets_batch(
+    mut c: Connection,
+    mut out: std.bytes.Bytes,
+    mut lens: Vec<u32>,
+    max_packets: u64,
+    now_ns: u64,
+) -> PacketBatch needs { Native } fails { Error } {
+    lens.clear()
+    if max_packets == 0 {
+        return PacketBatch { packet_count: 0, total_bytes: 0 }
+    }
+    let cap = max_packets * c.max_udp_payload_size
+    let start = out.len()
+    out.resize(start + cap, 0u8)
+    for _ in 0..max_packets {
+        lens.push(0u32)
+    }
+    let pkts_out = std.ffi.CSize.from_u64(0)
+    let bytes_out = std.ffi.CSize.from_u64(0)
+    let empty_remotes: Vec<RawAddr> = []
+    let rc = Native.conn_write_batch(
+        c.ptr,
+        mut out.slice_mut(start, start + cap),
+        mut lens.slice_mut(0, max_packets),
+        mut empty_remotes.slice_mut(0, 0),
+        now_ns,
+        mut pkts_out,
+        mut bytes_out,
+    )
+    let count = pkts_out.to_u64()
+    let total = bytes_out.to_u64()
+    out.truncate(start + total)
+    lens.truncate(count)
+    if rc != PQ_OK {
+        fail map_ffi_err(rc, 0)
+    }
+    PacketBatch { packet_count: count, total_bytes: total }
+}
+
+/// Returns the next absolute timer deadline in nanoseconds, or `.None` when no timer is armed.
+pub fn Connection.next_expiry_ns(c: Connection) -> Option<u64> needs { Native } {
+    let ts = Native.conn_expiry(c.ptr)
+    if ts == std.u64.MAX { return .None }
+    .Some(ts)
+}
+
+/// Notifies the QUIC state machine that `now_ns` has reached or passed `next_expiry_ns()`.
+pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { Native } fails { Error } {
+    let rc = Native.conn_handle_expiry(c.ptr, now_ns)
+    if rc != PQ_OK {
+        fail map_ffi_err(rc, 0)
+    }
+}
+
+/// Initiates an application-level QUIC `CONNECTION_CLOSE` and appends the packet to `out`.
+pub fn Connection.close(
+    mut c: Connection,
+    app_error_code: u64,
+    reason: str,
+    mut out: std.bytes.Bytes,
+    now_ns: u64,
+) -> u64 needs { Native } fails { Error } {
+    let cap = c.max_udp_payload_size
+    let start = out.len()
+    out.resize(start + cap, 0u8)
+    let reason_bytes = bytes_from_str(reason)
+    let written = std.ffi.CSize.from_u64(0)
+    let rc = Native.conn_close(
+        c.ptr,
+        app_error_code,
+        reason_bytes.view_of(),
+        mut out.slice_mut(start, start + cap),
+        now_ns,
+        mut written,
+    )
+    if rc != PQ_OK {
+        out.truncate(start)
+        fail map_ffi_err(rc, 0)
+    }
+    let n = written.to_u64()
+    out.truncate(start + n)
+    n
+}
+
+/// Returns `true` once the TLS 1.3 + QUIC cryptographic handshake has completed.
+pub fn Connection.is_handshake_completed(c: Connection) -> bool needs { Native } {
+    let st = raw_status_zero()
+    Native.conn_status(c.ptr, mut st)
+    st.handshake_completed != 0u32
+}
+
+/// Returns `true` once the QUIC handshake is confirmed (RFC 9001 s. 4.1.2: server has received
+/// and accepted the client's certificate + Finished and sent `HANDSHAKE_DONE`).
+pub fn Connection.is_handshake_confirmed(c: Connection) -> bool needs { Native } {
+    let st = raw_status_zero()
+    Native.conn_status(c.ptr, mut st)
+    st.handshake_confirmed != 0u32
+}
+
+/// Returns `true` when the connection is closing, draining, or closed by timeout.
+pub fn Connection.is_closed(c: Connection) -> bool needs { Native } {
+    let st = raw_status_zero()
+    Native.conn_status(c.ptr, mut st)
+    st.closed != 0u32
+}
+
+/// Returns the ALPN protocol selected during the TLS 1.3 handshake, if negotiated.
+pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(256)
+    let n = Native.conn_alpn(c.ptr, mut buf.slice_mut(0, 256))
+    if n <= 0i32 { return .None }
+    let len = n.to_u64()
+    if (try std.bytes.to_str(buf.view_of()[0..len])) is .Ok(s) {
+        return .Some(s)
+    }
+    .None
+}
+
+/// Returns the 32-byte SHA-256 fingerprint of the peer's verified leaf X.509 certificate.
+pub fn Connection.peer_cert_fingerprint(c: Connection) -> [u8; 32] needs { Native } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(32)
+    let rc = Native.conn_peer_cert_fp(c.ptr, mut buf.slice_mut(0, 32))
+    if rc != PQ_OK {
+        fail map_ffi_err(rc, 0)
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let v = buf.view_of()
+    for i in 0..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// Returns the DER-encoded bytes of the peer's verified leaf X.509 certificate.
+pub fn Connection.peer_cert_der(c: Connection) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let cap: u64 = 8192
+    let out = std.bytes.Bytes.zeroed(cap)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.conn_peer_cert_der(c.ptr, mut out.slice_mut(0, cap), mut out_len)
+    if rc == PQ_ERR_BUF_TOO_SMALL {
+        let needed = out_len.to_u64()
+        out.resize(needed, 0u8)
+        let rc2 = Native.conn_peer_cert_der(c.ptr, mut out.slice_mut(0, needed), mut out_len)
+        if rc2 != PQ_OK {
+            fail map_ffi_err(rc2, 0)
+        }
+    } else if rc != PQ_OK {
+        fail map_ffi_err(rc, 0)
+    }
+    out.truncate(out_len.to_u64())
+    out
+}
+
+/// Exports `length` bytes of RFC 8446 §7.5 TLS 1.3 keying material via `SSL_export_keying_material`.
+///
+/// Matches Go's `tls.ConnectionState.ExportKeyingMaterial(label, context, length)` byte-for-byte
+/// for both empty/omitted context (`EXPORTER-planck-pair-v1`) and explicit context bytes
+/// (`EXPORTER-planck-media-v1` with `[suite_byte]`).
+pub fn Connection.export_keying_material(
+    c: Connection,
+    label: str,
+    context: Option<[u8]>,
+    length: u64,
+) -> std.bytes.Bytes needs { Native } fails { Error } {
+    if label.len() == 0 || length == 0 {
+        fail Error.InvalidArgument { detail: "exporter label and length must be non-empty" }
+    }
+    let label_b = bytes_from_str(label)
+    let out = std.bytes.Bytes.zeroed(length)
+    let rc = match context {
+        .Some(ctx) => Native.conn_export_keying_material(
+            c.ptr,
+            label_b.view_of(),
+            ctx,
+            1u32,
+            mut out.slice_mut(0, length),
+        )
+        .None => Native.conn_export_keying_material(
+            c.ptr,
+            label_b.view_of(),
+            b"",
+            0u32,
+            mut out.slice_mut(0, length),
+        )
+    }
+    if rc != PQ_OK {
+        fail map_ffi_err(rc, 0)
+    }
+    out
+}
+
+/// Returns details of the local or peer `CONNECTION_CLOSE` error if the connection has closed.
+pub fn Connection.close_info(c: Connection) -> Option<CloseInfo> needs { Native } {
+    let st = raw_status_zero()
+    Native.conn_status(c.ptr, mut st)
+    if st.has_close_err == 0u32 { return .None }
+    let rbuf = std.bytes.Bytes.zeroed(1024)
+    let rlen = Native.conn_close_reason(c.ptr, mut rbuf.slice_mut(0, 1024)).to_u64()
+    let reason = if rlen > 0 && rlen <= 1024 { std.bytes.to_str(rbuf.view_of()[0..rlen]) ?? "" } else { "" }
+    .Some(CloseInfo {
+        is_application: st.close_is_app != 0u32,
+        code: st.close_code,
+        frame_type: st.close_frame_type,
+        reason,
+    })
+}
+
+/// Returns a snapshot of RFC 9002 RTT, congestion window, and packet/byte counters.
+pub fn Connection.stats(c: Connection) -> ConnStats needs { Native } {
+    let st = raw_stats_zero()
+    Native.conn_stats(c.ptr, mut st)
+    ConnStats {
+        latest_rtt_ns: st.latest_rtt_ns,
+        min_rtt_ns: st.min_rtt_ns,
+        smoothed_rtt_ns: st.smoothed_rtt_ns,
+        rttvar_ns: st.rttvar_ns,
+        cwnd: st.cwnd,
+        bytes_in_flight: st.bytes_in_flight,
+        pkt_sent: st.pkt_sent,
+        bytes_sent: st.bytes_sent,
+        pkt_recv: st.pkt_recv,
+        bytes_recv: st.bytes_recv,
+        pkt_lost: st.pkt_lost,
+        bytes_lost: st.bytes_lost,
+    }
+}
+
+/// Returns the peer's advertised QUIC transport parameters once received during the handshake.
+pub fn Connection.remote_params(c: Connection) -> Option<RemoteParams> needs { Native } {
+    let rp = raw_remote_params_zero()
+    let rc = Native.conn_remote_params(c.ptr, mut rp)
+    if rc != PQ_OK { return .None }
+    .Some(RemoteParams {
+        max_idle_timeout_ns: rp.max_idle_timeout_ns,
+        initial_max_data: rp.initial_max_data,
+        initial_max_stream_data_bidi_local: rp.initial_max_stream_data_bidi_local,
+        initial_max_stream_data_bidi_remote: rp.initial_max_stream_data_bidi_remote,
+        initial_max_stream_data_uni: rp.initial_max_stream_data_uni,
+        initial_max_streams_bidi: rp.initial_max_streams_bidi,
+        initial_max_streams_uni: rp.initial_max_streams_uni,
+        max_udp_payload_size: rp.max_udp_payload_size,
+        active_connection_id_limit: rp.active_connection_id_limit,
+    })
+}
+
+/// Returns all currently active local Source Connection IDs (for UDP demultiplexing).
+pub fn Connection.local_scids(c: Connection) -> Vec<ConnectionId> needs { Native } {
+    let max_cids: u64 = 16
+    let raw = std.bytes.Bytes.zeroed(max_cids * MAX_CID_LEN)
+    let lens = std.bytes.Bytes.zeroed(max_cids)
+    let got = Native.conn_scids(
+        c.ptr,
+        mut raw.slice_mut(0, max_cids * MAX_CID_LEN),
+        std.ffi.CSize.from_u64(max_cids),
+        mut lens.slice_mut(0, max_cids),
+    ).to_u64()
+    let out: Vec<ConnectionId> = Vec.with_capacity(got)
+    let raw_v = raw.view_of()
+    let lens_v = lens.view_of()
+    for i in 0..got {
+        let clen = lens_v[i].to_u64()
+        let base = i * MAX_CID_LEN
+        if clen <= MAX_CID_LEN {
+            if (try ConnectionId.from_bytes(raw_v[base..base + clen])) is .Ok(cid) {
+                out.push(cid)
+            }
+        }
+    }
+    out
+}
+
+/// Opens a new locally-initiated bidirectional stream (`4n` for client, `4n+1` for server).
+pub fn Connection.open_bidi_stream(mut c: Connection) -> StreamId needs { Native } fails { Error } {
+    let sid: i64 = -1i64
+    let rc = Native.stream_open(c.ptr, 0u32, mut sid)
+    if rc != PQ_OK || sid < 0i64 {
+        fail map_ffi_err(rc, 0)
+    }
+    stream_id_unchecked(sid.to_u64())
+}
+
+/// Opens a new locally-initiated unidirectional stream (`4n+2` for client, `4n+3` for server).
+pub fn Connection.open_uni_stream(mut c: Connection) -> StreamId needs { Native } fails { Error } {
+    let sid: i64 = -1i64
+    let rc = Native.stream_open(c.ptr, 1u32, mut sid)
+    if rc != PQ_OK || sid < 0i64 {
+        fail map_ffi_err(rc, 0)
+    }
+    stream_id_unchecked(sid.to_u64())
+}
+
+/// Queues `data` onto `id`, optionally marking the stream FIN once all bytes of `data` are queued.
+pub fn Connection.stream_write(
+    mut c: Connection,
+    id: StreamId,
+    data: [u8],
+    fin: bool,
+) -> u64 needs { Native } fails { Error } {
+    let written = std.ffi.CSize.from_u64(0)
+    let rc = Native.stream_write(
+        c.ptr,
+        id.raw().to_i64(),
+        data,
+        if fin { 1u32 } else { 0u32 },
+        mut written,
+    )
+    if rc != PQ_OK {
+        fail map_ffi_err(rc, id.raw())
+    }
+    written.to_u64()
+}
+
+/// Half-closes the send side of `id` with FIN and zero additional payload bytes.
+pub fn Connection.stream_finish(mut c: Connection, id: StreamId) needs { Native } fails { Error } {
+    let _ = c.stream_write(id, b"", true)?
+}
+
+/// Reads up to `max_bytes` from stream `id`, appending to `out`.
+pub fn Connection.stream_read(
+    mut c: Connection,
+    id: StreamId,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+) -> StreamRead needs { Native } fails { Error } {
+    let avail = std.ffi.CSize.from_u64(0)
+    let fin_u32: u32 = 0u32
+    let prc = Native.stream_readable(c.ptr, id.raw().to_i64(), mut avail, mut fin_u32)
+    if prc != PQ_OK {
+        fail map_ffi_err(prc, id.raw())
+    }
+    let avail_n = avail.to_u64()
+    let want = if max_bytes < avail_n { max_bytes } else { avail_n }
+    if want == 0 {
+        return StreamRead { bytes_read: 0u64, fin: fin_u32 != 0u32 }
+    }
+    let start = out.len()
+    out.resize(start + want, 0u8)
+    let read_n = std.ffi.CSize.from_u64(0)
+    let rc = Native.stream_read(
+        c.ptr,
+        id.raw().to_i64(),
+        mut out.slice_mut(start, start + want),
+        mut read_n,
+        mut fin_u32,
+    )
+    if rc != PQ_OK {
+        out.truncate(start)
+        fail map_ffi_err(rc, id.raw())
+    }
+    let got = read_n.to_u64()
+    out.truncate(start + got)
+    StreamRead { bytes_read: got, fin: fin_u32 != 0u32 }
+}
+
+/// Sends `RESET_STREAM(app_error_code)` on `id`.
+pub fn Connection.stream_reset(
+    mut c: Connection,
+    id: StreamId,
+    app_error_code: u64,
+) needs { Native } fails { Error } {
+    let rc = Native.stream_reset(c.ptr, id.raw().to_i64(), app_error_code)
+    if rc != PQ_OK {
+        fail map_ffi_err(rc, id.raw())
+    }
+}
+
+/// Sends `STOP_SENDING(app_error_code)` on `id`.
+pub fn Connection.stream_stop_sending(
+    mut c: Connection,
+    id: StreamId,
+    app_error_code: u64,
+) needs { Native } fails { Error } {
+    let rc = Native.stream_stop_sending(c.ptr, id.raw().to_i64(), app_error_code)
+    if rc != PQ_OK {
+        fail map_ffi_err(rc, id.raw())
+    }
+}
+
+/// Returns the current buffered state and peer reset/stop-sending signals for stream `id`.
+pub fn Connection.stream_state(c: Connection, id: StreamId) -> StreamState needs { Native } fails { Error } {
+    let st = raw_stream_state_zero()
+    let rc = Native.stream_state(c.ptr, id.raw().to_i64(), mut st)
+    if rc != PQ_OK {
+        fail map_ffi_err(rc, id.raw())
+    }
+    StreamState {
+        readable_bytes: st.readable_bytes,
+        tx_queued_bytes: st.tx_queued_bytes,
+        tx_writable_bytes: st.tx_writable_bytes,
+        rx_fin: st.rx_fin != 0u32,
+        tx_fin_queued: st.tx_fin_queued != 0u32,
+        tx_fin_sent: st.tx_fin_sent != 0u32,
+        peer_reset: if st.peer_reset != 0u32 { .Some(st.peer_reset_code) } else { .None },
+        peer_stop_sending: if st.peer_stop_sending != 0u32 { .Some(st.peer_stop_sending_code) } else { .None },
+        closed: st.closed != 0u32,
+    }
+}
+
+/// Returns `true` when stream `id` still has queued bytes or a queued FIN not yet handed to UDP
+/// (for example while waiting on ngtcp2 pacing or congestion/flow-control credit).
+pub fn Connection.stream_has_unsent(c: Connection, id: StreamId) -> bool needs { Native } {
+    Native.stream_has_unsent(c.ptr, id.raw().to_i64()) != 0u32
+}
+
+/// Pops the next coalesced connection or stream event in FIFO order.
+pub fn Connection.next_event(mut c: Connection) -> Option<Event> needs { Native } {
+    let ev = raw_event_zero()
+    let got = Native.conn_next_event(c.ptr, mut ev)
+    if got <= 0i32 { return .None }
+    if ev.kind == PQ_EV_HANDSHAKE_COMPLETED { return .Some(.HandshakeCompleted) }
+    if ev.kind == PQ_EV_STREAM_OPENED { return .Some(.StreamOpened { id: stream_id_unchecked(ev.stream_id.to_u64()) }) }
+    if ev.kind == PQ_EV_STREAM_READABLE {
+        return .Some(.StreamReadable { id: stream_id_unchecked(ev.stream_id.to_u64()), fin: ev.extra != 0u32 })
+    }
+    if ev.kind == PQ_EV_STREAM_WRITABLE { return .Some(.StreamWritable { id: stream_id_unchecked(ev.stream_id.to_u64()) }) }
+    if ev.kind == PQ_EV_STREAM_RESET {
+        return .Some(.StreamReset { id: stream_id_unchecked(ev.stream_id.to_u64()), error_code: ev.code })
+    }
+    if ev.kind == PQ_EV_STREAM_STOP_SENDING {
+        return .Some(.StreamStopSending { id: stream_id_unchecked(ev.stream_id.to_u64()), error_code: ev.code })
+    }
+    if ev.kind == PQ_EV_STREAM_CLOSED {
+        return .Some(.StreamClosed { id: stream_id_unchecked(ev.stream_id.to_u64()), error_code: ev.code })
+    }
+    if ev.kind == PQ_EV_CONNECTION_CLOSED {
+        return .Some(.ConnectionClosed { is_application: ev.extra != 0u32, code: ev.code })
+    }
+    if ev.kind == PQ_EV_NEW_SCID || ev.kind == PQ_EV_RETIRE_SCID { return .Some(.ScidsChanged) }
+    .None
+}
+
+/// Generates a stateless RFC 9000 §17.2.1 Version Negotiation packet advertising QUIC v1.
+pub fn write_version_negotiation(
+    dcid: [u8],
+    scid: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 needs { Native } fails { Error } {
+    let cap: u64 = 128
+    let start = out.len()
+    out.resize(start + cap, 0u8)
+    let written = std.ffi.CSize.from_u64(0)
+    let rc = Native.write_version_neg(dcid, scid, mut out.slice_mut(start, start + cap), mut written)
+    if rc != PQ_OK {
+        out.truncate(start)
+        fail map_ffi_err(rc, 0)
+    }
+    let n = written.to_u64()
+    out.truncate(start + n)
+    n
+}
