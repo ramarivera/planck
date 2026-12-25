@@ -1,0 +1,291 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// macOS `IOHIDManager` physical gamepad capture, DS4/DualSense rumble reports,
+/// and macOS virtual pad status (`pkg/gamepad/capture_darwin.go`, `vpad_darwin.go`).
+namespace planck.darwin_io
+
+/// DriverKit hint matching `pkg/gamepad/vpad_darwin.go`.
+pub const VIRTUAL_PAD_INSTALL_HINT: str = "Virtual gamepads are not available on macOS hosts (requires DriverKit)."
+
+/// Returns virtual gamepad availability on macOS (unsupported without DriverKit).
+pub fn virtual_pad_status() -> planck.gamepad.PadDriverStatus {
+    planck.gamepad.PadDriverStatus {
+        installed: false,
+        driver_name: "",
+        supported_types: [],
+        install_hint: VIRTUAL_PAD_INSTALL_HINT,
+    }
+}
+
+/// Opening virtual gamepads on a macOS host always fails with `Error.Unsupported`.
+pub fn open_virtual_pads(_typ: planck.gamepad.PadType) fails { Error } {
+    fail Error.Unsupported { detail: VIRTUAL_PAD_INSTALL_HINT }
+}
+
+/// Discovered `IOHIDDeviceRef` descriptor paired with canonical `ControllerInfo`.
+@derive(Eq, Show)
+pub struct HidDeviceDesc {
+    pub handle: u64 = 0u64,
+    pub version: u16 = 0u16,
+    pub info: planck.gamepad.ControllerInfo = planck.gamepad.ControllerInfo {},
+}
+
+/// Converts a transport string (`"USB"`, `"Bluetooth"`, `"Bluetooth Low Energy"`)
+/// into `planck.gamepad.Connection`.
+pub fn parse_hid_connection(transport: str) -> planck.gamepad.Connection {
+    let low = std.text.lower(transport.trim())
+    if low == "usb" {
+        return .Usb
+    }
+    if low == "bluetooth" || low == "bluetooth low energy" || low == "bluetoothlowenergy" || low == "bt" {
+        return .Bluetooth
+    }
+    .Unknown
+}
+
+/// Parses tab-separated `IOHIDManager` device lines:
+/// `<handle_u64>\t<vid>\t<pid>\t<version>\t<transport>\t<name>\n`
+pub fn parse_hid_device_lines(raw: str) -> Vec<HidDeviceDesc> {
+    let out: Vec<HidDeviceDesc> = []
+    let lines = raw.lines()
+    let slot: i32 = 0i32
+    for line in lines {
+        if line.is_empty() {
+            continue
+        }
+        let f = line.split("\t")
+        if f.len() < 6u64 {
+            continue
+        }
+        let handle = (try std.num.parse_u64(f[0u64].trim())).ok() ?? 0u64
+        if handle == 0u64 {
+            continue
+        }
+        let vid = ((try std.num.parse_u64(f[1u64].trim())).ok() ?? 0u64).to_u16()
+        let pid = ((try std.num.parse_u64(f[2u64].trim())).ok() ?? 0u64).to_u16()
+        let version = ((try std.num.parse_u64(f[3u64].trim())).ok() ?? 0u64).to_u16()
+        let conn = parse_hid_connection(f[4u64])
+        let name = f[5u64].trim()
+        let guid = planck.gamepad.hid_guid(conn, vid, pid, version)
+        let info = planck.gamepad.ControllerInfo {
+            id: slot + 1i32,
+            slot,
+            name: if name.is_empty() { "HID Gamepad" } else { name },
+            vendor_id: vid,
+            product_id: pid,
+            guid,
+            connection: conn,
+            battery_pct: -1i32,
+            connected: true,
+        }
+        slot += 1i32
+        out.push(HidDeviceDesc { handle, version, info })
+    }
+    out
+}
+
+/// Converts a C-ABI `CHidElem` into `planck.gamepad.HidElement`.
+pub fn hid_elem_from_c(e: CHidElem) -> planck.gamepad.HidElement {
+    planck.gamepad.HidElement {
+        page: e.page,
+        usage: e.usage,
+        cookie: e.cookie,
+        min: e.logical_min,
+        max: e.logical_max,
+        handle: e.elem_handle,
+    }
+}
+
+/// Compiled element layout and poll handle order for one `IOHIDDeviceRef`.
+@derive(Eq, Show)
+pub struct DarwinPadLayout {
+    pub layout: planck.gamepad.HidLayout,
+    pub bindings: [planck.gamepad.Binding; 21],
+    /// Flat poll order: `[buttons..., axes..., hats...]`.
+    pub poll_handles: Vec<u64>,
+}
+
+/// Builds a `DarwinPadLayout` from raw `IOHIDDevice` elements, reusing
+/// `planck.gamepad.HidLayout.new` and `planck.gamepad.hid_default_bindings`.
+pub fn build_darwin_pad_layout(c_elems: [CHidElem]) -> DarwinPadLayout {
+    let elems: Vec<planck.gamepad.HidElement> = Vec.with_capacity(c_elems.len())
+    for e in c_elems {
+        elems.push(hid_elem_from_c(e))
+    }
+    let layout = planck.gamepad.HidLayout.new(elems.view_of())
+    let bindings = planck.gamepad.hid_default_bindings(layout.axes.view_of())
+    let total = layout.buttons.len() + layout.axes.len() + layout.hats.len()
+    let poll_handles: Vec<u64> = Vec.with_capacity(total)
+    for b in layout.buttons {
+        poll_handles.push(b.handle)
+    }
+    for a in layout.axes {
+        poll_handles.push(a.handle)
+    }
+    for h in layout.hats {
+        poll_handles.push(h.handle)
+    }
+    DarwinPadLayout { layout, bindings, poll_handles }
+}
+
+/// Decodes polled integer readings (matching `pad.poll_handles` order) into a
+/// `planck.gamepad.RawState` ready for `planck.gamepad.Mapping.apply`.
+pub fn decode_hid_raw_state(pad: DarwinPadLayout, values: [i32]) -> planck.gamepad.RawState fails { Error } {
+    let nb = pad.layout.buttons.len()
+    let na = pad.layout.axes.len()
+    let nh = pad.layout.hats.len()
+    let need = nb + na + nh
+    if values.len() < need {
+        fail Error.InvalidArg { detail: "gamepad: polled values too short (${values.len()} < $need)" }
+    }
+    let buttons: Vec<bool> = Vec.with_capacity(nb)
+    for i in 0u64..nb {
+        buttons.push(values[i] != 0i32)
+    }
+    let axes: Vec<planck.gamepad.Axis> = Vec.with_capacity(na)
+    for i in 0u64..na {
+        let el = pad.layout.axes[i]
+        axes.push(planck.gamepad.Axis {
+            value: values[nb + i],
+            min: el.min,
+            max: el.max,
+        })
+    }
+    let hats: Vec<u8> = Vec.with_capacity(nh)
+    for i in 0u64..nh {
+        let el = pad.layout.hats[i]
+        hats.push(planck.gamepad.hat_bits(values[nb + na + i], el.min, el.max))
+    }
+    planck.gamepad.RawState { buttons, axes, hats }
+}
+
+/// Builds a wired DualShock 4 / DualSense HID output rumble report `(report_id, bytes)`
+/// using `planck.gamepad.rumble_report`, or `.None` for unsupported controllers.
+pub fn rumble_packet_for(
+    info: planck.gamepad.ControllerInfo,
+    large: u8,
+    small: u8,
+) -> Option<(u8, Vec<u8>)> {
+    let .Some(report) = planck.gamepad.rumble_report(info, large, small) else {
+        return .None
+    }
+    if report.is_empty() {
+        return .None
+    }
+    let report_id = report[0u64]
+    .Some((report_id, report))
+}
+
+/// Linear handle wrapping macOS `IOHIDManagerRef` for enumerating, polling, and
+/// rumbling connected HID gamepads and joysticks.
+pub linear struct DarwinGamepadCapture {
+    priv ptr: std.ffi.MutPtr<u8>,
+}
+
+pub fn DarwinGamepadCapture.open() -> DarwinGamepadCapture needs { Native } fails { Error } {
+    let err_code: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let .Some(ptr) = Native.hid_open(mut err_code, mut err_buf.slice_mut(0u64, 256u64)) else {
+        fail error_from_rc(err_code, "hid_open", err_buf.view_of())
+    }
+    DarwinGamepadCapture { ptr }
+}
+
+pub fn DarwinGamepadCapture.list_devices(cap: DarwinGamepadCapture) -> Vec<HidDeviceDesc> needs { Native } fails { Error } {
+    let size: u64 = 16384u64
+    let buf = std.bytes.Bytes.zeroed(size)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let needed = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.hid_list_devices(
+        cap.ptr,
+        mut buf.slice_mut(0u64, size),
+        mut needed,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "hid_list_devices", err_buf.view_of())
+    }
+    let n = needed.to_u64()
+    if n == 0u64 {
+        return []
+    }
+    let lim = if n <= size { n } else { size }
+    let raw = std.text.from_utf8_lossy(buf.view_range(0u64, lim))
+    parse_hid_device_lines(raw)
+}
+
+pub fn DarwinGamepadCapture.device_layout(
+    cap: DarwinGamepadCapture,
+    dev_handle: u64,
+) -> DarwinPadLayout needs { Native } fails { Error } {
+    let elems: Vec<CHidElem> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        elems.push(CHidElem {})
+    }
+    let count = std.ffi.CSize.from_u64(0u64)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.hid_device_elements(
+        cap.ptr,
+        dev_handle,
+        mut elems.view_of_mut(),
+        mut count,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "hid_device_elements", err_buf.view_of())
+    }
+    let n = count.to_u64()
+    let lim = if n <= 256u64 { n } else { 256u64 }
+    let slice = elems.slice(0u64, lim)
+    build_darwin_pad_layout(slice.view_of())
+}
+
+pub fn DarwinGamepadCapture.poll_raw(
+    cap: DarwinGamepadCapture,
+    dev_handle: u64,
+    pad: DarwinPadLayout,
+) -> planck.gamepad.RawState needs { Native } fails { Error } {
+    let n = pad.poll_handles.len()
+    let vals: Vec<i32> = Vec.filled<i32>(n, 0i32)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.hid_poll_values(
+        cap.ptr,
+        dev_handle,
+        pad.poll_handles.view_of(),
+        mut vals.view_of_mut(),
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "hid_poll_values", err_buf.view_of())
+    }
+    decode_hid_raw_state(pad, vals.view_of())?
+}
+
+pub fn DarwinGamepadCapture.rumble(
+    cap: DarwinGamepadCapture,
+    dev_handle: u64,
+    info: planck.gamepad.ControllerInfo,
+    large: u8,
+    small: u8,
+) -> bool needs { Native } fails { Error } {
+    let .Some((report_id, pkt)) = rumble_packet_for(info, large, small) else {
+        return false
+    }
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.hid_set_report(
+        cap.ptr,
+        dev_handle,
+        report_id,
+        pkt.view_of(),
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "hid_set_report", err_buf.view_of())
+    }
+    true
+}
+
+pub fn DarwinGamepadCapture.close(move cap: DarwinGamepadCapture) needs { Native } {
+    let DarwinGamepadCapture { ptr } = move cap
+    Native.hid_close(ptr)
+}

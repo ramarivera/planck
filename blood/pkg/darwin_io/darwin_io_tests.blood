@@ -1,7 +1,7 @@
 // Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
 
 /// Unit tests for `planck.darwin_io` covering pure-Blood Darwin protocols,
-/// state machines, math, and Linux C11 FFI stub verification.
+/// state machines, math, shader dispatch plans, and Linux C11 FFI stub verification.
 namespace planck.darwin_io
 
 test "audio ASBD validation and planar/interleaved float32 to stereo i16 conversion" {
@@ -114,49 +114,296 @@ test "Metal GPU adapter classification and macOS linkinfo media/baudrate/MTU par
     assert(ifaces[2u64].name == "utun3" && !ifaces[2u64].link.wired && ifaces[2u64].mtu == 1280i64 && !ifaces[2u64].lan_datagram)
 }
 
-test "Linux C11 FFI stubs return UnsupportedPlatform cleanly for audio, GPU, and linkinfo" {
-    provide { Native } {
+test "CGEvent mac_flags device-side modifier bits match TestMacFlags" {
+    assert(mac_flags(0u8) == 0u64)
+    assert(mac_flags(planck.input.MOD_LEFT_SHIFT) == 0x20002u64)
+    assert(mac_flags(planck.input.MOD_RIGHT_SHIFT) == 0x20004u64)
+    assert(mac_flags(planck.input.MOD_LEFT_GUI | planck.input.MOD_RIGHT_ALT) == (0x100008u64 | 0x80040u64))
+    assert(mac_flags(planck.input.MOD_LEFT_CONTROL | planck.input.MOD_RIGHT_CONTROL) == (0x40000u64 | 0x0001u64 | 0x2000u64))
+}
+
+test "CgInjectorState keyboard repeat, mouse drag/click/clamp, scroll sign, and unsupported events" {
+    let st = CgInjectorState.new()
+    let bounds = CgRect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }
+    let cur = CgPoint { x: 960.0, y: 540.0 }
+
+    // Key press ('A' = HID usage 0x04 -> mac keycode 0) + software repeat.
+    let key_down = planck.input.Event {
+        kind: .Key,
+        key: planck.input.KeyEvent { usage: 0x04u16, pressed: true, modifiers: planck.input.MOD_LEFT_SHIFT },
+    }
+    let a1 = st.plan_event(key_down, bounds, cur, 1_000_000_000u64) ?? CgAction.None
+    assert(a1 == CgAction.Key { mac_keycode: 0u16, down: true, flags: 0x20002u64, is_repeat: false })
+    assert(st.poll_repeat(1_100_000_000u64) == CgAction.None)
+    let rep = st.poll_repeat(1_600_000_000u64)
+    assert(rep == CgAction.Key { mac_keycode: 0u16, down: true, flags: 0x20002u64, is_repeat: true })
+
+    // Unknown HID usage fails with Unsupported.
+    let bad_key = planck.input.Event {
+        kind: .Key,
+        key: planck.input.KeyEvent { usage: 0xFFFFu16, pressed: true, modifiers: 0u8 },
+    }
+    assert((try st.plan_event(bad_key, bounds, cur, 1_650_000_000u64)) is .Err(Error.Unsupported { .. }))
+
+    // Left mouse double-click & drag selection.
+    let ldown = planck.input.Event { kind: .MouseButton, button: planck.input.MouseButton { button: .Left, pressed: true } }
+    let lup = planck.input.Event { kind: .MouseButton, button: planck.input.MouseButton { button: .Left, pressed: false } }
+    let m1 = st.plan_event(ldown, bounds, cur, 2_000_000_000u64) ?? CgAction.None
+    assert(m1 == CgAction.Mouse { ev_type: CG_EV_LEFT_DOWN, x: 960.0, y: 540.0, button: CG_BUTTON_LEFT, click_state: 1i64, dx: 0i64, dy: 0i64 })
+    let drag_ev = planck.input.Event { kind: .MouseMoveRel, mouse_rel: planck.input.MouseMoveRel { dx: 5000i16, dy: -600i16 } }
+    let md = st.plan_event(drag_ev, bounds, cur, 2_010_000_000u64) ?? CgAction.None
+    assert(md == CgAction.Mouse { ev_type: CG_EV_LEFT_DRAGGED, x: 1919.0, y: 0.0, button: CG_BUTTON_LEFT, click_state: 0i64, dx: 5000i64, dy: -600i64 })
+    let mu = st.plan_event(lup, bounds, cur, 2_020_000_000u64) ?? CgAction.None
+    assert(mu == CgAction.Mouse { ev_type: CG_EV_LEFT_UP, x: 960.0, y: 540.0, button: CG_BUTTON_LEFT, click_state: 1i64, dx: 0i64, dy: 0i64 })
+    let m2 = st.plan_event(ldown, bounds, cur, 2_100_000_000u64) ?? CgAction.None
+    assert(m2 == CgAction.Mouse { ev_type: CG_EV_LEFT_DOWN, x: 960.0, y: 540.0, button: CG_BUTTON_LEFT, click_state: 2i64, dx: 0i64, dy: 0i64 })
+
+    // Scroll accumulator carries sub-detents and negates horizontal wheel2.
+    let sub = planck.input.Event { kind: .MouseWheel, wheel: planck.input.MouseWheel { dx: 60i16, dy: 60i16 } }
+    assert((st.plan_event(sub, bounds, cur, 2_200_000_000u64) ?? CgAction.None) == CgAction.None)
+    let sc = st.plan_event(sub, bounds, cur, 2_210_000_000u64) ?? CgAction.None
+    assert(sc == CgAction.Scroll { wheel1_y: 1i32, wheel2_x: -1i32 })
+
+    // Gamepad & Rumble are unsupported on macOS host injector.
+    let gp = planck.input.Event { kind: .Gamepad }
+    assert((try st.plan_event(gp, bounds, cur, 2_300_000_000u64)) is .Err(Error.Unsupported { .. }))
+}
+
+test "IOHIDManager gamepad parsing, layout decoding, rumble packets, and vpad status" {
+    let vp = virtual_pad_status()
+    assert(!vp.installed && vp.install_hint == VIRTUAL_PAD_INSTALL_HINT)
+    assert((try open_virtual_pads(.Xbox360)) is .Err(Error.Unsupported { .. }))
+
+    assert(parse_hid_connection("USB") == .Usb)
+    assert(parse_hid_connection("Bluetooth") == .Bluetooth)
+    assert(parse_hid_connection("Bluetooth Low Energy") == .Bluetooth)
+    assert(parse_hid_connection("Other") == .Unknown)
+
+    let raw = "4096\t1356\t3302\t256\tUSB\tDualSense Wireless Controller\n8192\t1118\t765\t1280\tBluetooth Low Energy\tXbox Wireless Controller\n0\t1\t2\t3\tUSB\tInvalidZeroHandle\n"
+    let devs = parse_hid_device_lines(raw)
+    assert(devs.len() == 2u64)
+    assert(devs[0u64].handle == 4096u64 && devs[0u64].info.id == 1i32 && devs[0u64].info.slot == 0i32)
+    assert(devs[0u64].info.vendor_id == 0x054Cu16 && devs[0u64].info.product_id == 0x0CE6u16)
+    assert(devs[0u64].info.connection == .Usb && devs[0u64].info.connected && devs[0u64].info.battery_pct == -1i32)
+    assert(devs[1u64].info.id == 2i32 && devs[1u64].info.slot == 1i32 && devs[1u64].info.connection == .Bluetooth)
+
+    let elems = [
+        CHidElem { page: 0x09u32, usage: 1u32, cookie: 10u32, logical_min: 0i32, logical_max: 1i32, elem_handle: 10u64 },
+        CHidElem { page: 0x09u32, usage: 2u32, cookie: 11u32, logical_min: 0i32, logical_max: 1i32, elem_handle: 11u64 },
+        CHidElem { page: 0x01u32, usage: 0x30u32, cookie: 20u32, logical_min: 0i32, logical_max: 255i32, elem_handle: 20u64 },
+        CHidElem { page: 0x01u32, usage: 0x39u32, cookie: 30u32, logical_min: 0i32, logical_max: 7i32, elem_handle: 30u64 },
+    ]
+    let pad = build_darwin_pad_layout(elems)
+    assert(pad.poll_handles.len() == 4u64)
+    let raw_st = decode_hid_raw_state(pad, [1i32, 0i32, 255i32, 2i32]) ?? planck.gamepad.RawState {}
+    assert(raw_st.buttons.len() == 2u64 && raw_st.buttons[0u64] && !raw_st.buttons[1u64])
+    assert(raw_st.axes.len() == 1u64 && raw_st.axes[0u64].value == 255i32)
+    assert(raw_st.hats.len() == 1u64 && raw_st.hats[0u64] == planck.gamepad.HAT_RIGHT)
+    assert((try decode_hid_raw_state(pad, [1i32])) is .Err(Error.InvalidArg { .. }))
+
+    let ds_pkt = rumble_packet_for(devs[0u64].info, 200u8, 80u8)
+    assert(ds_pkt is .Some(_))
+    let xb_pkt = rumble_packet_for(devs[1u64].info, 200u8, 80u8)
+    assert(xb_pkt is .None)
+}
+
+test "NSPasteboard concealment filtering, write validation, race guard, and delayed watch retries" {
+    assert(has_skip_pasteboard_type([PASTEBOARD_TYPE_TEXT, PASTEBOARD_CONCEALED]))
+    assert(has_skip_pasteboard_type([PASTEBOARD_TRANSIENT]))
+    assert(has_skip_pasteboard_type([PASTEBOARD_AUTOGENERATED]))
+    assert(!has_skip_pasteboard_type([PASTEBOARD_TYPE_TEXT, PASTEBOARD_TYPE_PNG, PASTEBOARD_TYPE_TIFF]))
+
+    let ok_txt = planck.clipboard.Item { format: .Text, data: [0x68u8, 0xC3u8, 0xA9u8, 0x6Cu8, 0x6Cu8, 0x6Fu8], size: 6u64 }
+    let _ = validate_pasteboard_write(ok_txt) ?? fail Error.Closed
+    let bad_utf8 = planck.clipboard.Item { format: .Text, data: [0xFFu8, 0xFEu8], size: 2u64 }
+    assert((try validate_pasteboard_write(bad_utf8)) is .Err(Error.InvalidFormat { .. }))
+    let oversize = planck.clipboard.Item { format: .Png, data: [], size: planck.clipboard.MAX_SIZE + 1u64 }
+    assert((try validate_pasteboard_write(oversize)) is .Err(Error.TooLarge))
+
+    // Race / concealment guard rejects if skip set before/after or changeCount changed.
+    let s_ok = check_pasteboard_read(
+        PasteboardReadGuard { before_cc: 5i64, skip_before: false, skip_after: false, after_cc: 5i64 },
+        move Option.Some(ok_txt.clone()),
+    )
+    assert(s_ok.item is .Some(_))
+    let s_race = check_pasteboard_read(
+        PasteboardReadGuard { before_cc: 5i64, skip_before: false, skip_after: false, after_cc: 6i64 },
+        move Option.Some(ok_txt.clone()),
+    )
+    assert(s_race.item is .None)
+    let s_conc = check_pasteboard_read(
+        PasteboardReadGuard { before_cc: 5i64, skip_before: false, skip_after: true, after_cc: 5i64 },
+        move Option.Some(ok_txt.clone()),
+    )
+    assert(s_conc.item is .None)
+
+    // Delayed pasteboard content (port of TestWatchDelayedPasteboardData & TestPasteboardSkipsConcealed).
+    let watcher = PasteboardWatcher.new(10i64)
+    let calls: u64 = 0u64
+    // Change count bumps to 11: first tick settles (0 reads).
+    let r0 = watcher.poll(11i64, || { PasteboardSnapshot { change_count: 11i64, item: .None } })
+    assert(r0 is .None && watcher.retries == PASTEBOARD_WATCH_RETRIES)
+    // Two empty polls while owner hasn't supplied data yet.
+    let r1 = watcher.poll(11i64, || { PasteboardSnapshot { change_count: 11i64, item: .None } })
+    let r2 = watcher.poll(11i64, || { PasteboardSnapshot { change_count: 11i64, item: .None } })
+    assert(r1 is .None && r2 is .None && watcher.retries == 3u64)
+    // Third poll delivers delayed item and disarms retries.
+    let delayed = planck.clipboard.Item { format: .Text, data: [100u8, 101u8, 108u8], size: 3u64 }
+    let r3 = watcher.poll(11i64, || { PasteboardSnapshot { change_count: 11i64, item: .Some(delayed.clone()) } })
+    assert(r3 is .Some(_))
+    assert(watcher.retries == 0u64)
+    // Subsequent poll at same changeCount does not re-deliver.
+    let r4 = watcher.poll(11i64, || { PasteboardSnapshot { change_count: 11i64, item: .Some(delayed.clone()) } })
+    assert(r4 is .None && calls == 0u64)
+}
+
+test "IOKit power screen lock fallback policy" {
+    assert((resolve_lock_screen(LockScreenProbe { sac_ok: true, pmset_ok: false }) ?? .PmsetDisplaySleep) == .LoginFramework)
+    assert((resolve_lock_screen(LockScreenProbe { sac_ok: false, pmset_ok: true }) ?? .LoginFramework) == .PmsetDisplaySleep)
+    assert((try resolve_lock_screen(LockScreenProbe { sac_ok: false, pmset_ok: false })) is .Err(Error.Backend { .. }))
+}
+
+test "Metal presenter HDR10/overlay validation and 120 Hz smooth pacing removes judder" {
+    assert((try validate_hdr10_config(PresentConfig { drawable_10bit: false, hdr10: true })) is .Err(Error.HdrNeeds10Bit))
+    let _ = validate_hdr10_config(PresentConfig { drawable_10bit: true, hdr10: true }) ?? fail Error.Closed
+    let _ = validate_hdr10_config(PresentConfig { drawable_10bit: false, hdr10: false }) ?? fail Error.Closed
+
+    let valid_hdr = validate_hdr10_metadata(Hdr10Metadata { enabled: true, min_nits: 0.0001f32, max_nits: 1000.0f32, max_cll: 1000.0f32, max_fall: 400.0f32 }) ?? Hdr10Metadata {}
+    assert(valid_hdr.enabled && valid_hdr.max_nits == 1000.0f32)
+    assert((try validate_hdr10_metadata(Hdr10Metadata { enabled: true, min_nits: 200.0f32, max_nits: 100.0f32 })) is .Err(Error.InvalidArg { .. }))
+
+    let _ = validate_overlay_atlas([0u8; 16], 2u32, 2u32) ?? fail Error.Closed
+    assert((try validate_overlay_atlas([0u8; 12], 2u32, 2u32)) is .Err(Error.InvalidArg { .. }))
+    let packed = overlay_rects_to_c([planck.player.OverlayRect { x: 10.0f32, y: 12.0f32, w: 120.0f32, h: 32.0f32, radius: 16.0f32 }])
+    assert(packed.len() == 1u64 && packed[0u64].x == 10.0f32 && packed[0u64].radius == 16.0f32)
+
+    let ev = presented_event_from_c(CPresentEvent { tag: 7i64, submitted_ns: 1000i64, gpu_done_ns: 2500i64, presented_ns: 5200i64 })
+    assert(ev.gpu_duration_ns() == 1500i64 && ev.present_to_glass_ns() == 4200i64)
+    let lim = direct_glass_limit_ms(120.0)
+    assert(lim > 5.1 && lim < 5.2)
+
+    // Port of pkg/player/pacing_darwin_test.go TestSmoothPacingRemovesJudder.
+    let low = simulate_darwin_pacing(.LowestLatency, 3_000_000i64, 480i64)
+    let smooth = simulate_darwin_pacing(.Smooth, 3_000_000i64, 480i64)
+    assert(low.judder() >= 20i64)
+    assert(smooth.judder() * 4i64 <= low.judder())
+    assert(smooth.mean_latency_ns <= low.mean_latency_ns + REFRESH_120HZ_NS)
+}
+
+test "PyroWave Metal config validation, dispatch steps across resolutions, and MSL shader contract" {
+    assert((try validate_metal_pyro_config(MetalPyroConfig { width: 1920u64, height: 1080u64, chunk_len: 128u64 })) is .Err(Error.InvalidArg { .. }))
+    assert((try validate_metal_pyro_config(MetalPyroConfig { width: 1920u64, height: 1080u64, ten_bit: true })) is .Err(Error.Unsupported { .. }))
+    assert((try validate_metal_pyro_config(MetalPyroConfig { width: 1921u64, height: 1080u64, chroma_420: true })) is .Err(Error.InvalidArg { .. }))
+
+    assert(metal_bgra_bytes_per_row(1920u64) == 7680u64)
+    assert(metal_bgra_bytes_per_row(3024u64) == 12096u64)
+    assert(metal_bgra_bytes_per_row(129u64) == 576u64)
+
+    // 1080p 4:2:0 with 640 records (BT.709): 1 clear + 1 dequant + 13 idwt + 1 yuv2rgb = 16 steps.
+    let l420 = planck.pyrowave.Layout.new(1920u64, 1080u64, true) ?? fail Error.Closed
+    let p420 = planck.pyrowave.Plan.new(move l420)
+    let s420 = build_metal_dispatch_steps(p420, planck.pyrowave.MATRIX_BT709, 640u64)
+    assert(s420.len() == p420.passes.len() + 3u64)
+    assert(s420[0u64].pipe == PYRO_PIPE_CLEAR && s420[0u64].threads_x == 256u32 && s420[0u64].threads_y == 1u32)
+    assert(s420[1u64].pipe == PYRO_PIPE_DEQUANT && s420[1u64].threads_x == 128u32 && s420[1u64].params.total_blocks == 640u32)
+    assert(s420[2u64].pipe == PYRO_PIPE_IDWT && s420[2u64].threads_x == 16u32 && s420[2u64].threads_y == 16u32)
+    let last = s420[s420.len() - 1u64]
+    assert(last.pipe == PYRO_PIPE_YUV2RGB && last.groups_x == 120u32 && last.groups_y == 68u32)
+    assert(last.params.kr == 0.2126f32 && last.params.kb == 0.0722f32)
+
+    // 3024x1964 4:2:0 with 0 records (BT.2020): dequant omitted.
+    let lmbp = planck.pyrowave.Layout.new(3024u64, 1964u64, true) ?? fail Error.Closed
+    let pmbp = planck.pyrowave.Plan.new(move lmbp)
+    let smbp = build_metal_dispatch_steps(pmbp, planck.pyrowave.MATRIX_BT2020, 0u64)
+    assert(smbp.len() == pmbp.passes.len() + 2u64)
+    assert(smbp[0u64].pipe == PYRO_PIPE_CLEAR && smbp[1u64].pipe == PYRO_PIPE_IDWT)
+    let last_mbp = smbp[smbp.len() - 1u64]
+    assert(last_mbp.pipe == PYRO_PIPE_YUV2RGB && last_mbp.params.kr == 0.2627f32 && last_mbp.params.kb == 0.0593f32)
+
+    // 1080p 4:4:4 has 15 IDWT passes (5 levels x 3 components).
+    let l444 = planck.pyrowave.Layout.new(1920u64, 1080u64, false) ?? fail Error.Closed
+    let p444 = planck.pyrowave.Plan.new(move l444)
+    assert(p444.passes.len() == 15u64)
+
+    // Verify canonical MSL kernel file exists and exposes all 4 compute kernels + Params.
+    provide { std.sys.SystemFs } {
+        let msl_bytes = std.sys.Fs.read(PYRO_SHADER_REL_PATH) ?? []
+        let msl = std.text.from_utf8_lossy(msl_bytes.view_of())
+        assert(msl.contains("struct Params"))
+        assert(msl.contains("kernel void clear"))
+        assert(msl.contains("kernel void dequant"))
+        assert(msl.contains("kernel void idwt"))
+        assert(msl.contains("kernel void yuv2rgb"))
+    }
+}
+
+test "Linux C11 FFI stubs return UnsupportedPlatform cleanly across all darwin_io subsystems" {
+    provide { Native, std.sys.SystemFs } {
+        // Audio, GPU, LinkInfo, Mach clock
         assert((try output_devices()) is .Err(Error.UnsupportedPlatform { .. }))
         assert((try input_devices()) is .Err(Error.UnsupportedPlatform { .. }))
         assert((try running_apps()) is .Err(Error.UnsupportedPlatform { .. }))
         match try mute_output() {
-            .Ok(g) => {
-                let _ = try g.restore()
-                assert(false)
-            },
+            .Ok(g) => { let _ = try g.restore(); assert(false) },
             .Err(e) => assert(e is .UnsupportedPlatform { .. }),
         }
         match try SystemCapturer.open(planck.audio.CaptureOptions {}) {
-            .Ok(c) => {
-                c.close()
-                assert(false)
-            },
+            .Ok(c) => { c.close(); assert(false) },
             .Err(e) => assert(e is .UnsupportedPlatform { .. }),
         }
         match try MicCapturer.open("") {
-            .Ok(m) => {
-                m.close()
-                assert(false)
-            },
+            .Ok(m) => { m.close(); assert(false) },
             .Err(e) => assert(e is .UnsupportedPlatform { .. }),
         }
         match try AudioQueueSink.open_output("", planck.audio.PlayerConfig {}) {
-            .Ok(s) => {
-                s.close()
-                assert(false)
-            },
+            .Ok(s) => { s.close(); assert(false) },
             .Err(e) => assert(e is .UnsupportedPlatform { .. }),
         }
         match try AudioQueueSink.open_mic_sink("") {
-            .Ok(s) => {
-                s.close()
-                assert(false)
-            },
+            .Ok(s) => { s.close(); assert(false) },
             .Err(e) => assert(e is .UnsupportedPlatform { .. }),
         }
         assert((try list_metal_gpus()) is .Err(Error.UnsupportedPlatform { .. }))
         assert((try probe_darwin_interface("en0")) is .Err(Error.UnsupportedPlatform { .. }))
         assert((try list_darwin_interfaces()) is .Err(Error.UnsupportedPlatform { .. }))
         assert((try mach_now_ns()) is .Err(Error.UnsupportedPlatform { .. }))
+
+        // Input & Gamepad
+        assert((try ax_is_process_trusted()) is .Err(Error.UnsupportedPlatform { .. }))
+        assert((try main_display_bounds()) is .Err(Error.UnsupportedPlatform { .. }))
+        assert((try cursor_location()) is .Err(Error.UnsupportedPlatform { .. }))
+        match try CgInjector.open() {
+            .Ok(inj) => { inj.close(); assert(false) },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
+        match try DarwinGamepadCapture.open() {
+            .Ok(cap) => { cap.close(); assert(false) },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
+
+        // Clipboard & Power
+        match try DarwinPasteboard.open_general() {
+            .Ok(pb) => { pb.close(); assert(false) },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
+        match try DarwinPasteboard.open_named("gg.planck.test.stub") {
+            .Ok(pb) => { pb.close(); assert(false) },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
+        match try keep_awake("test") {
+            .Ok(a) => { a.close(); assert(false) },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
+        assert((try lock_screen()) is .Err(Error.UnsupportedPlatform { .. }))
+
+        // Metal Presenter & PyroWave Metal Decoder
+        match try MetalPresenter.open(PresentConfig { ns_window: 1u64, composite: true }) {
+            .Ok(p) => { p.close(); assert(false) },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
+        match try MetalPyroDecoder.open_from_shader_file(MetalPyroConfig { width: 1920u64, height: 1080u64, chroma_420: true }, "") {
+            .Ok(d) => { d.close(); assert(false) },
+            .Err(e) => assert(e is .UnsupportedPlatform { .. }),
+        }
     }
 }

@@ -1,0 +1,376 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// macOS Metal PyroWave compute decoder (`pkg/pyrowave/decoder_darwin.go`,
+/// `decoder_darwin_test.go`, `pkg/pyrowave/shaders/msl/decode.metal`).
+namespace planck.darwin_io
+
+pub const PYRO_PIPE_CLEAR: u32 = 0u32
+pub const PYRO_PIPE_DEQUANT: u32 = 1u32
+pub const PYRO_PIPE_IDWT: u32 = 2u32
+pub const PYRO_PIPE_YUV2RGB: u32 = 3u32
+
+/// Repository-relative path to the canonical Metal Shading Language kernel.
+pub const PYRO_SHADER_REL_PATH: str = "pkg/pyrowave/shaders/msl/decode.metal"
+
+/// Number of IOSurface output slots recycled round-robin (`outputPool = 3`).
+pub const PYRO_OUTPUT_POOL: u64 = planck.pyrowave.OUTPUT_POOL
+
+/// Configuration for opening a macOS Metal PyroWave compute decoder.
+@derive(Copy, Eq, Show)
+pub struct MetalPyroConfig {
+    pub width: u64 = 0u64,
+    pub height: u64 = 0u64,
+    pub chroma_420: bool = true,
+    pub ten_bit: bool = false,
+    pub chunk_len: u64 = 1391u64,
+    /// Optional `id<MTLDevice>` from `MetalPresenter.device_handles()` (`0` creates default).
+    pub mtl_device: u64 = 0u64,
+    /// Optional `id<MTLCommandQueue>` from `MetalPresenter.device_handles()` (`0` creates new).
+    pub mtl_queue: u64 = 0u64,
+}
+
+priv fn pyro_error_detail(e: planck.pyrowave.Error) -> str {
+    match e {
+        .Truncated => "truncated bitstream",
+        .BadRecord => "malformed block record",
+        .TooLarge => "frame exceeds transport limit",
+        .NoHeader => "missing sequence header",
+        .InvalidSize { width, height } => "invalid dimensions ${width}x${height}",
+        .OddChroma420 { width, height } => "4:2:0 requires even dimensions (${width}x${height})",
+        .ChunkTooSmall { chunk_len } => "chunk length $chunk_len too small",
+        .BlockOutOfRange { block_index } => "block index $block_index out of range",
+        .MalformedBlock { block_index } => "malformed block $block_index",
+        .BlockTooLargeForChunk { block_index, chunk_len } => "block $block_index exceeds chunk $chunk_len",
+        .DimensionMismatch { got_width, got_height, want_width, want_height, .. } =>
+            "dimension mismatch ${got_width}x${got_height} != ${want_width}x${want_height}",
+    }
+}
+
+/// Validates `MetalPyroConfig` against the same rules as `OpenMetalDecoder`
+/// in `pkg/pyrowave/decoder_darwin.go`.
+pub fn validate_metal_pyro_config(cfg: MetalPyroConfig) -> planck.pyrowave.Layout fails { Error } {
+    if cfg.chunk_len < planck.pyrowave.MIN_CHUNK_LEN {
+        fail Error.InvalidArg {
+            detail: "pyrowave: chunk length ${cfg.chunk_len} below ${planck.pyrowave.MIN_CHUNK_LEN}",
+        }
+    }
+    if cfg.ten_bit {
+        fail Error.Unsupported {
+            detail: "pyrowave: 10-bit output on Metal needs a BGR10A2 surface format",
+        }
+    }
+    match try planck.pyrowave.Layout.new(cfg.width, cfg.height, cfg.chroma_420) {
+        .Ok(layout) => layout,
+        .Err(e) => fail Error.InvalidArg { detail: "pyrowave: ${pyro_error_detail(e)}" },
+    }
+}
+
+/// Converts a `planck.pyrowave.Params` into the 80-byte `@repr(C)` `MetalPyroParams`
+/// matching `struct Params` in `pkg/pyrowave/shaders/msl/decode.metal`.
+@inline
+pub fn params_to_metal(p: planck.pyrowave.Params) -> MetalPyroParams {
+    MetalPyroParams {
+        image_w: p.image_w,
+        image_h: p.image_h,
+        plane_w: p.plane_w,
+        plane_h: p.plane_h,
+        in_off: p.in_off,
+        chroma_420: p.chroma_420,
+        total_blocks: p.total_blocks,
+        budget_words: p.budget_words,
+        out_off: p.out_off,
+        seq: p.seq,
+        num_bands: p.num_bands,
+        kr: p.kr,
+        kb: p.kb,
+        chroma_w: p.chroma_w,
+        chroma_h: p.chroma_h,
+        groups_x: p.groups_x,
+        ten_bit: p.ten_bit,
+    }
+}
+
+/// Converts a `planck.pyrowave.Rec` into the 16-byte `@repr(C)` `CPyroRec`.
+@inline
+pub fn rec_to_c(r: planck.pyrowave.Rec) -> CPyroRec {
+    CPyroRec {
+        word_off: r.word,
+        word_len: r.words,
+        block: r.block,
+        band: r.band,
+    }
+}
+
+/// Computes the 64-byte-aligned `kIOSurfaceBytesPerRow` for a BGRA8 Metal output surface.
+@inline
+pub fn metal_bgra_bytes_per_row(width: u64) -> u64 {
+    ((width * 4u64 + 63u64) >> 6u64) << 6u64
+}
+
+/// Computes the maximum packed frame buffer size (`MAX_SLICES * MAX_SHARDS * chunk_len`).
+@inline
+pub fn metal_pyro_max_frame_bytes(chunk_len: u64) -> u64 {
+    planck.pyrowave.MAX_SLICES * planck.pyrowave.MAX_SHARDS * chunk_len
+}
+
+priv fn make_step(
+    pipe: u32,
+    gx: u64,
+    gy: u64,
+    threads: u32,
+    params: MetalPyroParams,
+) -> MetalPyroDispatch {
+    let safe_gx = if gx == 0u64 { 1u32 } else { gx.to_u32() }
+    let safe_gy = if gy == 0u64 { 1u32 } else { gy.to_u32() }
+    let (tx, ty) = if threads == 256u32 && pipe != PYRO_PIPE_CLEAR {
+        (16u32, 16u32)
+    } else {
+        (threads, 1u32)
+    }
+    MetalPyroDispatch {
+        pipe,
+        groups_x: safe_gx,
+        groups_y: safe_gy,
+        threads_x: tx,
+        threads_y: ty,
+        pad0: 0u32,
+        params: params.clone(),
+    }
+}
+
+/// Builds the complete sequence of Metal compute shader dispatches for one
+/// PyroWave frame (`clear` -> optional `dequant` -> reverse `idwt` passes ->
+/// `yuv2rgb`), matching `MetalDecoder.Decode` in `pkg/pyrowave/decoder_darwin.go`
+/// dispatch-for-dispatch.
+pub fn build_metal_dispatch_steps(
+    pl: planck.pyrowave.Plan,
+    matrix: u8,
+    nrec: u64,
+) -> Vec<MetalPyroDispatch> {
+    let steps: Vec<MetalPyroDispatch> = Vec.with_capacity(pl.passes.len() + 3u64)
+    let p = params_to_metal(pl.base_params())
+    let (kr, kb) = planck.pyrowave.matrix_weights(matrix)
+    p.kr = kr
+    p.kb = kb
+
+    // 1. Clear coded sub-bands to zero.
+    let n_vec4 = (pl.coded.to_u64() + 3u64) / 4u64
+    let (clear_gx, clear_gy) = planck.pyrowave.dispatch_groups((n_vec4 + 255u64) / 256u64)
+    p.groups_x = clear_gx.to_u32()
+    p.out_off[0u64] = pl.coded
+    steps.push(make_step(PYRO_PIPE_CLEAR, clear_gx, clear_gy, 256u32, p))
+
+    // 2. Dequantize parsed block records into coded sub-bands.
+    if nrec > 0u64 {
+        let (dq_gx, dq_gy) = planck.pyrowave.dispatch_groups(nrec)
+        p.groups_x = dq_gx.to_u32()
+        p.total_blocks = nrec.to_u32()
+        steps.push(make_step(PYRO_PIPE_DEQUANT, dq_gx, dq_gy, 128u32, p))
+    }
+
+    // 3. Inverse 9/7 DWT passes from coarsest level back to full component planes.
+    let pass_count = pl.passes.len()
+    for step in 0u64..pass_count {
+        let idx = pass_count - 1u64 - step
+        let ps = pl.passes[idx]
+        p.plane_w = ps.width.to_i32()
+        p.plane_h = ps.height.to_i32()
+        p.in_off = ps.in_off
+        p.out_off = ps.out_off
+        steps.push(make_step(
+            PYRO_PIPE_IDWT,
+            (ps.width + 31u64) / 32u64,
+            (ps.height + 31u64) / 32u64,
+            256u32,
+            p,
+        ))
+    }
+
+    // 4. YCbCr -> BGRA8 output texture write.
+    p.plane_w = pl.layout.aligned_width.to_i32()
+    p.plane_h = pl.layout.aligned_height.to_i32()
+    p.out_off = [pl.plane_off[0u64], pl.plane_off[1u64], pl.plane_off[2u64], 0u32]
+    steps.push(make_step(
+        PYRO_PIPE_YUV2RGB,
+        (pl.layout.width + 15u64) / 16u64,
+        (pl.layout.height + 15u64) / 16u64,
+        256u32,
+        p,
+    ))
+    steps
+}
+
+/// Decoded BGRA8 `IOSurface` frame produced by `MetalPyroDecoder.decode`.
+@derive(Copy, Eq, Show)
+pub struct MetalPyroFrame {
+    pub iosurface: u64 = 0u64,
+    pub slot: u32 = 0u32,
+    pub format: planck.capture.Format = .Bgra8,
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub pts: i64 = 0i64,
+}
+
+/// Converts a `MetalPyroFrame` into `planck.player.PlayerFrame` for direct presentation.
+@inline
+pub fn MetalPyroFrame.to_player_frame(f: MetalPyroFrame) -> planck.player.PlayerFrame {
+    planck.player.PlayerFrame {
+        surface: f.iosurface,
+        ref_id: f.slot.to_u64() + 1u64,
+        slot: f.slot,
+        format: f.format,
+        width: f.width,
+        height: f.height,
+        pts: f.pts,
+        latency_ns: 0i64,
+    }
+}
+
+/// Linear handle owning a Metal PyroWave compute decoder (4 compute pipelines,
+/// private coefficient buffer, shared band table, and 3-deep IOSurface pool).
+pub linear struct MetalPyroDecoder {
+    priv ptr: std.ffi.MutPtr<u8>,
+    pub plan: planck.pyrowave.Plan,
+    pub parser: planck.pyrowave.Parser,
+    priv upload_buf: std.bytes.Bytes,
+    priv c_recs: Vec<CPyroRec>,
+    pub max_frame: u64,
+    pub last_slot: u32,
+    pub has_decoded: bool,
+}
+
+/// Opens a Metal PyroWave decoder compiling `msl_source` (`pkg/pyrowave/shaders/msl/decode.metal`).
+pub fn MetalPyroDecoder.open(
+    cfg: MetalPyroConfig,
+    msl_source: str,
+) -> MetalPyroDecoder needs { Native } fails { Error } {
+    if msl_source.is_empty() {
+        fail Error.InvalidArg { detail: "pyrowave: empty MSL shader source" }
+    }
+    let layout = validate_metal_pyro_config(cfg)?
+    let parser_layout = match try planck.pyrowave.Layout.new(cfg.width, cfg.height, cfg.chroma_420) {
+        .Ok(l) => l,
+        .Err(e) => fail Error.InvalidArg { detail: "pyrowave: ${pyro_error_detail(e)}" },
+    }
+    let plan = planck.pyrowave.Plan.new(move layout)
+    let parser = planck.pyrowave.Parser.new(move parser_layout, cfg.chunk_len)
+    let max_frame = metal_pyro_max_frame_bytes(cfg.chunk_len)
+    let max_recs = 16u64 * plan.layout.total_blocks
+    let msl_bytes: [u8] = msl_source
+    let err_code: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let .Some(ptr) = Native.pyro_open(
+        cfg.mtl_device,
+        cfg.mtl_queue,
+        msl_bytes,
+        cfg.width.to_u32(),
+        cfg.height.to_u32(),
+        plan.total,
+        plan.table.view_of(),
+        max_frame.to_u32(),
+        max_recs.to_u32(),
+        mut err_code,
+        mut err_buf.slice_mut(0u64, 256u64),
+    ) else {
+        fail error_from_rc(err_code, "pyro_open", err_buf.view_of())
+    }
+    MetalPyroDecoder {
+        ptr,
+        plan,
+        parser,
+        upload_buf: std.bytes.Bytes.zeroed(max_frame),
+        c_recs: Vec.with_capacity(max_recs),
+        max_frame,
+        last_slot: 0u32,
+        has_decoded: false,
+    }
+}
+
+/// Loads `shader_path` (defaulting to `PYRO_SHADER_REL_PATH`) and opens a `MetalPyroDecoder`.
+pub fn MetalPyroDecoder.open_from_shader_file(
+    cfg: MetalPyroConfig,
+    shader_path: str,
+) -> MetalPyroDecoder needs { std.sys.Fs, Native } fails { Error } {
+    let path = if shader_path.is_empty() { PYRO_SHADER_REL_PATH } else { shader_path }
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(e) => fail Error.Io { detail: "pyrowave: read shader $path: $e" },
+    }
+    let valid = try std.bytes.validate_utf8(bytes.view_of())
+    if valid.is_err() {
+        fail Error.InvalidFormat { detail: "pyrowave: shader $path is not valid UTF-8" }
+    }
+    let src = std.text.from_utf8_lossy(bytes.view_of())
+    MetalPyroDecoder.open(cfg, src)?
+}
+
+/// Parses one chunked PyroWave access unit and commits its 4-stage Metal compute
+/// decode onto the decoder's command queue, returning the output `IOSurface`.
+pub fn MetalPyroDecoder.decode(
+    mut d: MetalPyroDecoder,
+    au: [u8],
+    pts: i64,
+) -> MetalPyroFrame needs { Native } fails { Error } {
+    if au.len() > d.max_frame {
+        fail Error.TooLarge
+    }
+    let parsed = match try d.parser.parse(au, mut d.upload_buf.slice_mut(0u64, d.max_frame)) {
+        .Ok(r) => r,
+        .Err(e) => fail Error.InvalidFormat { detail: "pyrowave: parse access unit: ${pyro_error_detail(e)}" },
+    }
+    d.c_recs.clear()
+    for r in d.parser.recs {
+        d.c_recs.push(rec_to_c(r))
+    }
+    let steps = build_metal_dispatch_steps(d.plan, parsed.header.matrix, d.c_recs.len())
+    let iosurface: u64 = 0u64
+    let slot: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.pyro_decode(
+        d.ptr,
+        d.upload_buf.view_range(0u64, parsed.used),
+        d.c_recs.view_of(),
+        steps.view_of(),
+        mut iosurface,
+        mut slot,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "pyro_decode", err_buf.view_of())
+    }
+    d.last_slot = slot
+    d.has_decoded = true
+    MetalPyroFrame {
+        iosurface,
+        slot,
+        format: .Bgra8,
+        width: d.plan.layout.width.to_u32(),
+        height: d.plan.layout.height.to_u32(),
+        pts,
+    }
+}
+
+/// Blocks until the given output slot's Metal command buffer completes and returns
+/// its GPU execution duration in seconds (`GPUEndTime - GPUStartTime`).
+pub fn MetalPyroDecoder.wait_slot(d: MetalPyroDecoder, slot: u32) -> f64 needs { Native } fails { Error } {
+    let secs: f64 = 0.0
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.pyro_wait(d.ptr, slot, mut secs, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_rc(rc, "pyro_wait", err_buf.view_of())
+    }
+    secs
+}
+
+/// Blocks until the most recently decoded frame finishes on the GPU.
+pub fn MetalPyroDecoder.wait(d: MetalPyroDecoder) -> f64 needs { Native } fails { Error } {
+    if !d.has_decoded {
+        return 0.0
+    }
+    d.wait_slot(d.last_slot)?
+}
+
+pub fn MetalPyroDecoder.close(move d: MetalPyroDecoder) needs { Native } {
+    let MetalPyroDecoder { ptr, .. } = move d
+    Native.pyro_close(ptr)
+}

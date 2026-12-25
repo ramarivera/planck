@@ -1,0 +1,643 @@
+/* Copyright 2026 Planck Contributors. Licensed under Apache-2.0. */
+/* macOS Objective-C ARC Metal/QuartzCore/IOSurface shim:
+ * - mach_absolute_time nanosecond clock
+ * - MTLCopyAllDevices GPU enumeration
+ * - CAMetalLayer / IOSurface zero-copy direct-to-display & HDR10 EDR presenter
+ * - Metal PyroWave 4-stage compute shader decoder (`pkg/pyrowave/shaders/msl/decode.metal`) */
+
+#import "darwin_io_shim.h"
+
+#ifdef __APPLE__
+
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <mach/mach_time.h>
+#import <pthread.h>
+#import <stdlib.h>
+#import <string.h>
+
+_Static_assert(sizeof(planck_darwin_pyro_params_t) == 80, "MetalPyroParams must match decode.metal struct Params (80 bytes)");
+_Static_assert(sizeof(planck_darwin_pyro_rec_t) == 16, "CPyroRec must be 16 bytes (uint4)");
+_Static_assert(sizeof(planck_darwin_overlay_rect_t) == 52, "COverlayRect must be 52 bytes");
+
+static void set_err(uint8_t *err_ptr, size_t err_len, const char *msg) {
+    if (!err_ptr || err_len == 0) return;
+    if (!msg) {
+        err_ptr[0] = 0;
+        return;
+    }
+    size_t n = strlen(msg);
+    if (n >= err_len) n = err_len - 1;
+    memcpy(err_ptr, msg, n);
+    err_ptr[n] = 0;
+}
+
+static int64_t mach_now_ns_internal(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    uint64_t t = mach_absolute_time();
+    __uint128_t ns = ((__uint128_t)t * (__uint128_t)tb.numer) / (__uint128_t)tb.denom;
+    return (int64_t)ns;
+}
+
+int32_t planck_darwin_mach_now_ns(int64_t *ns_out) {
+    if (ns_out) *ns_out = mach_now_ns_internal();
+    return PLANCK_DARWIN_OK;
+}
+
+/* ---------- Metal GPU Enumeration ---------- */
+
+int32_t planck_darwin_metal_list_gpus(
+    planck_darwin_gpu_info_t *out_ptr, size_t out_len, size_t *count_out,
+    uint8_t *err_ptr, size_t err_len) {
+    @autoreleasepool {
+        (void)err_ptr; (void)err_len;
+        NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
+        size_t n = devs ? (size_t)devs.count : 0;
+        if (count_out) *count_out = n;
+        if (out_ptr && out_len > 0 && n > 0) {
+            size_t lim = n < out_len ? n : out_len;
+            for (size_t i = 0; i < lim; i++) {
+                id<MTLDevice> d = devs[i];
+                memset(&out_ptr[i], 0, sizeof(planck_darwin_gpu_info_t));
+                out_ptr[i].registry_id = (uint64_t)d.registryID;
+                out_ptr[i].vram_bytes = (uint64_t)d.recommendedMaxWorkingSetSize;
+                uint32_t flags = 0;
+                if (d.hasUnifiedMemory) flags |= (1u << 0);
+                if (d.isLowPower) flags |= (1u << 1);
+                if (d.isRemovable) flags |= (1u << 2);
+                if (d.isHeadless) flags |= (1u << 3);
+                out_ptr[i].flags = flags;
+                NSString *name = d.name ?: @"";
+                NSData *utf8 = [name dataUsingEncoding:NSUTF8StringEncoding];
+                size_t nl = utf8 ? utf8.length : 0;
+                if (nl > sizeof(out_ptr[i].name)) nl = sizeof(out_ptr[i].name);
+                if (nl > 0) memcpy(out_ptr[i].name, utf8.bytes, nl);
+                out_ptr[i].name_len = (uint32_t)nl;
+            }
+        }
+        return PLANCK_DARWIN_OK;
+    }
+}
+
+/* ---------- CAMetalLayer / IOSurface Direct-to-Display & HDR10 Presenter ---------- */
+
+static NSString *const kPlanckPresentMsl =
+    @"#include <metal_stdlib>\n"
+    @"using namespace metal;\n"
+    @"struct QuadOut { float4 pos [[position]]; float2 uv; };\n"
+    @"vertex QuadOut planck_quad_vs(uint vid [[vertex_id]]) {\n"
+    @"    const float2 pos[4] = { {-1.0, -1.0}, {1.0, -1.0}, {-1.0, 1.0}, {1.0, 1.0} };\n"
+    @"    const float2 uv[4]  = { {0.0, 1.0},   {1.0, 1.0},  {0.0, 0.0},  {1.0, 0.0} };\n"
+    @"    QuadOut o; o.pos = float4(pos[vid], 0.0, 1.0); o.uv = uv[vid]; return o;\n"
+    @"}\n"
+    @"fragment float4 planck_rgba_fs(QuadOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
+    @"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+    @"    return float4(tex.sample(s, in.uv).rgb, 1.0);\n"
+    @"}\n"
+    @"fragment float4 planck_ycbcr_fs(\n"
+    @"    QuadOut in [[stage_in]], texture2d<float> luma [[texture(0)]],\n"
+    @"    texture2d<float> chroma [[texture(1)]], constant uint &is_bt2020 [[buffer(0)]]) {\n"
+    @"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+    @"    float y = luma.sample(s, in.uv).r;\n"
+    @"    float2 cbcr = chroma.sample(s, in.uv).rg - float2(0.5, 0.5);\n"
+    @"    y = clamp((y - 16.0 / 255.0) * (255.0 / 219.0), 0.0, 1.0);\n"
+    @"    cbcr *= (255.0 / 224.0);\n"
+    @"    float kr = is_bt2020 != 0 ? 0.2627 : 0.2126;\n"
+    @"    float kb = is_bt2020 != 0 ? 0.0593 : 0.0722;\n"
+    @"    float kg = 1.0 - kr - kb;\n"
+    @"    float r = y + (2.0 - 2.0 * kr) * cbcr.y;\n"
+    @"    float g = y - (kb * (2.0 - 2.0 * kb) / kg) * cbcr.x - (kr * (2.0 - 2.0 * kr) / kg) * cbcr.y;\n"
+    @"    float b = y + (2.0 - 2.0 * kb) * cbcr.x;\n"
+    @"    return float4(saturate(float3(r, g, b)), 1.0);\n"
+    @"}\n"
+    @"struct OverlayRect {\n"
+    @"    float x, y, w, h, radius;\n"
+    @"    float r, g, b, a;\n"
+    @"    float u0, v0, u1, v1;\n"
+    @"};\n"
+    @"struct OverlayOut {\n"
+    @"    float4 pos [[position]]; float2 local_px; float2 size_px;\n"
+    @"    float radius; float4 color; float2 uv; float has_uv;\n"
+    @"};\n"
+    @"vertex OverlayOut planck_overlay_vs(\n"
+    @"    uint vid [[vertex_id]], uint iid [[instance_id]],\n"
+    @"    device const OverlayRect *rects [[buffer(0)]], constant float2 &viewport [[buffer(1)]]) {\n"
+    @"    OverlayRect rc = rects[iid];\n"
+    @"    const float2 corner[4] = { {0.0, 0.0}, {1.0, 0.0}, {0.0, 1.0}, {1.0, 1.0} };\n"
+    @"    float2 c = corner[vid];\n"
+    @"    float2 px = float2(rc.x, rc.y) + c * float2(rc.w, rc.h);\n"
+    @"    float2 ndc = float2((px.x / viewport.x) * 2.0 - 1.0, 1.0 - (px.y / viewport.y) * 2.0);\n"
+    @"    OverlayOut o;\n"
+    @"    o.pos = float4(ndc, 0.0, 1.0); o.local_px = c * float2(rc.w, rc.h);\n"
+    @"    o.size_px = float2(rc.w, rc.h); o.radius = rc.radius;\n"
+    @"    o.color = float4(rc.r, rc.g, rc.b, rc.a);\n"
+    @"    o.uv = mix(float2(rc.u0, rc.v0), float2(rc.u1, rc.v1), c);\n"
+    @"    o.has_uv = (rc.u1 > rc.u0 || rc.v1 > rc.v0) ? 1.0 : 0.0;\n"
+    @"    return o;\n"
+    @"}\n"
+    @"fragment float4 planck_overlay_fs(OverlayOut in [[stage_in]], texture2d<float> atlas [[texture(0)]]) {\n"
+    @"    float alpha = in.color.a;\n"
+    @"    if (in.has_uv > 0.5) {\n"
+    @"        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+    @"        alpha *= atlas.sample(s, in.uv).a;\n"
+    @"    } else if (in.radius > 0.0) {\n"
+    @"        float2 half_sz = in.size_px * 0.5;\n"
+    @"        float2 q = abs(in.local_px - half_sz) - (half_sz - float2(in.radius));\n"
+    @"        float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - in.radius;\n"
+    @"        alpha *= clamp(0.5 - dist, 0.0, 1.0);\n"
+    @"    }\n"
+    @"    return float4(in.color.rgb, alpha);\n"
+    @"}\n";
+
+#define PLANCK_EVENT_RING_CAP 128u
+
+@interface PlanckPresentCtx : NSObject {
+@public
+    pthread_mutex_t lock;
+    planck_darwin_present_event_t ring[PLANCK_EVENT_RING_CAP];
+    size_t ring_head;
+    size_t ring_count;
+}
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, strong) id<MTLCommandQueue> queue;
+@property (nonatomic, strong) CAMetalLayer *layer;
+@property (nonatomic, weak) NSWindow *window;
+@property (nonatomic, strong) id<MTLRenderPipelineState> rgbaPipe;
+@property (nonatomic, strong) id<MTLRenderPipelineState> ycbcrPipe;
+@property (nonatomic, strong) id<MTLRenderPipelineState> overlayPipe;
+@property (nonatomic, strong) id<MTLTexture> atlasTex;
+@property (nonatomic, strong) id<MTLBuffer> overlayBuf;
+@property (nonatomic, assign) NSUInteger overlayCount;
+@property (nonatomic, assign) BOOL drawable10Bit;
+@property (nonatomic, assign) BOOL hdr10;
+@property (nonatomic, assign) BOOL direct;
+@property (nonatomic, assign) uint32_t width;
+@property (nonatomic, assign) uint32_t height;
+@end
+
+@implementation PlanckPresentCtx
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        pthread_mutex_init(&lock, NULL);
+        ring_head = 0;
+        ring_count = 0;
+    }
+    return self;
+}
+- (void)dealloc {
+    pthread_mutex_destroy(&lock);
+}
+- (void)pushEvent:(planck_darwin_present_event_t)ev {
+    pthread_mutex_lock(&lock);
+    size_t idx = (ring_head + ring_count) % PLANCK_EVENT_RING_CAP;
+    ring[idx] = ev;
+    if (ring_count < PLANCK_EVENT_RING_CAP) {
+        ring_count++;
+    } else {
+        ring_head = (ring_head + 1) % PLANCK_EVENT_RING_CAP;
+    }
+    pthread_mutex_unlock(&lock);
+}
+@end
+
+static id<MTLRenderPipelineState> build_present_pipe(
+    id<MTLDevice> dev, id<MTLLibrary> lib, NSString *vsName, NSString *fsName,
+    MTLPixelFormat fmt, BOOL blend, NSError **errOut) {
+    id<MTLFunction> vs = [lib newFunctionWithName:vsName];
+    id<MTLFunction> fs = [lib newFunctionWithName:fsName];
+    if (!vs || !fs) return nil;
+    MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+    desc.vertexFunction = vs;
+    desc.fragmentFunction = fs;
+    desc.colorAttachments[0].pixelFormat = fmt;
+    if (blend) {
+        desc.colorAttachments[0].blendingEnabled = YES;
+        desc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+        desc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+        desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+        desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    }
+    return [dev newRenderPipelineStateWithDescriptor:desc error:errOut];
+}
+
+static void apply_layer_hdr_config(
+    CAMetalLayer *layer, BOOL hdr10, float min_nits, float max_nits,
+    float max_cll, float max_fall) {
+    if (hdr10) {
+        layer.wantsExtendedDynamicRangeContent = YES;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
+        if (cs) {
+            layer.colorspace = cs;
+            CGColorSpaceRelease(cs);
+        }
+        if (@available(macOS 10.15, *)) {
+            float lo = min_nits >= 0.0f ? min_nits : 0.0001f;
+            float hi = max_nits > lo ? max_nits : 1000.0f;
+            float scale = max_cll > 0.0f ? max_cll : hi;
+            (void)max_fall;
+            layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:lo
+                                                                maxLuminance:hi
+                                                          opticalOutputScale:scale];
+        }
+    } else {
+        layer.wantsExtendedDynamicRangeContent = NO;
+        if (@available(macOS 10.15, *)) {
+            layer.EDRMetadata = nil;
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (cs) {
+            layer.colorspace = cs;
+            CGColorSpaceRelease(cs);
+        }
+    }
+}
+
+void *planck_darwin_present_open(
+    uint64_t ns_window, uint32_t composite, uint32_t drawable_10bit, uint32_t hdr10,
+    int32_t *err_code_out, uint8_t *err_ptr, size_t err_len) {
+    @autoreleasepool {
+        if (hdr10 && !drawable_10bit) {
+            if (err_code_out) *err_code_out = PLANCK_DARWIN_ERR_HDR_10BIT;
+            set_err(err_ptr, err_len, "HDR10 requires a 10-bit drawable");
+            return NULL;
+        }
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            if (err_code_out) *err_code_out = PLANCK_DARWIN_ERR_BACKEND;
+            set_err(err_ptr, err_len, "MTLCreateSystemDefaultDevice failed");
+            return NULL;
+        }
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        if (!queue) {
+            if (err_code_out) *err_code_out = PLANCK_DARWIN_ERR_BACKEND;
+            set_err(err_ptr, err_len, "Metal newCommandQueue failed");
+            return NULL;
+        }
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:kPlanckPresentMsl options:nil error:&err];
+        if (!lib) {
+            if (err_code_out) *err_code_out = PLANCK_DARWIN_ERR_BACKEND;
+            set_err(err_ptr, err_len, err ? err.localizedDescription.UTF8String : "present shader compile failed");
+            return NULL;
+        }
+        MTLPixelFormat fmt = drawable_10bit ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm;
+        id<MTLRenderPipelineState> rgbaPipe = build_present_pipe(dev, lib, @"planck_quad_vs", @"planck_rgba_fs", fmt, NO, &err);
+        id<MTLRenderPipelineState> ycbcrPipe = build_present_pipe(dev, lib, @"planck_quad_vs", @"planck_ycbcr_fs", fmt, NO, &err);
+        id<MTLRenderPipelineState> overlayPipe = build_present_pipe(dev, lib, @"planck_overlay_vs", @"planck_overlay_fs", fmt, YES, &err);
+        if (!rgbaPipe || !ycbcrPipe || !overlayPipe) {
+            if (err_code_out) *err_code_out = PLANCK_DARWIN_ERR_BACKEND;
+            set_err(err_ptr, err_len, err ? err.localizedDescription.UTF8String : "present pipeline build failed");
+            return NULL;
+        }
+
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = dev;
+        layer.pixelFormat = fmt;
+        layer.framebufferOnly = YES;
+        layer.displaySyncEnabled = NO;
+        layer.maximumDrawableCount = 3;
+        layer.opaque = YES;
+        apply_layer_hdr_config(layer, hdr10 != 0, 0.0001f, 1000.0f, 1000.0f, 400.0f);
+
+        NSWindow *win = ns_window ? (__bridge NSWindow *)(void *)(uintptr_t)ns_window : nil;
+        uint32_t init_w = 1920, init_h = 1080;
+        if (win) {
+            NSView *content = win.contentView;
+            if (content) {
+                content.wantsLayer = YES;
+                CGFloat scale = win.backingScaleFactor > 0.0 ? win.backingScaleFactor : 1.0;
+                layer.contentsScale = scale;
+                layer.frame = content.bounds;
+                layer.drawableSize = CGSizeMake(content.bounds.size.width * scale, content.bounds.size.height * scale);
+                init_w = (uint32_t)layer.drawableSize.width;
+                init_h = (uint32_t)layer.drawableSize.height;
+                if (!composite) {
+                    content.layer = layer;
+                } else {
+                    [content.layer insertSublayer:layer atIndex:0];
+                }
+            }
+        } else {
+            layer.drawableSize = CGSizeMake(init_w, init_h);
+        }
+
+        PlanckPresentCtx *ctx = [[PlanckPresentCtx alloc] init];
+        ctx.device = dev;
+        ctx.queue = queue;
+        ctx.layer = layer;
+        ctx.window = win;
+        ctx.rgbaPipe = rgbaPipe;
+        ctx.ycbcrPipe = ycbcrPipe;
+        ctx.overlayPipe = overlayPipe;
+        ctx.drawable10Bit = drawable_10bit != 0;
+        ctx.hdr10 = hdr10 != 0;
+        ctx.direct = composite == 0;
+        ctx.width = init_w;
+        ctx.height = init_h;
+        return (__bridge_retained void *)ctx;
+    }
+}
+
+int32_t planck_darwin_present_device_handles(
+    void *raw_ctx, uint64_t *device_out, uint64_t *queue_out) {
+    if (!raw_ctx) return PLANCK_DARWIN_ERR_CLOSED;
+    PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+    if (device_out) *device_out = (uint64_t)(uintptr_t)(__bridge void *)ctx.device;
+    if (queue_out) *queue_out = (uint64_t)(uintptr_t)(__bridge void *)ctx.queue;
+    return PLANCK_DARWIN_OK;
+}
+
+int32_t planck_darwin_present_resize(
+    void *raw_ctx, uint32_t width, uint32_t height, uint8_t *err_ptr, size_t err_len) {
+    @autoreleasepool {
+        if (!raw_ctx) {
+            set_err(err_ptr, err_len, "presenter closed");
+            return PLANCK_DARWIN_ERR_CLOSED;
+        }
+        PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        ctx.width = width;
+        ctx.height = height;
+        ctx.layer.drawableSize = CGSizeMake((CGFloat)width, (CGFloat)height);
+        return PLANCK_DARWIN_OK;
+    }
+}
+
+int32_t planck_darwin_present_set_direct(
+    void *raw_ctx, uint32_t direct, uint8_t *err_ptr, size_t err_len) {
+    @autoreleasepool {
+        if (!raw_ctx) {
+            set_err(err_ptr, err_len, "presenter closed");
+            return PLANCK_DARWIN_ERR_CLOSED;
+        }
+        PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        ctx.direct = direct != 0;
+        NSWindow *win = ctx.window;
+        if (win && win.contentView) {
+            NSView *content = win.contentView;
+            for (NSView *sub in content.subviews) {
+                sub.hidden = ctx.direct;
+            }
+            ctx.layer.opaque = YES;
+        }
+        return PLANCK_DARWIN_OK;
+    }
+}
+
+int32_t planck_darwin_present_set_hdr10(
+    void *raw_ctx, uint32_t hdr10, float min_nits, float max_nits,
+    float max_cll, float max_fall, uint8_t *err_ptr, size_t err_len) {
+    @autoreleasepool {
+        if (!raw_ctx) {
+            set_err(err_ptr, err_len, "presenter closed");
+            return PLANCK_DARWIN_ERR_CLOSED;
+        }
+        PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        if (hdr10 && !ctx.drawable10Bit) {
+            set_err(err_ptr, err_len, "HDR10 requires a 10-bit drawable");
+            return PLANCK_DARWIN_ERR_HDR_10BIT;
+        }
+        apply_layer_hdr_config(ctx.layer, hdr10 != 0, min_nits, max_nits, max_cll, max_fall);
+        ctx.hdr10 = hdr10 != 0;
+        return PLANCK_DARWIN_OK;
+    }
+}
+
+int32_t planck_darwin_present_set_overlay_atlas(
+    void *raw_ctx, const uint8_t *pix_ptr, size_t pix_len, uint32_t w, uint32_t h,
+    uint8_t *err_ptr, size_t err_len) {
+    @autoreleasepool {
+        if (!raw_ctx) {
+            set_err(err_ptr, err_len, "presenter closed");
+            return PLANCK_DARWIN_ERR_CLOSED;
+        }
+        PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        if (w == 0 || h == 0 || !pix_ptr || pix_len == 0) {
+            ctx.atlasTex = nil;
+            return PLANCK_DARWIN_OK;
+        }
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                         width:w
+                                        height:h
+                                     mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [ctx.device newTextureWithDescriptor:desc];
+        if (!tex) {
+            set_err(err_ptr, err_len, "overlay atlas texture allocation failed");
+            return PLANCK_DARWIN_ERR_NOMEM;
+        }
+        [tex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+               mipmapLevel:0
+                 withBytes:pix_ptr
+               bytesPerRow:(NSUInteger)w * 4u];
+        ctx.atlasTex = tex;
+        return PLANCK_DARWIN_OK;
+    }
+}
+
+int32_t planck_darwin_present_set_overlay(
+    void *raw_ctx, const planck_darwin_overlay_rect_t *rects_ptr, size_t rects_len,
+    uint8_t *err_ptr, size_t err_len) {
+    @autoreleasepool {
+        if (!raw_ctx) {
+            set_err(err_ptr, err_len, "presenter closed");
+            return PLANCK_DARWIN_ERR_CLOSED;
+        }
+        PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        if (!rects_ptr || rects_len == 0) {
+            ctx.overlayBuf = nil;
+            ctx.overlayCount = 0;
+            return PLANCK_DARWIN_OK;
+        }
+        size_t bytes = rects_len * sizeof(planck_darwin_overlay_rect_t);
+        id<MTLBuffer> buf = [ctx.device newBufferWithBytes:rects_ptr
+                                                    length:bytes
+                                                   options:MTLResourceStorageModeShared];
+        if (!buf) {
+            set_err(err_ptr, err_len, "overlay buffer allocation failed");
+            return PLANCK_DARWIN_ERR_NOMEM;
+        }
+        ctx.overlayBuf = buf;
+        ctx.overlayCount = (NSUInteger)rects_len;
+        return PLANCK_DARWIN_OK;
+    }
+}
+
+int32_t planck_darwin_present_iosurface(
+    void *raw_ctx, uint64_t iosurface_handle, int64_t tag,
+    int64_t *submitted_ns_out, int64_t *encoded_ns_out,
+    uint8_t *err_ptr, size_t err_len) {
+    @autoreleasepool {
+        if (!raw_ctx) {
+            set_err(err_ptr, err_len, "presenter closed");
+            return PLANCK_DARWIN_ERR_CLOSED;
+        }
+        if (iosurface_handle == 0) {
+            set_err(err_ptr, err_len, "null IOSurface");
+            return PLANCK_DARWIN_ERR_INVALID;
+        }
+        PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        int64_t submitted = mach_now_ns_internal();
+        IOSurfaceRef surf = (IOSurfaceRef)(uintptr_t)iosurface_handle;
+        size_t plane_count = IOSurfaceGetPlaneCount(surf);
+        id<CAMetalDrawable> drawable = [ctx.layer nextDrawable];
+        if (!drawable) {
+            set_err(err_ptr, err_len, "CAMetalLayer nextDrawable returned nil");
+            return PLANCK_DARWIN_ERR_BUSY;
+        }
+
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = drawable.texture;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+
+        if (plane_count >= 2) {
+            OSType pf = IOSurfaceGetPixelFormat(surf);
+            BOOL is_10bit = (pf == 'x420' || pf == 'p420' || pf == 'xf20');
+            MTLPixelFormat yFmt = is_10bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+            MTLPixelFormat uvFmt = is_10bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+            MTLTextureDescriptor *yd = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:yFmt
+                                             width:IOSurfaceGetWidthOfPlane(surf, 0)
+                                            height:IOSurfaceGetHeightOfPlane(surf, 0)
+                                         mipmapped:NO];
+            yd.usage = MTLTextureUsageShaderRead;
+            MTLTextureDescriptor *uvd = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:uvFmt
+                                             width:IOSurfaceGetWidthOfPlane(surf, 1)
+                                            height:IOSurfaceGetHeightOfPlane(surf, 1)
+                                         mipmapped:NO];
+            uvd.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> yTex = [ctx.device newTextureWithDescriptor:yd iosurface:surf plane:0];
+            id<MTLTexture> uvTex = [ctx.device newTextureWithDescriptor:uvd iosurface:surf plane:1];
+            uint32_t is_bt2020 = ctx.hdr10 ? 1u : 0u;
+            [enc setRenderPipelineState:ctx.ycbcrPipe];
+            [enc setFragmentTexture:yTex atIndex:0];
+            [enc setFragmentTexture:uvTex atIndex:1];
+            [enc setFragmentBytes:&is_bt2020 length:sizeof(is_bt2020) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        } else {
+            OSType pf = IOSurfaceGetPixelFormat(surf);
+            MTLPixelFormat texFmt = (pf == 'l10r' || pf == 'R10k')
+                ? MTLPixelFormatBGR10A2Unorm
+                : MTLPixelFormatBGRA8Unorm;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:texFmt
+                                             width:IOSurfaceGetWidth(surf)
+                                            height:IOSurfaceGetHeight(surf)
+                                         mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> tex = [ctx.device newTextureWithDescriptor:td iosurface:surf plane:0];
+            [enc setRenderPipelineState:ctx.rgbaPipe];
+            [enc setFragmentTexture:tex atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        }
+
+        if (ctx.overlayBuf && ctx.overlayCount > 0) {
+            float viewport[2] = { (float)drawable.texture.width, (float)drawable.texture.height };
+            [enc setRenderPipelineState:ctx.overlayPipe];
+            [enc setVertexBuffer:ctx.overlayBuf offset:0 atIndex:0];
+            [enc setVertexBytes:viewport length:sizeof(viewport) atIndex:1];
+            if (ctx.atlasTex) {
+                [enc setFragmentTexture:ctx.atlasTex atIndex:0];
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                    vertexStart:0
+                    vertexCount:4
+                  instanceCount:ctx.overlayCount];
+        }
+        [enc endEncoding];
+
+        __block int64_t gpu_done = 0;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
+            gpu_done = (int64_t)(doneCb.GPUEndTime * 1e9);
+        }];
+        __weak PlanckPresentCtx *weakCtx = ctx;
+        [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+            PlanckPresentCtx *strongCtx = weakCtx;
+            if (!strongCtx) return;
+            planck_darwin_present_event_t ev;
+            ev.tag = tag;
+            ev.submitted_ns = submitted;
+            ev.gpu_done_ns = gpu_done;
+            ev.presented_ns = (int64_t)(d.presentedTime * 1e9);
+            [strongCtx pushEvent:ev];
+        }];
+        [cb presentDrawable:drawable];
+        [cb commit];
+        int64_t encoded = mach_now_ns_internal();
+        if (submitted_ns_out) *submitted_ns_out = submitted;
+        if (encoded_ns_out) *encoded_ns_out = encoded;
+        return PLANCK_DARWIN_OK;
+    }
+}
+
+int32_t planck_darwin_present_drain_events(
+    void *raw_ctx, planck_darwin_present_event_t *events_ptr,
+    size_t events_len, size_t *count_out) {
+    if (!raw_ctx) return PLANCK_DARWIN_ERR_CLOSED;
+    PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+    pthread_mutex_lock(&ctx->lock);
+    size_t n = ctx->ring_count;
+    if (n > events_len) n = events_len;
+    for (size_t i = 0; i < n; i++) {
+        events_ptr[i] = ctx->ring[ctx->ring_head];
+        ctx->ring_head = (ctx->ring_head + 1) % PLANCK_EVENT_RING_CAP;
+        ctx->ring_count--;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    if (count_out) *count_out = n;
+    return PLANCK_DARWIN_OK;
+}
+
+int32_t planck_darwin_present_info(
+    void *raw_ctx, uint32_t *screen_w_out, uint32_t *screen_h_out,
+    int64_t *refresh_ns_out, uint32_t *is_direct_out, uint32_t *is_hdr10_out) {
+    @autoreleasepool {
+        if (!raw_ctx) return PLANCK_DARWIN_ERR_CLOSED;
+        PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        uint32_t sw = ctx.width, sh = ctx.height;
+        int64_t refresh_ns = 1000000000LL / 60LL;
+        NSScreen *scr = ctx.window ? ctx.window.screen : [NSScreen mainScreen];
+        if (scr) {
+            CGFloat scale = scr.backingScaleFactor > 0.0 ? scr.backingScaleFactor : 1.0;
+            sw = (uint32_t)(scr.frame.size.width * scale);
+            sh = (uint32_t)(scr.frame.size.height * scale);
+            NSInteger hz = 60;
+            if (@available(macOS 12.0, *)) {
+                hz = scr.maximumFramesPerSecond;
+            }
+            if (hz > 0) refresh_ns = 1000000000LL / (int64_t)hz;
+        }
+        if (screen_w_out) *screen_w_out = sw;
+        if (screen_h_out) *screen_h_out = sh;
+        if (refresh_ns_out) *refresh_ns_out = refresh_ns;
+        if (is_direct_out) *is_direct_out = ctx.direct ? 1u : 0u;
+        if (is_hdr10_out) *is_hdr10_out = ctx.hdr10 ? 1u : 0u;
+        return PLANCK_DARWIN_OK;
+    }
+}
+
+void planck_darwin_present_close(void *raw_ctx) {
+    @autoreleasepool {
+        if (!raw_ctx) return;
+        PlanckPresentCtx *ctx = (__bridge_transfer PlanckPresentCtx *)raw_ctx;
+        [ctx.layer removeFromSuperlayer];
+        ctx.overlayBuf = nil;
+        ctx.atlasTex = nil;
+    }
+}
+
+#endif /* __APPLE__ */
