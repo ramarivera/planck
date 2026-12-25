@@ -1,0 +1,200 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Capability resolution types, FEC parity floor/adaptive policies, and wire<->fec/defaults
+/// type conversion helpers. Port of Go `pkg/transport/caps.go`.
+namespace planck.transport
+
+/// Converts `planck.wire.VideoInfo` to `planck.fec.VideoInfo`.
+@inline
+pub fn wire_to_fec_video_info(w: planck.wire.VideoInfo) -> planck.fec.VideoInfo {
+    planck.fec.VideoInfo {
+        frame_id: w.frame_id,
+        keyframe: w.keyframe,
+        capture_ts: w.capture_ts,
+        encode_ts: w.encode_ts,
+        slice_count: w.slice_count,
+        recovery: w.recovery,
+        epoch: w.epoch,
+    }
+}
+
+/// Converts `planck.fec.VideoInfo` to `planck.wire.VideoInfo`.
+@inline
+pub fn fec_to_wire_video_info(f: planck.fec.VideoInfo) -> planck.wire.VideoInfo {
+    planck.wire.VideoInfo {
+        frame_id: f.frame_id,
+        keyframe: f.keyframe,
+        capture_ts: f.capture_ts,
+        encode_ts: f.encode_ts,
+        slice_count: f.slice_count,
+        recovery: f.recovery,
+        epoch: f.epoch,
+    }
+}
+
+/// Converts `planck.defaults.Codec` to `planck.wire.Codec`.
+pub fn defaults_codec_to_wire(c: planck.defaults.Codec) -> planck.wire.Codec {
+    match c {
+        .H264 => .H264,
+        .HEVC => .Hevc,
+        .AV1 => .Av1,
+        .PyroWave => .PyroWave,
+        .None => .Unknown(0u8),
+    }
+}
+
+/// Converts `planck.wire.Codec` to `planck.defaults.Codec`.
+pub fn wire_codec_to_defaults(c: planck.wire.Codec) -> planck.defaults.Codec {
+    match c {
+        .H264 => .H264,
+        .Hevc => .HEVC,
+        .Av1 => .AV1,
+        .PyroWave => .PyroWave,
+        .Unknown(_) => .None,
+    }
+}
+
+/// FEC parity settings resolved for a stream profile (matches `defaults.FECProfile`).
+@derive(Copy, Eq, Show)
+pub struct ParityProfile {
+    pub adaptive: bool = true,
+    pub min_percent: i64 = 0i64,
+    pub keyframe_percent: i64 = 0i64,
+    pub critical_percent: i64 = 0i64,
+}
+
+/// Constructs a `ParityProfile` from a resolved `planck.defaults.FECProfile`.
+pub fn ParityProfile.from_defaults(f: planck.defaults.FECProfile) -> ParityProfile {
+    ParityProfile {
+        adaptive: f.adaptive,
+        min_percent: f.min_parity_percent,
+        keyframe_percent: f.keyframe_parity_percent,
+        critical_percent: f.critical_parity_percent,
+    }
+}
+
+/// Value-type parity policy combining an optional adaptive loss rate with a fixed minimum floor.
+/// Implements `planck.fec.ParityPolicy` with zero allocations.
+@derive(Copy, Show)
+pub struct FloorPolicy {
+    pub adaptive: bool = true,
+    pub loss: f64 = 0.0,
+    pub target: f64 = 1e-3,
+    pub max_ratio: f64 = 1.0,
+    pub min_percent: i64 = 0i64,
+}
+
+pub fn FloorPolicy.fixed(percent: i64) -> FloorPolicy {
+    FloorPolicy {
+        adaptive: false,
+        loss: 0.0,
+        target: 1e-3,
+        max_ratio: 1.0,
+        min_percent: percent,
+    }
+}
+
+pub fn FloorPolicy.adaptive_with_floor(loss: f64, min_percent: i64) -> FloorPolicy {
+    FloorPolicy {
+        adaptive: true,
+        loss,
+        target: 1e-3,
+        max_ratio: 1.0,
+        min_percent,
+    }
+}
+
+impl planck.fec.ParityPolicy for FloorPolicy {
+    fn parity(p: Self, data: u64) -> u64 {
+        if data >= planck.fec.MAX_SHARDS {
+            return 0u64
+        }
+        let floor_p = planck.fec.fixed(p.min_percent).parity(data)
+        if !p.adaptive || p.loss <= 0.0 {
+            return floor_p
+        }
+        let limit = planck.fec.MAX_SHARDS - data
+        if p.max_ratio > 0.0 {
+            let cap = std.f64.ceil(data.to_f64() * p.max_ratio).to_u64()
+            limit = std.num.min(limit, cap)
+        }
+        if limit == 0u64 {
+            return floor_p
+        }
+        if p.loss >= 1.0 {
+            return std.num.max(floor_p, limit)
+        }
+        let adapt_p = limit
+        for k in 0u64..limit {
+            if planck.fec.binomial_tail_above(data + k, k, p.loss) < p.target {
+                adapt_p = k
+                break
+            }
+        }
+        std.num.max(floor_p, adapt_p)
+    }
+}
+
+/// Inputs passed to a server's stream profile resolver when both peers negotiate capabilities.
+@derive(Eq, Show)
+pub struct ResolveRequest {
+    pub client_caps: Vec<u8> = [],
+    pub peer_ip: std.sys.IpAddr = std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST),
+    pub path: planck.ratectl.Path = .Unknown,
+    pub max_datagram: u64 = planck.wire.MAX_DATAGRAM,
+    pub requested: planck.wire.SessionConfig = planck.wire.SessionConfig {},
+    pub client_features: u32 = 0u32,
+}
+
+/// Resolved session configuration, profile JSON, and transport tuning returned by a resolver.
+pub struct ResolveResult {
+    pub config: planck.wire.SessionConfig = planck.wire.SessionConfig {},
+    pub profile_json: Vec<u8> = [],
+    pub max_bitrate_kbps: i64 = 0i64,
+    pub parity: ParityProfile = ParityProfile {},
+    pub pacing: Option<planck.transport_core.Pacing> = .None,
+}
+
+/// Builds a `SessionConfig` from a `planck.defaults.ResolvedProfile`, keeping audio parameters
+/// from `requested`.
+pub fn session_config_from_profile(
+    prof: planck.defaults.ResolvedProfile,
+    requested: planck.wire.SessionConfig,
+) -> planck.wire.SessionConfig {
+    let codec = defaults_codec_to_wire(prof.codec)
+    let chroma: planck.wire.Chroma = if prof.chroma444 { .Yuv444 } else { .Yuv420 }
+    let slices: u8 = if prof.slices > 0i64 { prof.slices.to_u8() } else { requested.slices }
+    planck.wire.SessionConfig {
+        codec: if codec is .Unknown(0u8) { requested.codec } else { codec },
+        chroma,
+        width: if prof.width > 0i64 { prof.width.to_u16() } else { requested.width },
+        height: if prof.height > 0i64 { prof.height.to_u16() } else { requested.height },
+        fps: if prof.fps > 0i64 { prof.fps.to_u16() } else { requested.fps },
+        bitrate_kbps: if prof.bitrate_kbps > 0i64 { prof.bitrate_kbps.to_u32() } else { requested.bitrate_kbps },
+        slices,
+        sub_frame: prof.sub_frame,
+        audio_sample_rate: requested.audio_sample_rate,
+        audio_channels: requested.audio_channels,
+    }
+}
+
+/// Selects the per-frame parity policy given `profile`, current adaptive `loss`, and `info`.
+/// Mirrors Go `transport.Session.parityFor` (keyframe floor, recovery/critical floor, min floor).
+pub fn select_frame_policy(
+    profile: ParityProfile,
+    adaptive_loss: f64,
+    info: planck.wire.VideoInfo,
+) -> FloorPolicy {
+    let floor_pct = profile.min_percent
+    if info.keyframe && profile.keyframe_percent > floor_pct {
+        floor_pct = profile.keyframe_percent
+    }
+    if (info.keyframe || info.recovery) && profile.critical_percent > floor_pct {
+        floor_pct = profile.critical_percent
+    }
+    if profile.adaptive {
+        FloorPolicy.adaptive_with_floor(adaptive_loss, floor_pct)
+    } else {
+        FloorPolicy.fixed(floor_pct)
+    }
+}

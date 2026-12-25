@@ -1,0 +1,401 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Planck v1 transport client (`ClientConfig`, `dial`): mTLS QUIC connect, Hello/feature
+/// negotiation, paired or mutual-PIN auth (`EXPORTER-planck-pair-v1`), optional Capabilities/
+/// Profile exchange, `SessionConfig`/`SessionReady`, media AEAD key derivation
+/// (`EXPORTER-planck-media-v1`), and UDP media bring-up (`wait_media`).
+namespace planck.transport
+
+/// Client dial configuration (port of Go `transport.ClientConfig`).
+pub struct ClientConfig {
+    pub identity: planck.quic_mtls.Identity,
+    pub host_policy: planck.quic_mtls.HostPolicy,
+    pub name: str = "planck-client",
+    pub pin: str = "",
+    pub session_config: planck.wire.SessionConfig = planck.wire.SessionConfig {
+        codec: .H264,
+        chroma: .Yuv420,
+        width: 1920u16,
+        height: 1080u16,
+        fps: 60u16,
+        bitrate_kbps: 20_000u32,
+        slices: 4u8,
+        sub_frame: false,
+        audio_sample_rate: 48_000u32,
+        audio_channels: 2u8,
+    },
+    pub suite: planck.transport_core.Suite = .Aes128Gcm,
+    pub capabilities_json: Vec<u8> = [],
+    pub calibration: bool = false,
+    pub disable_files: bool = false,
+    pub lan_path: bool = true,
+    pub extra_features: u32 = 0u32,
+    pub handshake_timeout_ms: u64 = 10_000u64,
+    pub media_timeout_ms: u64 = 5_000u64,
+    pub skip_wait_media: bool = false,
+    pub transport: planck.quic_mtls.TransportConfig = planck.quic_mtls.TransportConfig {},
+}
+
+priv fn client_read_control_msg(
+    mut cli: planck.quic_mtls.Client,
+    sid: planck.quic_mtls.StreamId,
+    mut buf: ControlBuf,
+    deadline_ns: u64,
+) -> planck.wire.Message needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if buf.next_message()? is .Some(msg) {
+            return msg
+        }
+        tmp.clear()
+        let rd = cli.stream_read(sid, mut tmp, 16_384u64) catch { e => fail map_quic_err(move e) }
+        if rd.bytes_read > 0u64 {
+            buf.push(tmp.view_of())
+            if buf.next_message()? is .Some(msg) {
+                return msg
+            }
+        }
+        if rd.fin {
+            fail .Closed
+        }
+        let now = planck.transport_core.mono_ns()
+        if now >= deadline_ns {
+            fail .Timeout
+        }
+        let rem_ms = (deadline_ns - now) / 1_000_000u64
+        let wait_ms = if rem_ms == 0u64 { 1u64 } else if rem_ms > 10u64 { 10u64 } else { rem_ms }
+        let drv_res = try cli.drive_once(wait_ms)
+        if drv_res is .Err(qe) {
+            // Drain any last stream bytes (e.g. AuthResponse/Goodbye) before surfacing close error
+            tmp.clear()
+            if (try cli.stream_read(sid, mut tmp, 16_384u64)) is .Ok(r2) && r2.bytes_read > 0u64 {
+                buf.push(tmp.view_of())
+                if buf.next_message()? is .Some(msg) {
+                    return msg
+                }
+            }
+            fail map_quic_err(move qe)
+        }
+        if cli.is_closed() {
+            // Drain any last bytes that arrived before CONNECTION_CLOSE
+            tmp.clear()
+            if (try cli.stream_read(sid, mut tmp, 16_384u64)) is .Ok(r2) && r2.bytes_read > 0u64 {
+                buf.push(tmp.view_of())
+                if buf.next_message()? is .Some(msg) {
+                    return msg
+                }
+            }
+            fail .Closed
+        }
+    }
+}
+
+priv fn client_write_control_msg(
+    mut cli: planck.quic_mtls.Client,
+    sid: planck.quic_mtls.StreamId,
+    msg: planck.wire.Message,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let frame = encode_control_frame(msg)?
+    cli.stream_write_all(sid, frame.view_of(), false) catch { e => fail map_quic_err(move e) }
+}
+
+priv linear struct DialReady {
+    session_id: u64,
+    peer_name: str,
+    peer_fingerprint: [u8; 32],
+    peer_identity: str,
+    local_features: u32,
+    peer_features: u32,
+    config: planck.wire.SessionConfig,
+    shard_size: u64,
+    max_datagram: u64,
+    peer_caps: Vec<u8>,
+    profile_json: Vec<u8>,
+    path: planck.ratectl.Path,
+    remote_media: std.sys.SocketAddr,
+    media_sock: planck.transport_core.MediaUdpSocket,
+    sealer: planck.transport_core.Sealer,
+    opener: planck.transport_core.Opener,
+    control_stream: planck.quic_mtls.StreamId,
+    control_buf: ControlBuf,
+}
+
+/// Dials a Planck v1 host at `remote`, completes the mTLS QUIC + Hello/Auth/Caps/SessionReady
+/// handshake, derives media AEAD keys via `EXPORTER-planck-media-v1`, binds a tuned UDP media
+/// socket, and completes UDP media bring-up (`wait_media`) unless `cfg.skip_wait_media` is set.
+pub fn dial(
+    remote: std.sys.SocketAddr,
+    cfg: ClientConfig,
+) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let deadline_ns = std.u64.saturating_add(
+        planck.transport_core.mono_ns(),
+        cfg.handshake_timeout_ms * 1_000_000u64,
+    )
+    let quic_cfg = planck.quic_mtls.ClientConfig {
+        identity: cfg.identity.clone(),
+        host_policy: cfg.host_policy,
+        alpn: [CONTROL_ALPN],
+        server_name: "",
+        transport: cfg.transport.clone(),
+    }
+    let cli = planck.quic_mtls.Client.connect(remote, quic_cfg) catch { e => fail map_quic_err(move e) }
+    let init_res: Result<DialReady, Error> = try {
+        let peer_fp = cli.peer_cert_fingerprint() catch { e => fail map_quic_err(move e) }
+        let sid = cli.open_bidi_stream() catch { e => fail map_quic_err(move e) }
+        let cbuf = ControlBuf.new()
+
+        // 1. Hello exchange
+        let with_local_caps = cfg.capabilities_json.len() > 0u64
+        let local_features = build_features(FeatureOptions {
+            with_caps: with_local_caps,
+            lan_datagram: cfg.lan_path && lan_datagram_ok(remote.ip()),
+            calibration: true,
+            disable_files: cfg.disable_files,
+            extra: cfg.extra_features,
+        })
+        client_write_control_msg(mut cli, sid, .Hello(planck.wire.Hello {
+            version: planck.wire.VERSION,
+            role: .Client,
+            name: cfg.name.clone(),
+            features: local_features,
+        }))?
+
+        let host_hello = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+            .Hello(h) => h,
+            .Goodbye(g) => fail Error.ClosedByPeer { reason: g.reason, message: g.message },
+            _ => fail Error.Protocol { detail: "expected Host Hello" },
+        }
+        if host_hello.version != planck.wire.VERSION || !(host_hello.role is .Host) {
+            fail Error.Protocol { detail: "unexpected Host Hello version or role" }
+        }
+        if cfg.calibration && !has_feature(host_hello.features, planck.wire.FEATURE_CALIBRATION) {
+            match try client_write_control_msg(mut cli, sid, .Goodbye(planck.wire.Goodbye {
+                reason: .Normal,
+                message: "calibration needs a newer host",
+            })) {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+            fail .CalibrationUnsupported
+        }
+
+        // 2. Auth (Paired or mutual PIN proof)
+        let use_pin = cfg.pin.len() > 0u64
+        let pair_ekm = std.bytes.Bytes.new()
+        let client_proof: [u8; 32] = [0u8; 32]
+        if use_pin {
+            pair_ekm = cli.export_keying_material(
+                planck.transport_core.PAIR_EXPORTER_LABEL,
+                .None,
+                planck.transport_core.PAIR_EXPORTER_LEN,
+            ) catch { e => fail map_quic_err(move e) }
+            client_proof = planck.transport_core.pin_proof(
+                pair_ekm.view_of(),
+                cfg.pin,
+                .Client,
+            ) catch { e => fail map_aead_err(move e) }
+        }
+        client_write_control_msg(mut cli, sid, .AuthRequest(planck.wire.AuthRequest {
+            method: if use_pin { .Pin } else { .Paired },
+            device_name: cfg.name.clone(),
+            pin_proof: client_proof,
+        }))?
+
+        let auth_resp = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+            .AuthResponse(r) => r,
+            .Goodbye(g) => fail Error.ClosedByPeer { reason: g.reason, message: g.message },
+            _ => fail Error.Protocol { detail: "expected AuthResponse" },
+        }
+        match auth_resp.status {
+            .Ok => ()
+            .PinRequired => fail .PinRequired,
+            .Denied | .Unknown(_) => fail Error.AuthDenied { message: auth_resp.message },
+        }
+        if use_pin {
+            let want_host = planck.transport_core.pin_proof(
+                pair_ekm.view_of(),
+                cfg.pin,
+                .Host,
+            ) catch { e => fail map_aead_err(move e) }
+            if !planck.transport_core.proof_equal(auth_resp.pin_proof, want_host) {
+                fail .HostPinMismatch
+            }
+        }
+
+        // 3. Optional Capabilities exchange
+        let with_caps = with_local_caps && has_feature(host_hello.features, planck.wire.FEATURE_CAPABILITIES)
+        let peer_caps: Vec<u8> = []
+        if with_caps {
+            client_write_control_msg(mut cli, sid, .Capabilities(planck.wire.Capabilities {
+                role: .Client,
+                json: cfg.capabilities_json.clone(),
+            }))?
+            match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+                .Capabilities(c) => { peer_caps = move c.json }
+                .Goodbye(g) => fail Error.ClosedByPeer { reason: g.reason, message: g.message },
+                _ => fail Error.Protocol { detail: "expected Host Capabilities" },
+            }
+        }
+
+        // 4. SessionConfig -> SessionReady (+ optional Profile)
+        client_write_control_msg(mut cli, sid, .SessionConfig(cfg.session_config))?
+        let ready = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+            .SessionReady(r) => r,
+            .Goodbye(g) => {
+                if g.reason is .ProtocolError && (cfg.session_config.codec is .PyroWave) && !with_caps {
+                    fail .PyroWaveNeedsCaps
+                }
+                fail Error.ClosedByPeer { reason: g.reason, message: g.message }
+            }
+            _ => fail Error.Protocol { detail: "expected SessionReady" },
+        }
+        if ready.media_port == 0u16
+            || ready.shard_size < 64u16
+            || ready.shard_size.to_u64() + planck.wire.VIDEO_HEADER_LEN + planck.transport_core.AEAD_OVERHEAD > 65_507u64
+        {
+            fail Error.Protocol { detail: "invalid SessionReady media_port or shard_size" }
+        }
+
+        let profile_json: Vec<u8> = []
+        if with_caps {
+            match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+                .Profile(p) => { profile_json = move p.json }
+                .Goodbye(g) => fail Error.ClosedByPeer { reason: g.reason, message: g.message },
+                _ => fail Error.Protocol { detail: "expected Host Profile" },
+            }
+        }
+
+        // 5. Derive media AEAD keys (EXPORTER-planck-media-v1)
+        let ctx = planck.transport_core.media_exporter_context(cfg.suite)
+        let media_ekm = cli.export_keying_material(
+            planck.transport_core.MEDIA_EXPORTER_LABEL_V1,
+            .Some(ctx),
+            planck.transport_core.media_exporter_len(cfg.suite),
+        ) catch { e => fail map_quic_err(move e) }
+        let keys = planck.transport_core.derive_media_keys_for_suite(
+            cfg.suite,
+            media_ekm.view_of(),
+        ) catch { e => fail map_aead_err(move e) }
+        let sealer = planck.transport_core.Sealer.new(keys.client_to_server) catch {
+            e => {
+                keys.wipe()
+                fail map_aead_err(move e)
+            }
+        }
+        let opener = planck.transport_core.Opener.new(keys.server_to_client) catch {
+            e => {
+                keys.wipe()
+                sealer.wipe()
+                fail map_aead_err(move e)
+            }
+        }
+        keys.wipe()
+
+        // 6. Bind UDP media socket matching remote address family
+        let bind_addr = match remote {
+            .V4 { .. } => std.sys.SocketAddr.unspecified(0u16),
+            .V6 { .. } => std.sys.SocketAddr.unspecified_v6(0u16),
+        }
+        let media_sock = planck.transport_core.MediaUdpSocket.bind(bind_addr) catch {
+            e => {
+                sealer.wipe()
+                opener.wipe()
+                fail map_udp_err(move e)
+            }
+        }
+
+        let remote_media = remote.with_port(ready.media_port)
+        let max_dgram = ready.shard_size.to_u64()
+            + planck.transport_core.AEAD_OVERHEAD
+            + planck.wire.VIDEO_HEADER_LEN
+        let path = planck.ratectl.classify_addr(remote.ip())
+
+        .Ok(DialReady {
+            session_id: ready.session_id,
+            peer_name: host_hello.name,
+            peer_fingerprint: peer_fp,
+            peer_identity: auth_resp.identity,
+            local_features,
+            peer_features: host_hello.features,
+            config: ready.config,
+            shard_size: ready.shard_size.to_u64(),
+            max_datagram: max_dgram,
+            peer_caps: move peer_caps,
+            profile_json: move profile_json,
+            path,
+            remote_media,
+            media_sock: move media_sock,
+            sealer: move sealer,
+            opener: move opener,
+            control_stream: sid,
+            control_buf: move cbuf,
+        })
+    } catch { e => .Err(move e) }
+    let sess = match move init_res {
+        .Ok(r) => {
+            let DialReady {
+                session_id,
+                peer_name,
+                peer_fingerprint,
+                peer_identity,
+                local_features,
+                peer_features,
+                config,
+                shard_size,
+                max_datagram,
+                peer_caps,
+                profile_json,
+                path,
+                remote_media,
+                media_sock,
+                sealer,
+                opener,
+                control_stream,
+                control_buf,
+            } = move r
+            session_from_init(SessionInit {
+                session_id,
+                role: .Client,
+                peer_name: move peer_name,
+                peer_fingerprint,
+                peer_identity: move peer_identity,
+                local_features,
+                peer_features,
+                config,
+                shard_size,
+                max_datagram,
+                suite: cfg.suite,
+                peer_caps: move peer_caps,
+                profile_json: move profile_json,
+                path,
+                max_bitrate_kbps: 0i64,
+                parity_profile: ParityProfile {},
+                pacing: planck.transport_core.unpaced_pacing(),
+                remote_control_addr: remote,
+                remote_media: .Some(remote_media),
+                media_sock: move media_sock,
+                sealer: move sealer,
+                opener: move opener,
+                control: ControlConn.from_client(move cli),
+                control_stream,
+                control_buf: move control_buf,
+            })
+        }
+        .Err(e) => {
+            cli.destroy()
+            fail move e
+        }
+    }
+
+    if !cfg.skip_wait_media {
+        let wait_res: Result<(), Error> = try {
+            sess.wait_media(cfg.media_timeout_ms)?
+            .Ok(())
+        } catch { e => .Err(move e) }
+        if wait_res is .Err(e) {
+            sess.close(.Timeout, "media bring-up failed")
+            fail move e
+        }
+    }
+    sess
+}

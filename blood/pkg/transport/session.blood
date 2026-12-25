@@ -1,0 +1,455 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Full bidirectional Planck v1 media + control `Session` (core types, init, accessors, close):
+/// - Zero-allocation video frame/slice FEC + AEAD + `sendmmsg` batching + pacing (`session_send.blood`)
+/// - Zero-allocation `recvmmsg` + AEAD open + RS reassembly + partial frames (`session_recv.blood`)
+/// - Control, clipboard (`0x01`), file-transfer (`0x02`), probe bursts, pump (`session_control.blood`).
+namespace planck.transport
+
+priv const PING_INTERVAL_NS: u64 = 250_000_000u64
+priv const PLI_MIN_INTERVAL_NS: u64 = 200_000_000u64
+priv const WAIT_MEDIA_PING_INTERVAL_NS: u64 = 20_000_000u64
+priv const SENT_FRAME_RING: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+priv struct SentFrameRecord {
+    valid: bool = false,
+    frame_id: u32 = 0u32,
+    send_ts: i64 = 0i64,
+    bytes: u64 = 0u64,
+}
+
+/// Snapshot of live session media, FEC, clock-sync, and rate-control telemetry.
+@derive(Show)
+pub struct SessionStats {
+    pub packets_sent: u64 = 0u64,
+    pub bytes_sent: u64 = 0u64,
+    pub packets_received: u64 = 0u64,
+    pub bytes_received: u64 = 0u64,
+    pub packets_bad_aead: u64 = 0u64,
+    pub frames_sent: u64 = 0u64,
+    pub frames_complete: u64 = 0u64,
+    pub frames_recovered: u64 = 0u64,
+    pub frames_partial: u64 = 0u64,
+    pub frames_dropped: u64 = 0u64,
+    pub slices_ready: u64 = 0u64,
+    pub slices_recovered: u64 = 0u64,
+    pub rtt_ns: i64 = 0i64,
+    pub min_rtt_ns: i64 = 0i64,
+    pub clock_offset_ns: i64 = 0i64,
+    pub clock_ready: bool = false,
+    pub target_kbps: i64 = 0i64,
+    pub delivered_kbps: i64 = 0i64,
+    pub queue_delay_ns: i64 = 0i64,
+    pub fec_loss: f64 = 0.0,
+    pub socket_buffers: planck.transport_core.SocketBuffers = planck.transport_core.SocketBuffers { recv: 0u64, send: 0u64 },
+}
+
+/// Callback trait invoked by `Session.poll_media` / `Session.poll_control` / `Session.pump`.
+/// All methods have empty defaults so callers only implement the events they handle.
+pub trait SessionHandler {
+    fn on_video_frame(mut h: Self, meta: VideoFrameMeta, data: [u8]) {}
+    fn on_video_slice(mut h: Self, meta: VideoSliceMeta, data: [u8]) {}
+    fn on_audio(mut h: Self, hdr: planck.wire.AudioHeader, payload: [u8]) {}
+    fn on_input(mut h: Self, input: planck.wire.Input) {}
+    fn on_rumble(mut h: Self, rumble: planck.wire.Rumble) {}
+    fn on_control(mut h: Self, msg: planck.wire.Message) {}
+    fn on_pli(mut h: Self) {}
+    fn on_ref_invalidate(mut h: Self, inv: planck.wire.RefInvalidate) {}
+    fn on_bitrate(mut h: Self, target_kbps: i64, request_keyframe: bool) {}
+    fn on_frame_stats(mut h: Self, stats: planck.fec.FrameStats) {}
+    fn on_clipboard(mut h: Self, clip: planck.wire.Clip) {}
+    fn on_file(mut h: Self, file: ReceivedFile) {}
+    fn on_goodbye(mut h: Self, goodbye: planck.wire.Goodbye) {}
+    fn on_stream_switch(mut h: Self, stream: planck.wire.Stream) {}
+    fn on_probe_done(mut h: Self, train: ProbeTrain) {}
+}
+
+/// No-op `SessionHandler` for callers only sending or driving keepalives.
+@derive(Copy, Eq, Show)
+pub struct NoopHandler {}
+
+impl SessionHandler for NoopHandler {}
+
+@derive(Copy, Eq, Show)
+priv struct PendingUniStream {
+    id: planck.quic_mtls.StreamId,
+}
+
+priv struct ClipboardRxStream {
+    id: planck.quic_mtls.StreamId,
+    buf: ClipboardStreamBuf,
+    done: bool,
+}
+
+priv struct FileRxStream {
+    id: planck.quic_mtls.StreamId,
+    buf: std.bytes.Bytes,
+    done: bool,
+}
+
+/// Construction parameters passed internally by `client.blood` and `server_handshake.blood`.
+priv linear struct SessionInit {
+    session_id: u64,
+    role: planck.wire.Role,
+    peer_name: str,
+    peer_fingerprint: [u8; 32],
+    peer_identity: str,
+    local_features: u32,
+    peer_features: u32,
+    config: planck.wire.SessionConfig,
+    shard_size: u64,
+    max_datagram: u64,
+    suite: planck.transport_core.Suite,
+    peer_caps: Vec<u8>,
+    profile_json: Vec<u8>,
+    path: planck.ratectl.Path,
+    max_bitrate_kbps: i64,
+    parity_profile: ParityProfile,
+    pacing: planck.transport_core.Pacing,
+    remote_control_addr: std.sys.SocketAddr,
+    remote_media: Option<std.sys.SocketAddr>,
+    media_sock: planck.transport_core.MediaUdpSocket,
+    sealer: planck.transport_core.Sealer,
+    opener: planck.transport_core.Opener,
+    control: ControlConn,
+    control_stream: planck.quic_mtls.StreamId,
+    control_buf: ControlBuf,
+}
+
+/// Live bidirectional Planck v1 transport session (mTLS QUIC control + AEAD batched UDP media).
+pub linear struct Session {
+    pub session_id: u64,
+    pub role: planck.wire.Role,
+    pub peer_name: str,
+    pub peer_fingerprint: [u8; 32],
+    pub peer_identity: str,
+    pub local_features: u32,
+    pub peer_features: u32,
+    pub config: planck.wire.SessionConfig,
+    pub shard_size: u64,
+    pub max_datagram: u64,
+    pub suite: planck.transport_core.Suite,
+    pub peer_caps: Vec<u8>,
+    pub profile_json: Vec<u8>,
+    pub stream_epoch: u8,
+    pub path: planck.ratectl.Path,
+    pub remote_control_addr: std.sys.SocketAddr,
+    pub remote_media: Option<std.sys.SocketAddr>,
+
+    priv media_sock: planck.transport_core.MediaUdpSocket,
+    priv sealer: planck.transport_core.Sealer,
+    priv opener: planck.transport_core.Opener,
+    priv encoders: Vec<planck.fec.Encoder>,
+    priv send_train: SendTrain,
+    priv rx_batch: planck.transport_core.UdpRecvBatch,
+    priv rx_plain: std.bytes.Bytes,
+    priv audio_plain: std.bytes.Bytes,
+    priv small_plain: [u8; 64],
+    priv small_wire: [u8; 96],
+    priv reassembler: Reassembler,
+    priv pacer: planck.transport_core.Pacer,
+    priv pacing: planck.transport_core.Pacing,
+    priv impairer: Impairer,
+    priv fec_policy: planck.fec.Policy,
+    priv parity_profile: ParityProfile,
+    priv ratectl: planck.ratectl.Controller,
+    priv clock: ClockEstimator,
+    priv input_dedup: SeqWindow,
+    priv probe_collector: ProbeCollector,
+    priv sent_frames: [SentFrameRecord; 256],
+
+    priv next_frame_id: u32,
+    priv next_audio_seq: u32,
+    priv next_mic_seq: u32,
+    priv next_input_seq: u32,
+    priv next_rumble_seq: u32,
+    priv next_ping_seq: u32,
+    priv next_probe_train: u32,
+
+    priv last_send_trace: SendTrace,
+    priv last_ping_sent_ns: u64,
+    priv last_pli_sent_ns: u64,
+    priv last_pong_seq: u32,
+    priv last_pong_rtt_ns: i64,
+    priv has_pong: bool,
+    priv recent_loss: bool,
+    priv partial_video_enabled: bool,
+    priv has_pending_frame: bool,
+    priv pending_frame_info: planck.wire.VideoInfo,
+    priv has_delivered_frame: bool,
+    priv last_delivered_frame: u32,
+    priv media_ready: bool,
+    priv closed: bool,
+    priv close_reason: Option<Error>,
+
+    // Stats counters
+    priv packets_sent: u64,
+    priv bytes_sent: u64,
+    priv packets_received: u64,
+    priv bytes_received: u64,
+    priv packets_bad_aead: u64,
+    priv frames_sent: u64,
+
+    // Control & unidirectional QUIC streams
+    priv control: ControlConn,
+    priv control_stream: planck.quic_mtls.StreamId,
+    priv control_buf: ControlBuf,
+    priv control_rx_tmp: std.bytes.Bytes,
+    priv clip_tx_stream: Option<planck.quic_mtls.StreamId>,
+    priv pending_uni: Vec<PendingUniStream>,
+    priv clip_rx: Vec<ClipboardRxStream>,
+    priv file_rx: Vec<FileRxStream>,
+    priv pending_probe_done: Option<planck.wire.ProbeDone>,
+    priv probe_in_flight: bool,
+}
+
+priv fn session_from_init(move init: SessionInit) -> Session {
+    let SessionInit {
+        session_id,
+        role,
+        peer_name,
+        peer_fingerprint,
+        peer_identity,
+        local_features,
+        peer_features,
+        config,
+        shard_size,
+        max_datagram,
+        suite,
+        peer_caps,
+        profile_json,
+        path,
+        max_bitrate_kbps,
+        parity_profile,
+        pacing,
+        remote_control_addr,
+        remote_media,
+        media_sock,
+        sealer,
+        opener,
+        control,
+        control_stream,
+        control_buf,
+    } = move init
+
+    let rc_cfg = planck.ratectl.default_config()
+    if max_bitrate_kbps > 0i64 {
+        rc_cfg.max_kbps = max_bitrate_kbps
+    }
+    if config.bitrate_kbps > 0u32 {
+        rc_cfg.start_kbps = config.bitrate_kbps.to_i64()
+    }
+    let rc = planck.ratectl.Controller.new(rc_cfg)
+    rc.set_path(path)
+
+    let max_pkt = max_datagram + 64u64
+    Session {
+        session_id,
+        role,
+        peer_name,
+        peer_fingerprint,
+        peer_identity,
+        local_features,
+        peer_features,
+        config,
+        shard_size,
+        max_datagram,
+        suite,
+        peer_caps: move peer_caps,
+        profile_json: move profile_json,
+        stream_epoch: 0u8,
+        path,
+        remote_control_addr,
+        remote_media,
+
+        media_sock: move media_sock,
+        sealer: move sealer,
+        opener: move opener,
+        encoders: [planck.fec.Encoder.new(shard_size, 0u64, 0u64)],
+        send_train: SendTrain.new(max_pkt),
+        rx_batch: planck.transport_core.UdpRecvBatch.new(planck.transport_core.UDP_BATCH_MAX, 2048u64),
+        rx_plain: std.bytes.Bytes.with_capacity(2048u64),
+        audio_plain: std.bytes.Bytes.with_capacity(2048u64),
+        small_plain: [0u8; 64],
+        small_wire: [0u8; 96],
+        reassembler: Reassembler.new(shard_size),
+        pacer: planck.transport_core.Pacer.new(0.0),
+        pacing,
+        impairer: Impairer.new(Impairment {}),
+        fec_policy: planck.fec.Policy.new(),
+        parity_profile,
+        ratectl: move rc,
+        clock: ClockEstimator.new(),
+        input_dedup: SeqWindow.new(),
+        probe_collector: ProbeCollector.new(false),
+        sent_frames: [SentFrameRecord {}; 256],
+
+        next_frame_id: 0u32,
+        next_audio_seq: 0u32,
+        next_mic_seq: 0u32,
+        next_input_seq: 0u32,
+        next_rumble_seq: 0u32,
+        next_ping_seq: 0u32,
+        next_probe_train: 0u32,
+
+        last_send_trace: SendTrace {},
+        last_ping_sent_ns: 0u64,
+        last_pli_sent_ns: 0u64,
+        last_pong_seq: 0u32,
+        last_pong_rtt_ns: 0i64,
+        has_pong: false,
+        recent_loss: false,
+        partial_video_enabled: config.codec is .PyroWave,
+        has_pending_frame: false,
+        pending_frame_info: planck.wire.VideoInfo {},
+        has_delivered_frame: false,
+        last_delivered_frame: 0u32,
+        media_ready: false,
+        closed: false,
+        close_reason: .None,
+
+        packets_sent: 0u64,
+        bytes_sent: 0u64,
+        packets_received: 0u64,
+        bytes_received: 0u64,
+        packets_bad_aead: 0u64,
+        frames_sent: 0u64,
+
+        control: move control,
+        control_stream,
+        control_buf: move control_buf,
+        control_rx_tmp: std.bytes.Bytes.with_capacity(4096u64),
+        clip_tx_stream: .None,
+        pending_uni: [],
+        clip_rx: [],
+        file_rx: [],
+        pending_probe_done: .None,
+        probe_in_flight: false,
+    }
+}
+
+/// Returns the local UDP address bound for the session's media socket.
+pub fn Session.local_media_addr(s: Session) -> std.sys.SocketAddr {
+    s.media_sock.local_addr()
+}
+
+/// Returns `true` if `feature` was advertised by BOTH local and remote peers in Hello.
+@inline
+pub fn Session.negotiated_feature(s: Session, feature: u32) -> bool {
+    has_feature(s.local_features & s.peer_features, feature)
+}
+
+/// Returns `true` if the peer advertised `feature` in Hello.
+@inline
+pub fn Session.peer_has_feature(s: Session, feature: u32) -> bool {
+    has_feature(s.peer_features, feature)
+}
+
+/// Returns `true` once UDP media bring-up (`wait_media`) has succeeded.
+@inline
+pub fn Session.is_media_ready(s: Session) -> bool { s.media_ready }
+
+/// Returns `true` once the session has been closed locally or by the peer.
+@inline
+pub fn Session.is_closed(s: Session) -> bool { s.closed }
+
+/// Returns the last recorded per-frame/per-slice send trace timestamps (`encode_end_ns`, `send_end_ns`).
+@inline
+pub fn Session.last_send_trace(s: Session) -> SendTrace { s.last_send_trace }
+
+/// Returns the current RTT estimate in nanoseconds (`0` before the first Ping/Pong).
+@inline
+pub fn Session.rtt_ns(s: Session) -> i64 { s.clock.rtt_ns() }
+
+/// Returns the current clock offset (`remote - local`) in nanoseconds.
+@inline
+pub fn Session.clock_offset_ns(s: Session) -> i64 { s.clock.offset_ns() }
+
+/// Returns the rate controller's current target video bitrate in kbps.
+@inline
+pub fn Session.target_kbps(s: Session) -> i64 { s.ratectl.target_kbps() }
+
+/// Returns the adaptive FEC policy's current smoothed shard loss estimate.
+@inline
+pub fn Session.fec_loss(s: Session) -> f64 { s.fec_policy.loss() }
+
+/// Updates the session's network path classification and rate-control ceiling.
+pub fn Session.set_path(mut s: Session, path: planck.ratectl.Path) {
+    s.path = path
+    s.ratectl.set_path(path)
+}
+
+/// Updates the session's frame pacing policy.
+pub fn Session.set_pacing(mut s: Session, pacing: planck.transport_core.Pacing) {
+    s.pacing = pacing
+}
+
+/// Configures synthetic packet loss / jitter impairment on outgoing media datagrams.
+pub fn Session.set_impairment(mut s: Session, imp: Impairment) {
+    s.impairer = Impairer.new(imp)
+}
+
+/// Updates the session's FEC parity profile (adaptive vs fixed, min/keyframe/critical floors).
+pub fn Session.set_parity_profile(mut s: Session, profile: ParityProfile) {
+    s.parity_profile = profile
+}
+
+/// Enables or disables automatic partial-frame delivery for incomplete intra frames.
+pub fn Session.set_partial_video(mut s: Session, enabled: bool) {
+    s.partial_video_enabled = enabled
+}
+
+/// Returns a snapshot of current session telemetry.
+pub fn Session.stats(s: Session) -> SessionStats {
+    SessionStats {
+        packets_sent: s.packets_sent,
+        bytes_sent: s.bytes_sent,
+        packets_received: s.packets_received,
+        bytes_received: s.bytes_received,
+        packets_bad_aead: s.packets_bad_aead,
+        frames_sent: s.frames_sent,
+        frames_complete: s.reassembler.frames_complete,
+        frames_recovered: s.reassembler.frames_recovered,
+        frames_partial: s.reassembler.frames_partial,
+        frames_dropped: s.reassembler.frames_dropped,
+        slices_ready: s.reassembler.slices_ready,
+        slices_recovered: s.reassembler.slices_recovered,
+        rtt_ns: s.clock.rtt_ns(),
+        min_rtt_ns: s.clock.min_rtt_ns(),
+        clock_offset_ns: s.clock.offset_ns(),
+        clock_ready: s.clock.ready(),
+        target_kbps: s.ratectl.target_kbps(),
+        delivered_kbps: s.ratectl.delivered_kbps(),
+        queue_delay_ns: s.ratectl.queue_delay_ns(),
+        fec_loss: s.fec_policy.loss(),
+        socket_buffers: s.media_sock.socket_buffers(),
+    }
+}
+
+/// Gracefully closes the session: sends `Goodbye` on control (best-effort), closes the QUIC
+/// control link, wipes AEAD keys, and closes the UDP media socket.
+pub fn Session.close(
+    move s: Session,
+    reason: planck.wire.GoodbyeReason,
+    message: str,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if !s.closed {
+        let gb = try encode_control_frame(.Goodbye(planck.wire.Goodbye { reason, message: message.clone() }))
+        if gb is .Ok(frame) {
+            match try s.control.stream_write_all(s.control_stream, frame.view_of(), true) {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+            match try s.control.drive_once(2u64) {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+        }
+    }
+    let Session { media_sock, sealer, opener, control, .. } = move s
+    sealer.wipe()
+    opener.wipe()
+    media_sock.close()
+    control.close(planck.quic_mtls.ERR_NO_ERROR, message)
+}

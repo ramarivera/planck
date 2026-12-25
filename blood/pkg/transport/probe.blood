@@ -1,0 +1,212 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Route calibration probe bursts and receiver-side throughput/loss/jitter collector.
+/// Port of Go `pkg/transport/probe.go`.
+namespace planck.transport
+
+/// Parameters for a route calibration probe train.
+@derive(Copy, Eq, Show)
+pub struct ProbeSpec {
+    pub count: u32 = 0u32,
+    pub size: u16 = 0u16,
+    pub rate_kbps: u32 = 0u32,
+}
+
+/// One received probe datagram measurement.
+@derive(Copy, Eq, Show)
+pub struct ProbeSample {
+    pub index: u32 = 0u32,
+    pub sent_ts: i64 = 0i64,
+    pub recv_ts: i64 = 0i64,
+}
+
+/// Summary of one completed route calibration probe train.
+@derive(Show)
+pub struct ProbeTrain {
+    pub train: u32 = 0u32,
+    pub sent: u32 = 0u32,
+    pub received: u32 = 0u32,
+    pub size: u16 = 0u16,
+    pub send_ns: u64 = 0u64,
+    pub recv_ns: u64 = 0u64,
+    pub min_owd_ns: i64 = 0i64,
+    pub max_owd_ns: i64 = 0i64,
+    pub jitter_ns: i64 = 0i64,
+    pub loss_rate: f64 = 0.0,
+    pub delivered_kbps: i64 = 0i64,
+    pub send_kbps: i64 = 0i64,
+    pub reordered: u32 = 0u32,
+    pub duplicates: u32 = 0u32,
+    pub samples: Vec<ProbeSample> = [],
+}
+
+/// Receiver-side state collecting incoming `KIND_PROBE` datagrams for one train.
+pub struct ProbeCollector {
+    priv active: bool,
+    priv train_id: u32,
+    priv expected: u32,
+    priv size: u16,
+    priv received: u32,
+    priv first_recv_ns: i64,
+    priv last_recv_ns: i64,
+    priv min_owd_ns: i64,
+    priv max_owd_ns: i64,
+    priv has_owd: bool,
+    priv max_index: u32,
+    priv has_index: bool,
+    priv reordered: u32,
+    priv duplicates: u32,
+    priv seen: Vec<u64>,
+    priv samples: Vec<ProbeSample>,
+    priv keep_samples: bool,
+}
+
+pub fn ProbeCollector.new(keep_samples: bool) -> ProbeCollector {
+    ProbeCollector {
+        active: false,
+        train_id: 0u32,
+        expected: 0u32,
+        size: 0u16,
+        received: 0u32,
+        first_recv_ns: 0i64,
+        last_recv_ns: 0i64,
+        min_owd_ns: 0i64,
+        max_owd_ns: 0i64,
+        has_owd: false,
+        max_index: 0u32,
+        has_index: false,
+        reordered: 0u32,
+        duplicates: 0u32,
+        seen: [],
+        samples: [],
+        keep_samples,
+    }
+}
+
+/// Starts collecting a new probe train.
+pub fn ProbeCollector.begin(mut c: ProbeCollector, train_id: u32, count: u32, size: u16) {
+    c.active = true
+    c.train_id = train_id
+    c.expected = count
+    c.size = size
+    c.received = 0u32
+    c.first_recv_ns = 0i64
+    c.last_recv_ns = 0i64
+    c.min_owd_ns = 0i64
+    c.max_owd_ns = 0i64
+    c.has_owd = false
+    c.max_index = 0u32
+    c.has_index = false
+    c.reordered = 0u32
+    c.duplicates = 0u32
+    let words = (count.to_u64() + 63u64) / 64u64
+    c.seen.clear()
+    for _ in 0u64..words {
+        c.seen.push(0u64)
+    }
+    c.samples.clear()
+}
+
+pub fn ProbeCollector.is_active(c: ProbeCollector) -> bool { c.active }
+pub fn ProbeCollector.train_id(c: ProbeCollector) -> u32 { c.train_id }
+
+/// Records one incoming probe datagram header at local receive timestamp `recv_ns`.
+pub fn ProbeCollector.record(
+    mut c: ProbeCollector,
+    hdr: planck.wire.ProbeHeader,
+    pkt_bytes: u16,
+    recv_ns: i64,
+    clock: ClockEstimator,
+) {
+    if !c.active || hdr.train != c.train_id {
+        return
+    }
+    let idx = hdr.index.to_u64()
+    let word = idx / 64u64
+    let bit = 1u64 << (idx % 64u64)
+    if word < c.seen.len() {
+        if (c.seen[word] & bit) != 0u64 {
+            c.duplicates += 1u32
+            return
+        }
+        c.seen[word] = c.seen[word] | bit
+    }
+    if c.size == 0u16 {
+        c.size = pkt_bytes
+    }
+    if c.received == 0u32 {
+        c.first_recv_ns = recv_ns
+    }
+    c.last_recv_ns = recv_ns
+    c.received += 1u32
+
+    if c.has_index && hdr.index < c.max_index {
+        c.reordered += 1u32
+    }
+    if !c.has_index || hdr.index > c.max_index {
+        c.max_index = hdr.index
+        c.has_index = true
+    }
+
+    let local_sent = if clock.ready() { clock.to_local(hdr.sent_ts) } else { hdr.sent_ts }
+    let owd = recv_ns - local_sent
+    if !c.has_owd {
+        c.min_owd_ns = owd
+        c.max_owd_ns = owd
+        c.has_owd = true
+    } else {
+        if owd < c.min_owd_ns { c.min_owd_ns = owd }
+        if owd > c.max_owd_ns { c.max_owd_ns = owd }
+    }
+
+    if c.keep_samples {
+        c.samples.push(ProbeSample { index: hdr.index, sent_ts: hdr.sent_ts, recv_ts: recv_ns })
+    }
+}
+
+/// Finalizes the active train using the host's `ProbeDone` metadata (`sent`, `send_ns`).
+pub fn ProbeCollector.finish(mut c: ProbeCollector, sent: u32, send_ns: u64) -> ProbeTrain {
+    c.active = false
+    let recv_span: u64 = if c.received >= 2u32 && c.last_recv_ns > c.first_recv_ns {
+        (c.last_recv_ns - c.first_recv_ns).to_u64()
+    } else {
+        0u64
+    }
+    let denom = if sent > 0u32 { sent } else { c.expected }
+    let loss_rate: f64 = if denom == 0u32 {
+        0.0
+    } else {
+        let got = std.num.min(c.received, denom)
+        1.0 - got.to_f64() / denom.to_f64()
+    }
+    let delivered_kbps: i64 = if c.received >= 2u32 && recv_span > 0u64 {
+        let wire_bytes = (c.received - 1u32).to_f64() * c.size.to_f64()
+        (wire_bytes * 8.0 * 1_000_000.0 / recv_span.to_f64()).to_i64()
+    } else {
+        0i64
+    }
+    let send_kbps: i64 = if sent >= 2u32 && send_ns > 0u64 {
+        let wire_bytes = (sent - 1u32).to_f64() * c.size.to_f64()
+        (wire_bytes * 8.0 * 1_000_000.0 / send_ns.to_f64()).to_i64()
+    } else {
+        0i64
+    }
+    let jitter_ns = if c.has_owd { c.max_owd_ns - c.min_owd_ns } else { 0i64 }
+    ProbeTrain {
+        train: c.train_id,
+        sent,
+        received: c.received,
+        size: c.size,
+        send_ns,
+        recv_ns: recv_span,
+        min_owd_ns: c.min_owd_ns,
+        max_owd_ns: c.max_owd_ns,
+        jitter_ns,
+        loss_rate,
+        delivered_kbps,
+        send_kbps,
+        reordered: c.reordered,
+        duplicates: c.duplicates,
+        samples: std.mem.take(mut c.samples),
+    }
+}

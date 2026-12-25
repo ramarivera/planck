@@ -1,0 +1,275 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Zero-allocation UDP send batching (`SendTrain`), per-frame send trace timestamps, and
+/// video reassembly + partial-frame + reference-invalidation state over `planck.fec`.
+namespace planck.transport
+
+/// Per-frame / per-slice transmission trace timestamps (for `PLANCK_TRACE_*` telemetry).
+@derive(Copy, Eq, Show)
+pub struct SendTrace {
+    pub frame_id: u32 = 0u32,
+    pub slice_index: u8 = 0u8,
+    pub encode_end_ns: u64 = 0u64,
+    pub send_end_ns: u64 = 0u64,
+    pub packets: u64 = 0u64,
+    pub bytes: u64 = 0u64,
+}
+
+/// Reusable 64-datagram contiguous batch buffer for zero-alloc `Sealer -> sendmmsg` transmission.
+/// Packets are sealed directly into `buf` in strict AEAD sequence order and flushed in one
+/// `MediaUdpSocket.send_batch` syscall.
+pub struct SendTrain {
+    priv buf: std.bytes.Bytes,
+    priv lens: Vec<u32>,
+    priv count: u64,
+    priv used: u64,
+    priv max_pkt: u64,
+}
+
+pub fn SendTrain.new(max_pkt: u64) -> SendTrain {
+    let mp = if max_pkt < 64u64 { 2048u64 } else { max_pkt }
+    let cap = planck.transport_core.UDP_BATCH_MAX
+    let lens: Vec<u32> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        lens.push(0u32)
+    }
+    SendTrain {
+        buf: std.bytes.Bytes.zeroed(cap * mp),
+        lens: move lens,
+        count: 0u64,
+        used: 0u64,
+        max_pkt: mp,
+    }
+}
+
+@inline
+pub fn SendTrain.len(t: SendTrain) -> u64 { t.count }
+
+@inline
+pub fn SendTrain.is_empty(t: SendTrain) -> bool { t.count == 0u64 }
+
+@inline
+pub fn SendTrain.is_full(t: SendTrain) -> bool {
+    t.count >= planck.transport_core.UDP_BATCH_MAX
+}
+
+/// Seals `plain` directly into the next contiguous slot of `t` without heap allocation.
+/// Returns the sealed packet byte length.
+@inline
+pub fn SendTrain.seal_append(
+    mut t: SendTrain,
+    mut sealer: planck.transport_core.Sealer,
+    plain: [u8],
+) -> u64 fails { Error } {
+    let need = plain.len() + planck.transport_core.AEAD_OVERHEAD
+    let end = t.used + need
+    if end > t.buf.len() {
+        t.buf.resize(end, 0u8)
+    }
+    let written = sealer.seal_into(plain, mut t.buf.slice_mut(t.used, end)) catch {
+        e => fail map_aead_err(move e)
+    }
+    t.lens[t.count] = written.to_u32()
+    t.count += 1u64
+    t.used += written
+    written
+}
+
+/// Flushes all queued sealed packets to `remote` in a single batched UDP syscall.
+pub fn SendTrain.flush(
+    mut t: SendTrain,
+    sock: planck.transport_core.MediaUdpSocket,
+    remote: std.sys.SocketAddr,
+) -> u64 needs { planck.transport_core.Native } fails { Error } {
+    if t.count == 0u64 {
+        return 0u64
+    }
+    let cnt = t.count
+    let used = t.used
+    t.count = 0u64
+    t.used = 0u64
+    sock.send_batch(remote, t.buf.view_of()[0..used], t.lens.view_of()[0..cnt]) catch {
+        e => fail map_udp_err(move e)
+    }
+}
+
+/// Flushes queued packets through `impairer` (dropping or delaying packets deterministically).
+/// Immediate packets are still batched in one `send_batch` call when possible.
+pub fn SendTrain.flush_impaired(
+    mut t: SendTrain,
+    sock: planck.transport_core.MediaUdpSocket,
+    remote: std.sys.SocketAddr,
+    mut impairer: Impairer,
+    now_ns: u64,
+) -> u64 needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if t.count == 0u64 {
+        return 0u64
+    }
+    let cnt = t.count
+    let used = t.used
+    t.count = 0u64
+    t.used = 0u64
+    let sent: u64 = 0u64
+    let off: u64 = 0u64
+    let v = t.buf.view_of()[0..used]
+    for i in 0u64..cnt {
+        let plen = t.lens[i].to_u64()
+        let pkt = v[off..off + plen]
+        off += plen
+        match impairer.decide(now_ns) {
+            .None => ()
+            .Some(due) => {
+                if due <= now_ns && impairer.pending() == 0u64 {
+                    let _ = sock.send_to(remote, pkt) catch { e => fail map_udp_err(move e) }
+                    sent += 1u64
+                } else {
+                    impairer.enqueue(due, pkt)
+                }
+            }
+        }
+    }
+    sent
+}
+
+/// Metadata attached to a delivered video frame (complete or partial).
+@derive(Copy, Eq, Show)
+pub struct VideoFrameMeta {
+    pub info: planck.wire.VideoInfo = planck.wire.VideoInfo {},
+    pub recovered: bool = false,
+    pub partial: bool = false,
+    pub missing_shards: u64 = 0u64,
+    pub bytes: u64 = 0u64,
+    pub arrival_ts: i64 = 0i64,
+}
+
+/// Metadata attached to a delivered video slice (sub-frame / multi-slice path).
+@derive(Copy, Eq, Show)
+pub struct VideoSliceMeta {
+    pub info: planck.wire.VideoInfo = planck.wire.VideoInfo {},
+    pub slice_index: u64 = 0u64,
+    pub recovered: bool = false,
+    pub frame_complete: bool = false,
+    pub frame_bytes: u64 = 0u64,
+    pub arrival_ts: i64 = 0i64,
+}
+
+/// Outcome of pushing one decrypted video shard into `Reassembler`.
+@derive(Eq, Show)
+pub struct ShardOutcome {
+    pub info: planck.wire.VideoInfo = planck.wire.VideoInfo {},
+    pub slice_ready: bool = false,
+    pub slice_index: u64 = 0u64,
+    pub recovered: bool = false,
+    pub frame_complete: bool = false,
+    pub frame_bytes: u64 = 0u64,
+    pub has_evicted: bool = false,
+    pub evicted: planck.fec.FrameStats = planck.fec.FrameStats {},
+}
+
+/// Stateful transport-level video reassembler wrapping `planck.fec.Decoder` with reusable
+/// frame assembly buffer and statistics counters.
+pub struct Reassembler {
+    pub decoder: planck.fec.Decoder,
+    pub frame_buf: std.bytes.Bytes,
+    pub frames_complete: u64,
+    pub frames_recovered: u64,
+    pub frames_partial: u64,
+    pub frames_dropped: u64,
+    pub slices_ready: u64,
+    pub slices_recovered: u64,
+    pub shards_received: u64,
+    priv last_frame_recovered: bool,
+    priv last_frame_id: u32,
+}
+
+pub fn Reassembler.new(shard_size: u64) -> Reassembler {
+    Reassembler {
+        decoder: planck.fec.Decoder.new(shard_size),
+        frame_buf: std.bytes.Bytes.with_capacity(262_144u64),
+        frames_complete: 0u64,
+        frames_recovered: 0u64,
+        frames_partial: 0u64,
+        frames_dropped: 0u64,
+        slices_ready: 0u64,
+        slices_recovered: 0u64,
+        shards_received: 0u64,
+        last_frame_recovered: false,
+        last_frame_id: 0u32,
+    }
+}
+
+/// Consumes one decrypted video shard datagram (`KIND_VIDEO`), updating stats and queueing any
+/// evicted frame stats for `pop_finalized()`.
+pub fn Reassembler.push(mut r: Reassembler, plain: [u8]) -> ShardOutcome fails { Error } {
+    r.shards_received += 1u64
+    let pr = r.decoder.push(plain) catch { e => fail map_fec_err(e) }
+    let info = fec_to_wire_video_info(pr.info)
+    if pr.slice_ready {
+        r.slices_ready += 1u64
+        if pr.recovered {
+            r.slices_recovered += 1u64
+        }
+        if r.last_frame_id != info.frame_id {
+            r.last_frame_id = info.frame_id
+            r.last_frame_recovered = pr.recovered
+        } else if pr.recovered {
+            r.last_frame_recovered = true
+        }
+    }
+    let frame_rec = false
+    if pr.frame_complete {
+        r.frames_complete += 1u64
+        frame_rec = r.last_frame_recovered || pr.recovered
+        if frame_rec {
+            r.frames_recovered += 1u64
+        }
+    }
+    ShardOutcome {
+        info,
+        slice_ready: pr.slice_ready,
+        slice_index: pr.slice_index,
+        recovered: if pr.frame_complete { frame_rec } else { pr.recovered },
+        frame_complete: pr.frame_complete,
+        frame_bytes: pr.frame_bytes,
+        has_evicted: false,
+        evicted: planck.fec.FrameStats {},
+    }
+}
+
+/// Returns a zero-copy view of a ready slice.
+pub fn Reassembler.slice(r: Reassembler, frame_id: u32, slice: u64) -> Option<[u8]> from { r } {
+    r.decoder.slice(frame_id, slice)
+}
+
+/// Reassembles a complete frame into `r.frame_buf` (cleared first) and returns `true` on success.
+pub fn Reassembler.assemble_frame(mut r: Reassembler, frame_id: u32) -> bool {
+    r.frame_buf.clear()
+    r.decoder.append_frame(mut r.frame_buf, frame_id)
+}
+
+/// Reassembles whatever data shards are present for `frame_id` into `r.frame_buf`, filling missing
+/// shards with zeros. Returns `(missing_shards, ok)`.
+pub fn Reassembler.assemble_partial(mut r: Reassembler, frame_id: u32) -> (u64, bool) {
+    r.frame_buf.clear()
+    let (missing, ok) = r.decoder.append_partial(mut r.frame_buf, frame_id)
+    if ok {
+        r.frames_partial += 1u64
+    }
+    (missing, ok)
+}
+
+/// Pops the oldest finalized `FrameStats` evicted from the reassembly window.
+pub fn Reassembler.pop_finalized(mut r: Reassembler) -> Option<planck.fec.FrameStats> {
+    let st = r.decoder.pop_finalized()
+    if st is .Some(s) {
+        if !s.complete {
+            r.frames_dropped += 1u64
+        }
+    }
+    st
+}
+
+/// Flushes all open frames out of the decoder window.
+pub fn Reassembler.flush(mut r: Reassembler) {
+    r.decoder.flush()
+}

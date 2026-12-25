@@ -1,0 +1,754 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Live loopback tests for capabilities/PyroWave, FEC recovery under loss, concurrency/handshake
+/// limits, ChaCha20-Poly1305, WAN MTU negotiation, and zero-allocation hot-path invariants.
+namespace planck.transport
+
+@derive(Copy, Eq, Show)
+priv struct CapsTestHooks {
+    trusted_fp: [u8; 32],
+    resolved_called: bool = false,
+}
+
+impl ServerHooks for CapsTestHooks {
+    fn authorize(
+        mut h: CapsTestHooks,
+        fingerprint: [u8; 32],
+        method: planck.wire.AuthMethod,
+        device_name: str,
+        pin_valid: bool,
+    ) -> AuthDecision {
+        let _ = method
+        let _ = device_name
+        let _ = pin_valid
+        if planck.quic_mtls.fingerprint_eq(fingerprint, h.trusted_fp) {
+            AuthDecision { ok: true, identity: "trusted", message: "" }
+        } else {
+            AuthDecision { ok: false, identity: "", message: "untrusted" }
+        }
+    }
+
+    fn resolve(
+        mut h: CapsTestHooks,
+        req: ResolveRequest,
+    ) -> ResolveResult fails { Error } {
+        h.resolved_called = true
+        ResolveResult {
+            config: req.requested,
+            profile_json: b"{\"codec\":\"pyrowave\",\"level\":1}".to_vec(),
+            max_bitrate_kbps: 50_000i64,
+            parity: ParityProfile {},
+            pacing: .None,
+        }
+    }
+}
+
+test "live loopback caps profile pyrowave guard and calibration unsupported" {
+    provide {
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        std.sys.Net.Live,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("caps-host")?
+        let client_id = planck.quic_mtls.Identity.generate("caps-client")?
+        let host_fp = host_id.fingerprint()
+        let client_fp = client_id.fingerprint()
+
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+
+        let srv_res: Result<bool, Error> = scope {
+            let server_task = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+
+                let scfg = ServerConfig {
+                    identity: host_id.clone(),
+                    name: "caps-host",
+                    trusted_fingerprints: [client_fp],
+                    capabilities_json: b"{\"host\":true}".to_vec(),
+                    calibration: false,
+                    handshake_timeout_ms: 4_000u64,
+                    media_timeout_ms: 4_000u64,
+                }
+                let out: Result<bool, Error> = match move (try listen(std.sys.SocketAddr.localhost(0u16), scfg)) {
+                    .Err(e) => {
+                        let _ = port_tx.send(std.u64.MAX)
+                        .Err(move e)
+                    }
+                    .Ok(srv) => {
+                        defer srv.close()
+                        let _ = port_tx.send(srv.local_addr().port().to_u64())
+                        let hooks = CapsTestHooks { trusted_fp: client_fp }
+                        match move (try srv.accept_with(mut hooks, 6_000u64)) {
+                            .Err(e) => .Err(move e),
+                            .Ok(sess) => {
+                                let ok = hooks.resolved_called
+                                    && sess.peer_caps.view_of().eq(b"{\"client\":true}")
+                                    && (sess.config.codec is .PyroWave)
+                                    && sess.shard_size == DEFAULT_SHARD_SIZE
+                                sess.close(.Normal, "caps done")
+                                .Ok(ok)
+                            }
+                        }
+                    }
+                }
+                out
+            }
+
+            errdefer { let _ = server_task.join_ok() }
+            let srv_port = port_ch.recv()?
+            assert srv_port != std.u64.MAX
+            let srv_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            // 1. Calibration requested against host with calibration=false -> CalibrationUnsupported
+            match move (try dial(srv_addr, ClientConfig {
+                identity: client_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                calibration: true,
+                handshake_timeout_ms: 3_000u64,
+            })) {
+                .Ok(s) => { s.close(.Normal, "unexpected"); assert false }
+                .Err(e) => { assert e is .CalibrationUnsupported }
+            }
+
+            // 2. PyroWave requested without capabilities -> PyroWaveNeedsCaps
+            match move (try dial(srv_addr, ClientConfig {
+                identity: client_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                session_config: planck.wire.SessionConfig { codec: .PyroWave },
+                handshake_timeout_ms: 3_000u64,
+            })) {
+                .Ok(s) => { s.close(.Normal, "unexpected"); assert false }
+                .Err(e) => { assert e is .PyroWaveNeedsCaps }
+            }
+
+            // 3. PyroWave WITH capabilities and lan_path=false -> succeeds with DEFAULT_SHARD_SIZE
+            let sess = dial(srv_addr, ClientConfig {
+                identity: client_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                lan_path: false,
+                capabilities_json: b"{\"client\":true}".to_vec(),
+                session_config: planck.wire.SessionConfig { codec: .PyroWave },
+                handshake_timeout_ms: 4_000u64,
+                media_timeout_ms: 4_000u64,
+            })?
+            assert sess.shard_size == DEFAULT_SHARD_SIZE
+            assert sess.peer_caps.view_of().eq(b"{\"host\":true}")
+            assert sess.profile_json.view_of().eq(b"{\"codec\":\"pyrowave\",\"level\":1}")
+            sess.close(.Normal, "done")
+
+            server_task.join_ok()
+        }
+        assert srv_res is .Ok(true)
+    }
+}
+
+test "live loopback fec recovery under 6 percent loss and feedback ratectl" {
+    provide {
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        std.sys.Net.Live,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("fec-host")?
+        let client_id = planck.quic_mtls.Identity.generate("fec-client")?
+        let host_fp = host_id.fingerprint()
+        let client_fp = client_id.fingerprint()
+
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+        let frame_count: u64 = 12u64
+        let frame_size: u64 = 78_125u64
+
+        let srv_res: Result<bool, Error> = scope {
+            let server_task = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+
+                let out: Result<bool, Error> = match move (try listen(std.sys.SocketAddr.localhost(0u16), ServerConfig {
+                    identity: host_id.clone(),
+                    trusted_fingerprints: [client_fp],
+                })) {
+                    .Err(e) => {
+                        let _ = port_tx.send(std.u64.MAX)
+                        .Err(move e)
+                    }
+                    .Ok(srv) => {
+                        defer srv.close()
+                        let _ = port_tx.send(srv.local_addr().port().to_u64())
+                        match move (try srv.accept(6_000u64)) {
+                            .Err(e) => .Err(move e),
+                            .Ok(sess) => {
+                                defer sess.close(.Normal, "fec host done")
+                                sess.set_impairment(Impairment { loss_rate: 0.06, jitter_ns: 0u64, seed: 4242u64 })
+                                sess.set_parity_profile(ParityProfile { adaptive: false, min_percent: 30i64 })
+                                try {
+                                    let h = new_recorded_handler()
+                                    for i in 0u64..frame_count {
+                                        let data = make_pattern(frame_size, (i + 1u64).to_u8())
+                                        let _ = sess.send_video_frame(planck.wire.VideoInfo {
+                                            frame_id: (i + 1u64).to_u32(),
+                                            keyframe: i == 0u64,
+                                            slice_count: 4u8,
+                                        }, data.view_of())?
+                                        let _ = try sess.poll_media(mut h)
+                                        planck.transport_core.sleep_until_mono(
+                                            planck.transport_core.mono_ns() + 2_000_000u64,
+                                        )
+                                    }
+                                    let deadline = planck.transport_core.mono_ns() + 3_000_000_000u64
+                                    while planck.transport_core.mono_ns() < deadline && !sess.is_closed() {
+                                        let _ = try sess.pump(mut h, 5u64)
+                                    }
+                                    .Ok(sess.fec_loss() > 0.0 && h.bitrates.len() >= 1u64)
+                                } catch { e => .Err(move e) }
+                            }
+                        }
+                    }
+                }
+                out
+            }
+
+            errdefer { let _ = server_task.join_ok() }
+            let srv_port = port_ch.recv()?
+            assert srv_port != std.u64.MAX
+            let srv_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            let csess = dial(srv_addr, ClientConfig {
+                identity: client_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+            })?
+            errdefer csess.close(.Normal, "fec client err")
+
+            let ch = new_recorded_handler()
+            let deadline = planck.transport_core.mono_ns() + 5_000_000_000u64
+            while planck.transport_core.mono_ns() < deadline && ch.frames.len() < frame_count {
+                let _ = csess.pump(mut ch, 5u64)?
+            }
+            assert ch.frames.len() == frame_count
+            for i in 0u64..frame_count {
+                let want = make_pattern(frame_size, (i + 1u64).to_u8())
+                assert ch.frames[i].view_of().eq(want.view_of())
+            }
+
+            // Send Feedback reporting observed shard loss -> host updates ratectl & fec_policy
+            let now_ts = planck.transport_core.mono_ns().to_i64()
+            csess.send_feedback(planck.wire.Feedback {
+                frame_id: frame_count.to_u32(),
+                arrival_ts: now_ts,
+                bytes: frame_size.to_u32(),
+                has_final: true,
+                final_ok: true,
+                final_frame_id: frame_count.to_u32(),
+                final_recv: 28u16,
+                final_sent: 30u16,
+            })?
+            planck.transport_core.sleep_until_mono(planck.transport_core.mono_ns() + 30_000_000u64)
+            csess.close(.Normal, "fec done")
+
+            server_task.join_ok()
+        }
+        assert srv_res is .Ok(true)
+    }
+}
+
+test "live loopback stalled client never blocks healthy peer" {
+    provide {
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        std.sys.Net.Live,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("conc-host")?
+        let stalled_id = planck.quic_mtls.Identity.generate("stalled-client")?
+        let healthy_id = planck.quic_mtls.Identity.generate("healthy-client")?
+        let host_fp = host_id.fingerprint()
+        let healthy_fp = healthy_id.fingerprint()
+
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+
+        let srv_res: Result<bool, Error> = scope {
+            let server_task = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+
+                let out: Result<bool, Error> = match move (try listen(std.sys.SocketAddr.localhost(0u16), ServerConfig {
+                    identity: host_id.clone(),
+                    trusted_fingerprints: [healthy_fp],
+                    handshake_timeout_ms: 8_000u64,
+                    media_timeout_ms: 4_000u64,
+                })) {
+                    .Err(e) => {
+                        let _ = port_tx.send(std.u64.MAX)
+                        .Err(move e)
+                    }
+                    .Ok(srv) => {
+                        defer srv.close()
+                        let _ = port_tx.send(srv.local_addr().port().to_u64())
+                        match move (try srv.accept(5_000u64)) {
+                            .Err(e) => .Err(move e),
+                            .Ok(sess) => {
+                                let ok = sess.peer_name == "healthy-client"
+                                // Pump briefly until client closes so we don't cut off client wait_media
+                                let h = new_recorded_handler()
+                                let until = planck.transport_core.mono_ns() + 2_000_000_000u64
+                                while planck.transport_core.mono_ns() < until && !sess.is_closed() {
+                                    let _ = try sess.pump(mut h, 5u64)
+                                }
+                                sess.close(.Normal, "done")
+                                .Ok(ok)
+                            }
+                        }
+                    }
+                }
+                out
+            }
+
+            errdefer { let _ = server_task.join_ok() }
+            let srv_port = port_ch.recv()?
+            assert srv_port != std.u64.MAX
+            let srv_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            // Connect a stalled raw QUIC client that opens the bidi stream and NEVER sends Hello
+            let stalled_cli = planck.quic_mtls.Client.connect(srv_addr, planck.quic_mtls.ClientConfig {
+                identity: stalled_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                alpn: [CONTROL_ALPN],
+            })?
+            defer stalled_cli.destroy()
+            let _ = stalled_cli.open_bidi_stream()?
+            let _ = try stalled_cli.flush()
+
+            // Immediately dial with healthy client -> must complete well under stalled client's 8s deadline!
+            let healthy_sess = dial(srv_addr, ClientConfig {
+                identity: healthy_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                name: "healthy-client",
+                handshake_timeout_ms: 3_000u64,
+                media_timeout_ms: 3_000u64,
+            })?
+            assert healthy_sess.is_media_ready()
+            healthy_sess.close(.Normal, "healthy done")
+
+            server_task.join_ok()
+        }
+        assert srv_res is .Ok(true)
+    }
+}
+
+test "live loopback chacha20poly1305 suite and max_handshakes_per_ip limit" {
+    provide {
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        std.sys.Net.Live,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("cc-host")?
+        let c1_id = planck.quic_mtls.Identity.generate("cc-c1")?
+        let c2_id = planck.quic_mtls.Identity.generate("cc-c2")?
+        let c3_id = planck.quic_mtls.Identity.generate("cc-c3")?
+        let host_fp = host_id.fingerprint()
+        let c3_fp = c3_id.fingerprint()
+
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+
+        let srv_res: Result<bool, Error> = scope {
+            let server_task = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+
+                let out: Result<bool, Error> = match move (try listen(std.sys.SocketAddr.localhost(0u16), ServerConfig {
+                    identity: host_id.clone(),
+                    trusted_fingerprints: [c3_fp],
+                    suite: .ChaCha20Poly1305,
+                    max_handshakes_per_ip: 2u64,
+                    handshake_timeout_ms: 8_000u64,
+                    media_timeout_ms: 4_000u64,
+                })) {
+                    .Err(e) => {
+                        let _ = port_tx.send(std.u64.MAX)
+                        .Err(move e)
+                    }
+                    .Ok(srv) => {
+                        defer srv.close()
+                        let _ = port_tx.send(srv.local_addr().port().to_u64())
+                        match move (try srv.accept(6_000u64)) {
+                            .Err(e) => .Err(move e),
+                            .Ok(sess) => {
+                                defer sess.close(.Normal, "cc done")
+                                let f = make_pattern(8_192u64, 5u8)
+                                let _ = try sess.send_video_frame(planck.wire.VideoInfo {
+                                    frame_id: 1u32,
+                                    keyframe: true,
+                                    slice_count: 2u8,
+                                }, f.view_of())
+                                let h = new_recorded_handler()
+                                let until = planck.transport_core.mono_ns() + 3_000_000_000u64
+                                while planck.transport_core.mono_ns() < until && !sess.is_closed() {
+                                    let _ = try sess.pump(mut h, 5u64)
+                                }
+                                .Ok(sess.suite is .ChaCha20Poly1305)
+                            }
+                        }
+                    }
+                }
+                out
+            }
+
+            errdefer { let _ = server_task.join_ok() }
+            let srv_port = port_ch.recv()?
+            assert srv_port != std.u64.MAX
+            let srv_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            // Fill both per-IP handshake slots (max_handshakes_per_ip = 2) with stalled clients
+            let s1 = planck.quic_mtls.Client.connect(srv_addr, planck.quic_mtls.ClientConfig {
+                identity: c1_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                alpn: [CONTROL_ALPN],
+            })?
+            let s2 = planck.quic_mtls.Client.connect(srv_addr, planck.quic_mtls.ClientConfig {
+                identity: c2_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                alpn: [CONTROL_ALPN],
+            }) catch { e => { s1.destroy(); fail move e } }
+            defer s2.destroy()
+
+            // Give server a moment to admit s1 & s2 into pending handshakes
+            planck.transport_core.sleep_until_mono(planck.transport_core.mono_ns() + 30_000_000u64)
+
+            // 3rd concurrent handshake from same IP must be rejected while both slots are full!
+            match move (try dial(srv_addr, ClientConfig {
+                identity: c3_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                suite: .ChaCha20Poly1305,
+                handshake_timeout_ms: 2_000u64,
+            })) {
+                .Ok(s) => { s.close(.Normal, "unexpected"); assert false }
+                .Err(_) => ()
+            }
+
+            // Close s1 -> frees 1 slot -> c3 now succeeds with ChaCha20Poly1305 and receives video!
+            s1.close(planck.quic_mtls.ERR_NO_ERROR, "free slot")
+            planck.transport_core.sleep_until_mono(planck.transport_core.mono_ns() + 30_000_000u64)
+
+            let sess = dial(srv_addr, ClientConfig {
+                identity: c3_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                suite: .ChaCha20Poly1305,
+                handshake_timeout_ms: 4_000u64,
+                media_timeout_ms: 4_000u64,
+            })?
+            errdefer sess.close(.Normal, "err")
+            let ch = new_recorded_handler()
+            let deadline = planck.transport_core.mono_ns() + 3_000_000_000u64
+            while planck.transport_core.mono_ns() < deadline && ch.frames.len() < 1u64 {
+                let _ = sess.pump(mut ch, 5u64)?
+            }
+            assert ch.frames.len() == 1u64
+            assert ch.frames[0u64].view_of().eq(make_pattern(8_192u64, 5u8).view_of())
+            sess.close(.Normal, "bye")
+
+            server_task.join_ok()
+        }
+        assert srv_res is .Ok(true)
+    }
+}
+
+// --------------------------------------------------------------------------
+// 4. Zero-Allocation Hot-Path Regression Tests
+// --------------------------------------------------------------------------
+
+test "hot path zero heap allocations for raw media slice fec and live session" {
+    provide {
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        std.sys.Net.Live,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        // (A) RawMediaPath: AEAD seal + UDP send + UDP recv + AEAD open => 0 heap allocs
+        {
+            let a = planck.transport_core.MediaUdpSocket.bind(std.sys.SocketAddr.localhost(0u16))?
+            defer a.close()
+            let rx = planck.transport_core.MediaUdpSocket.bind(std.sys.SocketAddr.localhost(0u16))?
+            defer rx.close()
+            let dst = rx.local_addr()
+            let raw_k: [u8; 16] = [1u8; 16]
+            let iv: [u8; 12] = [2u8; 12]
+            let dk = planck.transport_core.DirectionKey.new(.Aes128Gcm, raw_k, iv)?
+            let sealer = planck.transport_core.Sealer.new(dk)?
+            let opener = planck.transport_core.Opener.new(dk)?
+            let plain_len = planck.wire.MAX_DATAGRAM - planck.transport_core.AEAD_OVERHEAD
+            let plain = std.bytes.Bytes.zeroed(plain_len)
+            let wire_buf = std.bytes.Bytes.zeroed(planck.wire.MAX_DATAGRAM)
+            let open_buf = std.bytes.Bytes.zeroed(plain_len)
+            let batch = planck.transport_core.UdpRecvBatch.new(1u64, 2048u64)
+
+            for _ in 0u64..8u64 {
+                let wn = sealer.seal_into(plain.view_of(), mut wire_buf.slice_mut(0u64, planck.wire.MAX_DATAGRAM))?
+                let _ = a.send_to(dst, wire_buf.view_of()[0u64..wn])?
+                while rx.recv_batch(mut batch)? == 0u64 {}
+                let off = batch.packet_offset(0u64)
+                let plen = batch.packet_len(0u64)
+                let _ = opener.open_into(batch.buf.view_range(off, off + plen), mut open_buf.slice_mut(0u64, plain_len))?
+            }
+            let alloc0 = std.perf.heap_allocs()
+            for _ in 0u64..200u64 {
+                let wn = sealer.seal_into(plain.view_of(), mut wire_buf.slice_mut(0u64, planck.wire.MAX_DATAGRAM))?
+                let _ = a.send_to(dst, wire_buf.view_of()[0u64..wn])?
+                while rx.recv_batch(mut batch)? == 0u64 {}
+                let off = batch.packet_offset(0u64)
+                let plen = batch.packet_len(0u64)
+                let _ = opener.open_into(batch.buf.view_range(off, off + plen), mut open_buf.slice_mut(0u64, plain_len))?
+            }
+            let alloc1 = std.perf.heap_allocs()
+            assert alloc1 == alloc0
+        }
+
+        // (B) SliceFEC 4-slice 20% parity + 6% loss RS recovery => 0 heap allocs on warm path
+        {
+            let enc = planck.fec.Encoder.new(DEFAULT_SHARD_SIZE, 0u64, 0u64)
+            let ra = Reassembler.new(DEFAULT_SHARD_SIZE)
+            let frame = make_pattern(78_125u64, 13u8)
+            let policy = planck.fec.fixed(20i64)
+            let pkt_n: u64 = 0u64
+            let id: u32 = 0u32
+            for _ in 0u64..16u64 {
+                id += 1u32
+                let _ = enc.encode_frame(planck.fec.VideoInfo { frame_id: id, slice_count: 4u8 }, frame.view_of(), policy) { mut pkt =>
+                    pkt_n += 1u64
+                    if (pkt_n % 17u64) == 0u64 { return }
+                    let _ = try ra.push(pkt)
+                    while ra.pop_finalized() is .Some(_) {}
+                }?
+            }
+            let alloc0 = std.perf.heap_allocs()
+            let completed: u64 = 0u64
+            for _ in 0u64..32u64 {
+                id += 1u32
+                let _ = enc.encode_frame(planck.fec.VideoInfo { frame_id: id, slice_count: 4u8 }, frame.view_of(), policy) { mut pkt =>
+                    pkt_n += 1u64
+                    if (pkt_n % 17u64) == 0u64 { return }
+                    if (try ra.push(pkt)) is .Ok(out) {
+                        while ra.pop_finalized() is .Some(_) {}
+                        if out.frame_complete {
+                            let _ = ra.assemble_frame(out.info.frame_id)
+                            completed += 1u64
+                        }
+                    }
+                }?
+            }
+            let alloc1 = std.perf.heap_allocs()
+            assert completed == 32u64
+            assert alloc1 == alloc0
+        }
+
+        // (C) Live Session.send_video_frame warm path => 0 heap allocs per frame / packet
+        {
+            let host_id = planck.quic_mtls.Identity.generate("za-host")?
+            let client_id = planck.quic_mtls.Identity.generate("za-client")?
+            let host_fp = host_id.fingerprint()
+            let client_fp = client_id.fingerprint()
+            let srv = listen(std.sys.SocketAddr.localhost(0u16), ServerConfig {
+                identity: host_id,
+                name: "za-host",
+                trusted_fingerprints: [client_fp],
+                lan_path: false,
+                handshake_timeout_ms: 5_000u64,
+                media_timeout_ms: 5_000u64,
+            })?
+            defer srv.close()
+            let srv_addr = srv.local_addr()
+            let stop = std.sync.Atomic.new(false)
+            let frame = make_pattern(78_000u64, 7u8)
+            let alloc_delta: u64 = scope {
+                let cli_task = fork {
+                    let ok: bool = match move (try dial(srv_addr, ClientConfig {
+                        identity: client_id.clone(),
+                        host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                        lan_path: false,
+                        session_config: planck.wire.SessionConfig {
+                            codec: .Hevc,
+                            chroma: .Yuv444,
+                            width: 1280u16,
+                            height: 720u16,
+                            fps: 120u16,
+                            bitrate_kbps: 50_000u32,
+                            slices: 4u8,
+                            sub_frame: true,
+                            audio_sample_rate: 48_000u32,
+                            audio_channels: 2u8,
+                        },
+                        handshake_timeout_ms: 5_000u64,
+                        media_timeout_ms: 5_000u64,
+                    })) {
+                        .Err(_) => false,
+                        .Ok(cli) => {
+                            defer cli.close(.Normal, "done")
+                            let noop = NoopHandler {}
+                            while !stop.load(.Acquire) && !cli.is_closed() {
+                                let got = match try cli.poll_media(mut noop) {
+                                    .Ok(n) => n,
+                                    .Err(_) => 0u64,
+                                }
+                                if got == 0u64 {
+                                    planck.transport_core.sleep_until_mono(
+                                        planck.transport_core.mono_ns() + 100_000u64,
+                                    )
+                                }
+                            }
+                            true
+                        }
+                    }
+                    ok
+                }
+                errdefer {
+                    stop.store(true, .Release)
+                    let _ = cli_task.join_ok()
+                }
+                let host = srv.accept(5_000u64)?
+                defer {
+                    stop.store(true, .Release)
+                    host.close(.Normal, "done")
+                }
+                host.set_pacing(planck.transport_core.unpaced_pacing())
+                let noop = NoopHandler {}
+                for i in 1u32..17u32 {
+                    let _ = host.send_video_frame(planck.wire.VideoInfo { frame_id: i, slice_count: 4u8 }, frame.view_of())?
+                    let _ = try host.poll_media(mut noop)
+                }
+                let a0 = std.perf.heap_allocs()
+                for i in 17u32..65u32 {
+                    let pkts = host.send_video_frame(planck.wire.VideoInfo { frame_id: i, slice_count: 4u8 }, frame.view_of())?
+                    assert pkts == 72u64
+                    let _ = try host.poll_media(mut noop)
+                }
+                let a1 = std.perf.heap_allocs()
+                stop.store(true, .Release)
+                let _ = cli_task.join_ok()
+                a1 - a0
+            }
+            assert alloc_delta == 0u64
+        }
+    }
+}
+
+test "live loopback pyrowave partial frame delivery on shard loss" {
+    provide {
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        std.sys.Net.Live,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("pw-host")?
+        let client_id = planck.quic_mtls.Identity.generate("pw-client")?
+        let host_fp = host_id.fingerprint()
+        let client_fp = client_id.fingerprint()
+
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+
+        let srv_res: Result<bool, Error> = scope {
+            let server_task = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+
+                let out: Result<bool, Error> = match move (try listen(std.sys.SocketAddr.localhost(0u16), ServerConfig {
+                    identity: host_id.clone(),
+                    trusted_fingerprints: [client_fp],
+                    capabilities_json: b"{\"pyrowave\":true}".to_vec(),
+                    handshake_timeout_ms: 4_000u64,
+                    media_timeout_ms: 4_000u64,
+                })) {
+                    .Err(e) => {
+                        let _ = port_tx.send(std.u64.MAX)
+                        .Err(move e)
+                    }
+                    .Ok(srv) => {
+                        defer srv.close()
+                        let _ = port_tx.send(srv.local_addr().port().to_u64())
+                        let hooks = CapsTestHooks { trusted_fp: client_fp }
+                        match move (try srv.accept_with(mut hooks, 6_000u64)) {
+                            .Err(e) => .Err(move e),
+                            .Ok(sess) => {
+                                defer sess.close(.Normal, "pw done")
+                                // 0% FEC + 10% loss guarantees some frames miss a shard and trigger
+                                // automatic intra partial-frame delivery when the next frame arrives.
+                                sess.set_parity_profile(ParityProfile { adaptive: false, min_percent: 0i64 })
+                                sess.set_impairment(Impairment { loss_rate: 0.10, jitter_ns: 0u64, seed: 777u64 })
+                                let h = new_recorded_handler()
+                                for id in 1u32..17u32 {
+                                    let f = make_pattern(16_384u64, id.to_u8())
+                                    let _ = try sess.send_video_frame(planck.wire.VideoInfo {
+                                        frame_id: id,
+                                        keyframe: true,
+                                        slice_count: 1u8,
+                                    }, f.view_of())
+                                    let _ = try sess.poll_media(mut h)
+                                    planck.transport_core.sleep_until_mono(
+                                        planck.transport_core.mono_ns() + 2_000_000u64,
+                                    )
+                                }
+                                let deadline = planck.transport_core.mono_ns() + 3_000_000_000u64
+                                while planck.transport_core.mono_ns() < deadline && !sess.is_closed() {
+                                    let _ = try sess.pump(mut h, 5u64)
+                                }
+                                // Intra PyroWave frames must NOT trigger PLI on lost shards
+                                .Ok(h.plis == 0u64)
+                            }
+                        }
+                    }
+                }
+                out
+            }
+
+            errdefer { let _ = server_task.join_ok() }
+            let srv_port = port_ch.recv()?
+            assert srv_port != std.u64.MAX
+            let srv_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            let csess = dial(srv_addr, ClientConfig {
+                identity: client_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                capabilities_json: b"{\"pyrowave\":true}".to_vec(),
+                session_config: planck.wire.SessionConfig { codec: .PyroWave, slices: 1u8 },
+                handshake_timeout_ms: 4_000u64,
+                media_timeout_ms: 4_000u64,
+            })?
+            errdefer csess.close(.Normal, "pw client err")
+
+            let ch = new_recorded_handler()
+            let deadline = planck.transport_core.mono_ns() + 4_000_000_000u64
+            while planck.transport_core.mono_ns() < deadline && ch.frames.len() < 15u64 {
+                let _ = csess.pump(mut ch, 5u64)?
+            }
+            assert ch.frames.len() >= 15u64
+            assert ch.partial_frames >= 1u64
+            csess.close(.Normal, "pw done")
+
+            server_task.join_ok()
+        }
+        assert srv_res is .Ok(true)
+    }
+}

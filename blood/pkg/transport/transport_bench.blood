@@ -1,0 +1,469 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Hot-path transport benchmarks mirroring Go's `pkg/transport` baseline (`docs/perf/blood-port-baseline.md`):
+/// - Pure CPU benchmarks executed directly by `blood bench blood/pkg/transport/`:
+///   - `bench_slice_fec_whole_fec0`
+///   - `bench_slice_fec_slice4_fec0`
+///   - `bench_slice_fec_slice4_fec20_noloss`
+///   - `bench_slice_fec_slice4_fec20_loss6pct`
+///   - `bench_slice_fec_whole_fec20_loss6pct`
+///   - `bench_slice_fec_aead_slice4_fec0`
+///   - `bench_slice_fec_aead_slice4_fec20_loss6pct`
+/// - Live loopback socket measurement helpers (`measure_raw_media_path`, `measure_session_video`)
+///   invoked from `transport_tests.blood` and release benchmark drivers (require OS `Net`/`Native`
+///   capabilities, which Blood restricts `provide` for to `test` and `main`).
+namespace planck.transport
+
+priv const BENCH_FRAME_BYTES_FEC: u64 = 78_125u64
+priv const BENCH_FRAME_BYTES_SESS: u64 = 78_000u64
+
+@overflow(wrap)
+priv fn bench_random_frame(n: u64, seed: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(n)
+    let x = seed
+    for _ in 0u64..n {
+        x = x ^ (x >> 12u64)
+        x = x ^ (x << 25u64)
+        x = x ^ (x >> 27u64)
+        b.push_byte(((x * 0x2545F4914F6CDD1Du64) >> 56u64).to_u8())
+    }
+    b.into_vec()
+}
+
+priv fn bench_direction_key() -> planck.transport_core.DirectionKey fails { planck.transport_core.AeadError } {
+    let raw: [u8; 16] = [
+        0x10u8, 0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8,
+        0x98u8, 0xa9u8, 0xbau8, 0xcbu8, 0xdcu8, 0xedu8, 0xfeu8, 0x0fu8,
+    ]
+    let iv: [u8; 12] = [
+        0xa1u8, 0xb2u8, 0xc3u8, 0xd4u8, 0xe5u8, 0xf6u8,
+        0x07u8, 0x18u8, 0x29u8, 0x3au8, 0x4bu8, 0x5cu8,
+    ]
+    planck.transport_core.DirectionKey.new(.Aes128Gcm, raw, iv)?
+}
+
+priv fn run_slice_fec_bench(
+    mut b: std.perf.Bencher,
+    slices: u8,
+    pct: i64,
+    drop_every: u64,
+) -> u64 {
+    let enc = planck.fec.Encoder.new(DEFAULT_SHARD_SIZE, 0u64, 0u64)
+    let ra = Reassembler.new(DEFAULT_SHARD_SIZE)
+    let frame = bench_random_frame(BENCH_FRAME_BYTES_FEC, 13u64)
+    let policy = planck.fec.fixed(pct)
+    let pkt_n: u64 = 0u64
+    let frame_id: u32 = 0u32
+    let acc: u64 = 0u64
+    b.set_bytes_per_iter(BENCH_FRAME_BYTES_FEC)
+    while b.step() {
+        frame_id = frame_id.wrapping_add(1u32)
+        if frame_id == 0u32 { frame_id = 1u32 }
+        let info = planck.fec.VideoInfo { frame_id, slice_count: slices }
+        let res = try enc.encode_frame(info, frame.view_of(), policy) { mut pkt =>
+            pkt_n = pkt_n.wrapping_add(1u64)
+            if drop_every > 0u64 && (pkt_n % drop_every) == 0u64 {
+                return
+            }
+            if (try ra.push(pkt)) is .Ok(out) {
+                while ra.pop_finalized() is .Some(_) {}
+                if out.frame_complete {
+                    acc = acc.wrapping_add(out.frame_bytes)
+                }
+            }
+        }
+        if res is .Ok(n) {
+            acc = acc.wrapping_add(n)
+        }
+    }
+    acc
+}
+
+priv fn run_slice_fec_aead_bench(
+    mut b: std.perf.Bencher,
+    slices: u8,
+    pct: i64,
+    drop_every: u64,
+) -> u64 {
+    let dk = match try bench_direction_key() {
+        .Ok(k) => k,
+        .Err(_) => return 0u64,
+    }
+    let sealer = match try planck.transport_core.Sealer.new(dk) {
+        .Ok(s) => s,
+        .Err(_) => return 0u64,
+    }
+    let opener = match try planck.transport_core.Opener.new(dk) {
+        .Ok(o) => o,
+        .Err(_) => return 0u64,
+    }
+    let enc = planck.fec.Encoder.new(DEFAULT_SHARD_SIZE, 0u64, 0u64)
+    let ra = Reassembler.new(DEFAULT_SHARD_SIZE)
+    let frame = bench_random_frame(BENCH_FRAME_BYTES_FEC, 13u64)
+    let wire_buf = std.bytes.Bytes.zeroed(planck.wire.MAX_DATAGRAM + 64u64)
+    let plain_buf = std.bytes.Bytes.zeroed(planck.wire.MAX_DATAGRAM)
+    let policy = planck.fec.fixed(pct)
+    let pkt_n: u64 = 0u64
+    let frame_id: u32 = 0u32
+    let acc: u64 = 0u64
+    b.set_bytes_per_iter(BENCH_FRAME_BYTES_FEC)
+    while b.step() {
+        frame_id = frame_id.wrapping_add(1u32)
+        if frame_id == 0u32 { frame_id = 1u32 }
+        let info = planck.fec.VideoInfo { frame_id, slice_count: slices }
+        let res = try enc.encode_frame(info, frame.view_of(), policy) { mut pkt =>
+            pkt_n = pkt_n.wrapping_add(1u64)
+            let wn = match try sealer.seal_into(pkt, mut wire_buf.slice_mut(0u64, pkt.len() + planck.transport_core.AEAD_OVERHEAD)) {
+                .Ok(n) => n,
+                .Err(_) => return,
+            }
+            if drop_every > 0u64 && (pkt_n % drop_every) == 0u64 {
+                return
+            }
+            let pn = match try opener.open_into(wire_buf.view_of()[0u64..wn], mut plain_buf.slice_mut(0u64, pkt.len())) {
+                .Ok(n) => n,
+                .Err(_) => return,
+            }
+            if (try ra.push(plain_buf.view_of()[0u64..pn])) is .Ok(out) {
+                while ra.pop_finalized() is .Some(_) {}
+                if out.frame_complete {
+                    acc = acc.wrapping_add(out.frame_bytes)
+                }
+            }
+        }
+        if res is .Ok(n) {
+            acc = acc.wrapping_add(n)
+        }
+    }
+    acc
+}
+
+/// 78,125 B whole frame (1 slice), 0% FEC parity (matches Go `BenchmarkSliceFEC/whole/fec0`).
+pub fn bench_slice_fec_whole_fec0(mut b: std.perf.Bencher) -> u64 {
+    run_slice_fec_bench(mut b, 1u8, 0i64, 0u64)
+}
+
+/// 78,125 B 4-slice frame, 0% FEC parity (matches Go `BenchmarkSliceFEC/slice4/fec0`).
+pub fn bench_slice_fec_slice4_fec0(mut b: std.perf.Bencher) -> u64 {
+    run_slice_fec_bench(mut b, 4u8, 0i64, 0u64)
+}
+
+/// 78,125 B 4-slice frame, 20% FEC parity, 0% loss (matches Go `BenchmarkSliceFEC/slice4/fec20/noloss`).
+pub fn bench_slice_fec_slice4_fec20_noloss(mut b: std.perf.Bencher) -> u64 {
+    run_slice_fec_bench(mut b, 4u8, 20i64, 0u64)
+}
+
+/// 78,125 B 4-slice frame, 20% FEC parity, 1-in-17 (~6%) packet loss triggering Reed-Solomon recovery
+/// (matches Go `BenchmarkSliceFEC/slice4/fec20/loss6pct`).
+pub fn bench_slice_fec_slice4_fec20_loss6pct(mut b: std.perf.Bencher) -> u64 {
+    run_slice_fec_bench(mut b, 4u8, 20i64, 17u64)
+}
+
+/// 78,125 B whole frame (1 slice), 20% FEC parity, 1-in-17 (~6%) packet loss triggering RS recovery
+/// (matches Go `BenchmarkSliceFEC/whole/fec20/loss6pct`).
+pub fn bench_slice_fec_whole_fec20_loss6pct(mut b: std.perf.Bencher) -> u64 {
+    run_slice_fec_bench(mut b, 1u8, 20i64, 17u64)
+}
+
+/// 78,125 B 4-slice frame through FEC encode + AES-128-GCM seal + open + reassembly, 0% FEC.
+pub fn bench_slice_fec_aead_slice4_fec0(mut b: std.perf.Bencher) -> u64 {
+    run_slice_fec_aead_bench(mut b, 4u8, 0i64, 0u64)
+}
+
+/// 78,125 B 4-slice frame through FEC encode + AES-128-GCM seal + 6% loss + open + RS recovery.
+pub fn bench_slice_fec_aead_slice4_fec20_loss6pct(mut b: std.perf.Bencher) -> u64 {
+    run_slice_fec_aead_bench(mut b, 4u8, 20i64, 17u64)
+}
+
+// --------------------------------------------------------------------------
+// Live Socket Benchmark Measurement Helpers (called by tests and bench drivers)
+// --------------------------------------------------------------------------
+
+/// Result of a live loopback raw-media-path measurement (`measure_raw_media_path`).
+@derive(Copy, Show)
+pub struct RawMediaBenchResult {
+    pub iters: u64 = 0u64,
+    pub total_ns: u64 = 0u64,
+    pub ns_per_op: f64 = 0.0,
+    pub mb_per_sec: f64 = 0.0,
+    pub heap_allocs: u64 = 0u64,
+}
+
+/// Measures `iters` full-size (`MAX_DATAGRAM = 1152 B`) AEAD seal + loopback UDP send/recv + AEAD
+/// open round-trips after warmup (matches Go `BenchmarkRawMediaPath`).
+pub fn measure_raw_media_path(
+    warmup: u64,
+    iters: u64,
+) -> RawMediaBenchResult needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    let a = planck.transport_core.MediaUdpSocket.bind(std.sys.SocketAddr.localhost(0u16)) catch {
+        e => fail map_udp_err(move e)
+    }
+    defer a.close()
+    let rx = planck.transport_core.MediaUdpSocket.bind(std.sys.SocketAddr.localhost(0u16)) catch {
+        e => fail map_udp_err(move e)
+    }
+    defer rx.close()
+    let dst = rx.local_addr()
+
+    let k = bench_direction_key() catch { e => fail map_aead_err(move e) }
+    let sealer = planck.transport_core.Sealer.new(k) catch { e => fail map_aead_err(move e) }
+    let opener = planck.transport_core.Opener.new(k) catch { e => fail map_aead_err(move e) }
+
+    let plain_len = planck.wire.MAX_DATAGRAM - planck.transport_core.AEAD_OVERHEAD
+    let plain = std.bytes.Bytes.zeroed(plain_len)
+    let wire_buf = std.bytes.Bytes.zeroed(planck.wire.MAX_DATAGRAM)
+    let open_buf = std.bytes.Bytes.zeroed(plain_len)
+    let batch = planck.transport_core.UdpRecvBatch.new(1u64, 2048u64)
+
+    for _ in 0u64..warmup {
+        let wn = sealer.seal_into(plain.view_of(), mut wire_buf.slice_mut(0u64, planck.wire.MAX_DATAGRAM)) catch {
+            e => fail map_aead_err(move e)
+        }
+        let _ = a.send_to(dst, wire_buf.view_of()[0u64..wn]) catch { e => fail map_udp_err(move e) }
+        while (rx.recv_batch(mut batch) catch { e => fail map_udp_err(move e) }) == 0u64 {}
+        let off = batch.packet_offset(0u64)
+        let plen = batch.packet_len(0u64)
+        let _ = opener.open_into(batch.buf.view_range(off, off + plen), mut open_buf.slice_mut(0u64, plain_len)) catch {
+            e => fail map_aead_err(move e)
+        }
+    }
+
+    let a0 = std.perf.heap_allocs()
+    let t0 = planck.transport_core.mono_ns()
+    for _ in 0u64..iters {
+        let wn = sealer.seal_into(plain.view_of(), mut wire_buf.slice_mut(0u64, planck.wire.MAX_DATAGRAM)) catch {
+            e => fail map_aead_err(move e)
+        }
+        let _ = a.send_to(dst, wire_buf.view_of()[0u64..wn]) catch { e => fail map_udp_err(move e) }
+        while (rx.recv_batch(mut batch) catch { e => fail map_udp_err(move e) }) == 0u64 {}
+        let off = batch.packet_offset(0u64)
+        let plen = batch.packet_len(0u64)
+        let _ = opener.open_into(batch.buf.view_range(off, off + plen), mut open_buf.slice_mut(0u64, plain_len)) catch {
+            e => fail map_aead_err(move e)
+        }
+    }
+    let t1 = planck.transport_core.mono_ns()
+    let a1 = std.perf.heap_allocs()
+    let total_ns = t1 - t0
+    let ns_per_op = if iters > 0u64 { total_ns.to_f64() / iters.to_f64() } else { 0.0 }
+    let mb_per_sec = if total_ns > 0u64 {
+        (iters * planck.wire.MAX_DATAGRAM).to_f64() * 1000.0 / total_ns.to_f64()
+    } else {
+        0.0
+    }
+    RawMediaBenchResult {
+        iters,
+        total_ns,
+        ns_per_op,
+        mb_per_sec,
+        heap_allocs: a1 - a0,
+    }
+}
+
+/// Result of a live loopback `Session` video benchmark (`measure_session_video`).
+@derive(Copy, Show)
+pub struct SessionVideoBenchResult {
+    pub frames: u64 = 0u64,
+    pub rx_frames: u64 = 0u64,
+    pub total_ns: u64 = 0u64,
+    pub us_per_frame: f64 = 0.0,
+    pub pkts_per_frame: f64 = 0.0,
+    pub host_allocs: u64 = 0u64,
+    pub client_allocs: u64 = 0u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct BenchFrameCounter {
+    frames: u64 = 0u64,
+}
+
+impl SessionHandler for BenchFrameCounter {
+    fn on_video_frame(mut h: BenchFrameCounter, meta: VideoFrameMeta, data: [u8]) {
+        let _ = meta
+        let _ = data
+        h.frames += 1u64
+    }
+}
+
+/// Measures `frames` live 78 KB 4-slice video frames host->client over loopback at `loss`
+/// (e.g. `0.0` or `0.02`, after `warmup` frames; matches Go `BenchmarkSessionVideo`).
+pub fn measure_session_video(
+    loss: f64,
+    warmup: u64,
+    frames: u64,
+    paced: bool,
+) -> SessionVideoBenchResult needs {
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.tasks.Tasks,
+} fails { Error } {
+    let host_id = planck.quic_mtls.Identity.generate("bench-host") catch { e => fail map_quic_err(move e) }
+    let client_id = planck.quic_mtls.Identity.generate("bench-client") catch { e => fail map_quic_err(move e) }
+    let host_fp = host_id.fingerprint()
+    let client_fp = client_id.fingerprint()
+
+    let scfg = ServerConfig {
+        identity: host_id,
+        name: "bench-host",
+        trusted_fingerprints: [client_fp],
+        lan_path: false,
+        handshake_timeout_ms: 5_000u64,
+        media_timeout_ms: 5_000u64,
+    }
+    let srv = listen(std.sys.SocketAddr.localhost(0u16), scfg)?
+    defer srv.close()
+    let srv_addr = srv.local_addr()
+
+    let rx_frames = std.sync.Atomic.new(0u64)
+    let measure_started = std.sync.Atomic.new(false)
+    let stop = std.sync.Atomic.new(false)
+    let frame = bench_random_frame(BENCH_FRAME_BYTES_SESS, 77u64)
+
+    let res: SessionVideoBenchResult = scope {
+        let client_task = fork {
+            let ccfg = ClientConfig {
+                identity: client_id.clone(),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                name: "bench-client",
+                lan_path: false,
+                session_config: planck.wire.SessionConfig {
+                    codec: .Hevc,
+                    chroma: .Yuv444,
+                    width: 1280u16,
+                    height: 720u16,
+                    fps: 120u16,
+                    bitrate_kbps: 50_000u32,
+                    slices: 4u8,
+                    sub_frame: true,
+                    audio_sample_rate: 48_000u32,
+                    audio_channels: 2u8,
+                },
+                handshake_timeout_ms: 5_000u64,
+                media_timeout_ms: 5_000u64,
+            }
+            let cli_allocs: u64 = match move (try dial(srv_addr, ccfg)) {
+                .Err(_) => std.u64.MAX,
+                .Ok(cli) => {
+                    defer cli.close(.Normal, "bench done")
+                    let cnt = BenchFrameCounter {}
+                    let ca0: u64 = 0u64
+                    let armed = false
+                    while !stop.load(.Acquire) && !cli.is_closed() {
+                        if !armed && measure_started.load(.Acquire) {
+                            ca0 = std.perf.heap_allocs()
+                            armed = true
+                        }
+                        let got = match try cli.poll_media(mut cnt) {
+                            .Ok(n) => n,
+                            .Err(_) => 0u64,
+                        }
+                        if got > 0u64 {
+                            rx_frames.store(cnt.frames, .Release)
+                        } else {
+                            planck.transport_core.sleep_until_mono(
+                                planck.transport_core.mono_ns() + 50_000u64,
+                            )
+                        }
+                    }
+                    let ca1 = std.perf.heap_allocs()
+                    if armed { ca1 - ca0 } else { 0u64 }
+                }
+            }
+            cli_allocs
+        }
+        errdefer {
+            stop.store(true, .Release)
+            let _ = client_task.join_ok()
+        }
+
+        let host = srv.accept(5_000u64)?
+        defer {
+            stop.store(true, .Release)
+            host.close(.Normal, "bench done")
+        }
+        if loss > 0.0 {
+            host.set_impairment(Impairment { loss_rate: loss, seed: 42u64 })
+        }
+        if paced {
+            host.set_pacing(planck.transport_core.default_pacing())
+        } else {
+            host.set_pacing(planck.transport_core.unpaced_pacing())
+        }
+        let noop = NoopHandler {}
+        let next_id: u32 = 0u32
+
+        for _ in 0u64..warmup {
+            next_id = next_id.wrapping_add(1u32)
+            let info = planck.wire.VideoInfo { frame_id: next_id, slice_count: 4u8 }
+            let _ = host.send_video_frame(info, frame.view_of())?
+            match try host.poll_media(mut noop) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            let wait_until = planck.transport_core.mono_ns() + 20_000_000u64
+            let target = if next_id.to_u64() > planck.fec.REASSEMBLY_WINDOW {
+                next_id.to_u64() - planck.fec.REASSEMBLY_WINDOW
+            } else {
+                0u64
+            }
+            while rx_frames.load(.Acquire) < target && planck.transport_core.mono_ns() < wait_until {
+                match try host.poll_media(mut noop) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                planck.transport_core.sleep_until_mono(planck.transport_core.mono_ns() + 50_000u64)
+            }
+        }
+
+        let rx_before = rx_frames.load(.Acquire)
+        let pkts_before = host.stats().packets_sent
+        measure_started.store(true, .Release)
+        let ha0 = std.perf.heap_allocs()
+        let t0 = planck.transport_core.mono_ns()
+        for _ in 0u64..frames {
+            next_id = next_id.wrapping_add(1u32)
+            let info = planck.wire.VideoInfo { frame_id: next_id, slice_count: 4u8 }
+            let _ = host.send_video_frame(info, frame.view_of())?
+            match try host.poll_media(mut noop) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            let wait_until = planck.transport_core.mono_ns() + 20_000_000u64
+            let target = if next_id.to_u64() > planck.fec.REASSEMBLY_WINDOW {
+                next_id.to_u64() - planck.fec.REASSEMBLY_WINDOW
+            } else {
+                0u64
+            }
+            while rx_frames.load(.Acquire) < target && planck.transport_core.mono_ns() < wait_until {
+                match try host.poll_media(mut noop) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                planck.transport_core.sleep_until_mono(planck.transport_core.mono_ns() + 50_000u64)
+            }
+        }
+        let t1 = planck.transport_core.mono_ns()
+        let ha1 = std.perf.heap_allocs()
+        let pkts_after = host.stats().packets_sent
+        let rx_after = rx_frames.load(.Acquire)
+
+        stop.store(true, .Release)
+        let client_allocs = client_task.join_ok()
+        let total_ns = t1 - t0
+        let total_pkts = pkts_after - pkts_before
+        SessionVideoBenchResult {
+            frames,
+            rx_frames: rx_after - rx_before,
+            total_ns,
+            us_per_frame: if frames > 0u64 { total_ns.to_f64() / (frames.to_f64() * 1000.0) } else { 0.0 },
+            pkts_per_frame: if frames > 0u64 { total_pkts.to_f64() / frames.to_f64() } else { 0.0 },
+            host_allocs: ha1 - ha0,
+            client_allocs,
+        }
+    }
+    res
+}
