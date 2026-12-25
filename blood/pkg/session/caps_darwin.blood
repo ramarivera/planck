@@ -1,0 +1,237 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// macOS (Darwin) hardware capability probing: Metal GPU enumeration, VideoToolbox
+/// hardware encode/decode capabilities, ScreenCaptureKit active displays, and
+/// BSD/SystemConfiguration network link classification.
+/// Port of Go `internal/session/caps_darwin.go`.
+namespace planck.session
+
+priv fn darwin_primary_adapter() -> (planck.defaults.Adapter, bool) needs {
+    planck.darwin_io.Native,
+} {
+    match try planck.darwin_io.default_metal_gpu() {
+        .Ok(g) => {
+            let is_apple = g.adapter.vendor == planck.gpu.Vendor.apple() || g.unified_memory
+            (g.to_defaults_adapter(), is_apple)
+        }
+        .Err(_) => (
+            planck.defaults.Adapter {
+                luid: 0u64,
+                vendor: planck.gpu.Vendor.apple().id,
+                device_id: 0u32,
+                name: "Apple GPU",
+                vram_bytes: 0u64,
+                software: false,
+            },
+            true,
+        ),
+    }
+}
+
+/// Picks the fastest active macOS network link (preferring wired Ethernet/Thunderbolt).
+pub fn probe_darwin_link(fallback_wired: bool) -> planck.defaults.Link needs {
+    planck.darwin_io.Native,
+} {
+    let best = planck.defaults.Link {}
+    let found = false
+    if (try planck.darwin_io.list_darwin_interfaces()) is .Ok(ifaces) {
+        for iface in ifaces {
+            let l = iface.link
+            if l.speed_mbps <= 0i64 && !l.wired {
+                continue
+            }
+            if !found
+                || (l.wired && !best.wired)
+                || (l.wired == best.wired && l.speed_mbps > best.speed_mbps)
+            {
+                best = l
+                found = true
+            }
+        }
+    }
+    if found {
+        return best
+    }
+    if fallback_wired {
+        return planck.defaults.Link { speed_mbps: 1000i64, wired: true }
+    }
+    planck.defaults.Link {}
+}
+
+/// Probes Apple VideoToolbox hardware video encoders on macOS (HEVC Main10 on
+/// Apple Silicon + H.264), paired with the primary Metal GPU adapter.
+pub fn probe_darwin_encoders() -> Vec<planck.defaults.EncoderCap> needs {
+    planck.encode_vt.Native,
+    planck.darwin_io.Native,
+} {
+    if !planck.encode_vt.is_darwin() {
+        return []
+    }
+    let (adapter, is_apple) = darwin_primary_adapter()
+    let codecs: Vec<planck.defaults.CodecCap> = []
+    if planck.encode_vt.hardware_encode_supported(.Hevc) {
+        codecs.push(planck.defaults.CodecCap {
+            codec: .HEVC,
+            ten_bit: is_apple,
+            chroma444: false,
+            max_width: 8192i64,
+            max_height: 4320i64,
+        })
+    }
+    if planck.encode_vt.hardware_encode_supported(.H264) {
+        codecs.push(planck.defaults.CodecCap {
+            codec: .H264,
+            ten_bit: false,
+            chroma444: false,
+            max_width: 4096i64,
+            max_height: 2304i64,
+        })
+    }
+    if codecs.is_empty() {
+        return []
+    }
+    [
+        planck.defaults.EncoderCap {
+            adapter: move adapter,
+            api: planck.defaults.API_VIDEOTOOLBOX,
+            codecs: move codecs,
+            engines: 1i64,
+            sub_frame: false,
+            drives_display: true,
+        },
+    ]
+}
+
+/// Probes host displays on macOS (synthetic display when `synth == true`, else
+/// ScreenCaptureKit shareable displays with CoreGraphics main-display fallback).
+pub fn probe_darwin_displays(
+    synth: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Vec<planck.defaults.HostDisplay> needs {
+    planck.capture_darwin.Native,
+    planck.darwin_io.Native,
+} {
+    let (adapter, _) = darwin_primary_adapter()
+    if synth {
+        let w = if width > 0u32 { width.to_i64() } else { 1920i64 }
+        let h = if height > 0u32 { height.to_i64() } else { 1080i64 }
+        let hz = if fps >= 60u32 { fps.to_i64() } else { 60i64 }
+        return [
+            planck.defaults.HostDisplay {
+                id: "synthetic",
+                name: "Synthetic",
+                width: w,
+                height: h,
+                refresh_hz: hz,
+                adapter: adapter.luid,
+                primary: true,
+            },
+        ]
+    }
+    let out: Vec<planck.defaults.HostDisplay> = []
+    if (try planck.capture_darwin.displays()) is .Ok(ds) {
+        for d in ds {
+            let hz = if d.refresh > 0.0 { (d.refresh + 0.5).to_i64() } else { 60i64 }
+            out.push(planck.defaults.HostDisplay {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                width: d.width.to_i64(),
+                height: d.height.to_i64(),
+                refresh_hz: hz,
+                adapter: adapter.luid,
+                primary: d.primary,
+                hdr: d.hdr,
+            })
+        }
+        if !out.is_empty() {
+            return out
+        }
+    }
+    if (try planck.darwin_io.main_display_bounds()) is .Ok(rect) {
+        let rw = (rect.w + 0.5).to_i64()
+        let rh = (rect.h + 0.5).to_i64()
+        if rw > 0i64 && rh > 0i64 {
+            out.push(planck.defaults.HostDisplay {
+                id: "0",
+                name: "Main Display",
+                width: rw,
+                height: rh,
+                refresh_hz: 60i64,
+                adapter: adapter.luid,
+                primary: true,
+            })
+        }
+    }
+    out
+}
+
+/// Probes macOS client hardware decoder capabilities via VideoToolbox plus main
+/// display geometry and BSD/SystemConfiguration network link classification.
+pub fn probe_darwin_client_capabilities() -> planck.defaults.ClientCapabilities needs {
+    planck.decode_vt.Native,
+    planck.darwin_io.Native,
+} {
+    let decoders: Vec<planck.defaults.CodecCap> = []
+    if planck.decode_vt.hardware_decode_supported(.Hevc) {
+        decoders.push(planck.defaults.CodecCap {
+            codec: .HEVC,
+            ten_bit: true,
+        })
+    }
+    if planck.decode_vt.hardware_decode_supported(.H264) {
+        decoders.push(planck.defaults.CodecCap {
+            codec: .H264,
+            ten_bit: false,
+        })
+    }
+    if planck.decode_vt.hardware_decode_supported(.Av1) {
+        decoders.push(planck.defaults.CodecCap {
+            codec: .AV1,
+            ten_bit: true,
+        })
+    }
+
+    let display = planck.defaults.ClientDisplay {}
+    if (try planck.darwin_io.main_display_bounds()) is .Ok(rect) {
+        let rw = (rect.w + 0.5).to_i64()
+        let rh = (rect.h + 0.5).to_i64()
+        if rw > 0i64 && rh > 0i64 {
+            display = planck.defaults.ClientDisplay {
+                width_px: rw,
+                height_px: rh,
+                scale: 1.0,
+                max_hz: 60i64,
+                min_hz: 24i64,
+                hdr: false,
+            }
+        }
+    }
+
+    planck.defaults.ClientCapabilities {
+        os: "darwin",
+        display,
+        decoders: move decoders,
+        present_10bit: false,
+        direct_display: true,
+        present_hdr10: true,
+        link: probe_darwin_link(false),
+    }
+}
+
+/// Cross-platform client capability probe dispatching to Darwin VideoToolbox on
+/// macOS and Linux VA-API/NVDEC otherwise.
+pub fn probe_client_capabilities() -> planck.defaults.ClientCapabilities needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+    planck.decode_vt.Native,
+    planck.darwin_io.Native,
+} {
+    if planck.decode_vt.is_darwin() {
+        return probe_darwin_client_capabilities()
+    }
+    probe_linux_client_capabilities()
+}

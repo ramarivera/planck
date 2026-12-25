@@ -1,0 +1,421 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Platform video encoder and live display capture backends for `HostVideoPipeline`:
+/// Linux VA-API + X11/Wayland (`capture_linux`) and macOS VideoToolbox +
+/// ScreenCaptureKit (`capture_darwin`) behind unified linear enums.
+namespace planck.session
+
+/// Unified encoded packet metadata across VA-API and VideoToolbox host encoders.
+@derive(Copy, Eq, Show)
+priv struct HostEncodedMeta {
+    bytes_written: u64,
+    keyframe: bool,
+}
+
+/// Active host hardware video encoder backend.
+priv linear enum HostVideoEncoder {
+    Closed,
+    Vaapi(planck.encode_vaapi.Encoder),
+    VideoToolbox {
+        enc: planck.encode_vt.Encoder,
+        synth_pb: Option<planck.encode_vt.PixelBuffer>,
+    },
+}
+
+/// Active host live display capture backend.
+priv linear enum HostLiveSource {
+    Linux(planck.capture_linux.DisplaySource),
+    Darwin(planck.capture_darwin.Source),
+}
+
+priv fn select_vaapi_adapter(
+    adapter_match: str,
+) -> planck.gpu.Adapter needs { std.sys.Fs, planck.gpu.Native, planck.encode_vaapi.Native } {
+    let ads = match try planck.encode_vaapi.adapters() {
+        .Ok(list) => list,
+        .Err(_) => [],
+    }
+    for a in ads {
+        if matches_adapter(a, adapter_match) {
+            return planck.gpu.Adapter {
+                luid: a.luid,
+                vendor: a.vendor,
+                device_id: a.device_id,
+                name: a.name.clone(),
+                vram_bytes: a.vram_bytes,
+                software: a.software,
+            }
+        }
+    }
+    planck.gpu.Adapter.empty()
+}
+
+priv fn vaapi_codec_from_encode(c: planck.encode.Codec) -> planck.encode_vaapi.Codec fails { SessionError } {
+    match c {
+        .Hevc => .Hevc,
+        .H264 => .H264,
+        .Av1 => fail err(.Unsupported, "session: VA-API host encoder does not support AV1"),
+        .PyroWave => fail err(.Unsupported, "session: VA-API host encoder does not support PyroWave"),
+    }
+}
+
+priv fn vt_codec_from_encode(c: planck.encode.Codec) -> planck.encode_vt.Codec fails { SessionError } {
+    match c {
+        .Hevc => .Hevc,
+        .H264 => .H264,
+        .Av1 => fail err(.Unsupported, "session: VideoToolbox host encoder does not support AV1"),
+        .PyroWave => fail err(.Unsupported, "session: VideoToolbox host encoder does not support PyroWave"),
+    }
+}
+
+priv fn err_from_vaapi_enc(e: planck.encode_vaapi.Error) -> SessionError {
+    let kind: ErrorKind = match e.kind {
+        .InvalidConfig => .InvalidArgument,
+        .Unsupported => .Unsupported,
+        .Io => .Io,
+        .Vaapi => .Encode,
+    }
+    SessionError { kind, detail: e.detail.clone() }
+}
+
+priv fn err_from_vt_enc(e: planck.encode_vt.Error) -> SessionError {
+    let kind: ErrorKind = match e.kind {
+        .InvalidConfig => .InvalidArgument,
+        .Unsupported | .UnsupportedPlatform => .Unsupported,
+        .Closed => .Closed,
+        .Dropped | .Bitstream | .VideoToolbox => .Encode,
+    }
+    SessionError { kind, detail: e.detail.clone() }
+}
+
+priv fn build_synth_ring(
+    width: u32,
+    height: u32,
+    ten_bit: bool,
+) -> Vec<std.bytes.Bytes> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let ring: Vec<std.bytes.Bytes> = Vec.with_capacity(SYNTH_RING_LEN)
+    for i in 0u64..SYNTH_RING_LEN {
+        if ten_bit {
+            let len = w * h * 3u64
+            let buf = std.bytes.Bytes.zeroed(len)
+            planck.synth.p010(mut buf.slice_mut(0u64, len), w, h, i)
+            ring.push(move buf)
+        } else {
+            let len = w * h * 3u64 / 2u64
+            let buf = std.bytes.Bytes.zeroed(len)
+            planck.synth.nv12(mut buf.slice_mut(0u64, len), w, h, i)
+            ring.push(move buf)
+        }
+    }
+    ring
+}
+
+priv fn parse_darwin_display_id(display_id: str) -> u32 needs { planck.capture_darwin.Native } {
+    if display_id.is_empty() {
+        return 0u32
+    }
+    let parsed = std.num.parse_u64(display_id) ?? 0u64
+    if parsed > 0u64 && parsed <= 0xffffffffu64 {
+        return parsed.to_u32()
+    }
+    if (try planck.capture_darwin.displays()) is .Ok(ds) {
+        if (try planck.capture_darwin.select_display_id(ds.view_of(), display_id)) is .Ok(id) {
+            return id
+        }
+    }
+    0u32
+}
+
+priv fn close_host_encoder(
+    move enc: HostVideoEncoder,
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native } {
+    match move enc {
+        .Closed => {}
+        .Vaapi(v) => v.close()
+        .VideoToolbox { enc: vt, synth_pb } => {
+            vt.close()
+            match move synth_pb {
+                .Some(pb) => pb.close()
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn close_host_live_source(
+    move src: HostLiveSource,
+) needs { planck.capture_linux.Native, planck.capture_darwin.Native } {
+    match move src {
+        .Linux(ds) => ds.close()
+        .Darwin(sck) => sck.close()
+    }
+}
+
+priv fn put_back_host_encoder(
+    mut slot: HostVideoEncoder,
+    move enc: HostVideoEncoder,
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native } {
+    let old = std.mem.replace(mut slot, move enc)
+    close_host_encoder(move old)
+}
+
+priv fn put_back_live_source(
+    mut slot: Option<HostLiveSource>,
+    move src: HostLiveSource,
+) needs { planck.capture_linux.Native, planck.capture_darwin.Native } {
+    let old = std.mem.replace(mut slot, .Some(move src))
+    match move old {
+        .Some(o) => close_host_live_source(move o)
+        .None => {}
+    }
+}
+
+priv fn open_vaapi_encoder(
+    codec: planck.encode.Codec,
+    ten_bit: bool,
+    src_fmt: planck.capture.Format,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    slices: u32,
+    adapter_match: str,
+) -> HostVideoEncoder needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+} fails { SessionError } {
+    let va_codec = vaapi_codec_from_encode(codec)?
+    let va_chroma: planck.encode_vaapi.Chroma = if ten_bit && !(va_codec is .H264) { .P010 } else { .Nv12 }
+    let adapter = select_vaapi_adapter(adapter_match)
+    let enc_cfg = planck.encode_vaapi.Config {
+        codec: va_codec,
+        chroma: va_chroma,
+        source: src_fmt,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        slices,
+    }
+    let encoder = planck.encode_vaapi.Encoder.open(adapter, enc_cfg) catch {
+        ee => fail err_from_vaapi_enc(ee)
+    }
+    .Vaapi(move encoder)
+}
+
+priv fn open_vt_encoder(
+    codec: planck.encode.Codec,
+    ten_bit: bool,
+    src_fmt: planck.capture.Format,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    alloc_synth_pb: bool,
+) -> HostVideoEncoder needs { planck.encode_vt.Native } fails { SessionError } {
+    let vt_codec = vt_codec_from_encode(codec)?
+    let eff_ten = ten_bit && !(vt_codec is .H264)
+    let vt_chroma: planck.encode_vt.Chroma = if eff_ten { .P010 } else { .Nv12 }
+    let enc_cfg = planck.encode_vt.Config {
+        codec: vt_codec,
+        chroma: vt_chroma,
+        source: src_fmt,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        hdr10: false,
+        intra_refresh_period: 0u32,
+        slices: 1u32,
+        sub_frame: false,
+        output_annex_b: true,
+        low_latency_rate_control: true,
+    }
+    let enc = planck.encode_vt.Encoder.open(enc_cfg) catch {
+        ee => fail err_from_vt_enc(ee)
+    }
+    if !alloc_synth_pb {
+        return .VideoToolbox { enc: move enc, synth_pb: .None }
+    }
+    let pixfmt = if eff_ten { planck.encode_vt.PIXEL_X420 } else { planck.encode_vt.PIXEL_420V }
+    let pb = planck.encode_vt.PixelBuffer.create(width, height, pixfmt) catch {
+        pe => {
+            enc.close()
+            fail err_from_vt_enc(pe)
+        }
+    }
+    .VideoToolbox { enc: move enc, synth_pb: .Some(move pb) }
+}
+
+priv fn host_encoder_force_idr(
+    mut slot: HostVideoEncoder,
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native } {
+    let prev = std.mem.replace(mut slot, .Closed)
+    match move prev {
+        .Closed => {}
+        .Vaapi(v) => {
+            v.force_idr()
+            put_back_host_encoder(mut slot, .Vaapi(move v))
+        }
+        .VideoToolbox { enc: vt, synth_pb } => {
+            vt.force_idr()
+            put_back_host_encoder(mut slot, .VideoToolbox { enc: move vt, synth_pb: move synth_pb })
+        }
+    }
+}
+
+priv fn host_encoder_set_bitrate(
+    mut slot: HostVideoEncoder,
+    kbps: u32,
+) -> bool needs { planck.encode_vaapi.Native, planck.encode_vt.Native } {
+    let prev = std.mem.replace(mut slot, .Closed)
+    match move prev {
+        .Closed => false
+        .Vaapi(v) => {
+            let ok = (try v.set_bitrate(kbps)) is .Ok(())
+            put_back_host_encoder(mut slot, .Vaapi(move v))
+            ok
+        }
+        .VideoToolbox { enc: vt, synth_pb } => {
+            let ok = (try vt.set_bitrate(kbps)) is .Ok(())
+            put_back_host_encoder(mut slot, .VideoToolbox { enc: move vt, synth_pb: move synth_pb })
+            ok
+        }
+    }
+}
+
+priv fn host_encoder_encode_dmabuf(
+    mut slot: HostVideoEncoder,
+    dmabuf: planck.capture.DmaBuf,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> HostEncodedMeta needs { planck.encode_vaapi.Native, planck.encode_vt.Native } fails { SessionError } {
+    let prev = std.mem.replace(mut slot, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            let res = try v.encode_dmabuf_into(dmabuf, force_key, mut out)
+            put_back_host_encoder(mut slot, .Vaapi(move v))
+            match res {
+                .Ok(m) => HostEncodedMeta { bytes_written: m.bytes_written, keyframe: m.keyframe }
+                .Err(ee) => fail err_from_vaapi_enc(ee)
+            }
+        }
+        .VideoToolbox { enc: vt, synth_pb } => {
+            put_back_host_encoder(mut slot, .VideoToolbox { enc: move vt, synth_pb: move synth_pb })
+            fail err(.Unsupported, "session: DMA-BUF input requires Linux VA-API encoder")
+        }
+        .Closed => fail err(.Closed, "session: host video encoder is closed")
+    }
+}
+
+priv fn host_encoder_encode_iosurface(
+    mut slot: HostVideoEncoder,
+    io_surface: u64,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> HostEncodedMeta needs { planck.encode_vaapi.Native, planck.encode_vt.Native } fails { SessionError } {
+    let prev = std.mem.replace(mut slot, .Closed)
+    match move prev {
+        .VideoToolbox { enc: vt, synth_pb } => {
+            let res = try vt.encode_iosurface_into(io_surface, force_key, mut out)
+            put_back_host_encoder(mut slot, .VideoToolbox { enc: move vt, synth_pb: move synth_pb })
+            match res {
+                .Ok(m) => HostEncodedMeta { bytes_written: m.bytes_written, keyframe: m.keyframe }
+                .Err(ee) => fail err_from_vt_enc(ee)
+            }
+        }
+        .Vaapi(v) => {
+            put_back_host_encoder(mut slot, .Vaapi(move v))
+            fail err(.Unsupported, "session: IOSurface input requires macOS VideoToolbox encoder")
+        }
+        .Closed => fail err(.Closed, "session: host video encoder is closed")
+    }
+}
+
+priv fn host_encoder_encode_synth(
+    mut slot: HostVideoEncoder,
+    frame_view: [u8],
+    width: u32,
+    height: u32,
+    ten_bit: bool,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> HostEncodedMeta needs { planck.encode_vaapi.Native, planck.encode_vt.Native } fails { SessionError } {
+    let y_bytes = width.to_u64() * height.to_u64()
+    let prev = std.mem.replace(mut slot, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            let res = if ten_bit {
+                let y_len = y_bytes * 2u64
+                try v.encode_p010_into(
+                    frame_view[0u64..y_len],
+                    frame_view[y_len..frame_view.len()],
+                    width * 2u32,
+                    width * 2u32,
+                    width,
+                    height,
+                    force_key,
+                    mut out,
+                )
+            } else {
+                try v.encode_nv12_into(
+                    frame_view[0u64..y_bytes],
+                    frame_view[y_bytes..frame_view.len()],
+                    width,
+                    width,
+                    width,
+                    height,
+                    force_key,
+                    mut out,
+                )
+            }
+            put_back_host_encoder(mut slot, .Vaapi(move v))
+            match res {
+                .Ok(m) => HostEncodedMeta { bytes_written: m.bytes_written, keyframe: m.keyframe }
+                .Err(ee) => fail err_from_vaapi_enc(ee)
+            }
+        }
+        .VideoToolbox { enc: vt, synth_pb } => {
+            match move synth_pb {
+                .Some(pb) => {
+                    let fill_res = if ten_bit {
+                        let y_len = y_bytes * 2u64
+                        try pb.fill_packed(
+                            frame_view[0u64..y_len],
+                            width * 2u32,
+                            frame_view[y_len..frame_view.len()],
+                            width * 2u32,
+                        )
+                    } else {
+                        try pb.fill_packed(
+                            frame_view[0u64..y_bytes],
+                            width,
+                            frame_view[y_bytes..frame_view.len()],
+                            width,
+                        )
+                    }
+                    let enc_res: Result<planck.encode_vt.PacketMeta, planck.encode_vt.Error> = match fill_res {
+                        .Ok(()) => try vt.encode_pixel_buffer_into(pb.raw(), force_key, mut out)
+                        .Err(fe) => .Err(move fe)
+                    }
+                    put_back_host_encoder(
+                        mut slot,
+                        .VideoToolbox { enc: move vt, synth_pb: .Some(move pb) },
+                    )
+                    match enc_res {
+                        .Ok(m) => HostEncodedMeta { bytes_written: m.bytes_written, keyframe: m.keyframe }
+                        .Err(ee) => fail err_from_vt_enc(ee)
+                    }
+                }
+                .None => {
+                    put_back_host_encoder(mut slot, .VideoToolbox { enc: move vt, synth_pb: .None })
+                    fail err(.Encode, "session: VideoToolbox synth pixel buffer missing")
+                }
+            }
+        }
+        .Closed => fail err(.Closed, "session: host video encoder is closed")
+    }
+}

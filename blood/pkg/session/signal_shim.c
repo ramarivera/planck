@@ -15,13 +15,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #  include <signal.h>
 #endif
 
 static _Atomic int g_planck_stop_flag = 0;
 
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 static void planck_handle_signal(int signo) {
     (void)signo;
     atomic_store_explicit(&g_planck_stop_flag, 1, memory_order_release);
@@ -39,6 +39,14 @@ int32_t planck_sig_install(void) {
         return -1;
     }
     if (sigaction(SIGTERM, &sa, NULL) != 0) {
+        return -1;
+    }
+    return 0;
+#elif defined(_WIN32)
+    if (signal(SIGINT, planck_handle_signal) == SIG_ERR) {
+        return -1;
+    }
+    if (signal(SIGTERM, planck_handle_signal) == SIG_ERR) {
         return -1;
     }
     return 0;

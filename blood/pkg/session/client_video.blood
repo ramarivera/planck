@@ -1,11 +1,19 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 
-/// Client-side VA-API hardware decoding, reference-picture recovery admission,
-/// phase-lock estimation, per-stage latency windows, and `PLANCK_TRACE_CLIENT` CSV
-/// recording. Port of Go `internal/session/{stream.go,sink.go,phase.go}`.
+/// Client-side hardware video decoding (Linux VA-API and macOS VideoToolbox),
+/// reference-picture recovery admission, phase-lock estimation, per-stage
+/// latency windows, and `PLANCK_TRACE_CLIENT` CSV recording.
+/// Port of Go `internal/session/{stream.go,sink.go,phase.go}`.
 namespace planck.session
 
 priv const CLIENT_PLI_MIN_INTERVAL_NS: u64 = 200_000_000u64
+
+/// Active client hardware decoder backend.
+priv linear enum ClientHardwareDecoder {
+    None,
+    Vaapi(planck.decode_vaapi.Decoder),
+    VideoToolbox(planck.decode_vt.Decoder),
+}
 
 priv fn select_vaapi_decode_adapter(
     adapter_match: str,
@@ -48,8 +56,54 @@ priv fn err_from_vaapi_dec(e: planck.decode_vaapi.Error) -> SessionError {
     SessionError { kind, detail: e.detail.clone() }
 }
 
-/// Client-side VA-API decoder pipeline with reference-picture recovery, phase-lock
-/// estimation, rolling latency windows, and `PLANCK_TRACE_CLIENT` recording.
+priv fn err_from_vt_dec(e: planck.decode_vt.Error) -> SessionError {
+    let kind: ErrorKind = match e.kind {
+        .InvalidConfig => .InvalidArgument,
+        .Unsupported | .UnsupportedPlatform => .Unsupported,
+        .Timeout => .Timeout,
+        .Closed => .Closed,
+        .NoFrame | .Bitstream | .VideoToolbox => .Decode,
+    }
+    SessionError { kind, detail: e.detail.clone() }
+}
+
+priv fn vt_decode_config(
+    codec: planck.encode.Codec,
+    chroma: planck.encode.Chroma,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> planck.decode_vt.Config fails { SessionError } {
+    let hdr10 = chroma is .P010 || chroma is .Yuv444P10
+    match codec {
+        .Hevc => planck.decode_vt.Config.hevc(width, height, fps, hdr10),
+        .H264 => planck.decode_vt.Config.h264(width, height, fps),
+        .Av1 => planck.decode_vt.Config.av1(fps),
+        .PyroWave => fail err(.Unsupported, "session: VideoToolbox client decoder does not support PyroWave"),
+    }
+}
+
+priv fn close_client_decoder(
+    move dec: ClientHardwareDecoder,
+) needs { planck.decode_vaapi.Native, planck.decode_vt.Native } {
+    match move dec {
+        .None => {}
+        .Vaapi(d) => d.close()
+        .VideoToolbox(d) => d.close()
+    }
+}
+
+priv fn put_back_client_decoder(
+    mut slot: ClientHardwareDecoder,
+    move dec: ClientHardwareDecoder,
+) needs { planck.decode_vaapi.Native, planck.decode_vt.Native } {
+    let old = std.mem.replace(mut slot, move dec)
+    close_client_decoder(move old)
+}
+
+/// Client-side hardware decoder pipeline (VA-API on Linux, VideoToolbox on macOS)
+/// with reference-picture recovery, phase-lock estimation, rolling latency windows,
+/// and `PLANCK_TRACE_CLIENT` recording.
 pub linear struct ClientVideoDecoder {
     pub codec: planck.encode.Codec,
     pub chroma: planck.encode.Chroma,
@@ -76,7 +130,7 @@ pub linear struct ClientVideoDecoder {
     pub pending_inv_through: u32,
     pub has_pending_inv: bool,
 
-    priv decoder: Option<planck.decode_vaapi.Decoder>,
+    priv decoder: ClientHardwareDecoder,
     priv recovery: RefRecovery,
     priv phase: planck.phaselock.Estimator,
     priv nominal_period_ns: i64,
@@ -84,7 +138,8 @@ pub linear struct ClientVideoDecoder {
     priv last_pli_ns: u64,
 }
 
-/// Opens a Linux VA-API hardware decoder pipeline for the negotiated stream parameters.
+/// Opens a hardware decoder pipeline (macOS VideoToolbox on Darwin, Linux VA-API
+/// otherwise) for the negotiated stream parameters.
 pub fn ClientVideoDecoder.open(
     codec: planck.encode.Codec,
     chroma: planck.encode.Chroma,
@@ -97,15 +152,26 @@ pub fn ClientVideoDecoder.open(
     std.sys.Fs,
     planck.gpu.Native,
     planck.decode_vaapi.Native,
+    planck.decode_vt.Native,
 } fails { SessionError } {
-    let vcodec = vaapi_decode_codec(codec)?
-    let adapter = select_vaapi_decode_adapter(adapter_match)
-    let decoder = planck.decode_vaapi.Decoder.open(
-        adapter,
-        planck.decode_vaapi.Config { codec: vcodec },
-    ) catch { e => fail err_from_vaapi_dec(e) }
-
+    let eff_w = if width > 0u32 { width } else { 1920u32 }
+    let eff_h = if height > 0u32 { height } else { 1080u32 }
     let eff_fps = if fps > 0u32 { fps } else { 60u32 }
+
+    let decoder: ClientHardwareDecoder = if planck.decode_vt.is_darwin() {
+        let vt_cfg = vt_decode_config(codec, chroma, eff_w, eff_h, eff_fps)?
+        let vt_dec = planck.decode_vt.Decoder.open(vt_cfg) catch { e => fail err_from_vt_dec(e) }
+        .VideoToolbox(move vt_dec)
+    } else {
+        let vcodec = vaapi_decode_codec(codec)?
+        let adapter = select_vaapi_decode_adapter(adapter_match)
+        let va_dec = planck.decode_vaapi.Decoder.open(
+            adapter,
+            planck.decode_vaapi.Config { codec: vcodec },
+        ) catch { e => fail err_from_vaapi_dec(e) }
+        .Vaapi(move va_dec)
+    }
+
     let period_ns = (1_000_000_000u64 / eff_fps.to_u64()).to_i64()
     let phase = planck.phaselock.Estimator.new()
     phase.set_nominal_period(period_ns)
@@ -113,8 +179,8 @@ pub fn ClientVideoDecoder.open(
     ClientVideoDecoder {
         codec,
         chroma,
-        width: if width > 0u32 { width } else { 1920u32 },
-        height: if height > 0u32 { height } else { 1080u32 },
+        width: eff_w,
+        height: eff_h,
         fps: eff_fps,
         frames_received: 0u64,
         frames_decoded: 0u64,
@@ -135,7 +201,7 @@ pub fn ClientVideoDecoder.open(
         pending_inv_from: 0u32,
         pending_inv_through: 0u32,
         has_pending_inv: false,
-        decoder: .Some(move decoder),
+        decoder: move decoder,
         recovery: RefRecovery.new(),
         phase: move phase,
         nominal_period_ns: period_ns,
@@ -191,17 +257,6 @@ pub fn ClientVideoDecoder.open_null(
     }
 }
 
-priv fn put_back_vaapi_decoder(
-    mut slot: Option<planck.decode_vaapi.Decoder>,
-    move dec: planck.decode_vaapi.Decoder,
-) needs { planck.decode_vaapi.Native } {
-    let old = std.mem.replace(mut slot, .Some(move dec))
-    match old {
-        .Some(d) => d.close()
-        .None => {}
-    }
-}
-
 /// Records FEC/reassembler frame loss statistics from `SessionHandler.on_frame_stats`.
 pub fn ClientVideoDecoder.on_frame_stats(mut v: ClientVideoDecoder, stats: planck.fec.FrameStats) {
     if !stats.complete {
@@ -213,9 +268,16 @@ pub fn ClientVideoDecoder.on_frame_stats(mut v: ClientVideoDecoder, stats: planc
     }
 }
 
+@derive(Copy, Eq)
+priv enum DecodeOutcome {
+    Frame { width: u32, height: u32 },
+    NoFrame,
+    Error,
+}
+
 /// Processes one complete (or partial) received video access unit through reference
-/// recovery admission, VA-API hardware decode, latency accounting, phase estimation,
-/// and `PLANCK_TRACE_CLIENT` recording.
+/// recovery admission, hardware decode (VA-API or VideoToolbox), latency accounting,
+/// phase estimation, and `PLANCK_TRACE_CLIENT` recording.
 pub fn ClientVideoDecoder.decode_frame(
     mut v: ClientVideoDecoder,
     meta: planck.transport.VideoFrameMeta,
@@ -223,7 +285,7 @@ pub fn ClientVideoDecoder.decode_frame(
     queue_len: i64,
     clock_offset_ns: i64,
     rtt_ns: i64,
-) needs { planck.decode_vaapi.Native, planck.transport_core.Native } {
+) needs { planck.decode_vaapi.Native, planck.decode_vt.Native, planck.transport_core.Native } {
     v.frames_received += 1u64
     if meta.partial {
         v.frames_partial += 1u64
@@ -245,22 +307,51 @@ pub fn ClientVideoDecoder.decode_frame(
     }
 
     let dec_start = planck.transport_core.mono_ns().to_i64()
-    let .Some(dec) = v.decoder.take() else {
-        return
+    let dec = std.mem.replace(mut v.decoder, .None)
+    let outcome: DecodeOutcome = match move dec {
+        .None => return,
+        .Vaapi(d) => {
+            let dec_res = try d.decode(data, meta.info.capture_ts)
+            let out: DecodeOutcome = match dec_res {
+                .Ok(.Some(df)) => {
+                    let w = df.width
+                    let h = df.height
+                    d.release(df)
+                    .Frame { width: w, height: h }
+                }
+                .Ok(.None) => .NoFrame,
+                .Err(_) => .Error,
+            }
+            put_back_client_decoder(mut v.decoder, .Vaapi(move d))
+            out
+        }
+        .VideoToolbox(d) => {
+            let dec_res = try d.decode(data, meta.info.capture_ts)
+            let out: DecodeOutcome = match dec_res {
+                .Ok(df) => {
+                    let w = df.width
+                    let h = df.height
+                    d.release_frame(df)
+                    .Frame { width: w, height: h }
+                }
+                .Err(ve) => {
+                    if ve.kind is .NoFrame { .NoFrame } else { .Error }
+                }
+            }
+            put_back_client_decoder(mut v.decoder, .VideoToolbox(move d))
+            out
+        }
     }
-    let dec_res = try dec.decode(data, meta.info.capture_ts)
     let done_ns = planck.transport_core.mono_ns().to_i64()
     let decode_ns = if done_ns >= dec_start { done_ns - dec_start } else { 0i64 }
 
     let decode_err = false
-    match dec_res {
-        .Ok(.Some(df)) => {
-            if df.width > 0u32 && df.height > 0u32 {
-                v.width = df.width
-                v.height = df.height
+    match outcome {
+        .Frame { width: dw, height: dh } => {
+            if dw > 0u32 && dh > 0u32 {
+                v.width = dw
+                v.height = dh
             }
-            dec.release(df)
-            put_back_vaapi_decoder(mut v.decoder, move dec)
             v.frames_decoded += 1u64
             if meta.info.keyframe {
                 v.keyframes += 1u64
@@ -308,11 +399,8 @@ pub fn ClientVideoDecoder.decode_frame(
                 grid,
             )
         }
-        .Ok(.None) => {
-            put_back_vaapi_decoder(mut v.decoder, move dec)
-        }
-        .Err(_) => {
-            put_back_vaapi_decoder(mut v.decoder, move dec)
+        .NoFrame => {}
+        .Error => {
             decode_err = true
             v.sink_errors += 1u64
             v.need_pli = true
@@ -396,10 +484,10 @@ pub fn ClientVideoDecoder.flush_recovery(
     }
 }
 
-/// Flushes `PLANCK_TRACE_CLIENT` CSV and closes the VA-API hardware decoder.
+/// Flushes `PLANCK_TRACE_CLIENT` CSV and closes the hardware decoder.
 pub fn ClientVideoDecoder.close(
     move v: ClientVideoDecoder,
-) needs { std.sys.Fs, planck.decode_vaapi.Native } {
+) needs { std.sys.Fs, planck.decode_vaapi.Native, planck.decode_vt.Native } {
     let ClientVideoDecoder {
         codec: _,
         chroma: _,
@@ -438,8 +526,5 @@ pub fn ClientVideoDecoder.close(
             .Err(_) => (),
         }
     }
-    match decoder {
-        .Some(dec) => dec.close()
-        .None => {}
-    }
+    close_client_decoder(move decoder)
 }

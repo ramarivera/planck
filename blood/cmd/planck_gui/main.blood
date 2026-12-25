@@ -1,0 +1,339 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Native GPU desktop binary (`planck_gui`) hosting `planck.ui_app` on Blood
+/// `0.0.22`'s `pkg/ui` (Metal on macOS, D3D12 on Windows) plus a zero-window,
+/// zero-focus-steal `-headless-smoke` verification mode.
+namespace planck.gui_cli
+
+/// Top-level execution mode parsed from CLI flags.
+@derive(Copy, Eq, Show)
+pub enum GuiMode {
+    RunGui,
+    HeadlessSmoke,
+    ShowHelp,
+    ShowVersion,
+}
+
+/// Parsed CLI options for `planck_gui`.
+@derive(Copy, Eq, Show)
+pub struct GuiOptions {
+    pub mode: GuiMode = .RunGui,
+    pub light: bool = false,
+    pub demo: bool = false,
+}
+
+/// CLI flag parsing error.
+@derive(Eq, Show)
+pub struct CliError {
+    pub message: str,
+}
+
+/// Structured summary returned by `-headless-smoke`.
+@derive(Eq, Show)
+pub struct SmokeSummary {
+    pub ok: bool,
+    pub theme: str,
+    pub screens: u64,
+    pub hosts_quads: u64,
+    pub hosts_runs: u64,
+    pub settings_quads: u64,
+    pub stats_strokes: u64,
+    pub stream_surfaces: u64,
+    pub cal_quads: u64,
+    pub idle_frame: bool,
+    pub idle_allocs: u64,
+}
+
+impl std.Json for SmokeSummary {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", x.ok)
+        w.field_str("theme", x.theme)
+        w.field_u64("screens", x.screens)
+        w.field_u64("hosts_quads", x.hosts_quads)
+        w.field_u64("hosts_runs", x.hosts_runs)
+        w.field_u64("settings_quads", x.settings_quads)
+        w.field_u64("stats_strokes", x.stats_strokes)
+        w.field_u64("stream_surfaces", x.stream_surfaces)
+        w.field_u64("cal_quads", x.cal_quads)
+        w.field_bool("idle_frame", x.idle_frame)
+        w.field_u64("idle_allocs", x.idle_allocs)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SmokeSummary fails { std.json.Bad } {
+        std.Json.from_json_at<SmokeSummary>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SmokeSummary fails { std.json.Bad } {
+        std.json.skip_value_at(bytes, mut at, depth)?
+        SmokeSummary {
+            ok: false,
+            theme: "",
+            screens: 0u64,
+            hosts_quads: 0u64,
+            hosts_runs: 0u64,
+            settings_quads: 0u64,
+            stats_strokes: 0u64,
+            stream_surfaces: 0u64,
+            cal_quads: 0u64,
+            idle_frame: false,
+            idle_allocs: 0u64,
+        }
+    }
+    fn absent() -> SmokeSummary fails { std.json.Bad } {
+        SmokeSummary {
+            ok: false,
+            theme: "",
+            screens: 0u64,
+            hosts_quads: 0u64,
+            hosts_runs: 0u64,
+            settings_quads: 0u64,
+            stats_strokes: 0u64,
+            stream_surfaces: 0u64,
+            cal_quads: 0u64,
+            idle_frame: false,
+            idle_allocs: 0u64,
+        }
+    }
+}
+
+/// Returns CLI usage text for `planck_gui`.
+pub fn usage_text() -> str {
+    "Usage: planck-gui [flags]\n  -demo            Launch with populated demo hosts and telemetry\n  -light           Start in light theme (default: dark)\n  -headless-smoke  Run headless GPU scene verification across all screens (no OS window)\n  -version         Print version and exit\n  -help, -h        Show this help message\n"
+}
+
+/// Formats the `-version` line for `planck_gui`.
+pub fn version_line() -> str {
+    "planck-gui ${planck.version.full()}"
+}
+
+/// Parses `planck_gui` command-line arguments (excluding argv[0]).
+pub fn parse_args(args: [str]) -> GuiOptions fails { CliError } {
+    let o = GuiOptions {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "-help" || a == "--help" {
+            o.mode = .ShowHelp
+            return o
+        } else if a == "-version" || a == "--version" {
+            o.mode = .ShowVersion
+            return o
+        } else if a == "-light" || a == "--light" {
+            o.light = true
+        } else if a == "-demo" || a == "--demo" {
+            o.demo = true
+        } else if a == "-headless-smoke" || a == "--headless-smoke" {
+            o.mode = .HeadlessSmoke
+        } else {
+            fail CliError { message: "unknown flag: $a" }
+        }
+        i += 1u64
+    }
+    o
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let s = "${line}\n"
+    let b: [u8] = s
+    match try std.sys.Stdio.write_out(b) {
+        .Ok(()) => ()
+        .Err(e) => std.sys.Stdio.eprintln("planck-gui: write stdout: ${e.kind}")
+    }
+}
+
+priv fn dispatch_and_render_headless(
+    mut scene: ui.Scene<planck.ui_app.Msg>,
+    mut app: planck.ui_app.DesktopApp,
+    mut win: ui.Window,
+    move msg: planck.ui_app.Msg,
+) -> ui.engine.FrameKind {
+    let cmds = planck.ui_app.desktop_on(mut app, move msg, ui.Cmds.new<planck.ui_app.Msg>())
+    let _ = move cmds
+    scene.invalidate()
+    scene.step_with(app, mut win, ui.OutlineText { advance: 8.0 }, planck.ui_app.desktop_draw)
+}
+
+/// Runs a complete headless GPU verification pass across Hosts, Settings,
+/// Statistics, Stream, Calibration modal, and steady-state 0-alloc idle redraw
+/// without opening any OS window or stealing focus.
+pub fn run_headless_smoke(light: bool) -> SmokeSummary {
+    let theme = if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let win = ui.Window.headless(theme)
+    let app = planck.ui_app.DesktopApp.demo()
+    app.ui.dark = !light
+    let scene = ui.Scene.open<planck.ui_app.Msg>(2048u64, 1280.0, 800.0)
+
+    // 1. Hosts screen + GPU frame fence check
+    let _ = scene.step_with(app, mut win, ui.OutlineText { advance: 8.0 }, planck.ui_app.desktop_draw)
+    let hosts_quads = win.core.fb.quads.len()
+    let hosts_runs = win.core.fb.runs.len()
+    let gpu_ok = win.core.gpu.error is .None
+    let fence_ok = match win.core.begin_frame() {
+        .Some(fence) => win.core.gpu.complete(fence),
+        .None => false,
+    }
+
+    // 2. Settings screen
+    let _ = dispatch_and_render_headless(mut scene, mut app, mut win, .Nav(.Settings))
+    let settings_quads = win.core.fb.quads.len()
+
+    // 3. Statistics screen (connected telemetry charts)
+    let _ = dispatch_and_render_headless(mut scene, mut app, mut win, .ConnectHost("host-studio"))
+    let _ = dispatch_and_render_headless(mut scene, mut app, mut win, .Nav(.Statistics))
+    let stats_strokes = win.core.fb.strokes.len()
+
+    // 4. Stream view (verify video surface placement slot)
+    let _ = dispatch_and_render_headless(mut scene, mut app, mut win, .Nav(.Stream))
+    let stream_surfaces = scene.slab.shown.surfaces.len()
+
+    // 5. Calibration modal lifecycle -> return to Hosts
+    let _ = dispatch_and_render_headless(
+        mut scene,
+        mut app,
+        mut win,
+        .OpenCalibration { host_id: "host-studio", host_name: "Studio RTX" },
+    )
+    let _ = dispatch_and_render_headless(mut scene, mut app, mut win, .AdvanceCalibrationDemo)
+    let _ = dispatch_and_render_headless(mut scene, mut app, mut win, .AdvanceCalibrationDemo)
+    let _ = dispatch_and_render_headless(mut scene, mut app, mut win, .AdvanceCalibrationDemo)
+    let cal_quads = win.core.fb.quads.len()
+    let _ = dispatch_and_render_headless(mut scene, mut app, mut win, .CloseCalibration)
+    let _ = dispatch_and_render_headless(mut scene, mut app, mut win, .Nav(.Hosts))
+
+    // 6. Warm-redraw steady-state idle check (0 heap allocs)
+    let sh = ui.FakeShell {}
+    let warm_scene = ui.Scene.open<planck.ui_app.Msg>(2048u64, 1280.0, 800.0)
+    let _ = warm_scene.step_with(app, mut sh, ui.OutlineText { advance: 8.0 }, planck.ui_app.desktop_draw)
+    warm_scene.invalidate()
+    let _ = warm_scene.step_with(app, mut sh, ui.OutlineText { advance: 8.0 }, planck.ui_app.desktop_draw)
+    let a0 = std.perf.heap_allocs()
+    let k_idle = warm_scene.step_with(app, mut sh, ui.OutlineText { advance: 8.0 }, planck.ui_app.desktop_draw)
+    let idle_allocs = std.perf.heap_allocs() - a0
+    let idle_frame = k_idle is ui.engine.FrameKind.Idle
+
+    let ok = gpu_ok
+        && fence_ok
+        && hosts_quads > 20u64
+        && hosts_runs > 15u64
+        && settings_quads > 10u64
+        && stats_strokes > 10u64
+        && stream_surfaces == 1u64
+        && cal_quads > 20u64
+        && idle_frame
+        && idle_allocs == 0u64
+
+    SmokeSummary {
+        ok,
+        theme: if light { "light" } else { "dark" },
+        screens: 5u64,
+        hosts_quads,
+        hosts_runs,
+        settings_quads,
+        stats_strokes,
+        stream_surfaces,
+        cal_quads,
+        idle_frame,
+        idle_allocs,
+    }
+}
+
+priv fn init_desktop_app(o: GuiOptions) -> planck.ui_app.DesktopApp needs {
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    let app = if o.demo {
+        planck.ui_app.DesktopApp.demo()
+    } else {
+        let empty = planck.ui_app.DesktopApp.empty()
+        if (try planck.config.dir()) is .Ok(dir) {
+            if (try planck.config.load_client_config(dir)) is .Ok(cfg) && !cfg.device_name.is_empty() {
+                empty.ui.client_settings.device_name = cfg.device_name
+            }
+        }
+        move empty
+    }
+    app.ui.dark = !o.light
+    app
+}
+
+priv fn run_native_gui(o: GuiOptions) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    ui.WindowHost,
+} {
+    let theme = if o.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let app = init_desktop_app(o)
+    let sh = ui.Window.open(1280.0, 800.0, "Planck", theme, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("planck-gui: failed to open native GPU window")
+        return 1u8
+    }
+    defer sh.close()
+    let scene = ui.Scene.open<planck.ui_app.Msg>(2048u64, 1280.0, 800.0)
+    sh.run_with(
+        mut scene,
+        mut app,
+        16u64,
+        planck.ui_app.desktop_draw,
+        planck.ui_app.desktop_on,
+    )
+    0u8
+}
+
+/// Pure CLI dispatcher for help/version/parse validation (used by `run_cli_args` and VM tests).
+pub fn dispatch_info_args(args: [str]) -> Option<(u8, bool, str)> {
+    let o = parse_args(args) catch {
+        CliError { message } => return .Some((2u8, true, "planck-gui: $message"))
+    }
+    match o.mode {
+        .ShowHelp => .Some((0u8, true, usage_text())),
+        .ShowVersion => .Some((0u8, false, version_line())),
+        .HeadlessSmoke | .RunGui => .None,
+    }
+}
+
+/// Full CLI entrypoint taking injected host services.
+pub fn run_cli_args(args: [str]) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    ui.WindowHost,
+} {
+    if dispatch_info_args(args) is .Some((code, to_stderr, text)) {
+        if to_stderr {
+            std.sys.Stdio.eprintln(text)
+        } else {
+            write_stdout_line(text)
+        }
+        return code
+    }
+    let o = parse_args(args) catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("planck-gui: $message")
+            return 2u8
+        }
+    }
+    match o.mode {
+        .ShowHelp | .ShowVersion => 0u8
+        .HeadlessSmoke => {
+            let summary = run_headless_smoke(o.light)
+            write_stdout_line(std.json.encode(summary))
+            if summary.ok { 0u8 } else { 1u8 }
+        }
+        .RunGui => run_native_gui(o),
+    }
+}
+
+/// Production binary entry point for `planck_gui`.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        ui.WindowHost,
+    } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

@@ -1,15 +1,16 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 
-/// Host-side video capture, VA-API hardware encoding, frame pacing, phase-lock
-/// cadence steering, dynamic rate control, PLI/recovery IDR handling, and
-/// `PLANCK_TRACE_HOST` emission. Port of Go `internal/session/{host.go,videosend.go,platform_linux.go}`.
+/// Host-side video capture, hardware encoding (Linux VA-API and macOS
+/// VideoToolbox), frame pacing, phase-lock cadence steering, dynamic rate
+/// control, PLI/recovery IDR handling, and `PLANCK_TRACE_HOST` emission.
+/// Port of Go `internal/session/{host.go,videosend.go,platform_linux.go,platform_darwin.go}`.
 namespace planck.session
 
 /// Number of distinct synthetic motion frames pre-rendered into a ring for
 /// deterministic 1080p60+ synthetic streaming without CPU-bound pixel fill per frame.
 priv const SYNTH_RING_LEN: u64 = 8u64
 
-/// Minimum bitrate delta (5%) before reconfiguring VA-API rate control.
+/// Minimum bitrate delta (5%) before reconfiguring encoder rate control.
 priv const BITRATE_DEADBAND_PCT: u64 = 5u64
 priv const MIN_BITRATE_KBPS: u32 = 500u32
 priv const MAX_BITRATE_KBPS: u32 = 150_000u32
@@ -19,7 +20,7 @@ priv const MAX_BITRATE_KBPS: u32 = 150_000u32
 pub enum VideoSourceMode {
     /// Deterministic `planck.synth` moving desktop pattern (NV12 or P010).
     Synth,
-    /// Live Linux X11/Wayland display capture (`display_id == ""` picks primary).
+    /// Live display capture (`display_id == ""` picks primary).
     LiveDisplay { display_id: str },
 }
 
@@ -81,80 +82,24 @@ pub fn wire_display_phase_from_report(r: planck.phaselock.Report) -> planck.wire
     }
 }
 
-priv fn select_vaapi_adapter(
-    adapter_match: str,
-) -> planck.gpu.Adapter needs { std.sys.Fs, planck.gpu.Native, planck.encode_vaapi.Native } {
-    let ads = match try planck.encode_vaapi.adapters() {
-        .Ok(list) => list,
-        .Err(_) => [],
+priv fn effective_ten_bit(codec: planck.encode.Codec, chroma: planck.encode.Chroma) -> bool {
+    if codec is .H264 {
+        return false
     }
-    for a in ads {
-        if matches_adapter(a, adapter_match) {
-            return planck.gpu.Adapter {
-                luid: a.luid,
-                vendor: a.vendor,
-                device_id: a.device_id,
-                name: a.name.clone(),
-                vram_bytes: a.vram_bytes,
-                software: a.software,
-            }
-        }
-    }
-    planck.gpu.Adapter.empty()
-}
-
-priv fn vaapi_codec_from_encode(c: planck.encode.Codec) -> planck.encode_vaapi.Codec fails { SessionError } {
-    match c {
-        .Hevc => .Hevc,
-        .H264 => .H264,
-        .Av1 => fail err(.Unsupported, "session: VA-API host encoder does not support AV1"),
-        .PyroWave => fail err(.Unsupported, "session: VA-API host encoder does not support PyroWave"),
+    match chroma {
+        .P010 | .Yuv444P10 => true,
+        .Nv12 | .Yuv444 => false,
     }
 }
 
-priv fn vaapi_chroma_from_encode(c: planck.encode.Chroma) -> planck.encode_vaapi.Chroma {
-    match c {
-        .P010 | .Yuv444P10 => .P010,
-        .Nv12 | .Yuv444 => .Nv12,
-    }
+priv fn even_dim(v: u32, fallback: u32) -> u32 {
+    let raw = if v >= 2u32 { v } else { fallback }
+    raw - (raw % 2u32)
 }
 
-priv fn err_from_vaapi_enc(e: planck.encode_vaapi.Error) -> SessionError {
-    let kind: ErrorKind = match e.kind {
-        .InvalidConfig => .InvalidArgument,
-        .Unsupported => .Unsupported,
-        .Io => .Io,
-        .Vaapi => .Encode,
-    }
-    SessionError { kind, detail: e.detail.clone() }
-}
-
-priv fn build_synth_ring(
-    width: u32,
-    height: u32,
-    chroma: planck.encode_vaapi.Chroma,
-) -> Vec<std.bytes.Bytes> {
-    let w = width.to_u64()
-    let h = height.to_u64()
-    let ring: Vec<std.bytes.Bytes> = Vec.with_capacity(SYNTH_RING_LEN)
-    for i in 0u64..SYNTH_RING_LEN {
-        if chroma.is_ten_bit() {
-            let len = w * h * 3u64
-            let buf = std.bytes.Bytes.zeroed(len)
-            planck.synth.p010(mut buf.slice_mut(0u64, len), w, h, i)
-            ring.push(move buf)
-        } else {
-            let len = w * h * 3u64 / 2u64
-            let buf = std.bytes.Bytes.zeroed(len)
-            planck.synth.nv12(mut buf.slice_mut(0u64, len), w, h, i)
-            ring.push(move buf)
-        }
-    }
-    ring
-}
-
-/// Active host video pipeline owning the capture source, VA-API hardware encoder,
-/// reusable bitstream buffer, cadence pacer, phase-lock controller, and host tracer.
+/// Active host video pipeline owning the capture source, hardware encoder
+/// (VA-API on Linux or VideoToolbox on macOS), reusable bitstream buffer,
+/// cadence pacer, phase-lock controller, and host tracer.
 pub linear struct HostVideoPipeline {
     pub params: HostVideoParams,
     pub frames_encoded: u64,
@@ -165,10 +110,10 @@ pub linear struct HostVideoPipeline {
     pub rate: RateTracker,
     pub tracer: HostTracer,
 
-    priv encoder: planck.encode_vaapi.Encoder,
-    priv va_chroma: planck.encode_vaapi.Chroma,
+    priv encoder: HostVideoEncoder,
+    priv ten_bit: bool,
     priv synth_ring: Vec<std.bytes.Bytes>,
-    priv live_source: Option<planck.capture_linux.DisplaySource>,
+    priv live_source: Option<HostLiveSource>,
     priv enc_buf: std.bytes.Bytes,
     priv frame_id: u32,
     priv force_idr: bool,
@@ -180,8 +125,8 @@ pub linear struct HostVideoPipeline {
     priv last_encode_us: u32,
 }
 
-/// Opens a synthetic Linux VA-API host video pipeline without requiring `std.sys.Env`
-/// (safe to run inside `fork` tasks and headless benchmarks).
+/// Opens a synthetic host video pipeline (macOS VideoToolbox on Darwin, Linux
+/// VA-API otherwise) without requiring `std.sys.Env` (safe inside `fork` tasks).
 pub fn HostVideoPipeline.open_synth(
     params: HostVideoParams,
     trace_path: str,
@@ -189,45 +134,48 @@ pub fn HostVideoPipeline.open_synth(
     std.sys.Fs,
     planck.gpu.Native,
     planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
 } fails { SessionError } {
-    let va_codec = vaapi_codec_from_encode(params.codec)?
-    let va_chroma = if va_codec is .H264 {
-        planck.encode_vaapi.Chroma.Nv12
-    } else {
-        vaapi_chroma_from_encode(params.chroma)
-    }
-
-    let eff_w = if params.width > 0u32 { params.width } else { 1920u32 }
-    let eff_h = if params.height > 0u32 { params.height } else { 1080u32 }
+    let is_darwin = planck.encode_vt.is_darwin()
+    let ten_bit = effective_ten_bit(params.codec, params.chroma)
+    let eff_w = even_dim(params.width, 1920u32)
+    let eff_h = even_dim(params.height, 1080u32)
     let eff_fps = if params.fps > 0u32 { params.fps } else { 60u32 }
     let eff_kbps = std.num.clamp(
         if params.bitrate_kbps > 0u32 { params.bitrate_kbps } else { 20_000u32 },
         MIN_BITRATE_KBPS,
         MAX_BITRATE_KBPS,
     )
-    let eff_slices = if params.slices > 0u32 { params.slices } else { 1u32 }
-    let src_fmt: planck.capture.Format = if va_chroma.is_ten_bit() { .P010 } else { .Nv12 }
-    let synth_ring = build_synth_ring(eff_w, eff_h, va_chroma)
-
-    let adapter = select_vaapi_adapter(params.adapter_match)
-    let enc_cfg = planck.encode_vaapi.Config {
-        codec: va_codec,
-        chroma: va_chroma,
-        source: src_fmt,
-        width: eff_w,
-        height: eff_h,
-        fps: eff_fps,
-        bitrate_kbps: eff_kbps,
-        slices: eff_slices,
+    let eff_slices = if is_darwin {
+        1u32
+    } else if params.slices > 0u32 {
+        params.slices
+    } else {
+        1u32
     }
-    let encoder = planck.encode_vaapi.Encoder.open(adapter, enc_cfg) catch {
-        ee => fail err_from_vaapi_enc(ee)
+    let src_fmt: planck.capture.Format = if ten_bit { .P010 } else { .Nv12 }
+    let synth_ring = build_synth_ring(eff_w, eff_h, ten_bit)
+
+    let encoder: HostVideoEncoder = if is_darwin {
+        open_vt_encoder(params.codec, ten_bit, src_fmt, eff_w, eff_h, eff_fps, eff_kbps, true)?
+    } else {
+        open_vaapi_encoder(
+            params.codec,
+            ten_bit,
+            src_fmt,
+            eff_w,
+            eff_h,
+            eff_fps,
+            eff_kbps,
+            eff_slices,
+            params.adapter_match,
+        )?
     }
 
     let period_ns = 1_000_000_000u64 / eff_fps.to_u64()
     let eff_params = HostVideoParams {
         codec: params.codec,
-        chroma: if va_chroma.is_ten_bit() { .P010 } else { .Nv12 },
+        chroma: if ten_bit { .P010 } else { .Nv12 },
         width: eff_w,
         height: eff_h,
         fps: eff_fps,
@@ -247,7 +195,7 @@ pub fn HostVideoPipeline.open_synth(
         rate: RateTracker.new(),
         tracer: HostTracer.from_path(trace_path),
         encoder: move encoder,
-        va_chroma,
+        ten_bit,
         synth_ring: move synth_ring,
         live_source: .None,
         enc_buf: std.bytes.Bytes.with_capacity(2u64 * 1024u64 * 1024u64),
@@ -265,7 +213,8 @@ pub fn HostVideoPipeline.open_synth(
     }
 }
 
-/// Opens a Linux VA-API host video pipeline for `params` (synthetic or live display).
+/// Opens a host video pipeline for `params` (synthetic or live display capture
+/// via ScreenCaptureKit + VideoToolbox on macOS, or X11/Wayland + VA-API on Linux).
 pub fn HostVideoPipeline.open(
     params: HostVideoParams,
     trace_path: str,
@@ -274,85 +223,99 @@ pub fn HostVideoPipeline.open(
     std.sys.Env,
     planck.gpu.Native,
     planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
     planck.capture_linux.Native,
+    planck.capture_darwin.Native,
 } fails { SessionError } {
     if params.source is .Synth {
         return HostVideoPipeline.open_synth(params, trace_path)?
     }
-    let va_codec = vaapi_codec_from_encode(params.codec)?
-    let va_chroma = if va_codec is .H264 {
-        planck.encode_vaapi.Chroma.Nv12
-    } else {
-        vaapi_chroma_from_encode(params.chroma)
-    }
-
-    let eff_w = if params.width > 0u32 { params.width } else { 1920u32 }
-    let eff_h = if params.height > 0u32 { params.height } else { 1080u32 }
+    let is_darwin = planck.encode_vt.is_darwin()
+    let ten_bit = effective_ten_bit(params.codec, params.chroma)
+    let eff_w = even_dim(params.width, 1920u32)
+    let eff_h = even_dim(params.height, 1080u32)
     let eff_fps = if params.fps > 0u32 { params.fps } else { 60u32 }
     let eff_kbps = std.num.clamp(
         if params.bitrate_kbps > 0u32 { params.bitrate_kbps } else { 20_000u32 },
         MIN_BITRATE_KBPS,
         MAX_BITRATE_KBPS,
     )
-    let eff_slices = if params.slices > 0u32 { params.slices } else { 1u32 }
-
-    let synth_ring: Vec<std.bytes.Bytes> = []
-    let src_fmt: planck.capture.Format = if va_chroma.is_ten_bit() { .P010 } else { .Nv12 }
-    let steerable = true
-
-    let live_src: Option<planck.capture_linux.DisplaySource> = match params.source {
-        .Synth => {
-            synth_ring = build_synth_ring(eff_w, eff_h, va_chroma)
-            .None
-        }
-        .LiveDisplay { display_id } => {
-            let ds = planck.capture_linux.DisplaySource.open(
-                display_id,
-                planck.capture_linux.DisplayOptions {
-                    width: eff_w,
-                    height: eff_h,
-                    fps: eff_fps,
-                    nv12: !va_chroma.is_ten_bit(),
-                },
-            ) catch {
-                ce => fail err(.Capture, "session: live capture open: ${ce.detail}")
-            }
-            let d = ds.display()
-            if d.width > 0u32 && d.height > 0u32 {
-                eff_w = d.width
-                eff_h = d.height
-            }
-            src_fmt = .Bgra8
-            steerable = false
-            .Some(move ds)
-        }
+    let eff_slices = if is_darwin {
+        1u32
+    } else if params.slices > 0u32 {
+        params.slices
+    } else {
+        1u32
     }
 
-    let adapter = select_vaapi_adapter(params.adapter_match)
-    let enc_cfg = planck.encode_vaapi.Config {
-        codec: va_codec,
-        chroma: va_chroma,
-        source: src_fmt,
-        width: eff_w,
-        height: eff_h,
-        fps: eff_fps,
-        bitrate_kbps: eff_kbps,
-        slices: eff_slices,
+    let display_id = match params.source {
+        .LiveDisplay { display_id: did } => did.clone(),
+        .Synth => "",
     }
-    let encoder = planck.encode_vaapi.Encoder.open(adapter, enc_cfg) catch {
-        ee => {
-            match live_src {
-                .Some(ds) => ds.close()
+    let src_fmt: planck.capture.Format = if ten_bit { .P010 } else { .Nv12 }
+
+    let live_src: Option<HostLiveSource> = if is_darwin {
+        let did_u32 = parse_darwin_display_id(display_id)
+        let pixfmt = if ten_bit {
+            planck.capture_darwin.PIXEL_X420
+        } else {
+            planck.capture_darwin.PIXEL_420V
+        }
+        let sck = planck.capture_darwin.Source.open_display(did_u32, eff_w, eff_h, eff_fps, pixfmt) catch {
+            ce => fail err(.Capture, "session: ScreenCaptureKit open: ${ce.detail}")
+        }
+        .Some(.Darwin(move sck))
+    } else {
+        let ds = planck.capture_linux.DisplaySource.open(
+            display_id,
+            planck.capture_linux.DisplayOptions {
+                width: eff_w,
+                height: eff_h,
+                fps: eff_fps,
+                nv12: !ten_bit,
+            },
+        ) catch {
+            ce => fail err(.Capture, "session: live capture open: ${ce.detail}")
+        }
+        let d = ds.display()
+        if d.width >= 2u32 && d.height >= 2u32 {
+            eff_w = even_dim(d.width, eff_w)
+            eff_h = even_dim(d.height, eff_h)
+        }
+        src_fmt = .Bgra8
+        .Some(.Linux(move ds))
+    }
+
+    let enc_res: Result<HostVideoEncoder, SessionError> = if is_darwin {
+        try open_vt_encoder(params.codec, ten_bit, src_fmt, eff_w, eff_h, eff_fps, eff_kbps, false)
+    } else {
+        try open_vaapi_encoder(
+            params.codec,
+            ten_bit,
+            src_fmt,
+            eff_w,
+            eff_h,
+            eff_fps,
+            eff_kbps,
+            eff_slices,
+            params.adapter_match,
+        )
+    }
+    let encoder = match move enc_res {
+        .Ok(e) => e
+        .Err(se) => {
+            match move live_src {
+                .Some(s) => close_host_live_source(move s)
                 .None => {}
             }
-            fail err_from_vaapi_enc(ee)
+            fail move se
         }
     }
 
     let period_ns = 1_000_000_000u64 / eff_fps.to_u64()
     let eff_params = HostVideoParams {
         codec: params.codec,
-        chroma: if va_chroma.is_ten_bit() { .P010 } else { .Nv12 },
+        chroma: if ten_bit { .P010 } else { .Nv12 },
         width: eff_w,
         height: eff_h,
         fps: eff_fps,
@@ -372,8 +335,8 @@ pub fn HostVideoPipeline.open(
         rate: RateTracker.new(),
         tracer: HostTracer.from_path(trace_path),
         encoder: move encoder,
-        va_chroma,
-        synth_ring: move synth_ring,
+        ten_bit,
+        synth_ring: [],
         live_source: move live_src,
         enc_buf: std.bytes.Bytes.with_capacity(2u64 * 1024u64 * 1024u64),
         frame_id: 0u32,
@@ -383,7 +346,7 @@ pub fn HostVideoPipeline.open(
         next_frame_ns: 0u64,
         phase: planck.phaselock.Controller.new(planck.phaselock.ControllerConfig {
             frame_period: period_ns.to_i64(),
-            steerable,
+            steerable: false,
         }),
         last_capture_us: 0u32,
         last_encode_us: 0u32,
@@ -391,12 +354,15 @@ pub fn HostVideoPipeline.open(
 }
 
 /// Schedules an IDR keyframe on the next encoded picture.
-pub fn HostVideoPipeline.request_keyframe(mut p: HostVideoPipeline, recovery: bool) {
+pub fn HostVideoPipeline.request_keyframe(
+    mut p: HostVideoPipeline,
+    recovery: bool,
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native } {
     p.force_idr = true
     if recovery {
         p.recovery_next = true
     }
-    p.encoder.force_idr()
+    host_encoder_force_idr(mut p.encoder)
 }
 
 /// Applies a dynamic bitrate target from transport rate control, skipping small deltas
@@ -405,7 +371,7 @@ pub fn HostVideoPipeline.apply_bitrate(
     mut p: HostVideoPipeline,
     target_kbps: i64,
     request_keyframe: bool,
-) {
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native } {
     if request_keyframe {
         p.request_keyframe(false)
     }
@@ -419,11 +385,8 @@ pub fn HostVideoPipeline.apply_bitrate(
     if prev > 0u64 && diff * 100u64 < prev * BITRATE_DEADBAND_PCT {
         return
     }
-    match try p.encoder.set_bitrate(clamped) {
-        .Ok(()) => {
-            p.last_bitrate_kbps = clamped
-        }
-        .Err(_) => {}
+    if host_encoder_set_bitrate(mut p.encoder, clamped) {
+        p.last_bitrate_kbps = clamped
     }
 }
 
@@ -448,18 +411,7 @@ pub fn HostVideoPipeline.until_next_frame_ns(p: HostVideoPipeline, now_ns: u64) 
     p.next_frame_ns - now_ns
 }
 
-priv fn put_back_live_source(
-    mut slot: Option<planck.capture_linux.DisplaySource>,
-    move src: planck.capture_linux.DisplaySource,
-) needs { planck.capture_linux.Native } {
-    let old = std.mem.replace(mut slot, .Some(move src))
-    match old {
-        .Some(o) => o.close()
-        .None => {}
-    }
-}
-
-/// Captures/generates, encodes via VA-API, and transmits one video frame over `sess`
+/// Captures/generates, hardware-encodes, and transmits one video frame over `sess`
 /// when the frame cadence deadline has been reached. Returns `true` if a frame was sent.
 pub fn HostVideoPipeline.step_and_send(
     mut p: HostVideoPipeline,
@@ -467,7 +419,9 @@ pub fn HostVideoPipeline.step_and_send(
     now_ns: u64,
 ) -> bool needs {
     planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
     planck.capture_linux.Native,
+    planck.capture_darwin.Native,
     planck.transport_core.Native,
     std.sys.Net,
     std.sys.Clock,
@@ -505,74 +459,81 @@ pub fn HostVideoPipeline.step_and_send(
 
     let enc_start = planck.transport_core.mono_ns().to_i64()
     p.enc_buf.clear()
-    let pkt_meta: planck.encode_vaapi.PacketMeta = if p.live_source.is_some() {
+    let pkt_meta: HostEncodedMeta = if p.live_source.is_some() {
         let .Some(src) = p.live_source.take() else {
             fail err(.Capture, "session: live source unavailable")
         }
-        let cap_res = try src.next(p.period_ns)
-        let meta = match move cap_res {
-            .Err(ce) => {
-                put_back_live_source(mut p.live_source, move src)
-                if ce.kind is .Timeout {
-                    return false
-                }
-                fail err(.Capture, "session: live capture next: ${ce.detail}")
-            }
-            .Ok(cf) => {
-                present = if cf.frame.presented_ns > 0u64 { cf.frame.presented_ns.to_i64() } else { acquired }
-                acquired = planck.transport_core.mono_ns().to_i64()
-                enc_start = acquired
-                let enc_res: Result<planck.encode_vaapi.PacketMeta, SessionError> = if cf.dmabuf.has_fds() {
-                    match try p.encoder.encode_dmabuf_into(cf.dmabuf, force_key, mut p.enc_buf) {
-                        .Ok(m) => .Ok(m),
-                        .Err(ee) => .Err(err_from_vaapi_enc(ee)),
+        match move src {
+            .Linux(ds) => {
+                let cap_res = try ds.next(p.period_ns)
+                match move cap_res {
+                    .Err(ce) => {
+                        put_back_live_source(mut p.live_source, .Linux(move ds))
+                        if ce.kind is .Timeout {
+                            return false
+                        }
+                        fail err(.Capture, "session: live capture next: ${ce.detail}")
                     }
-                } else {
-                    .Err(err(.Capture, "session: live capture returned non-dmabuf frame"))
+                    .Ok(cf) => {
+                        present = if cf.frame.presented_ns > 0u64 { cf.frame.presented_ns.to_i64() } else { acquired }
+                        acquired = planck.transport_core.mono_ns().to_i64()
+                        enc_start = acquired
+                        let enc_res: Result<HostEncodedMeta, SessionError> = if cf.dmabuf.has_fds() {
+                            try host_encoder_encode_dmabuf(mut p.encoder, cf.dmabuf, force_key, mut p.enc_buf)
+                        } else {
+                            .Err(err(.Capture, "session: live capture returned non-dmabuf frame"))
+                        }
+                        ds.release()
+                        put_back_live_source(mut p.live_source, .Linux(move ds))
+                        match enc_res {
+                            .Ok(m) => m
+                            .Err(se) => fail move se
+                        }
+                    }
                 }
-                src.release()
-                put_back_live_source(mut p.live_source, move src)
-                match enc_res {
-                    .Ok(m) => m,
-                    .Err(se) => fail move se,
+            }
+            .Darwin(sck) => {
+                let timeout_ms = std.num.max(p.period_ns / 1_000_000u64, 1u64).to_u32()
+                let cap_res = try sck.next_frame(timeout_ms)
+                match move cap_res {
+                    .Err(ce) => {
+                        put_back_live_source(mut p.live_source, .Darwin(move sck))
+                        if ce.kind is .Timeout {
+                            return false
+                        }
+                        fail err(.Capture, "session: ScreenCaptureKit next_frame: ${ce.detail}")
+                    }
+                    .Ok(cf) => {
+                        present = if cf.presented_ns > 0u64 { cf.presented_ns.to_i64() } else { acquired }
+                        acquired = planck.transport_core.mono_ns().to_i64()
+                        enc_start = acquired
+                        let enc_res: Result<HostEncodedMeta, SessionError> = if cf.surface != 0u64 {
+                            try host_encoder_encode_iosurface(mut p.encoder, cf.surface, force_key, mut p.enc_buf)
+                        } else {
+                            .Err(err(.Capture, "session: ScreenCaptureKit returned null IOSurface"))
+                        }
+                        sck.release()
+                        put_back_live_source(mut p.live_source, .Darwin(move sck))
+                        match enc_res {
+                            .Ok(m) => m
+                            .Err(se) => fail move se
+                        }
+                    }
                 }
             }
         }
-        meta
     } else {
         let ring_idx = p.frames_encoded % p.synth_ring.len()
-        let w = p.params.width
-        let h = p.params.height
-        let y_bytes = w.to_u64() * h.to_u64()
         let frame_view = p.synth_ring[ring_idx].view_of()
-        if p.va_chroma.is_ten_bit() {
-            let y_len = y_bytes * 2u64
-            let y_plane = frame_view[0u64..y_len]
-            let uv_plane = frame_view[y_len..frame_view.len()]
-            p.encoder.encode_p010_into(
-                y_plane,
-                uv_plane,
-                w * 2u32,
-                w * 2u32,
-                w,
-                h,
-                force_key,
-                mut p.enc_buf,
-            ) catch { ee => fail err_from_vaapi_enc(ee) }
-        } else {
-            let y_plane = frame_view[0u64..y_bytes]
-            let uv_plane = frame_view[y_bytes..frame_view.len()]
-            p.encoder.encode_nv12_into(
-                y_plane,
-                uv_plane,
-                w,
-                w,
-                w,
-                h,
-                force_key,
-                mut p.enc_buf,
-            ) catch { ee => fail err_from_vaapi_enc(ee) }
-        }
+        host_encoder_encode_synth(
+            mut p.encoder,
+            frame_view,
+            p.params.width,
+            p.params.height,
+            p.ten_bit,
+            force_key,
+            mut p.enc_buf,
+        )?
     }
 
     let enc_end = planck.transport_core.mono_ns().to_i64()
@@ -634,7 +595,13 @@ pub fn HostVideoPipeline.step_and_send(
 /// Flushes any buffered `PLANCK_TRACE_HOST` rows and closes the encoder and capture source.
 pub fn HostVideoPipeline.close(
     move p: HostVideoPipeline,
-) needs { std.sys.Fs, planck.encode_vaapi.Native, planck.capture_linux.Native } {
+) needs {
+    std.sys.Fs,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+} {
     let HostVideoPipeline {
         params: _,
         frames_encoded: _,
@@ -645,7 +612,7 @@ pub fn HostVideoPipeline.close(
         rate: _,
         tracer,
         encoder,
-        va_chroma: _,
+        ten_bit: _,
         synth_ring: _,
         live_source,
         enc_buf: _,
@@ -664,9 +631,9 @@ pub fn HostVideoPipeline.close(
             .Err(_) => (),
         }
     }
-    encoder.close()
-    match live_source {
-        .Some(ds) => ds.close()
+    close_host_encoder(move encoder)
+    match move live_source {
+        .Some(src) => close_host_live_source(move src)
         .None => {}
     }
 }
