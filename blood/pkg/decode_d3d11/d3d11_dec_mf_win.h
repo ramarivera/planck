@@ -9,6 +9,9 @@
 
 #ifdef _WIN32
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -141,8 +144,6 @@ typedef struct mf_api {
     int started;
     HMODULE mfplat;
     HMODULE ole32;
-    HMODULE d3d11;
-    HMODULE dxgi;
     pfn_co_init_ex co_init_ex;
     pfn_co_task_mem_free co_task_mem_free;
     pfn_mf_startup mf_startup;
@@ -154,6 +155,7 @@ typedef struct mf_api {
 } mf_api;
 
 static mf_api g_mf;
+static INIT_ONCE g_mf_once = INIT_ONCE_STATIC_INIT;
 
 static int hr_failed(uint32_t hr) {
     return (hr & 0x80000000u) != 0u;
@@ -182,52 +184,78 @@ static void com_release(com_obj **o) {
 
 static uint64_t qpc_now_ns(void) {
     LARGE_INTEGER freq, cnt;
-    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0) return 0;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
     QueryPerformanceCounter(&cnt);
-    return (uint64_t)(((double)cnt.QuadPart * 1e9) / (double)freq.QuadPart);
+    uint64_t c = (uint64_t)cnt.QuadPart;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    return (c / f) * 1000000000ULL + ((c % f) * 1000000000ULL) / f;
+}
+
+typedef struct mf_init_ctx {
+    uint32_t *hr_out;
+    uint8_t *err_buf;
+    size_t err_len;
+} mf_init_ctx;
+
+static BOOL CALLBACK mf_init_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)ctx;
+    mf_init_ctx *ic = (mf_init_ctx *)param;
+    HMODULE ole32 = LoadLibraryW(L"ole32.dll");
+    HMODULE mfplat = LoadLibraryW(L"mfplat.dll");
+    if (!ole32 || !mfplat) {
+        write_err(ic->err_buf, ic->err_len, "d3d11: failed to load mfplat.dll or ole32.dll");
+        return FALSE;
+    }
+
+    pfn_co_init_ex co_init_ex = (pfn_co_init_ex)(void *)GetProcAddress(ole32, "CoInitializeEx");
+    pfn_co_task_mem_free co_task_mem_free = (pfn_co_task_mem_free)(void *)GetProcAddress(ole32, "CoTaskMemFree");
+    pfn_mf_startup mf_startup = (pfn_mf_startup)(void *)GetProcAddress(mfplat, "MFStartup");
+    pfn_mft_enum_ex mft_enum_ex = (pfn_mft_enum_ex)(void *)GetProcAddress(mfplat, "MFTEnumEx");
+    pfn_mf_create_dxgi_mgr mf_create_dxgi_mgr = (pfn_mf_create_dxgi_mgr)(void *)GetProcAddress(mfplat, "MFCreateDXGIDeviceManager");
+    pfn_mf_create_sample mf_create_sample = (pfn_mf_create_sample)(void *)GetProcAddress(mfplat, "MFCreateSample");
+    pfn_mf_create_mem_buf mf_create_mem_buf = (pfn_mf_create_mem_buf)(void *)GetProcAddress(mfplat, "MFCreateMemoryBuffer");
+    pfn_mf_create_media_type mf_create_media_type = (pfn_mf_create_media_type)(void *)GetProcAddress(mfplat, "MFCreateMediaType");
+
+    if (!co_init_ex || !co_task_mem_free || !mf_startup || !mft_enum_ex ||
+        !mf_create_dxgi_mgr || !mf_create_sample || !mf_create_mem_buf ||
+        !mf_create_media_type) {
+        write_err(ic->err_buf, ic->err_len, "d3d11: mfplat.dll or ole32.dll missing required Media Foundation exports");
+        return FALSE;
+    }
+
+    uint32_t hr = co_init_ex(NULL, COINIT_MT);
+    if (hr_failed(hr) && hr != HR_RPC_CHANGED_MODE) {
+        if (ic->hr_out) *ic->hr_out = hr;
+        write_hr_err(ic->err_buf, ic->err_len, "CoInitializeEx", hr);
+        return FALSE;
+    }
+    hr = mf_startup(MF_API_VERSION, MF_STARTUP_LITE);
+    if (hr_failed(hr)) {
+        if (ic->hr_out) *ic->hr_out = hr;
+        write_hr_err(ic->err_buf, ic->err_len, "MFStartup", hr);
+        return FALSE;
+    }
+
+    g_mf.ole32 = ole32;
+    g_mf.mfplat = mfplat;
+    g_mf.co_init_ex = co_init_ex;
+    g_mf.co_task_mem_free = co_task_mem_free;
+    g_mf.mf_startup = mf_startup;
+    g_mf.mft_enum_ex = mft_enum_ex;
+    g_mf.mf_create_dxgi_mgr = mf_create_dxgi_mgr;
+    g_mf.mf_create_sample = mf_create_sample;
+    g_mf.mf_create_mem_buf = mf_create_mem_buf;
+    g_mf.mf_create_media_type = mf_create_media_type;
+    g_mf.started = 1;
+    return TRUE;
 }
 
 static int32_t ensure_mf_started(uint32_t *hr_out, uint8_t *err_buf, size_t err_len) {
-    if (g_mf.started) return PLANCK_D3D11_DEC_OK;
-
-    g_mf.ole32 = LoadLibraryW(L"ole32.dll");
-    g_mf.mfplat = LoadLibraryW(L"mfplat.dll");
-    g_mf.d3d11 = LoadLibraryW(L"d3d11.dll");
-    g_mf.dxgi = LoadLibraryW(L"dxgi.dll");
-    if (!g_mf.ole32 || !g_mf.mfplat) {
-        write_err(err_buf, err_len, "d3d11: failed to load mfplat.dll or ole32.dll");
+    mf_init_ctx ic = {hr_out, err_buf, err_len};
+    if (!InitOnceExecuteOnce(&g_mf_once, mf_init_once_cb, &ic, NULL)) {
         return PLANCK_D3D11_DEC_ERR_MF;
     }
-
-    g_mf.co_init_ex = (pfn_co_init_ex)(void *)GetProcAddress(g_mf.ole32, "CoInitializeEx");
-    g_mf.co_task_mem_free = (pfn_co_task_mem_free)(void *)GetProcAddress(g_mf.ole32, "CoTaskMemFree");
-    g_mf.mf_startup = (pfn_mf_startup)(void *)GetProcAddress(g_mf.mfplat, "MFStartup");
-    g_mf.mft_enum_ex = (pfn_mft_enum_ex)(void *)GetProcAddress(g_mf.mfplat, "MFTEnumEx");
-    g_mf.mf_create_dxgi_mgr = (pfn_mf_create_dxgi_mgr)(void *)GetProcAddress(g_mf.mfplat, "MFCreateDXGIDeviceManager");
-    g_mf.mf_create_sample = (pfn_mf_create_sample)(void *)GetProcAddress(g_mf.mfplat, "MFCreateSample");
-    g_mf.mf_create_mem_buf = (pfn_mf_create_mem_buf)(void *)GetProcAddress(g_mf.mfplat, "MFCreateMemoryBuffer");
-    g_mf.mf_create_media_type = (pfn_mf_create_media_type)(void *)GetProcAddress(g_mf.mfplat, "MFCreateMediaType");
-
-    if (!g_mf.co_init_ex || !g_mf.co_task_mem_free || !g_mf.mf_startup || !g_mf.mft_enum_ex ||
-        !g_mf.mf_create_dxgi_mgr || !g_mf.mf_create_sample || !g_mf.mf_create_mem_buf ||
-        !g_mf.mf_create_media_type) {
-        write_err(err_buf, err_len, "d3d11: mfplat.dll or ole32.dll missing required Media Foundation exports");
-        return PLANCK_D3D11_DEC_ERR_MF;
-    }
-
-    uint32_t hr = g_mf.co_init_ex(NULL, COINIT_MT);
-    if (hr_failed(hr) && hr != HR_RPC_CHANGED_MODE) {
-        if (hr_out) *hr_out = hr;
-        write_hr_err(err_buf, err_len, "CoInitializeEx", hr);
-        return PLANCK_D3D11_DEC_ERR_MF;
-    }
-    hr = g_mf.mf_startup(MF_API_VERSION, MF_STARTUP_LITE);
-    if (hr_failed(hr)) {
-        if (hr_out) *hr_out = hr;
-        write_hr_err(err_buf, err_len, "MFStartup", hr);
-        return PLANCK_D3D11_DEC_ERR_MF;
-    }
-    g_mf.started = 1;
     return PLANCK_D3D11_DEC_OK;
 }
 

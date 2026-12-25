@@ -24,6 +24,9 @@ enum {
 
 #ifdef _WIN32
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -110,6 +113,7 @@ typedef int32_t (WINAPI *pfn_amf_query_version)(uint64_t *version);
 static HMODULE g_amf_dll = NULL;
 static pfn_amf_init g_amf_init = NULL;
 static pfn_amf_query_version g_amf_query_version = NULL;
+static INIT_ONCE g_amf_once = INIT_ONCE_STATIC_INIT;
 
 static void write_err(uint8_t *buf, size_t cap, const char *msg) {
     if (!buf || cap == 0 || !msg) return;
@@ -124,21 +128,35 @@ static void write_amf_err(uint8_t *buf, size_t cap, const char *what, int32_t r)
     (void)snprintf((char *)buf, cap, "amf: %s: AMF_RESULT %d", what, r);
 }
 
+typedef struct amf_load_ctx {
+    uint8_t *err_buf;
+    size_t err_len;
+} amf_load_ctx;
+
+static BOOL CALLBACK amf_load_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)ctx;
+    amf_load_ctx *lc = (amf_load_ctx *)param;
+    HMODULE dll = LoadLibraryW(L"amfrt64.dll");
+    if (!dll) {
+        write_err(lc->err_buf, lc->err_len, "amf: failed to load amfrt64.dll");
+        return FALSE;
+    }
+    pfn_amf_init fn_init = (pfn_amf_init)(void *)GetProcAddress(dll, "AMFInit");
+    pfn_amf_query_version fn_ver = (pfn_amf_query_version)(void *)GetProcAddress(dll, "AMFQueryVersion");
+    if (!fn_init || !fn_ver) {
+        write_err(lc->err_buf, lc->err_len, "amf: amfrt64.dll missing AMFInit or AMFQueryVersion");
+        return FALSE;
+    }
+    g_amf_dll = dll;
+    g_amf_init = fn_init;
+    g_amf_query_version = fn_ver;
+    return TRUE;
+}
+
 static int32_t ensure_amf_loaded(uint8_t *err_buf, size_t err_len) {
-    if (g_amf_init && g_amf_query_version) {
-        return PLANCK_AMF_OK;
-    }
-    if (!g_amf_dll) {
-        g_amf_dll = LoadLibraryW(L"amfrt64.dll");
-        if (!g_amf_dll) {
-            write_err(err_buf, err_len, "amf: failed to load amfrt64.dll");
-            return PLANCK_AMF_ERR_NOT_AVAILABLE;
-        }
-    }
-    g_amf_init = (pfn_amf_init)(void *)GetProcAddress(g_amf_dll, "AMFInit");
-    g_amf_query_version = (pfn_amf_query_version)(void *)GetProcAddress(g_amf_dll, "AMFQueryVersion");
-    if (!g_amf_init || !g_amf_query_version) {
-        write_err(err_buf, err_len, "amf: amfrt64.dll missing AMFInit or AMFQueryVersion");
+    amf_load_ctx lc = {err_buf, err_len};
+    if (!InitOnceExecuteOnce(&g_amf_once, amf_load_once_cb, &lc, NULL)) {
         return PLANCK_AMF_ERR_NOT_AVAILABLE;
     }
     return PLANCK_AMF_OK;
@@ -200,9 +218,11 @@ static amf_variant var_pair(int32_t kind, uint32_t a, uint32_t b) {
 
 static int64_t qpc_now_ns(void) {
     LARGE_INTEGER freq, cnt;
-    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0) return 0;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
     QueryPerformanceCounter(&cnt);
-    return (int64_t)(((double)cnt.QuadPart * 1e9) / (double)freq.QuadPart);
+    uint64_t c = (uint64_t)cnt.QuadPart;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    return (int64_t)((c / f) * 1000000000ULL + ((c % f) * 1000000000ULL) / f);
 }
 
 typedef struct amf_encoder_state {
@@ -481,10 +501,11 @@ int32_t planck_amf_open(
         props[nprops++] = (amf_prop_entry){L"HevcSlicesPerFrame", var_i64((int64_t)slices)};
     }
     if (hdr10) {
-        props[nprops++] = (amf_prop_entry){L"HevcInColorProfile", var_i64(2)};
+        int64_t prof2020 = full_range ? 5 : 2;
+        props[nprops++] = (amf_prop_entry){L"HevcInColorProfile", var_i64(prof2020)};
         props[nprops++] = (amf_prop_entry){L"HevcInColorTransferChar", var_i64(16)};
         props[nprops++] = (amf_prop_entry){L"HevcInColorPrimaries", var_i64(9)};
-        props[nprops++] = (amf_prop_entry){L"HevcOutColorProfile", var_i64(2)};
+        props[nprops++] = (amf_prop_entry){L"HevcOutColorProfile", var_i64(prof2020)};
         props[nprops++] = (amf_prop_entry){L"HevcOutColorTransferChar", var_i64(16)};
         props[nprops++] = (amf_prop_entry){L"HevcOutColorPrimaries", var_i64(9)};
     }
@@ -622,6 +643,12 @@ int32_t planck_amf_encode_surface(
 
     size_t sz = ((pfn_get_size)buffer->vtbl[VT_BUF_GET_SIZE])(buffer);
     void *ptr = ((pfn_get_native)buffer->vtbl[VT_BUF_GET_NATIVE])(buffer);
+    if (sz > 0 && !ptr) {
+        amf_release(buffer);
+        amf_release(data);
+        write_err(err_buf, err_len, "amf: AMFBuffer::GetNative returned NULL for non-empty buffer");
+        return PLANCK_AMF_ERR_AMF;
+    }
     if (sz > st->last_coded_cap) {
         uint8_t *nbuf = (uint8_t *)realloc(st->last_coded, sz);
         if (!nbuf) {
@@ -633,7 +660,7 @@ int32_t planck_amf_encode_surface(
         st->last_coded = nbuf;
         st->last_coded_cap = sz;
     }
-    if (sz > 0 && ptr) {
+    if (sz > 0) {
         memcpy(st->last_coded, ptr, sz);
     }
     st->last_coded_len = sz;
@@ -723,7 +750,9 @@ void planck_amf_close(uint64_t handle) {
 
 int32_t planck_amf_is_windows(void) { return 0; }
 int32_t planck_amf_query_version(uint64_t *v, int32_t *s, uint8_t *e, size_t n) {
-    if (v) *v = 0; if (s) *s = 0; if (e && n > 0) e[0] = 0;
+    if (v) { *v = 0; }
+    if (s) { *s = 0; }
+    if (e && n > 0) { e[0] = 0; }
     return PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM;
 }
 int32_t planck_amf_probe_codec(
@@ -734,7 +763,9 @@ int32_t planck_amf_probe_codec(
 ) {
     (void)d; (void)c; (void)a; (void)mb; (void)mp; (void)st; (void)hw; (void)mt;
     (void)sl; (void)mnw; (void)mxw; (void)mnh; (void)mxh; (void)f; (void)fc;
-    if (fl) *fl = 0; if (s) *s = 0; if (e && n > 0) e[0] = 0;
+    if (fl) { *fl = 0; }
+    if (s) { *s = 0; }
+    if (e && n > 0) { e[0] = 0; }
     return PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM;
 }
 int32_t planck_amf_open(
@@ -743,7 +774,9 @@ int32_t planck_amf_open(
     uint8_t *e, size_t n
 ) {
     (void)d; (void)sf; (void)w; (void)h; (void)fps; (void)br; (void)tb; (void)sl; (void)hdr; (void)fr;
-    if (ho) *ho = 0; if (s) *s = 0; if (e && n > 0) e[0] = 0;
+    if (ho) { *ho = 0; }
+    if (s) { *s = 0; }
+    if (e && n > 0) { e[0] = 0; }
     return PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM;
 }
 int32_t planck_amf_encode_surface(
@@ -751,8 +784,14 @@ int32_t planck_amf_encode_surface(
     int64_t *sn, int64_t *qn, uint32_t *tr, size_t *cl, int32_t *s, uint8_t *e, size_t n
 ) {
     (void)h; (void)t; (void)pts; (void)fk;
-    if (kf) *kf = 0; if (op) *op = 0; if (sn) *sn = 0; if (qn) *qn = 0;
-    if (tr) *tr = 0; if (cl) *cl = 0; if (s) *s = 0; if (e && n > 0) e[0] = 0;
+    if (kf) { *kf = 0; }
+    if (op) { *op = 0; }
+    if (sn) { *sn = 0; }
+    if (qn) { *qn = 0; }
+    if (tr) { *tr = 0; }
+    if (cl) { *cl = 0; }
+    if (s) { *s = 0; }
+    if (e && n > 0) { e[0] = 0; }
     return PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM;
 }
 int32_t planck_amf_copy_output(uint64_t h, uint8_t *d, size_t n) {
@@ -761,7 +800,8 @@ int32_t planck_amf_copy_output(uint64_t h, uint8_t *d, size_t n) {
 }
 int32_t planck_amf_set_bitrate(uint64_t h, uint32_t br, uint32_t fps, int32_t *s, uint8_t *e, size_t n) {
     (void)h; (void)br; (void)fps;
-    if (s) *s = 0; if (e && n > 0) e[0] = 0;
+    if (s) { *s = 0; }
+    if (e && n > 0) { e[0] = 0; }
     return PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM;
 }
 void planck_amf_close(uint64_t h) { (void)h; }

@@ -24,6 +24,9 @@ enum {
 
 #ifdef _WIN32
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -145,6 +148,7 @@ typedef struct vpl_api {
 } vpl_api;
 
 static vpl_api g_vpl;
+static INIT_ONCE g_vpl_once = INIT_ONCE_STATIC_INIT;
 
 static void write_err(uint8_t *buf, size_t cap, const char *msg) {
     if (!buf || cap == 0 || !msg) return;
@@ -196,44 +200,59 @@ static uint64_t get64_le(const uint8_t *b, size_t off) {
     return v;
 }
 
-static int32_t ensure_vpl_loaded(uint8_t *err_buf, size_t err_len) {
-    if (g_vpl.load && g_vpl.enc_frame_async) {
-        return PLANCK_VPL_OK;
-    }
-    if (!g_vpl.dll) {
-        g_vpl.dll = LoadLibraryW(L"libvpl.dll");
-        if (!g_vpl.dll) {
-            g_vpl.dll = LoadLibraryW(L"libmfx-gen.dll");
-        }
-        if (!g_vpl.dll) {
-            write_err(err_buf, err_len, "vpl: failed to load libvpl.dll or libmfx-gen.dll");
-            return PLANCK_VPL_ERR_NOT_AVAILABLE;
-        }
-    }
-    g_vpl.load = (pfn_mfx_load)(void *)GetProcAddress(g_vpl.dll, "MFXLoad");
-    g_vpl.unload = (pfn_mfx_unload)(void *)GetProcAddress(g_vpl.dll, "MFXUnload");
-    g_vpl.enum_impl = (pfn_mfx_enum)(void *)GetProcAddress(g_vpl.dll, "MFXEnumImplementations");
-    g_vpl.release_desc = (pfn_mfx_release_desc)(void *)GetProcAddress(g_vpl.dll, "MFXDispReleaseImplDescription");
-    g_vpl.create_cfg = (pfn_mfx_create_cfg)(void *)GetProcAddress(g_vpl.dll, "MFXCreateConfig");
-    g_vpl.set_filter = (pfn_mfx_set_filter)(void *)GetProcAddress(g_vpl.dll, "MFXSetConfigFilterProperty");
-    g_vpl.create_session = (pfn_mfx_create_session)(void *)GetProcAddress(g_vpl.dll, "MFXCreateSession");
-    g_vpl.close = (pfn_mfx_close)(void *)GetProcAddress(g_vpl.dll, "MFXClose");
-    g_vpl.query_ver = (pfn_mfx_query_ver)(void *)GetProcAddress(g_vpl.dll, "MFXQueryVersion");
-    g_vpl.query_impl = (pfn_mfx_query_impl)(void *)GetProcAddress(g_vpl.dll, "MFXQueryIMPL");
-    g_vpl.set_handle = (pfn_mfx_set_handle)(void *)GetProcAddress(g_vpl.dll, "MFXVideoCORE_SetHandle");
-    g_vpl.sync_op = (pfn_mfx_sync)(void *)GetProcAddress(g_vpl.dll, "MFXVideoCORE_SyncOperation");
-    g_vpl.enc_init = (pfn_mfx_enc_init)(void *)GetProcAddress(g_vpl.dll, "MFXVideoENCODE_Init");
-    g_vpl.enc_reset = (pfn_mfx_enc_reset)(void *)GetProcAddress(g_vpl.dll, "MFXVideoENCODE_Reset");
-    g_vpl.enc_close = (pfn_mfx_enc_close)(void *)GetProcAddress(g_vpl.dll, "MFXVideoENCODE_Close");
-    g_vpl.enc_get_param = (pfn_mfx_enc_get_param)(void *)GetProcAddress(g_vpl.dll, "MFXVideoENCODE_GetVideoParam");
-    g_vpl.enc_frame_async = (pfn_mfx_enc_frame_async)(void *)GetProcAddress(g_vpl.dll, "MFXVideoENCODE_EncodeFrameAsync");
-    g_vpl.get_surf = (pfn_mfx_get_surf)(void *)GetProcAddress(g_vpl.dll, "MFXMemory_GetSurfaceForEncode");
+typedef struct vpl_load_ctx {
+    uint8_t *err_buf;
+    size_t err_len;
+} vpl_load_ctx;
 
-    if (!g_vpl.load || !g_vpl.unload || !g_vpl.create_cfg || !g_vpl.set_filter ||
-        !g_vpl.create_session || !g_vpl.close || !g_vpl.set_handle || !g_vpl.sync_op ||
-        !g_vpl.enc_init || !g_vpl.enc_reset || !g_vpl.enc_close || !g_vpl.enc_get_param ||
-        !g_vpl.enc_frame_async || !g_vpl.get_surf) {
-        write_err(err_buf, err_len, "vpl: oneVPL DLL missing required MFX* entry points");
+static BOOL CALLBACK vpl_load_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)ctx;
+    vpl_load_ctx *lc = (vpl_load_ctx *)param;
+    HMODULE dll = LoadLibraryW(L"libvpl.dll");
+    if (!dll) {
+        dll = LoadLibraryW(L"libmfx-gen.dll");
+    }
+    if (!dll) {
+        write_err(lc->err_buf, lc->err_len, "vpl: failed to load libvpl.dll or libmfx-gen.dll");
+        return FALSE;
+    }
+    vpl_api tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.dll = dll;
+    tmp.load = (pfn_mfx_load)(void *)GetProcAddress(dll, "MFXLoad");
+    tmp.unload = (pfn_mfx_unload)(void *)GetProcAddress(dll, "MFXUnload");
+    tmp.enum_impl = (pfn_mfx_enum)(void *)GetProcAddress(dll, "MFXEnumImplementations");
+    tmp.release_desc = (pfn_mfx_release_desc)(void *)GetProcAddress(dll, "MFXDispReleaseImplDescription");
+    tmp.create_cfg = (pfn_mfx_create_cfg)(void *)GetProcAddress(dll, "MFXCreateConfig");
+    tmp.set_filter = (pfn_mfx_set_filter)(void *)GetProcAddress(dll, "MFXSetConfigFilterProperty");
+    tmp.create_session = (pfn_mfx_create_session)(void *)GetProcAddress(dll, "MFXCreateSession");
+    tmp.close = (pfn_mfx_close)(void *)GetProcAddress(dll, "MFXClose");
+    tmp.query_ver = (pfn_mfx_query_ver)(void *)GetProcAddress(dll, "MFXQueryVersion");
+    tmp.query_impl = (pfn_mfx_query_impl)(void *)GetProcAddress(dll, "MFXQueryIMPL");
+    tmp.set_handle = (pfn_mfx_set_handle)(void *)GetProcAddress(dll, "MFXVideoCORE_SetHandle");
+    tmp.sync_op = (pfn_mfx_sync)(void *)GetProcAddress(dll, "MFXVideoCORE_SyncOperation");
+    tmp.enc_init = (pfn_mfx_enc_init)(void *)GetProcAddress(dll, "MFXVideoENCODE_Init");
+    tmp.enc_reset = (pfn_mfx_enc_reset)(void *)GetProcAddress(dll, "MFXVideoENCODE_Reset");
+    tmp.enc_close = (pfn_mfx_enc_close)(void *)GetProcAddress(dll, "MFXVideoENCODE_Close");
+    tmp.enc_get_param = (pfn_mfx_enc_get_param)(void *)GetProcAddress(dll, "MFXVideoENCODE_GetVideoParam");
+    tmp.enc_frame_async = (pfn_mfx_enc_frame_async)(void *)GetProcAddress(dll, "MFXVideoENCODE_EncodeFrameAsync");
+    tmp.get_surf = (pfn_mfx_get_surf)(void *)GetProcAddress(dll, "MFXMemory_GetSurfaceForEncode");
+
+    if (!tmp.load || !tmp.unload || !tmp.create_cfg || !tmp.set_filter ||
+        !tmp.create_session || !tmp.close || !tmp.set_handle || !tmp.sync_op ||
+        !tmp.enc_init || !tmp.enc_reset || !tmp.enc_close || !tmp.enc_get_param ||
+        !tmp.enc_frame_async || !tmp.get_surf) {
+        write_err(lc->err_buf, lc->err_len, "vpl: oneVPL DLL missing required MFX* entry points");
+        return FALSE;
+    }
+    g_vpl = tmp;
+    return TRUE;
+}
+
+static int32_t ensure_vpl_loaded(uint8_t *err_buf, size_t err_len) {
+    vpl_load_ctx lc = {err_buf, err_len};
+    if (!InitOnceExecuteOnce(&g_vpl_once, vpl_load_once_cb, &lc, NULL)) {
         return PLANCK_VPL_ERR_NOT_AVAILABLE;
     }
     return PLANCK_VPL_OK;
@@ -263,6 +282,7 @@ typedef struct vpl_encoder_state {
     void *loader;
     void *session;
     com_obj *ctx;
+    int enc_inited;
     uint8_t par[VPL_SIZE_VIDEO_PARAM];
     uint8_t co[VPL_SIZE_EXT_CO];
     uint8_t co3[VPL_SIZE_EXT_CO3];
@@ -359,10 +379,12 @@ int32_t planck_vpl_open(
 ) {
     if (handle_out) *handle_out = 0;
     if (status_out) *status_out = 0;
-    if (d3d11_device == 0 || video_param_len != VPL_SIZE_VIDEO_PARAM ||
+    if (d3d11_device == 0 || width == 0 || height == 0 ||
+        (uint64_t)width * (uint64_t)height > (uint64_t)(UINT32_MAX / 4u) ||
+        video_param_len != VPL_SIZE_VIDEO_PARAM ||
         ext_co_len != VPL_SIZE_EXT_CO || ext_co3_len != VPL_SIZE_EXT_CO3 ||
         (ext_vsi_len != 0 && ext_vsi_len != VPL_SIZE_EXT_VSI)) {
-        write_err(err_buf, err_len, "vpl: invalid parameter buffer sizes");
+        write_err(err_buf, err_len, "vpl: invalid parameter buffer sizes or frame dimensions");
         return PLANCK_VPL_ERR_INVALID_ARG;
     }
 
@@ -449,6 +471,7 @@ int32_t planck_vpl_open(
         planck_vpl_close((uint64_t)(uintptr_t)enc);
         return PLANCK_VPL_ERR_VPL;
     }
+    enc->enc_inited = 1;
 
     st = g_vpl.enc_get_param(session, enc->par);
     if (st < 0) {
@@ -513,10 +536,19 @@ int32_t planck_vpl_encode_surface(
 
     uint8_t *surf_bytes = (uint8_t *)surf;
     uint8_t *sfi = (uint8_t *)(uintptr_t)get64_le(surf_bytes, VPL_SURF_INTERFACE);
+    if (!sfi) {
+        write_err(err_buf, err_len, "vpl: surface missing FrameInterface");
+        return PLANCK_VPL_ERR_VPL;
+    }
     typedef int32_t (WINAPI *pfn_sfi_release)(void *);
     typedef int32_t (WINAPI *pfn_sfi_native)(void *, void **, uint32_t *);
     pfn_sfi_release sfi_release = (pfn_sfi_release)(uintptr_t)get64_le(sfi, VPL_SFI_RELEASE);
     pfn_sfi_native sfi_native = (pfn_sfi_native)(uintptr_t)get64_le(sfi, VPL_SFI_NATIVE_HANDLE);
+    if (!sfi_release || !sfi_native) {
+        if (sfi_release) (void)sfi_release(surf);
+        write_err(err_buf, err_len, "vpl: surface FrameInterface missing callbacks");
+        return PLANCK_VPL_ERR_VPL;
+    }
 
     void *native_tex = NULL;
     uint32_t res_type = 0;
@@ -552,6 +584,9 @@ int32_t planck_vpl_encode_surface(
         write_mfx_err(err_buf, err_len, "MFXVideoENCODE_EncodeFrameAsync", st);
         return PLANCK_VPL_ERR_VPL;
     }
+    if (!syncp) {
+        return PLANCK_VPL_ERR_DROPPED;
+    }
 
     st = g_vpl.sync_op(enc->session, syncp, VPL_SYNC_TIMEOUT_MS);
     if (st < 0) {
@@ -562,6 +597,10 @@ int32_t planck_vpl_encode_surface(
 
     uint32_t off = get32_le(enc->bs, VPL_BS_DATA_OFFSET);
     uint32_t len = get32_le(enc->bs, VPL_BS_DATA_LENGTH);
+    if ((uint64_t)off + (uint64_t)len > (uint64_t)enc->bs_cap) {
+        write_err(err_buf, err_len, "vpl: bitstream output exceeds buffer capacity");
+        return PLANCK_VPL_ERR_VPL;
+    }
     uint16_t ft = get16_le(enc->bs, VPL_BS_FRAME_TYPE);
     int64_t out_pts = (int64_t)get64_le(enc->bs, VPL_BS_TIMESTAMP);
 
@@ -620,9 +659,10 @@ void planck_vpl_close(uint64_t handle) {
     vpl_encoder_state *enc = (vpl_encoder_state *)(uintptr_t)handle;
     if (!enc) return;
     if (enc->session) {
-        if (g_vpl.enc_close) (void)g_vpl.enc_close(enc->session);
+        if (enc->enc_inited && g_vpl.enc_close) (void)g_vpl.enc_close(enc->session);
         if (g_vpl.close) (void)g_vpl.close(enc->session);
         enc->session = NULL;
+        enc->enc_inited = 0;
     }
     if (enc->ctx) {
         typedef uint32_t (WINAPI *pfn_rel)(com_obj *);
@@ -643,7 +683,9 @@ int32_t planck_vpl_is_windows(void) { return 0; }
 int32_t planck_vpl_runtime_available(void) { return 0; }
 int32_t planck_vpl_probe_summary(uint8_t *ob, size_t oc, size_t *ol, int32_t *st, uint8_t *e, size_t el) {
     (void)ob; (void)oc;
-    if (ol) *ol = 0; if (st) *st = 0; if (e && el > 0) e[0] = 0;
+    if (ol) { *ol = 0; }
+    if (st) { *st = 0; }
+    if (e && el > 0) { e[0] = 0; }
     return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
 }
 int32_t planck_vpl_open(
@@ -653,7 +695,10 @@ int32_t planck_vpl_open(
 ) {
     (void)d; (void)vp; (void)vpl; (void)co; (void)col; (void)co3; (void)co3l;
     (void)vsi; (void)vsil; (void)w; (void)h;
-    if (bm) *bm = 0; if (ho) *ho = 0; if (st) *st = 0; if (e && el > 0) e[0] = 0;
+    if (bm) { *bm = 0; }
+    if (ho) { *ho = 0; }
+    if (st) { *st = 0; }
+    if (e && el > 0) { e[0] = 0; }
     return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
 }
 int32_t planck_vpl_encode_surface(
@@ -661,7 +706,11 @@ int32_t planck_vpl_encode_surface(
     size_t *cl, int32_t *st, uint8_t *e, size_t el
 ) {
     (void)h; (void)t; (void)pts; (void)fk;
-    if (kf) *kf = 0; if (op) *op = 0; if (cl) *cl = 0; if (st) *st = 0; if (e && el > 0) e[0] = 0;
+    if (kf) { *kf = 0; }
+    if (op) { *op = 0; }
+    if (cl) { *cl = 0; }
+    if (st) { *st = 0; }
+    if (e && el > 0) { e[0] = 0; }
     return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
 }
 int32_t planck_vpl_copy_output(uint64_t h, uint8_t *d, size_t n) {
@@ -670,7 +719,8 @@ int32_t planck_vpl_copy_output(uint64_t h, uint8_t *d, size_t n) {
 }
 int32_t planck_vpl_set_bitrate(uint64_t h, uint32_t br, int32_t *st, uint8_t *e, size_t el) {
     (void)h; (void)br;
-    if (st) *st = 0; if (e && el > 0) e[0] = 0;
+    if (st) { *st = 0; }
+    if (e && el > 0) { e[0] = 0; }
     return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
 }
 void planck_vpl_close(uint64_t h) { (void)h; }

@@ -211,6 +211,7 @@ int32_t planck_d3d11_dec_open(
         return PLANCK_D3D11_DEC_ERR_MF;
     }
     if (n == 0 || !acts) {
+        if (acts) g_mf.co_task_mem_free(acts);
         write_err(err_buf, err_len, "d3d11: no decoder transform is installed");
         return PLANCK_D3D11_DEC_ERR_UNSUPPORTED;
     }
@@ -341,6 +342,8 @@ int32_t planck_d3d11_dec_open(
         return PLANCK_D3D11_DEC_ERR_UNSUPPORTED;
     }
 
+    if (hr_out) *hr_out = 0;
+    if (err_buf && err_len > 0) err_buf[0] = '\0';
     if (name_buf && name_cap > 0) write_err(name_buf, name_cap, chosen_name);
     if (out_format_out) *out_format_out = opened->format_fourcc;
     if (out_width_out) *out_width_out = opened->width;
@@ -374,8 +377,8 @@ int32_t planck_d3d11_dec_decode(
         write_err(err_buf, err_len, "d3d11: decoder is closed");
         return PLANCK_D3D11_DEC_ERR_CLOSED;
     }
-    if (!au || au_len == 0) {
-        write_err(err_buf, err_len, "d3d11: empty access unit");
+    if (!au || au_len == 0 || au_len > (size_t)UINT32_MAX) {
+        write_err(err_buf, err_len, "d3d11: invalid access unit length");
         return PLANCK_D3D11_DEC_ERR_INVALID_ARG;
     }
 
@@ -575,7 +578,10 @@ void planck_d3d11_dec_close(uint64_t handle) {
 int32_t planck_d3d11_dec_is_windows(void) { return 0; }
 int32_t planck_d3d11_dec_list_decoders(uint32_t c, uint8_t *nb, size_t nc, size_t *nl, uint32_t *cnt, uint32_t *hr, uint8_t *e, size_t el) {
     (void)c; (void)nb; (void)nc;
-    if (nl) *nl = 0; if (cnt) *cnt = 0; if (hr) *hr = 0; if (e && el > 0) e[0] = 0;
+    if (nl) { *nl = 0; }
+    if (cnt) { *cnt = 0; }
+    if (hr) { *hr = 0; }
+    if (e && el > 0) { e[0] = 0; }
     return PLANCK_D3D11_DEC_ERR_UNSUPPORTED_PLATFORM;
 }
 int32_t planck_d3d11_dec_open(
@@ -584,8 +590,13 @@ int32_t planck_d3d11_dec_open(
     uint32_t *hr, uint8_t *e, size_t el
 ) {
     (void)d; (void)c; (void)w; (void)h; (void)fps; (void)mw;
-    if (ho) *ho = 0; if (nb && nc > 0) nb[0] = 0; if (of) *of = 0;
-    if (ow) *ow = 0; if (oh) *oh = 0; if (hr) *hr = 0; if (e && el > 0) e[0] = 0;
+    if (ho) { *ho = 0; }
+    if (nb && nc > 0) { nb[0] = 0; }
+    if (of) { *of = 0; }
+    if (ow) { *ow = 0; }
+    if (oh) { *oh = 0; }
+    if (hr) { *hr = 0; }
+    if (e && el > 0) { e[0] = 0; }
     return PLANCK_D3D11_DEC_ERR_UNSUPPORTED_PLATFORM;
 }
 int32_t planck_d3d11_dec_decode(
@@ -594,9 +605,17 @@ int32_t planck_d3d11_dec_decode(
     int64_t *op, uint64_t *lat, uint32_t *dd, uint32_t *hr, uint8_t *e, size_t el
 ) {
     (void)h; (void)au; (void)al; (void)pts;
-    if (t) *t = 0; if (sl) *sl = 0; if (sr) *sr = 0; if (f) *f = 0;
-    if (w) *w = 0; if (ht) *ht = 0; if (op) *op = 0; if (lat) *lat = 0;
-    if (dd) *dd = 0; if (hr) *hr = 0; if (e && el > 0) e[0] = 0;
+    if (t) { *t = 0; }
+    if (sl) { *sl = 0; }
+    if (sr) { *sr = 0; }
+    if (f) { *f = 0; }
+    if (w) { *w = 0; }
+    if (ht) { *ht = 0; }
+    if (op) { *op = 0; }
+    if (lat) { *lat = 0; }
+    if (dd) { *dd = 0; }
+    if (hr) { *hr = 0; }
+    if (e && el > 0) { e[0] = 0; }
     return PLANCK_D3D11_DEC_ERR_UNSUPPORTED_PLATFORM;
 }
 void planck_d3d11_dec_release_sample(uint64_t sr) { (void)sr; }
