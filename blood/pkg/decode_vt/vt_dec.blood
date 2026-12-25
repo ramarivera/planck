@@ -1,0 +1,401 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Apple VideoToolbox hardware video decoder (`VTDecompressionSession`) with
+/// zero-copy `IOSurface`-backed `CVPixelBuffer` output (NV12 `420v` / P010 `x420`).
+namespace planck.decode_vt
+
+// ============================================================================
+// Configuration & Decoded Frame Types
+// ============================================================================
+
+/// Video codecs decoded via Apple VideoToolbox.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+pub fn Codec.fourcc(c: Codec) -> u32 {
+    match c {
+        .H264 => CODEC_H264,
+        .Hevc => CODEC_HEVC,
+        .Av1 => CODEC_AV1,
+    }
+}
+
+pub fn Codec.name(c: Codec) -> str {
+    match c {
+        .H264 => "h264",
+        .Hevc => "hevc",
+        .Av1 => "av1",
+    }
+}
+
+/// Decoder session configuration.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub hdr10: bool,
+    pub timeout_ms: u32,
+}
+
+pub fn Config.h264(width: u32, height: u32, fps: u32) -> Config {
+    Config {
+        codec: .H264,
+        width,
+        height,
+        fps,
+        hdr10: false,
+        timeout_ms: 1000u32,
+    }
+}
+
+pub fn Config.hevc(width: u32, height: u32, fps: u32, hdr10: bool) -> Config {
+    Config {
+        codec: .Hevc,
+        width,
+        height,
+        fps,
+        hdr10,
+        timeout_ms: 1000u32,
+    }
+}
+
+pub fn Config.av1(fps: u32) -> Config {
+    Config {
+        codec: .Av1,
+        width: 0u32,
+        height: 0u32,
+        fps,
+        hdr10: false,
+        timeout_ms: 1000u32,
+    }
+}
+
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.fps == 0u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vt-dec: fps must be positive",
+        }
+    }
+    if c.timeout_ms == 0u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vt-dec: timeout_ms must be positive",
+        }
+    }
+}
+
+/// Decoded zero-copy picture backed by an `IOSurface`-enabled `CVPixelBufferRef`.
+/// Call `Decoder.release_frame` when the consumer finishes reading `io_surface`.
+@derive(Copy, Eq, Show)
+pub struct DecodedFrame {
+    /// Underlying `IOSurfaceRef` for zero-copy Metal / CoreVideo consumption.
+    pub io_surface: u64,
+    /// Retained `CVPixelBufferRef` owning `io_surface`; release via `Decoder.release_frame`.
+    pub pixel_buffer_ref: u64,
+    /// `planck.capture.Format.Nv12` (`420v`) or `planck.capture.Format.P010` (`x420`).
+    pub format: planck.capture.Format,
+    pub width: u32,
+    pub height: u32,
+    pub pts: i64,
+    pub latency_ns: i64,
+}
+
+/// Projects a decoded frame onto `planck.capture.Frame` using `io_surface`.
+pub fn DecodedFrame.to_capture_frame(f: DecodedFrame) -> planck.capture.Frame {
+    let ts = if f.pts > 0i64 { f.pts.to_u64() } else { 0u64 }
+    planck.capture.Frame {
+        surface: f.io_surface,
+        adapter: planck.gpu.Luid.zero(),
+        format: f.format,
+        width: f.width,
+        height: f.height,
+        hdr: f.format.is_ten_bit(),
+        presented_ns: ts,
+        acquired_ns: ts,
+        dirty: [],
+    }
+}
+
+/// Returns true when compiled and linked against the macOS VideoToolbox shim.
+pub fn is_darwin() -> bool needs { Native } {
+    Native.is_darwin() != 0i32
+}
+
+/// Reports whether hardware VideoToolbox decoding is supported for `codec` on
+/// this host (always `false` on non-Darwin platforms).
+pub fn hardware_decode_supported(codec: Codec) -> bool needs { Native } {
+    Native.hardware_supported(codec.fourcc()) != 0i32
+}
+
+/// Reads plane-0 (luma) bytes out of a decoded `CVPixelBufferRef` on macOS for
+/// diagnostics or PSNR verification without exposing raw pointers in Blood.
+pub fn copy_pixel_buffer_luma(
+    pixel_buffer_ref: u64,
+    mut dst: std.bytes.Bytes,
+) -> (u32, u32, u32, u32) needs { Native } fails { Error } {
+    if pixel_buffer_ref == 0u64 {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vt-dec: null CVPixelBufferRef",
+        }
+    }
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let stride: u32 = 0u32
+    let pixfmt: u32 = 0u32
+    let cap = dst.len()
+    let rc = Native.pixel_buffer_luma_copy(
+        pixel_buffer_ref,
+        mut dst.slice_mut(0u64, cap),
+        mut width,
+        mut height,
+        mut stride,
+        mut pixfmt,
+    )
+    if rc != SHIM_OK {
+        let empty: [u8; 0] = []
+        fail shim_error(rc, 0i32, empty, "pixel_buffer_luma_copy")
+    }
+    (width, height, stride, pixfmt)
+}
+
+// ============================================================================
+// Linear VideoToolbox Hardware Decoder
+// ============================================================================
+
+/// Live Apple VideoToolbox hardware decoder (`VTDecompressionSessionRef`).
+///
+/// Matches Planck's lazy session lifecycle: the underlying decompression
+/// session is created on the first access unit carrying complete parameter
+/// sets (H.264 SPS/PPS, HEVC VPS/SPS/PPS, or AV1 Sequence Header OBU), reused
+/// across compatible format updates via
+/// `VTDecompressionSessionCanAcceptFormatDescription`, and reopened when
+/// dimensions, bit depth, or parameter sets require a new session.
+pub linear struct Decoder {
+    priv handle: u64,
+    priv cfg: Config,
+    priv has_session: bool,
+    priv ten_bit: bool,
+    priv h264_params: H264Params,
+    priv hevc_params: HevcParams,
+    priv av1_seq_raw: Vec<u8>,
+    priv sample_buf: std.bytes.Bytes,
+}
+
+/// Opens a VideoToolbox hardware decoder handle for `cfg.codec`.
+pub fn Decoder.open(cfg: Config) -> Decoder needs { Native } fails { Error } {
+    cfg.validate()?
+    let handle: u64 = 0u64
+    let status: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.open(
+        cfg.codec.fourcc(),
+        cfg.fps,
+        mut handle,
+        mut status,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, status, err_buf.view_of(), "open")
+    }
+    Decoder {
+        handle,
+        cfg,
+        has_session: false,
+        ten_bit: cfg.hdr10,
+        h264_params: H264Params.empty(),
+        hevc_params: HevcParams.empty(),
+        av1_seq_raw: [],
+        sample_buf: std.bytes.Bytes.with_capacity(262144u64),
+    }
+}
+
+pub fn Decoder.config(d: Decoder) -> Config { d.cfg }
+pub fn Decoder.has_session(d: Decoder) -> bool { d.has_session }
+pub fn Decoder.is_ten_bit(d: Decoder) -> bool { d.ten_bit }
+
+/// Queries `kVTDecompressionPropertyKey_RealTime` on the live session.
+pub fn Decoder.is_real_time(d: Decoder) -> bool needs { Native } fails { Error } {
+    if !d.has_session {
+        fail Error {
+            kind: .NoFrame,
+            status: 0i32,
+            detail: "vt-dec: decompression session not initialized yet",
+        }
+    }
+    let rt: u32 = 0u32
+    let status: i32 = 0i32
+    let rc = Native.is_real_time(d.handle, mut rt, mut status)
+    if rc != SHIM_OK {
+        let empty: [u8; 0] = []
+        fail shim_error(rc, status, empty, "is_real_time")
+    }
+    rt != 0u32
+}
+
+/// Synchronously decodes one H.264/HEVC Annex B access unit or one AV1
+/// temporal unit. Returns `Error.Kind.NoFrame` if no parameter sets / sequence
+/// header have been seen yet.
+pub fn Decoder.decode(
+    mut d: Decoder,
+    au: [u8],
+    pts: i64,
+) -> DecodedFrame needs { Native } fails { Error } {
+    let status: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+
+    match d.cfg.codec {
+        .H264 => {
+            let p = h264_sample(au, mut d.sample_buf)?
+            if p.is_complete() && (!d.has_session || !p.equal(d.h264_params)) {
+                let packed = p.pack()
+                let rc = Native.set_h264_format(
+                    d.handle,
+                    packed.view_of(),
+                    4u32,
+                    mut status,
+                    mut err_buf.slice_mut(0u64, 512u64),
+                )
+                if rc != SHIM_OK {
+                    fail shim_error(rc, status, err_buf.view_of(), "set_h264_format")
+                }
+                d.h264_params = p.duplicate()
+                d.has_session = true
+                d.ten_bit = false
+            }
+        }
+        .Hevc => {
+            let p = hevc_sample(au, mut d.sample_buf)?
+            if p.is_complete() && (!d.has_session || !p.equal(d.hevc_params)) {
+                let packed = p.pack()
+                let ten = p.is_ten_bit()
+                let rc = Native.set_hevc_format(
+                    d.handle,
+                    packed.view_of(),
+                    if ten { 1u32 } else { 0u32 },
+                    4u32,
+                    mut status,
+                    mut err_buf.slice_mut(0u64, 512u64),
+                )
+                if rc != SHIM_OK {
+                    fail shim_error(rc, status, err_buf.view_of(), "set_hevc_format")
+                }
+                d.hevc_params = p.duplicate()
+                d.has_session = true
+                d.ten_bit = ten
+            }
+        }
+        .Av1 => {
+            let res = av1_sample(au, mut d.sample_buf)?
+            if res.has_seq && (!d.has_session || !bytes_equal(res.seq_raw.view_of(), d.av1_seq_raw.view_of())) {
+                let seq = parse_av1_sequence(res.seq_payload.view_of())?
+                let av1c = build_av1c(seq, res.seq_raw.view_of())
+                let rc = Native.set_av1_format(
+                    d.handle,
+                    seq.width,
+                    seq.height,
+                    if seq.high_bit_depth { 1u32 } else { 0u32 },
+                    av1c.view_of(),
+                    mut status,
+                    mut err_buf.slice_mut(0u64, 512u64),
+                )
+                if rc != SHIM_OK {
+                    fail shim_error(rc, status, err_buf.view_of(), "set_av1_format")
+                }
+                d.av1_seq_raw = move res.seq_raw
+                d.has_session = true
+                d.ten_bit = seq.high_bit_depth
+            }
+        }
+    }
+
+    if !d.has_session {
+        fail Error {
+            kind: .NoFrame,
+            status: 0i32,
+            detail: "vt-dec: no parameter sets or sequence header seen yet",
+        }
+    }
+
+    let pb_ref: u64 = 0u64
+    let io_surf: u64 = 0u64
+    let out_w: u32 = 0u32
+    let out_h: u32 = 0u32
+    let out_fmt: u32 = 0u32
+    let out_pts: i64 = 0i64
+    let out_lat: i64 = 0i64
+    let rc = Native.decode_sample(
+        d.handle,
+        d.sample_buf.view_of(),
+        pts,
+        d.cfg.timeout_ms,
+        mut pb_ref,
+        mut io_surf,
+        mut out_w,
+        mut out_h,
+        mut out_fmt,
+        mut out_pts,
+        mut out_lat,
+        mut status,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, status, err_buf.view_of(), "decode_sample")
+    }
+
+    let format = if out_fmt == PIXEL_X420 {
+        planck.capture.Format.P010
+    } else {
+        planck.capture.Format.Nv12
+    }
+
+    DecodedFrame {
+        io_surface: io_surf,
+        pixel_buffer_ref: pb_ref,
+        format,
+        width: out_w,
+        height: out_h,
+        pts: out_pts,
+        latency_ns: out_lat,
+    }
+}
+
+/// Releases a decoded `CVPixelBufferRef` back to VideoToolbox's pool.
+pub fn Decoder.release_frame(_d: Decoder, frame: DecodedFrame) needs { Native } {
+    if frame.pixel_buffer_ref != 0u64 {
+        Native.release_pixel_buffer(frame.pixel_buffer_ref)
+    }
+}
+
+/// Invalidates and releases the underlying `VTDecompressionSessionRef` and
+/// format description, consuming `d`.
+pub fn Decoder.close(move d: Decoder) needs { Native } {
+    let Decoder {
+        handle,
+        cfg: _,
+        has_session: _,
+        ten_bit: _,
+        h264_params,
+        hevc_params,
+        av1_seq_raw,
+        sample_buf,
+    } = move d
+    let _ = h264_params.sets.len()
+    let _ = hevc_params.sets.len()
+    let _ = av1_seq_raw.len()
+    let _ = sample_buf.len()
+    if handle != 0u64 {
+        Native.close(handle)
+    }
+}
