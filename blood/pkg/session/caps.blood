@@ -39,6 +39,74 @@ pub struct ClientCapsEnvelope {
     pub calibrate: CalibrationMode = .None,
 }
 
+@derive(Copy)
+priv struct SessionObjReader {
+    at: u64,
+    next_depth: u64,
+    empty: bool,
+    was_null: bool,
+}
+
+priv fn session_obj_enter(bytes: [u8], mut at: u64, depth: u64, expected: str) -> SessionObjReader fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p < bytes.len() && bytes[p] == 'n' {
+        let end_tok: u64 = p
+        let tok: std.json.Token = std.json.lex(bytes, mut end_tok)
+        if tok is .Null {
+            at = end_tok
+            return SessionObjReader { at: end_tok, next_depth: depth, empty: true, was_null: true }
+        }
+    }
+    if p < bytes.len() && bytes[p] == '{' {
+        if depth >= std.json.MAX_DEPTH {
+            fail std.json.Bad { at: p, field: .None, expected: "nesting depth <= ${std.json.MAX_DEPTH}", found: .Open }
+        }
+        let inner: u64 = std.json.skip_ws(bytes, p + 1u64)
+        if inner < bytes.len() && bytes[inner] == '}' {
+            at = inner + 1u64
+            return SessionObjReader { at: inner + 1u64, next_depth: depth + 1u64, empty: true, was_null: false }
+        }
+        return SessionObjReader { at: p + 1u64, next_depth: depth + 1u64, empty: false, was_null: false }
+    }
+    let tok_at: u64 = p
+    let tok: std.json.Token = std.json.lex(bytes, mut tok_at)
+    at = p
+    fail std.json.Bad { at: p, field: .None, expected: expected.clone(), found: tok }
+}
+
+priv fn session_obj_next_key(bytes: [u8], mut r: SessionObjReader) -> Option<str> fails { std.json.Bad } {
+    if r.empty { return .None }
+    let ks: u64 = std.json.skip_ws(bytes, r.at)
+    let key_at: u64 = ks
+    let key: str = std.json.get_str(bytes, mut key_at)?
+    let colon: u64 = std.json.skip_ws(bytes, key_at)
+    if colon >= bytes.len() || bytes[colon] != ':' {
+        let tok_at: u64 = colon
+        let tok: std.json.Token = std.json.lex(bytes, mut tok_at)
+        r.at = colon
+        fail std.json.Bad { at: colon, field: .None, expected: "`:`", found: tok }
+    }
+    r.at = colon + 1u64
+    .Some(key)
+}
+
+priv fn session_obj_after_value(bytes: [u8], mut r: SessionObjReader) -> bool fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, r.at)
+    if p < bytes.len() && bytes[p] == ',' {
+        r.at = p + 1u64
+        return true
+    }
+    if p < bytes.len() && bytes[p] == '}' {
+        r.at = p + 1u64
+        r.empty = true
+        return false
+    }
+    let tok_at: u64 = p
+    let tok: std.json.Token = std.json.lex(bytes, mut tok_at)
+    r.at = p
+    fail std.json.Bad { at: p, field: .None, expected: "`,` or `}`", found: tok }
+}
+
 impl std.Json for ClientCapsEnvelope {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
         let w = std.json.Writer.new()
@@ -58,32 +126,35 @@ impl std.Json for ClientCapsEnvelope {
         std.Json.from_json_at<ClientCapsEnvelope>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ClientCapsEnvelope fails { std.json.Bad } {
-        let cur = std.json.Cursor.new(bytes[at..bytes.len()])
         let env = ClientCapsEnvelope { v: 0i64 }
-        if (try cur.field("v")) is .Ok(vf) {
-            if (try vf.as_i64()) is .Ok(v) { env.v = v }
-        }
-        if (try cur.field("client")) is .Ok(cf) {
-            let sub = cf.raw_json()
-            let p: u64 = 0u64
-            env.client = std.Json.from_json_at<planck.defaults.ClientCapabilities>(sub, mut p, depth + 1u64)?
-        }
-        if (try cur.field("route")) is .Ok(rf) {
-            let sub = rf.raw_json()
-            let p: u64 = 0u64
-            env.route = std.Json.from_json_at<planck.defaults.RouteInfo>(sub, mut p, depth + 1u64)?
-        }
-        if (try cur.field("overrides")) is .Ok(of) {
-            let sub = of.raw_json()
-            let p: u64 = 0u64
-            env.overrides = std.Json.from_json_at<planck.defaults.UserOverrides>(sub, mut p, depth + 1u64)?
-        }
-        if (try cur.field("calibrate")) is .Ok(calf) {
-            if (try calf.as_str()) is .Ok(cs) {
-                env.calibrate = CalibrationMode.parse(cs)
+        let r = session_obj_enter(bytes, mut at, depth, "ClientCapsEnvelope")?
+        defer { at = r.at }
+        if r.empty { return env }
+        loop {
+            match session_obj_next_key(bytes, mut r)? {
+                .Some(key) => {
+                    let vat: u64 = r.at
+                    if key == "v" {
+                        env.v = std.Json.from_json_at<i64>(bytes, mut vat, r.next_depth)?
+                    } else if key == "client" {
+                        env.client = std.Json.from_json_at<planck.defaults.ClientCapabilities>(bytes, mut vat, r.next_depth)?
+                    } else if key == "route" {
+                        env.route = std.Json.from_json_at<planck.defaults.RouteInfo>(bytes, mut vat, r.next_depth)?
+                    } else if key == "overrides" {
+                        env.overrides = std.Json.from_json_at<planck.defaults.UserOverrides>(bytes, mut vat, r.next_depth)?
+                    } else if key == "calibrate" {
+                        let cs = std.Json.from_json_at<str>(bytes, mut vat, r.next_depth)?
+                        env.calibrate = CalibrationMode.parse(cs)
+                    } else {
+                        std.json.skip_value_at(bytes, mut vat, r.next_depth)?
+                    }
+                    r.at = vat
+                    if session_obj_after_value(bytes, mut r)? { continue }
+                    break
+                }
+                .None => break,
             }
         }
-        std.json.skip_value_at(bytes, mut at, depth)?
         env
     }
     fn absent() -> ClientCapsEnvelope fails { std.json.Bad } { ClientCapsEnvelope {} }
@@ -101,9 +172,9 @@ pub fn route_kind_from_discovery(k: planck.discovery.PathKind) -> planck.default
 /// Converts a `ratectl.Path` to `defaults.RouteKind`.
 pub fn route_kind_from_path(p: planck.ratectl.Path) -> planck.defaults.RouteKind {
     match p {
-        .Lan => .LAN,
+        .LAN => .LAN,
         .TailscaleDirect => .TailscaleDirect,
-        .TailscaleDerp | .Wan | .Unknown => .WAN,
+        .TailscaleRelay | .Unknown => .WAN,
     }
 }
 

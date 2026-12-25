@@ -71,28 +71,38 @@ impl std.Json for PairingFile {
         std.Json.from_json_at<PairingFile>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PairingFile fails { std.json.Bad } {
-        let cur = std.json.Cursor.new(bytes[at..bytes.len()])
         let pf = PairingFile {}
+        let start = at
+        let r = session_obj_enter(bytes, mut at, depth, "PairingFile")?
+        defer { at = r.at }
+        if r.empty { return pf }
         let has_struct = false
-        if (try cur.field("clients")) is .Ok(cf) {
-            has_struct = true
-            let sub = cf.raw_json()
-            let p: u64 = 0u64
-            pf.clients = std.Json.from_json_at<Map<str, PairedClient>>(sub, mut p, depth + 1u64)?
-        }
-        if (try cur.field("revoked")) is .Ok(rf) {
-            has_struct = true
-            let sub = rf.raw_json()
-            let p: u64 = 0u64
-            pf.revoked = std.Json.from_json_at<Map<str, bool>>(sub, mut p, depth + 1u64)?
+        loop {
+            match session_obj_next_key(bytes, mut r)? {
+                .Some(key) => {
+                    let vat: u64 = r.at
+                    if key == "clients" {
+                        has_struct = true
+                        pf.clients = std.Json.from_json_at<Map<str, PairedClient>>(bytes, mut vat, r.next_depth)?
+                    } else if key == "revoked" {
+                        has_struct = true
+                        pf.revoked = std.Json.from_json_at<Map<str, bool>>(bytes, mut vat, r.next_depth)?
+                    } else {
+                        std.json.skip_value_at(bytes, mut vat, r.next_depth)?
+                    }
+                    r.at = vat
+                    if session_obj_after_value(bytes, mut r)? { continue }
+                    break
+                }
+                .None => break,
+            }
         }
         if !has_struct {
-            let p: u64 = at
+            let p: u64 = start
             if (try std.Json.from_json_at<Map<str, PairedClient>>(bytes, mut p, depth)) is .Ok(m) {
                 pf.clients = move m
             }
         }
-        std.json.skip_value_at(bytes, mut at, depth)?
         pf
     }
     fn absent() -> PairingFile fails { std.json.Bad } { PairingFile {} }
@@ -117,7 +127,7 @@ pub fn PairingStore.in_memory() -> PairingStore {
 
 pub fn PairingStore.load(path: str) -> PairingStore needs { std.sys.Fs } fails { SessionError } {
     let store = PairingStore {
-        path,
+        path: path.clone(),
         clients: Map.new(),
         revoked: Map.new(),
         pending_revoked: Map.new(),
@@ -127,7 +137,11 @@ pub fn PairingStore.load(path: str) -> PairingStore needs { std.sys.Fs } fails {
 }
 
 pub fn PairingStore.reload(mut s: PairingStore) needs { std.sys.Fs } fails { SessionError } {
-    if s.path.is_empty() || !std.sys.Fs.exists(s.path) {
+    if s.path.is_empty() {
+        return
+    }
+    let exists = std.sys.Fs.exists(s.path) catch { e => fail err_from_io(e, "pairing exists") }
+    if !exists {
         return
     }
     let raw = std.sys.Fs.read(s.path) catch { e => fail err_from_io(e, "pairing read") }
@@ -176,7 +190,7 @@ pub fn PairingStore.add(
     if s.revoked.contains(key) && client.method != "pin" {
         fail err(.AuthDenied, "device revoked: enter the host's PIN")
     }
-    s.clients.insert(key.clone(), client)
+    s.clients.insert(key.clone(), client.clone())
     let _ = s.revoked.remove(key)
     let _ = s.pending_revoked.remove(key)
     s.save()?
@@ -205,10 +219,17 @@ pub fn PairingStore.revoke_all(mut s: PairingStore) needs { std.sys.Fs } fails {
     for k in to_revoke {
         let _ = s.clients.remove(k)
         s.revoked.insert(k.clone(), true)
-        s.pending_revoked.insert(k, true)
+        s.pending_revoked.insert(k.clone(), true)
     }
     if !to_revoke.is_empty() {
         s.save()?
+    }
+}
+
+priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(()) => true,
+        .Err(_) => false,
     }
 }
 
@@ -230,10 +251,11 @@ priv fn PairingStore.save(mut s: PairingStore) needs { std.sys.Fs } fails { Sess
     out.push_byte('\n')
     let tmp = "${s.path}.tmp"
     let data = std.bytes.Bytes.into_vec(move out)
-    std.sys.Fs.write(tmp, move data) catch { e => fail err_from_io(e, "pairing write tmp") }
+    std.sys.Fs.write(tmp, data) catch { e => fail err_from_io(e, "pairing write tmp") }
     std.sys.Fs.rename(tmp, s.path) catch {
         e => {
-            let _ = try std.sys.Fs.remove(tmp)
+            let removed = try_remove_file(tmp)
+            let _ = removed
             fail err_from_io(e, "pairing rename")
         }
     }
@@ -265,12 +287,12 @@ pub fn generate_pin() -> str needs { std.sys.Random } fails { SessionError } {
         if v < limit {
             let n = v % 1_000_000u64
             let buf = std.bytes.Bytes.with_capacity(6u64)
-            buf.push_byte(('0'.to_u64() + (n / 100_000u64) % 10u64).to_u8())
-            buf.push_byte(('0'.to_u64() + (n / 10_000u64) % 10u64).to_u8())
-            buf.push_byte(('0'.to_u64() + (n / 1_000u64) % 10u64).to_u8())
-            buf.push_byte(('0'.to_u64() + (n / 100u64) % 10u64).to_u8())
-            buf.push_byte(('0'.to_u64() + (n / 10u64) % 10u64).to_u8())
-            buf.push_byte(('0'.to_u64() + n % 10u64).to_u8())
+            buf.push_byte((48u64 + (n / 100_000u64) % 10u64).to_u8())
+            buf.push_byte((48u64 + (n / 10_000u64) % 10u64).to_u8())
+            buf.push_byte((48u64 + (n / 1_000u64) % 10u64).to_u8())
+            buf.push_byte((48u64 + (n / 100u64) % 10u64).to_u8())
+            buf.push_byte((48u64 + (n / 10u64) % 10u64).to_u8())
+            buf.push_byte((48u64 + n % 10u64).to_u8())
             return buf.to_str() ?? "000000"
         }
     }
@@ -316,7 +338,7 @@ pub fn PinLimiter.check(
         let shift = std.num.min(local.count - 3u32, 10u32)
         local.until_ns = now_ns + (1_000_000_000u64 << shift.to_u64())
     }
-    l.per_ip.insert(ip_key, local)
+    l.per_ip.insert(ip_key.clone(), local)
     if local.count >= 5u32 || l.global.count >= 5u32 {
         l.global = PinFailure { count: 0u32, until_ns: now_ns + 60_000_000_000u64 }
         l.per_ip = Map.new()
@@ -352,9 +374,13 @@ pub fn is_lan_addr(ip: std.sys.IpAddr) -> bool {
                 return false
             }
             // Private fc00::/7 or link-local fe80::/10 or loopback ::1
+            let is_lo = o[0u64] == 0u8 && o[1u64] == 0u8 && o[2u64] == 0u8 && o[3u64] == 0u8
+                && o[4u64] == 0u8 && o[5u64] == 0u8 && o[6u64] == 0u8 && o[7u64] == 0u8
+                && o[8u64] == 0u8 && o[9u64] == 0u8 && o[10u64] == 0u8 && o[11u64] == 0u8
+                && o[12u64] == 0u8 && o[13u64] == 0u8 && o[14u64] == 0u8 && o[15u64] == 1u8
             (o[0u64] & 0xfeu8) == 0xfcu8
                 || (o[0u64] == 0xfeu8 && (o[1u64] & 0xc0u8) == 0x80u8)
-                || v6.is_loopback()
+                || is_lo
         }
     }
 }
@@ -368,7 +394,7 @@ pub struct ReadyMarker {
 pub fn ReadyMarker.for_dir(dir: str, tag: str) -> ReadyMarker {
     ReadyMarker {
         path: if dir.is_empty() { "" } else { std.path.join(dir, READY_FILE) },
-        tag,
+        tag: tag.clone(),
     }
 }
 
@@ -381,10 +407,11 @@ pub fn ReadyMarker.set(m: ReadyMarker) needs { std.sys.Fs } fails { SessionError
     }
     let tmp = "${m.path}.tmp"
     let content = std.bytes.of_str("${m.tag}\n")
-    std.sys.Fs.write(tmp, move content) catch { e => fail err_from_io(e, "ready write") }
+    std.sys.Fs.write(tmp, content) catch { e => fail err_from_io(e, "ready write") }
     std.sys.Fs.rename(tmp, m.path) catch {
         e => {
-            let _ = try std.sys.Fs.remove(tmp)
+            let removed = try_remove_file(tmp)
+            let _ = removed
             fail err_from_io(e, "ready rename")
         }
     }
@@ -394,9 +421,11 @@ pub fn ReadyMarker.clear(m: ReadyMarker) needs { std.sys.Fs } {
     if m.path.is_empty() {
         return
     }
-    if (try std.sys.Fs.read_text(m.path)) is .Ok(txt) {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(m.path)
+    if txt_opt is .Some(txt) {
         if txt.trim() == m.tag {
-            let _ = try std.sys.Fs.remove(m.path)
+            let removed = try_remove_file(m.path)
+            let _ = removed
         }
     }
 }
