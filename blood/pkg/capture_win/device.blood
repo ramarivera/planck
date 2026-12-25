@@ -1,0 +1,354 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// DXGI adapter, D3D11 device, display enumeration, and GDI `DEVMODEW` parser.
+///
+/// Ports Go `pkg/capture/dxgi/device_windows.go`.
+namespace planck.capture_win
+
+/// Current GDI display mode (`DEVMODEW` position, size, and whole-Hz refresh rate).
+@derive(Copy, Show)
+pub struct DisplayMode {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub hz: f64,
+}
+
+/// Parses a 220-byte Windows `DEVMODEW` buffer (`dmPosition`, `dmPelsWidth`,
+/// `dmPelsHeight`, `dmDisplayFrequency`), including negative desktop coordinates.
+pub fn parse_devmode(dm: [u8]) -> Option<DisplayMode> {
+    if dm.len() < 220u64 {
+        return .None
+    }
+    let x = read_u32_le(dm, 76u64).to_i32()
+    let y = read_u32_le(dm, 80u64).to_i32()
+    let w = read_u32_le(dm, 172u64)
+    let h = read_u32_le(dm, 176u64)
+    let hz = read_u32_le(dm, 184u64)
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    .Some(DisplayMode { x, y, width: w, height: h, hz: hz.to_f64() })
+}
+
+/// D3D11 device on a single DXGI hardware adapter shared across capture/encode/present.
+@derive(Eq, Show)
+pub struct Device {
+    pub info: planck.gpu.Adapter,
+    pub adapter: u64,
+    pub d3d: u64,
+    pub context: u64,
+}
+
+/// Releases COM references held by `d` (idempotent).
+pub fn Device.close(mut d: Device) needs { planck.win.Native } {
+    if d.d3d == 0u64 {
+        return
+    }
+    release_com_quiet(d.context)
+    release_com_quiet(d.d3d)
+    release_com_quiet(d.adapter)
+    d.context = 0u64
+    d.d3d = 0u64
+    d.adapter = 0u64
+}
+
+/// Lists non-software DXGI hardware adapters in DXGI enumeration order.
+pub fn adapters() -> Vec<planck.gpu.Adapter> needs { planck.win.Native } fails { Error } {
+    let factory = try { planck.win.create_factory()? } catch {
+        e => fail from_win_err(move e)
+    }
+    let out: Vec<planck.gpu.Adapter> = []
+    let idx: u32 = 0u32
+    loop {
+        let a_opt: Option<u64> = try {
+            planck.win.enum_adapters1(factory, idx)?
+        } catch {
+            e => {
+                release_com_quiet(factory)
+                fail from_win_err(move e)
+            }
+        }
+        let a = match a_opt {
+            .Some(h) => h
+            .None => break
+        }
+        let info = try {
+            planck.win.adapter_info(a)?
+        } catch {
+            e => {
+                release_com_quiet(a)
+                release_com_quiet(factory)
+                fail from_win_err(move e)
+            }
+        }
+        release_com_quiet(a)
+        if !info.software {
+            out.push(move info)
+        }
+        idx += 1u32
+    }
+    release_com_quiet(factory)
+    out
+}
+
+/// Finds the first hardware adapter whose name contains `pattern` (case-insensitive).
+pub fn find_adapter(pattern: str) -> planck.gpu.Adapter needs { planck.win.Native } fails { Error } {
+    let all = adapters()?
+    let needle = pattern.lower()
+    for a in all {
+        if a.name.lower().contains(needle) {
+            return a.clone()
+        }
+    }
+    fail Error {
+        kind: .NotFound,
+        hr: planck.win.DXGI_ERROR_NOT_FOUND,
+        detail: "dxgi: no hardware adapter matches \"$pattern\"",
+    }
+}
+
+/// Creates a hardware D3D11 device (BGRA + video support) on the adapter with `luid`.
+pub fn open_device(luid: planck.gpu.Luid) -> Device needs { planck.win.Native } fails { Error } {
+    let factory = try { planck.win.create_factory()? } catch {
+        e => fail from_win_err(move e)
+    }
+    let idx: u32 = 0u32
+    loop {
+        let a_opt: Option<u64> = try {
+            planck.win.enum_adapters1(factory, idx)?
+        } catch {
+            e => {
+                release_com_quiet(factory)
+                fail from_win_err(move e)
+            }
+        }
+        let a = match a_opt {
+            .Some(h) => h
+            .None => break
+        }
+        let info = try {
+            planck.win.adapter_info(a)?
+        } catch {
+            e => {
+                release_com_quiet(a)
+                release_com_quiet(factory)
+                fail from_win_err(move e)
+            }
+        }
+        if info.luid == luid {
+            let pair = try {
+                planck.win.create_device(a)?
+            } catch {
+                e => {
+                    release_com_quiet(a)
+                    release_com_quiet(factory)
+                    fail from_win_err(move e)
+                }
+            }
+            release_com_quiet(factory)
+            return Device { info: move info, adapter: a, d3d: pair.0, context: pair.1 }
+        }
+        release_com_quiet(a)
+        idx += 1u32
+    }
+    release_com_quiet(factory)
+    fail Error {
+        kind: .NotFound,
+        hr: planck.win.DXGI_ERROR_NOT_FOUND,
+        detail: "dxgi: no adapter with LUID ${luid.raw}",
+    }
+}
+
+/// Lists all outputs attached to the desktop across DXGI adapters.
+pub fn displays() -> Vec<planck.capture.Display> needs { Native, planck.win.Native } fails { Error } {
+    let factory = try { planck.win.create_factory()? } catch {
+        e => fail from_win_err(move e)
+    }
+    let out: Vec<planck.capture.Display> = []
+    let ai: u32 = 0u32
+    loop {
+        let a_opt: Option<u64> = try {
+            planck.win.enum_adapters1(factory, ai)?
+        } catch {
+            e => {
+                release_com_quiet(factory)
+                fail from_win_err(move e)
+            }
+        }
+        let a = match a_opt {
+            .Some(h) => h
+            .None => break
+        }
+        let info = try {
+            planck.win.adapter_info(a)?
+        } catch {
+            e => {
+                release_com_quiet(a)
+                release_com_quiet(factory)
+                fail from_win_err(move e)
+            }
+        }
+        let oi: u32 = 0u32
+        loop {
+            let o_opt: Option<u64> = try {
+                planck.win.enum_outputs(a, oi)?
+            } catch {
+                e => {
+                    release_com_quiet(a)
+                    release_com_quiet(factory)
+                    fail from_win_err(move e)
+                }
+            }
+            let o = match o_opt {
+                .Some(h) => h
+                .None => break
+            }
+            if describe_output(o, info) is .Some(d) {
+                out.push(move d)
+            }
+            release_com_quiet(o)
+            oi += 1u32
+        }
+        release_com_quiet(a)
+        ai += 1u32
+    }
+    release_com_quiet(factory)
+    out
+}
+
+/// Finds the output matching `id` (`""` selects the primary display) and returns
+/// `(output_handle, adapter_info)`. Caller owns `output_handle` and must release it.
+pub fn find_output(id: str) -> (u64, planck.gpu.Adapter) needs { Native, planck.win.Native } fails { Error } {
+    let factory = try { planck.win.create_factory()? } catch {
+        e => fail from_win_err(move e)
+    }
+    let found_out: u64 = 0u64
+    let found_adapter = planck.gpu.Adapter.empty()
+    let ai: u32 = 0u32
+    loop {
+        let a_opt: Option<u64> = try {
+            planck.win.enum_adapters1(factory, ai)?
+        } catch {
+            e => {
+                release_com_quiet(found_out)
+                release_com_quiet(factory)
+                fail from_win_err(move e)
+            }
+        }
+        let a = match a_opt {
+            .Some(h) => h
+            .None => break
+        }
+        let info = try {
+            planck.win.adapter_info(a)?
+        } catch {
+            e => {
+                release_com_quiet(a)
+                release_com_quiet(found_out)
+                release_com_quiet(factory)
+                fail from_win_err(move e)
+            }
+        }
+        let oi: u32 = 0u32
+        loop {
+            let o_opt: Option<u64> = try {
+                planck.win.enum_outputs(a, oi)?
+            } catch {
+                planck.win.Error { .. } => .None
+            }
+            let o = match o_opt {
+                .Some(h) => h
+                .None => break
+            }
+            if found_out == 0u64 {
+                if describe_output(o, info) is .Some(d) {
+                    if d.id == id || (id.is_empty() && d.primary) {
+                        found_out = o
+                        found_adapter = info.clone()
+                        oi += 1u32
+                        continue
+                    }
+                }
+            }
+            release_com_quiet(o)
+            oi += 1u32
+        }
+        release_com_quiet(a)
+        ai += 1u32
+    }
+    release_com_quiet(factory)
+    if found_out == 0u64 {
+        let msg = if id.is_empty() { "dxgi: no primary display" } else { "dxgi: no display \"$id\"" }
+        fail Error { kind: .NotFound, hr: planck.win.DXGI_ERROR_NOT_FOUND, detail: move msg }
+    }
+    (found_out, move found_adapter)
+}
+
+priv fn describe_output(
+    output: u64,
+    info: planck.gpu.Adapter,
+) -> Option<planck.capture.Display> needs { Native, planck.win.Native } {
+    let desc_opt: Option<planck.win.OutputDesc> = try {
+        .Some(planck.win.output_desc(output)?)
+    } catch {
+        planck.win.Error { .. } => .None
+    }
+    let desc = match move desc_opt {
+        .Some(d) => move d
+        .None => return .None
+    }
+    if !desc.attached_to_desktop {
+        return .None
+    }
+    let r = desc.desktop_coordinates
+    let x = r.left
+    let y = r.top
+    let w: u32 = if r.right > r.left { (r.right - r.left).to_u32() } else { 0u32 }
+    let h: u32 = if r.bottom > r.top { (r.bottom - r.top).to_u32() } else { 0u32 }
+    let refresh: f64 = 0.0
+    let primary = x == 0i32 && y == 0i32
+
+    let hdr = try {
+        let d1 = planck.win.output_desc1(output)?
+        d1.color_space == planck.win.DXGI_COLOR_SPACE_HDR10
+    } catch {
+        planck.win.Error { .. } => false
+    }
+
+    let gx: i32 = 0i32
+    let gy: i32 = 0i32
+    let gw: u32 = 0u32
+    let gh: u32 = 0u32
+    let ghz: u32 = 0u32
+    let winerr: u32 = 0u32
+    if Native.gdi_mode(std.bytes.of_str(desc.device_name), mut gx, mut gy, mut gw, mut gh, mut ghz, mut winerr) == RC_OK {
+        x = gx
+        y = gy
+        w = gw
+        h = gh
+        refresh = ghz.to_f64()
+        primary = gx == 0i32 && gy == 0i32
+    }
+    .Some(planck.capture.Display {
+        id: desc.device_name.clone(),
+        name: desc.device_name,
+        adapter: info.clone(),
+        x,
+        y,
+        width: w,
+        height: h,
+        refresh,
+        hdr,
+        primary,
+    })
+}
+
+priv fn read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32() |
+        (raw[off + 1u64].to_u32() << 8u32) |
+        (raw[off + 2u64].to_u32() << 16u32) |
+        (raw[off + 3u64].to_u32() << 24u32)
+}
