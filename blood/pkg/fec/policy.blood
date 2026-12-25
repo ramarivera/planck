@@ -1,0 +1,163 @@
+namespace planck.fec
+
+/// Chooses the parity shard count for a Reed-Solomon block of `data` data shards.
+pub trait ParityPolicy {
+    fn parity(p: Self, data: u64) -> u64
+}
+
+/// Fixed parity percentage, rounded up so any non-zero percentage yields at least one parity shard.
+@derive(Copy, Eq, Show)
+pub struct Fixed {
+    pub percent: i64,
+}
+
+pub fn Fixed.new(percent: i64) -> Fixed {
+    Fixed { percent: percent }
+}
+
+pub fn fixed(percent: i64) -> Fixed {
+    Fixed { percent: percent }
+}
+
+impl ParityPolicy for Fixed {
+    fn parity(p: Self, data: u64) -> u64 {
+        if p.percent <= 0i64 || data >= MAX_SHARDS {
+            return 0u64
+        }
+        let raw = (data * p.percent.to_u64() + 99u64) / 100u64
+        std.num.min(raw, MAX_SHARDS - data)
+    }
+}
+
+priv const CLEAN_LOSS: f64 = 0.001
+
+/// Adaptive parity policy sizing parity from a smoothed loss estimate.
+/// Safe for concurrent `observe`/`set_loss`/`loss`/`parity` via atomic loss storage.
+pub struct Policy {
+    pub target: f64 = 1e-3,
+    pub min_loss: f64 = 0.0,
+    pub max_ratio: f64 = 1.0,
+    pub window: f64 = 2000.0,
+    priv loss_bits: std.sync.Atomic<u64>,
+}
+
+/// Returns a `Policy` with `target = 1e-3`, no loss floor, `max_ratio = 1.0`, and a 2000-shard window.
+pub fn Policy.new() -> Policy {
+    Policy {
+        target: 1e-3,
+        min_loss: 0.0,
+        max_ratio: 1.0,
+        window: 2000.0,
+        loss_bits: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn Policy.with_target(target: f64) -> Policy {
+    Policy {
+        target: target,
+        min_loss: 0.0,
+        max_ratio: 0.0,
+        window: 2000.0,
+        loss_bits: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn Policy.set_loss(p: Policy, l: f64) {
+    p.loss_bits.store(l.to_bits(), std.sync.Ordering.SeqCst)
+}
+
+pub fn Policy.loss(p: Policy) -> f64 {
+    std.f64.from_bits(p.loss_bits.load(std.sync.Ordering.SeqCst))
+}
+
+/// Folds a receiver report of `recv` out of `sent` shards into the loss estimate.
+pub fn Policy.observe(p: Policy, recv: u64, sent: u64) {
+    if sent == 0u64 {
+        return
+    }
+    let sample = 1.0 - std.num.min(recv, sent).to_f64() / sent.to_f64()
+    let win = if p.window > 0.0 { p.window } else { 2000.0 }
+    loop {
+        let old = p.loss_bits.load(std.sync.Ordering.SeqCst)
+        let cur = std.f64.from_bits(old)
+        let w = sent.to_f64() / win
+        if sample > cur {
+            w = w * 4.0
+        }
+        let step = std.f64.min(w, 1.0)
+        let next = cur + step * (sample - cur)
+        if cur < CLEAN_LOSS && sample > next {
+            next = sample
+        }
+        let (_, ok) = p.loss_bits.compare_exchange(
+            old,
+            next.to_bits(),
+            std.sync.Ordering.SeqCst,
+            std.sync.Ordering.SeqCst,
+        )
+        if ok {
+            break
+        }
+    }
+}
+
+impl ParityPolicy for Policy {
+    fn parity(p: Self, data: u64) -> u64 {
+        if data >= MAX_SHARDS {
+            return 0u64
+        }
+        let limit = MAX_SHARDS - data
+        if p.max_ratio > 0.0 {
+            let cap = std.f64.ceil(data.to_f64() * p.max_ratio).to_u64()
+            limit = std.num.min(limit, cap)
+        }
+        let loss = std.f64.max(p.loss(), p.min_loss)
+        if loss <= 0.0 || limit == 0u64 {
+            return 0u64
+        }
+        if loss >= 1.0 {
+            return limit
+        }
+        for k in 0u64..limit {
+            if binomial_tail_above(data + k, k, loss) < p.target {
+                return k
+            }
+        }
+        limit
+    }
+}
+
+/// Minimum parity carried regardless of loss estimate to absorb consecutive-datagram bursts.
+pub fn burst_floor(data: u64, blocks: u64, keyframe: bool) -> u64 {
+    if keyframe && data >= 16u64 {
+        std.num.max(4u64, ceil_percent(data, 5u64))
+    } else if keyframe {
+        1u64
+    } else if blocks > 1u64 {
+        std.num.max(3u64, ceil_percent(data, 3u64))
+    } else if data >= 64u64 {
+        6u64
+    } else if data >= 32u64 {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+priv fn ceil_percent(n: u64, pct: u64) -> u64 {
+    (n * pct + 99u64) / 100u64
+}
+
+/// Returns P(X > k) for X ~ Binomial(n, p).
+pub fn binomial_tail_above(n: u64, k: u64, p: f64) -> f64 {
+    let q = 1.0 - p
+    let pmf = std.f64.pow(q, n.to_f64())
+    let cdf = pmf
+    if k >= 1u64 {
+        for i in 1u64..=k {
+            pmf = pmf * (n - i + 1u64).to_f64() / i.to_f64() * p / q
+            cdf = cdf + pmf
+        }
+    }
+    std.f64.max(0.0, 1.0 - cdf)
+}

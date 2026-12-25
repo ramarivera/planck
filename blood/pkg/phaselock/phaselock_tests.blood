@@ -1,0 +1,698 @@
+namespace planck.phaselock
+
+priv const US: i64 = 1000i64
+priv const MS: i64 = 1000000i64
+priv const SEC: i64 = 1000000000i64
+priv const P120: i64 = SEC / 120i64
+priv const SCAN_OUT: i64 = 1800i64 * US
+priv const WS_DEADLINE: i64 = 1200i64 * US
+
+@derive(Copy)
+priv struct Rng {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn Rng.new(s1: u64, s2: u64) -> Rng {
+    let st = (s1 * 0x9E3779B97F4A7C15u64) ^ (s2 * 0xBF58476D1CE4E5B9u64) ^ 0x94D049BB133111EBu64
+    if st == 0u64 {
+        st = 1u64
+    }
+    Rng { state: st }
+}
+
+@overflow(wrap)
+priv fn Rng.next_u64(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    r.state = x
+    x * 0x2545F4914F6CDD1Du64
+}
+
+priv fn Rng.int64_n(mut r: Rng, n: i64) -> i64 {
+    (r.next_u64() % n.to_u64()).to_i64()
+}
+
+priv fn feed(
+    mut e: Estimator,
+    g: Grid,
+    n: u64,
+    slack: i64,
+    jitter: i64,
+    render: i64,
+    extra: i64,
+    mut rng: Rng,
+) {
+    let first: i64 = 10i64
+    if e.last_glass > g.anchor {
+        first = (e.last_glass - g.anchor) / g.period + 2i64
+    }
+    for i in 0u64..n {
+        let v = g.anchor + (i.to_i64() + first) * g.period
+        let s = slack
+        if jitter > 0i64 {
+            s += rng.int64_n(2i64 * jitter) - jitter
+        }
+        let ready = v - s
+        let done = ready + render
+        let glass = if extra > 0i64 { g.next(done) + extra * g.period } else { done + SCAN_OUT }
+        e.observe(Sample { frame: i.to_u32(), ready: ready, gpu_done: done, glass: glass }, g)
+    }
+}
+
+priv fn feed_free(mut e: Estimator, n: u64, to_glass: i64, spread: i64, mut rng: Rng) {
+    let start = std.num.max(e.last_glass, SEC)
+    for i in 0u64..n {
+        let ready = start + (i.to_i64() + 1i64) * 10000000i64
+        let done = ready + MS
+        let d = to_glass
+        if spread > 0i64 {
+            d += rng.int64_n(spread)
+        }
+        e.observe(Sample { frame: i.to_u32(), ready: ready, gpu_done: done, glass: done + d }, Grid {})
+    }
+}
+
+test "wrap brings phase errors into [-period/2, period/2)" {
+    assert wrap(0i64, P120) == 0i64
+    assert wrap(1i64, P120) == 1i64
+    assert wrap(P120 / 2i64 - 1i64, P120) == P120 / 2i64 - 1i64
+    assert wrap(P120 / 2i64, P120) == P120 / 2i64 - P120
+    assert wrap(-(P120 / 2i64), P120) == -(P120 / 2i64)
+    assert wrap(-(P120 / 2i64) - 1i64, P120) == -(P120 / 2i64) - 1i64 + P120
+    assert wrap(P120 + 5i64, P120) == 5i64
+    assert wrap(-3i64 * P120 - 5i64, P120) == -5i64
+}
+
+test "grid next finds first refresh strictly after t" {
+    let g = Grid { period: 100i64, anchor: 1000i64 }
+    assert g.next(1000i64) == 1100i64
+    assert g.next(1001i64) == 1100i64
+    assert g.next(1099i64) == 1100i64
+    assert g.next(950i64) == 1000i64
+    assert g.next(900i64) == 1000i64
+    assert g.next(899i64) == 900i64
+    assert g.next(-5i64) == 0i64
+}
+
+test "estimator slack and error" {
+    let g = Grid { period: P120, anchor: SEC }
+    let e = Estimator.new()
+    let rng = Rng.new(1u64, 1u64)
+    feed(mut e, g, 64u64, 5i64 * MS, 0i64, 300i64 * US, 0i64, mut rng)
+    let r = e.report()
+    assert r.valid && r.mode == .Direct
+    assert r.slack_ns == 5i64 * MS
+    assert r.target_ns == MIN_TARGET
+    assert r.error_ns == 5i64 * MS - MIN_TARGET
+    assert !r.locked
+    assert r.oldest == 32u32 && r.newest == 63u32
+    assert Mode.Direct.to_str() == "direct"
+    assert Mode.Composited.to_str() == "composited"
+    assert Mode.Unknown.to_str() == "unknown"
+}
+
+test "estimator slack across the refresh boundary" {
+    let g = Grid { period: P120, anchor: SEC }
+    let e = Estimator.new()
+    let rng = Rng.new(1u64, 2u64)
+    feed(mut e, g, 64u64, 100i64 * US, 400i64 * US, 0i64, 0i64, mut rng)
+    let r = e.report()
+    let off = wrap(r.slack_ns - 100i64 * US, P120)
+    assert abs_i64(off) <= 300i64 * US
+    assert r.jitter_ns <= 500i64 * US
+    assert r.error_ns < 0i64
+}
+
+test "estimator jitter raises target" {
+    let g = Grid { period: P120, anchor: SEC }
+    let quiet = Estimator.new()
+    let noisy = Estimator.new()
+    let rng = Rng.new(3u64, 4u64)
+    feed(mut quiet, g, 64u64, 4i64 * MS, 50i64 * US, 0i64, 0i64, mut rng)
+    feed(mut noisy, g, 64u64, 4i64 * MS, 1500i64 * US, 0i64, 0i64, mut rng)
+    let q = quiet.report()
+    let n = noisy.report()
+    assert n.jitter_ns > q.jitter_ns && n.target_ns > q.target_ns
+    assert n.target_ns <= P120 / 2i64
+}
+
+test "estimator mode transitions and hysteresis" {
+    let g = Grid { period: P120, anchor: SEC }
+    let e = Estimator.new()
+    let rng = Rng.new(1u64, 1u64)
+    feed(mut e, g, 20u64, 4i64 * MS, 0i64, 0i64, 1i64, mut rng)
+    assert e.report().mode == .Unknown
+
+    feed(mut e, g, MODE_WINDOW, 4i64 * MS, 0i64, 0i64, 1i64, mut rng)
+    let r1 = e.report()
+    assert r1.mode == .Composited && r1.composited_pct == 100.0 && r1.late_pct == 0.0
+
+    feed(mut e, g, MODE_WINDOW / 2u64, 4i64 * MS, 0i64, 0i64, 0i64, mut rng)
+    assert e.report().mode == .Composited
+
+    feed(mut e, g, (MODE_SPAN / P120).to_u64(), 4i64 * MS, 0i64, 0i64, 0i64, mut rng)
+    let r2 = e.report()
+    assert r2.mode == .Direct && r2.composited_pct == 0.0
+}
+
+test "estimator no GPU times keeps mode unknown" {
+    let g = Grid { period: P120, anchor: SEC }
+    let e = Estimator.new()
+    for i in 0u64..200u64 {
+        let v = g.anchor + (i.to_i64() + 10i64) * g.period
+        e.observe(Sample { frame: i.to_u32(), ready: v - MS, gpu_done: 0i64, glass: v + g.period }, g)
+    }
+    let r = e.report()
+    assert r.valid && r.mode == .Unknown
+}
+
+test "estimator late pictures grow margin" {
+    let g = Grid { period: P120, anchor: SEC }
+    let e = Estimator.new()
+    let rng = Rng.new(1u64, 1u64)
+    feed(mut e, g, MODE_WINDOW, 2i64 * MS, 0i64, 500i64 * US, 0i64, mut rng)
+    let before = e.report().target_ns
+    for i in 0u64..MODE_WINDOW {
+        let v = g.anchor + (i.to_i64() + 500i64) * g.period
+        let ready = v - 2i64 * MS
+        let done = ready + 500i64 * US
+        let glass = g.next(done)
+        if (i % 10u64) == 0u64 {
+            glass += g.period
+        }
+        e.observe(Sample { frame: (i + 500u64).to_u32(), ready: ready, gpu_done: done, glass: glass }, g)
+    }
+    let r = e.report()
+    assert r.late_pct >= 5.0 && r.mode == .Direct
+    assert r.target_ns > before
+}
+
+test "estimator display change resets phase window" {
+    let e = Estimator.new()
+    let rng = Rng.new(1u64, 1u64)
+    feed(mut e, Grid { period: P120, anchor: SEC }, 64u64, 4i64 * MS, 0i64, 0i64, 0i64, mut rng)
+    let p60 = SEC / 60i64
+    feed(mut e, Grid { period: p60, anchor: SEC }, 4u64, 4i64 * MS, 0i64, 0i64, 0i64, mut rng)
+    let r = e.report()
+    assert !r.valid && r.samples == 4i64
+}
+
+test "estimator direct surface cuts" {
+    let to_glasses: [i64; 2] = [2600i64 * US, P120]
+    let spreads: [i64; 2] = [4i64 * MS, P120]
+    let want_false: [Mode; 2] = [.Composited, .Composited]
+    let want_true: [Mode; 2] = [.Direct, .Composited]
+    for ci in 0u64..2u64 {
+        for di in 0u64..2u64 {
+            let direct = di == 1u64
+            let rng = Rng.new(31u64, 32u64)
+            let e = Estimator.new()
+            e.set_nominal_period(P120)
+            e.set_direct_surface(direct)
+            e.reset()
+            feed_free(mut e, (MODE_SPAN / (10i64 * MS)).to_u64(), to_glasses[ci], spreads[ci], mut rng)
+            let want = if direct { want_true[ci] } else { want_false[ci] }
+            assert e.report().mode == want
+        }
+    }
+}
+
+test "estimator mode without grid" {
+    let rng = Rng.new(5u64, 6u64)
+    let e = Estimator.new()
+    e.set_nominal_period(P120)
+    feed_free(mut e, MODE_WINDOW, SCAN_OUT, 500i64 * US, mut rng)
+    let r1 = e.report()
+    assert r1.mode == .Direct && !r1.valid && r1.period_ns == P120
+
+    feed_free(mut e, 100u64, SCAN_OUT, P120, mut rng)
+    assert e.report().mode == .Direct
+
+    let steps = (MODE_SPAN / (300i64 * MS)).to_u64()
+    let r = Report {}
+    for _ in 0u64..steps {
+        feed_free(mut e, 30u64, SCAN_OUT, P120, mut rng)
+        r = e.report()
+    }
+    assert r.mode == .Composited && r.composited_pct >= 50.0
+
+    for _ in 0u64..steps {
+        feed_free(mut e, 30u64, SCAN_OUT, 500i64 * US, mut rng)
+        r = e.report()
+    }
+    assert r.mode == .Direct
+}
+
+test "estimator mode without grid needs nominal period" {
+    let e = Estimator.new()
+    let rng = Rng.new(7u64, 8u64)
+    feed_free(mut e, MODE_WINDOW, 3i64 * MS, P120, mut rng)
+    assert e.report().mode == .Unknown
+}
+
+test "estimator reset starts a new path" {
+    let rng = Rng.new(9u64, 10u64)
+    let e = Estimator.new()
+    e.set_nominal_period(P120)
+    feed_free(mut e, MODE_WINDOW, 6i64 * MS, 2i64 * P120, mut rng)
+    assert e.report().mode == .Composited
+
+    e.reset()
+    let r0 = e.report()
+    assert r0.mode == .Unknown && !r0.valid
+
+    feed_free(mut e, MIN_MODE_SET, 2i64 * MS, MS, mut rng)
+    assert e.report().mode == .Direct
+
+    e.reset()
+    feed_free(mut e, MIN_MODE_SET, 6i64 * MS, 2i64 * P120, mut rng)
+    assert e.report().mode == .Composited
+
+    let g = Grid { period: P120, anchor: SEC }
+    let gr = Estimator.new()
+    feed(mut gr, g, MODE_WINDOW, 4i64 * MS, 0i64, 0i64, 1i64, mut rng)
+    assert gr.report().mode == .Composited
+    gr.reset()
+    feed(mut gr, g, MIN_MODE_SET, 4i64 * MS, 0i64, 0i64, 0i64, mut rng)
+    assert gr.report().mode == .Direct
+}
+
+@derive(Copy)
+priv struct HoldDisplay {
+    at: i64,
+    glass: i64,
+    queued: bool,
+    rng: Rng,
+}
+
+priv fn HoldDisplay.next(mut d: HoldDisplay, queue: bool) -> Sample {
+    d.at += 2i64 * P120 + d.rng.int64_n(600000i64) - 300000i64
+    let done = d.at + 4i64 * MS
+    let glass = done + 1800i64 * US + d.rng.int64_n(600000i64)
+    if queue && !d.queued {
+        glass = done + 10i64 * MS + d.rng.int64_n(MS)
+    } else if queue {
+        let k: i64 = 2i64
+        while d.glass + k * P120 < done + 1800i64 * US {
+            k += 1i64
+        }
+        glass = d.glass + k * P120
+    }
+    d.queued = queue
+    d.glass = glass
+    Sample { frame: 0u32, ready: d.at, gpu_done: done, glass: glass }
+}
+
+test "estimator held queue stays direct" {
+    let queues: [u64; 2] = [60u64, 66u64]
+    let everys: [u64; 2] = [180u64, 150u64]
+    let grids: [bool; 2] = [false, true]
+    for ci in 0u64..2u64 {
+        let e = Estimator.new()
+        e.set_nominal_period(P120)
+        let d = HoldDisplay { at: SEC, glass: 0i64, queued: false, rng: Rng.new(11u64, 12u64) }
+        let direct_cnt: u64 = 0u64
+        let comp_cnt: u64 = 0u64
+        for i in 0u64..3600u64 {
+            let queue = (i % everys[ci]) >= (everys[ci] - queues[ci])
+            let s = d.next(queue)
+            s.frame = i.to_u32()
+            let g = if grids[ci] && queue { Grid { period: P120, anchor: s.glass } } else { Grid {} }
+            e.observe(s, g)
+            if (i % 15u64) == 14u64 {
+                match e.report().mode {
+                    .Direct => { direct_cnt += 1u64 }
+                    .Composited => { comp_cnt += 1u64 }
+                    .Unknown => ()
+                }
+            }
+        }
+        assert comp_cnt == 0u64 && direct_cnt >= 200u64
+    }
+}
+
+test "estimator steady compositor" {
+    let e = Estimator.new()
+    e.set_nominal_period(P120)
+    let g = Grid { period: P120, anchor: SEC }
+    for i in 0u64..(4u64 * MODE_WINDOW) {
+        let v = SEC + i.to_i64() * 2i64 * P120
+        let done = v - P120 + 2i64 * MS
+        e.observe(Sample { frame: i.to_u32(), ready: done - 3i64 * MS, gpu_done: done, glass: v + P120 }, g)
+        if (i % 15u64) == 14u64 {
+            let _ = e.report()
+        }
+    }
+    assert e.report().mode == .Composited
+}
+
+test "estimator burst keeps direct" {
+    let rng = Rng.new(13u64, 14u64)
+    let e = Estimator.new()
+    e.set_nominal_period(P120)
+    feed_free(mut e, MODE_WINDOW, 2i64 * MS, MS, mut rng)
+    assert e.report().mode == .Direct
+
+    for _ in 0u64..8u64 {
+        feed_free(mut e, 15u64, 2i64 * MS, 2i64 * P120, mut rng)
+        assert e.report().mode == .Direct
+    }
+
+    feed_free(mut e, MODE_WINDOW, 2i64 * MS, MS, mut rng)
+    let _ = e.report()
+
+    let r = Report {}
+    let steps = (MODE_SPAN / (150i64 * MS)).to_u64()
+    for _ in 0u64..steps {
+        feed_free(mut e, 15u64, 2i64 * MS, 2i64 * P120, mut rng)
+        r = e.report()
+    }
+    assert r.mode == .Composited
+}
+
+test "estimator queue start is held" {
+    let e = Estimator.new()
+    e.set_nominal_period(P120)
+    let at = SEC
+    let glass = SEC
+    let checked: u64 = 0u64
+    for i in 0u64..960u64 {
+        at += 2i64 * P120 + MS + (i % 3u64).to_i64() * 200000i64
+        let done = at + 4i64 * MS
+        if (i % 8u64) == 6u64 || (i % 8u64) == 7u64 {
+            done = glass + 5i64 * MS
+            glass += 2i64 * P120
+        } else {
+            glass = std.num.max(done, glass + MS) + 1800i64 * US
+        }
+        e.observe(Sample { frame: i.to_u32(), ready: done - 4i64 * MS, gpu_done: done, glass: glass }, Grid {})
+        if (i % 15u64) == 14u64 && i >= MIN_MODE_SET {
+            assert e.report().mode == .Direct
+            checked += 1u64
+        }
+    }
+    assert checked > 0u64
+    assert e.report().mode == .Direct
+}
+
+test "estimator window with grid on and off" {
+    let rng = Rng.new(21u64, 22u64)
+    let e = Estimator.new()
+    e.set_nominal_period(P120)
+    let origin = SEC
+    let direct_cnt: u64 = 0u64
+    let comp_cnt: u64 = 0u64
+    for i in 0u64..3600u64 {
+        let v = origin + (2i64 * i.to_i64() + 1i64) * P120
+        let done = v - WS_DEADLINE - rng.int64_n(P120 - WS_DEADLINE)
+        let g = Grid {}
+        let glass = done + 1500i64 * US + rng.int64_n(P120)
+        if ((i / 60u64) % 2u64) == 0u64 {
+            g = Grid { period: P120, anchor: origin }
+            glass = v
+            if rng.int64_n(100i64) < 28i64 {
+                glass += P120
+            }
+        }
+        e.observe(Sample { frame: i.to_u32(), ready: done - 2i64 * MS, gpu_done: done, glass: glass }, g)
+        if (i % 15u64) == 14u64 && i >= MODE_WINDOW {
+            match e.report().mode {
+                .Direct => { direct_cnt += 1u64 }
+                .Composited => { comp_cnt += 1u64 }
+                .Unknown => ()
+            }
+        }
+    }
+    assert direct_cnt == 0u64 && comp_cnt >= 200u64
+}
+
+test "estimator ignores faster harmonic grid" {
+    let rng = Rng.new(23u64, 24u64)
+    let e = Estimator.new()
+    e.set_nominal_period(P120)
+    let origin = SEC
+    let g = Grid { period: P120 / 3i64, anchor: origin }
+    for i in 0u64..(4u64 * MODE_WINDOW) {
+        let v = origin + (2i64 * i.to_i64() + 1i64) * P120
+        let done = v - 3i64 * MS + rng.int64_n(MS)
+        e.observe(Sample { frame: i.to_u32(), ready: done - 2i64 * MS, gpu_done: done, glass: v }, g)
+        if (i % 15u64) == 14u64 {
+            assert e.report().period_ns == P120
+        }
+    }
+    assert e.report().mode == .Direct
+}
+
+test "estimator folds slower harmonic grid" {
+    let rng = Rng.new(25u64, 26u64)
+    let e = Estimator.new()
+    e.set_nominal_period(P120)
+    let origin = SEC
+    let g = Grid { period: 2i64 * P120, anchor: origin }
+    let checked: u64 = 0u64
+    for i in 0u64..(4u64 * MODE_WINDOW) {
+        let v = origin + (2i64 * i.to_i64() + 1i64) * P120
+        let done = v - WS_DEADLINE - rng.int64_n(P120 - WS_DEADLINE)
+        e.observe(Sample { frame: i.to_u32(), ready: done - 2i64 * MS, gpu_done: done, glass: v + P120 }, g)
+        if (i % 15u64) == 14u64 && i >= MODE_WINDOW {
+            let r = e.report()
+            assert r.period_ns == P120 && r.mode == .Composited
+            checked += 1u64
+        }
+    }
+    assert checked > 0u64
+    let final_r = e.report()
+    assert final_r.period_ns == P120 && final_r.mode == .Composited
+}
+
+test "estimator grid relock keeps mode" {
+    let rng = Rng.new(27u64, 28u64)
+    let e = Estimator.new()
+    e.set_nominal_period(P120)
+    feed_free(mut e, 300u64, SCAN_OUT, 600000i64, mut rng)
+    assert e.report().mode == .Direct
+
+    let at = e.last_glass
+    let periods: [i64; 2] = [P120, P120 * 104i64 / 100i64]
+    for i in 0u64..2u64 {
+        let g = Grid { period: periods[i], anchor: at }
+        for j in 0u64..50u64 {
+            let done = at + (j.to_i64() + 1i64) * 2i64 * P120
+            e.observe(
+                Sample { frame: (1000u64 * i + j).to_u32(), ready: done - 2i64 * MS, gpu_done: done, glass: done + P120 + rng.int64_n(P120) },
+                g,
+            )
+        }
+        at = e.last_glass
+    }
+    assert e.report().mode == .Direct
+}
+
+test "estimator steered compositor" {
+    let rng = Rng.new(29u64, 30u64)
+    let g = Grid { period: P120, anchor: SEC }
+    let extras: [i64; 2] = [0i64, 1i64]
+    let wants: [Mode; 2] = [.Direct, .Composited]
+    for ci in 0u64..2u64 {
+        let e = Estimator.new()
+        e.set_nominal_period(P120)
+        for _ in 0u64..20u64 {
+            feed(mut e, g, 30u64, WS_DEADLINE, 300000i64, 400000i64, extras[ci], mut rng)
+            assert e.report().mode == wants[ci]
+        }
+    }
+}
+
+// --- Controller closed-loop tests ---
+
+priv struct SimLoop {
+    ctl: Controller,
+    est: Estimator,
+    host_period: i64,
+    display_period: i64,
+    delay: i64,
+    jitter: i64,
+    report_every: u64,
+    report_lag: u64,
+    rng: Rng,
+    at: i64,
+    steps: Vec<i64>,
+    reports: Vec<Report>,
+    err_signs: i64,
+    last_sign: i64,
+    inflight_r: Vec<Report>,
+    inflight_f: Vec<u64>,
+    inflight_head: u64,
+}
+
+priv fn SimLoop.new(host_period: i64, display_period: i64, steerable: bool) -> SimLoop {
+    SimLoop {
+        ctl: Controller.new(ControllerConfig { frame_period: host_period, steerable: steerable }),
+        est: Estimator.new(),
+        host_period: host_period,
+        display_period: display_period,
+        delay: 5i64 * MS,
+        jitter: 200i64 * US,
+        report_every: 30u64,
+        report_lag: 3u64,
+        rng: Rng.new(11u64, 12u64),
+        at: SEC + 2345678i64,
+        steps: [],
+        reports: [],
+        err_signs: 0i64,
+        last_sign: 0i64,
+        inflight_r: [],
+        inflight_f: [],
+        inflight_head: 0u64,
+    }
+}
+
+priv fn SimLoop.run(mut l: SimLoop, frames: u64) {
+    let g = Grid { period: l.display_period, anchor: SEC }
+    for f in 0u64..frames {
+        let step = l.ctl.advance(f.to_u32())
+        l.steps.push(step)
+        l.at += step
+        let ready = l.at + l.delay
+        if l.jitter > 0i64 {
+            ready += l.rng.int64_n(2i64 * l.jitter) - l.jitter
+        }
+        let done = ready + 300i64 * US
+        l.est.observe(Sample { frame: f.to_u32(), ready: ready, gpu_done: done, glass: g.next(done) }, g)
+        if (f % l.report_every) == l.report_every - 1u64 {
+            l.inflight_r.push(l.est.report())
+            l.inflight_f.push(f + l.report_lag)
+        }
+        while l.inflight_head < l.inflight_f.len() && l.inflight_f[l.inflight_head] <= f {
+            let r = l.inflight_r[l.inflight_head].clone()
+            l.inflight_head += 1u64
+            l.ctl.update(r)
+            let valid = r.valid
+            let err_ns = r.error_ns
+            l.reports.push(move r)
+            if valid {
+                let s: i64 = if err_ns > DEADBAND {
+                    1i64
+                } else if err_ns < -DEADBAND {
+                    -1i64
+                } else {
+                    0i64
+                }
+                if s != 0i64 && l.last_sign != 0i64 && s != l.last_sign {
+                    l.err_signs += 1i64
+                }
+                if s != 0i64 {
+                    l.last_sign = s
+                }
+            }
+        }
+        l.at += l.host_period
+    }
+}
+
+priv fn SimLoop.last_report(l: SimLoop) -> Report {
+    l.reports[l.reports.len() - 1u64].clone()
+}
+
+test "controller converges from every starting phase" {
+    let starts: [i64; 6] = [0i64, 1i64, 3i64, 5i64, 7i64, 8i64]
+    for si in 0u64..6u64 {
+        let l = SimLoop.new(P120, P120 + 107i64, true)
+        l.at += starts[si] * MS
+        l.run(120u64 * 20u64)
+        let r = l.last_report()
+        assert r.locked && abs_i64(r.error_ns) <= LOCK_TOLERANCE
+        assert r.slack_ns >= MS && r.slack_ns <= 3i64 * MS
+        let st = l.ctl.state()
+        assert st.active && st.corrections <= 5i64
+        assert l.err_signs <= 1i64
+    }
+}
+
+test "controller slew is bounded" {
+    let l = SimLoop.new(P120, P120, true)
+    l.at += 4i64 * MS
+    l.run(120u64 * 10u64)
+    let lim = P120 / SLEW_DIV + P120 / TRIM_DIV
+    let moved = false
+    for i in 0u64..l.steps.len() {
+        assert abs_i64(l.steps[i]) <= lim
+        if l.steps[i] != 0i64 {
+            moved = true
+        }
+    }
+    assert moved
+}
+
+test "controller trims crystal drift" {
+    let l = SimLoop.new(P120, P120 + 400i64, true)
+    l.jitter = 0i64
+    l.run(120u64 * 60u64)
+    let st = l.ctl.state()
+    assert st.trim_ns > 0i64
+    assert st.corrections <= 8i64
+    assert l.last_report().locked
+}
+
+test "controller stays off for unsteerable, mismatched rates, and high jitter" {
+    let hosts: [i64; 6] = [P120, SEC / 60i64, SEC / 144i64, SEC / 240i64, P120, SEC / 60i64]
+    let disps: [i64; 6] = [P120, SEC / 144i64, P120, P120, P120, P120]
+    let steer: [bool; 6] = [false, true, true, true, true, true]
+    let jits: [i64; 6] = [200i64 * US, 200i64 * US, 200i64 * US, 200i64 * US, 4i64 * MS, 200i64 * US]
+    let want_active: [bool; 6] = [false, false, false, false, false, true]
+    let substrs: [str; 6] = [
+        "display's refresh",
+        "whole fraction",
+        "whole fraction",
+        "whole fraction",
+        "jitter",
+        "",
+    ]
+    for ci in 0u64..6u64 {
+        let l = SimLoop.new(hosts[ci], disps[ci], steer[ci])
+        l.jitter = jits[ci]
+        l.run(120u64 * 5u64)
+        let st = l.ctl.state()
+        assert st.active == want_active[ci]
+        if !want_active[ci] {
+            for i in 0u64..l.steps.len() {
+                assert l.steps[i] == 0i64
+            }
+            assert st.reason.contains(substrs[ci])
+        }
+    }
+}
+
+test "controller jitter hysteresis" {
+    let c = Controller.new(ControllerConfig { frame_period: P120, steerable: true })
+    let r = Report { valid: true, period_ns: P120, oldest: 0u32, newest: 31u32 }
+    r.jitter_ns = P120 / NOISY_DIV + 1i64
+    c.update(r)
+    assert !c.state().active
+    r.jitter_ns = P120 / NOISY_DIV - 1i64
+    c.update(r)
+    assert !c.state().active
+    r.jitter_ns = P120 / QUIET_DIV - 1i64
+    c.update(r)
+    assert c.state().active
+}
+
+test "controller waits for moved frames before next correction" {
+    let c = Controller.new(ControllerConfig { frame_period: P120, steerable: true })
+    c.update(Report { valid: true, period_ns: P120, error_ns: 2i64 * MS, oldest: 0u32, newest: 31u32 })
+    let f: u32 = 32u32
+    while c.advance(f) != 0i64 {
+        f += 1u32
+    }
+    let moved = c.state().moved_ns
+    c.update(Report { valid: true, period_ns: P120, error_ns: 2i64 * MS, oldest: f - 5u32, newest: f + 26u32 })
+    for _ in 0u64..40u64 {
+        let _ = c.advance(f)
+        f += 1u32
+    }
+    assert c.state().moved_ns == moved
+    assert c.state().corrections == 1i64
+}

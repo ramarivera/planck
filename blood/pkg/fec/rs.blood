@@ -1,0 +1,503 @@
+namespace planck.fec
+
+// Wire-compatible Vandermonde-derived Reed-Solomon matrix over GF(2^8)
+// matching github.com/klauspost/reedsolomon v1.14.2 `New(data, parity)`.
+
+/// Systematic Reed-Solomon parity matrix for `(data, parity)` shards.
+/// `parity_rows` has `parity * data` bytes in row-major order: parity shard `p`
+/// equals XOR_{d=0..data-1} parity_rows[p * data + d] * data_shard[d].
+pub struct RsMatrix {
+    pub data: u64,
+    pub parity: u64,
+    pub parity_rows: Vec<u8>,
+}
+
+/// Reusable scratch buffers for zero-allocation Reed-Solomon reconstruction.
+pub struct RsWork {
+    priv missing: [u8; 256],
+    priv present_data: [u8; 256],
+    priv present_parity: [u8; 256],
+    priv mat_a: std.bytes.Bytes,
+    priv inv_a: std.bytes.Bytes,
+    priv mat_c: std.bytes.Bytes,
+    pub recon_scratch: std.bytes.Bytes,
+}
+
+pub fn RsWork.new() -> RsWork {
+    RsWork {
+        missing: [0u8; 256],
+        present_data: [0u8; 256],
+        present_parity: [0u8; 256],
+        mat_a: std.bytes.Bytes.new(),
+        inv_a: std.bytes.Bytes.new(),
+        mat_c: std.bytes.Bytes.new(),
+        recon_scratch: std.bytes.Bytes.new(),
+    }
+}
+
+/// Inverts an `n x n` matrix `a` over GF(2^8) into `inv` (`a` is overwritten in place).
+priv fn invert_square(mut a: [u8], mut inv: [u8], n: u64) fails { Error } requires n * n <= a.len && n * n <= inv.len {
+    for r in 0u64..n {
+        let base = r * n
+        for c in 0u64..n {
+            inv[base + c] = if r == c { 1u8 } else { 0u8 }
+        }
+    }
+    for r in 0u64..n {
+        let r_base = r * n
+        if a[r_base + r] == 0u8 {
+            let swap_row = n
+            for r2 in (r + 1u64)..n {
+                if a[r2 * n + r] != 0u8 {
+                    swap_row = r2
+                    break
+                }
+            }
+            if swap_row == n {
+                fail .SingularMatrix
+            }
+            let s_base = swap_row * n
+            for c in 0u64..n {
+                let ta = a[r_base + c]
+                a[r_base + c] = a[s_base + c]
+                a[s_base + c] = ta
+                let ti = inv[r_base + c]
+                inv[r_base + c] = inv[s_base + c]
+                inv[s_base + c] = ti
+            }
+        }
+        let pivot = a[r_base + r]
+        if pivot != 1u8 {
+            let scale = gf_inv(pivot)
+            for c in r..n {
+                a[r_base + c] = gf_mul(a[r_base + c], scale)
+            }
+            for c in 0u64..n {
+                inv[r_base + c] = gf_mul(inv[r_base + c], scale)
+            }
+        }
+        for row_below in (r + 1u64)..n {
+            let b_base = row_below * n
+            let factor = a[b_base + r]
+            if factor != 0u8 {
+                for c in r..n {
+                    a[b_base + c] = a[b_base + c] ^ gf_mul(factor, a[r_base + c])
+                }
+                for c in 0u64..n {
+                    inv[b_base + c] = inv[b_base + c] ^ gf_mul(factor, inv[r_base + c])
+                }
+            }
+        }
+    }
+    for step in 0u64..n {
+        let r = n - 1u64 - step
+        let r_base = r * n
+        for row_above in 0u64..r {
+            let a_base = row_above * n
+            let factor = a[a_base + r]
+            if factor != 0u8 {
+                for c in 0u64..n {
+                    inv[a_base + c] = inv[a_base + c] ^ gf_mul(factor, inv[r_base + c])
+                }
+            }
+        }
+    }
+}
+
+/// Constructs the Vandermonde-derived systematic parity matrix for `(data, parity)`.
+pub fn RsMatrix.new(data: u64, parity: u64) -> RsMatrix fails { Error } {
+    if data == 0u64 || data + parity > MAX_SHARDS {
+        fail .InvalidShardCount
+    }
+    if parity == 0u64 {
+        return RsMatrix {
+            data: data,
+            parity: 0u64,
+            parity_rows: [],
+        }
+    }
+    let dd = data * data
+    let vm_top = std.bytes.Bytes.with_capacity(dd)
+    vm_top.resize(dd, 0u8)
+    let top_inv = std.bytes.Bytes.with_capacity(dd)
+    top_inv.resize(dd, 0u8)
+    {
+        let vm_s = vm_top.slice_mut(0u64, dd)
+        for r in 0u64..data {
+            let base = r * data
+            let rv = r.to_u8()
+            for c in 0u64..data {
+                vm_s[base + c] = gf_exp(rv, c)
+            }
+        }
+        let inv_s = top_inv.slice_mut(0u64, dd)
+        invert_square(mut vm_s, mut inv_s, data)?
+    }
+    let inv_view = top_inv.view_of()
+    let p_bytes = std.bytes.Bytes.with_capacity(parity * data)
+    p_bytes.resize(parity * data, 0u8)
+    let row_tmp: [u8; 256] = [0u8; 256]
+    {
+        let p_s = p_bytes.slice_mut(0u64, parity * data)
+        for p in 0u64..parity {
+            let rv = (data + p).to_u8()
+            for k in 0u64..data {
+                row_tmp[k] = gf_exp(rv, k)
+            }
+            let p_base = p * data
+            for c in 0u64..data {
+                let acc: u8 = 0u8
+                for k in 0u64..data {
+                    acc = acc ^ gf_mul(row_tmp[k], inv_view[k * data + c])
+                }
+                p_s[p_base + c] = acc
+            }
+        }
+    }
+    RsMatrix {
+        data: data,
+        parity: parity,
+        parity_rows: p_bytes.into_vec(),
+    }
+}
+
+/// Encodes `m.parity` parity shards into `parity_slab` from `m.data` data shards in `data_slab`.
+/// Data shard `d` resides at `data_slab[data_base + d * data_stride .. + shard_len]`.
+/// Parity shard `p` is written to `parity_slab[parity_base + p * parity_stride .. + shard_len]`.
+pub fn RsMatrix.encode_slabs(
+    m: RsMatrix,
+    data_slab: [u8],
+    data_base: u64,
+    data_stride: u64,
+    mut parity_slab: [u8],
+    parity_base: u64,
+    parity_stride: u64,
+    shard_len: u64,
+) {
+    if m.parity == 0u64 || shard_len == 0u64 {
+        return
+    }
+    let d_cnt = m.data
+    let p_cnt = m.parity
+    let coeffs = m.parity_rows.view_of()
+    let p: u64 = 0u64
+    while p + 4u64 <= p_cnt {
+        let o0 = parity_base + p * parity_stride
+        let o1 = parity_base + (p + 1u64) * parity_stride
+        let o2 = parity_base + (p + 2u64) * parity_stride
+        let o3 = parity_base + (p + 3u64) * parity_stride
+        let r0 = p * d_cnt
+        let r1 = (p + 1u64) * d_cnt
+        let r2 = (p + 2u64) * d_cnt
+        let r3 = (p + 3u64) * d_cnt
+        gf_mul_set_4(
+            data_slab, data_base,
+            mut parity_slab, o0, o1, o2, o3,
+            shard_len,
+            coeffs[r0], coeffs[r1], coeffs[r2], coeffs[r3],
+        )
+        for d in 1u64..d_cnt {
+            gf_mul_add_4(
+                data_slab, data_base + d * data_stride,
+                mut parity_slab, o0, o1, o2, o3,
+                shard_len,
+                coeffs[r0 + d], coeffs[r1 + d], coeffs[r2 + d], coeffs[r3 + d],
+            )
+        }
+        p += 4u64
+    }
+    if p + 2u64 <= p_cnt {
+        let o0 = parity_base + p * parity_stride
+        let o1 = parity_base + (p + 1u64) * parity_stride
+        let r0 = p * d_cnt
+        let r1 = (p + 1u64) * d_cnt
+        gf_mul_set_2(
+            data_slab, data_base,
+            mut parity_slab, o0, o1,
+            shard_len,
+            coeffs[r0], coeffs[r1],
+        )
+        for d in 1u64..d_cnt {
+            gf_mul_add_2(
+                data_slab, data_base + d * data_stride,
+                mut parity_slab, o0, o1,
+                shard_len,
+                coeffs[r0 + d], coeffs[r1 + d],
+            )
+        }
+        p += 2u64
+    }
+    if p < p_cnt {
+        let o0 = parity_base + p * parity_stride
+        let r0 = p * d_cnt
+        gf_mul_set_1(data_slab, data_base, mut parity_slab, o0, shard_len, coeffs[r0])
+        for d in 1u64..d_cnt {
+            gf_mul_add_1(
+                data_slab, data_base + d * data_stride,
+                mut parity_slab, o0,
+                shard_len, coeffs[r0 + d],
+            )
+        }
+    }
+}
+
+/// Reconstructs all missing data shards into `work.recon_scratch[0..m*shard_len]`
+/// using block-matrix inversion (`m x m` where `m` is the count of missing data shards),
+/// then returns the count `m` of reconstructed shards (indices stored in `work.missing[0..m]`).
+/// Zero heap allocations after warm-up.
+pub fn RsMatrix.reconstruct_into_scratch(
+    m: RsMatrix,
+    present: [u64; 4],
+    data_slab: [u8],
+    parity_slab: [u8],
+    shard_len: u64,
+    mut work: RsWork,
+) -> u64 fails { Error } {
+    let d_cnt = m.data
+    let p_cnt = m.parity
+    let miss_cnt: u64 = 0u64
+    let pres_d_cnt: u64 = 0u64
+    for i in 0u64..d_cnt {
+        if (present[i / 64u64] & (1u64 << (i % 64u64))) == 0u64 {
+            work.missing[miss_cnt] = i.to_u8()
+            miss_cnt += 1u64
+        } else {
+            work.present_data[pres_d_cnt] = i.to_u8()
+            pres_d_cnt += 1u64
+        }
+    }
+    if miss_cnt == 0u64 {
+        return 0u64
+    }
+    let pres_p_cnt: u64 = 0u64
+    for q in 0u64..p_cnt {
+        let idx = d_cnt + q
+        if (present[idx / 64u64] & (1u64 << (idx % 64u64))) != 0u64 {
+            work.present_parity[pres_p_cnt] = q.to_u8()
+            pres_p_cnt += 1u64
+            if pres_p_cnt == miss_cnt {
+                break
+            }
+        }
+    }
+    if pres_p_cnt < miss_cnt {
+        fail .TooFewShards
+    }
+
+    let coeffs = m.parity_rows.view_of()
+    let mm = miss_cnt * miss_cnt
+    if work.mat_a.len() < mm {
+        work.mat_a.resize(mm, 0u8)
+    }
+    if work.inv_a.len() < mm {
+        work.inv_a.resize(mm, 0u8)
+    }
+    {
+        let a_s = work.mat_a.slice_mut(0u64, mm)
+        for a in 0u64..miss_cnt {
+            let q = work.present_parity[a].to_u64()
+            let q_base = q * d_cnt
+            let a_base = a * miss_cnt
+            for b in 0u64..miss_cnt {
+                a_s[a_base + b] = coeffs[q_base + work.missing[b].to_u64()]
+            }
+        }
+        let inv_s = work.inv_a.slice_mut(0u64, mm)
+        invert_square(mut a_s, mut inv_s, miss_cnt)?
+    }
+
+    let mc = miss_cnt * pres_d_cnt
+    if work.mat_c.len() < mc {
+        work.mat_c.resize(mc, 0u8)
+    }
+    if pres_d_cnt > 0u64 {
+        let inv_v = work.inv_a.view_of()
+        let c_s = work.mat_c.slice_mut(0u64, mc)
+        for a in 0u64..miss_cnt {
+            let inv_base = a * miss_cnt
+            let c_base = a * pres_d_cnt
+            for j in 0u64..pres_d_cnt {
+                let pj = work.present_data[j].to_u64()
+                let acc: u8 = 0u8
+                for b in 0u64..miss_cnt {
+                    let qb = work.present_parity[b].to_u64()
+                    acc = acc ^ gf_mul(inv_v[inv_base + b], coeffs[qb * d_cnt + pj])
+                }
+                c_s[c_base + j] = acc
+            }
+        }
+    }
+
+    let need_out = miss_cnt * shard_len
+    if work.recon_scratch.len() < need_out {
+        work.recon_scratch.resize(need_out, 0u8)
+    }
+    if shard_len == 0u64 {
+        return miss_cnt
+    }
+
+    let c_v = work.mat_c.view_of()
+    let inv_v = work.inv_a.view_of()
+    let out_s = work.recon_scratch.slice_mut(0u64, need_out)
+
+    let a: u64 = 0u64
+    while a + 4u64 <= miss_cnt {
+        let o0 = a * shard_len
+        let o1 = (a + 1u64) * shard_len
+        let o2 = (a + 2u64) * shard_len
+        let o3 = (a + 3u64) * shard_len
+        let initialized = false
+        if pres_d_cnt > 0u64 {
+            let r0 = a * pres_d_cnt
+            let r1 = (a + 1u64) * pres_d_cnt
+            let r2 = (a + 2u64) * pres_d_cnt
+            let r3 = (a + 3u64) * pres_d_cnt
+            gf_mul_set_4(
+                data_slab, work.present_data[0u64].to_u64() * shard_len,
+                mut out_s, o0, o1, o2, o3,
+                shard_len,
+                c_v[r0], c_v[r1], c_v[r2], c_v[r3],
+            )
+            for j in 1u64..pres_d_cnt {
+                gf_mul_add_4(
+                    data_slab, work.present_data[j].to_u64() * shard_len,
+                    mut out_s, o0, o1, o2, o3,
+                    shard_len,
+                    c_v[r0 + j], c_v[r1 + j], c_v[r2 + j], c_v[r3 + j],
+                )
+            }
+            initialized = true
+        }
+        let i0 = a * miss_cnt
+        let i1 = (a + 1u64) * miss_cnt
+        let i2 = (a + 2u64) * miss_cnt
+        let i3 = (a + 3u64) * miss_cnt
+        for b in 0u64..miss_cnt {
+            let p_off = work.present_parity[b].to_u64() * shard_len
+            if !initialized {
+                gf_mul_set_4(
+                    parity_slab, p_off,
+                    mut out_s, o0, o1, o2, o3,
+                    shard_len,
+                    inv_v[i0 + b], inv_v[i1 + b], inv_v[i2 + b], inv_v[i3 + b],
+                )
+                initialized = true
+            } else {
+                gf_mul_add_4(
+                    parity_slab, p_off,
+                    mut out_s, o0, o1, o2, o3,
+                    shard_len,
+                    inv_v[i0 + b], inv_v[i1 + b], inv_v[i2 + b], inv_v[i3 + b],
+                )
+            }
+        }
+        a += 4u64
+    }
+    if a + 2u64 <= miss_cnt {
+        let o0 = a * shard_len
+        let o1 = (a + 1u64) * shard_len
+        let initialized = false
+        if pres_d_cnt > 0u64 {
+            let r0 = a * pres_d_cnt
+            let r1 = (a + 1u64) * pres_d_cnt
+            gf_mul_set_2(
+                data_slab, work.present_data[0u64].to_u64() * shard_len,
+                mut out_s, o0, o1,
+                shard_len,
+                c_v[r0], c_v[r1],
+            )
+            for j in 1u64..pres_d_cnt {
+                gf_mul_add_2(
+                    data_slab, work.present_data[j].to_u64() * shard_len,
+                    mut out_s, o0, o1,
+                    shard_len,
+                    c_v[r0 + j], c_v[r1 + j],
+                )
+            }
+            initialized = true
+        }
+        let i0 = a * miss_cnt
+        let i1 = (a + 1u64) * miss_cnt
+        for b in 0u64..miss_cnt {
+            let p_off = work.present_parity[b].to_u64() * shard_len
+            if !initialized {
+                gf_mul_set_2(
+                    parity_slab, p_off,
+                    mut out_s, o0, o1,
+                    shard_len,
+                    inv_v[i0 + b], inv_v[i1 + b],
+                )
+                initialized = true
+            } else {
+                gf_mul_add_2(
+                    parity_slab, p_off,
+                    mut out_s, o0, o1,
+                    shard_len,
+                    inv_v[i0 + b], inv_v[i1 + b],
+                )
+            }
+        }
+        a += 2u64
+    }
+    if a < miss_cnt {
+        let o0 = a * shard_len
+        let initialized = false
+        if pres_d_cnt > 0u64 {
+            let r0 = a * pres_d_cnt
+            gf_mul_set_1(
+                data_slab, work.present_data[0u64].to_u64() * shard_len,
+                mut out_s, o0, shard_len, c_v[r0],
+            )
+            for j in 1u64..pres_d_cnt {
+                gf_mul_add_1(
+                    data_slab, work.present_data[j].to_u64() * shard_len,
+                    mut out_s, o0, shard_len, c_v[r0 + j],
+                )
+            }
+            initialized = true
+        }
+        let i0 = a * miss_cnt
+        for b in 0u64..miss_cnt {
+            let p_off = work.present_parity[b].to_u64() * shard_len
+            if !initialized {
+                gf_mul_set_1(parity_slab, p_off, mut out_s, o0, shard_len, inv_v[i0 + b])
+                initialized = true
+            } else {
+                gf_mul_add_1(parity_slab, p_off, mut out_s, o0, shard_len, inv_v[i0 + b])
+            }
+        }
+    }
+    miss_cnt
+}
+
+/// Returns the data shard index of the `i`-th reconstructed shard after `reconstruct_into_scratch`.
+@inline
+pub fn RsWork.missing_index(work: RsWork, i: u64) -> u64 {
+    work.missing[i].to_u64()
+}
+
+/// Cache of `RsMatrix` instances keyed by `(data << 8) | parity`.
+pub struct RsCache {
+    priv keys: Map<u64, u64>,
+    pub matrices: Vec<RsMatrix>,
+}
+
+pub fn RsCache.new() -> RsCache {
+    RsCache {
+        keys: Map.new(),
+        matrices: [],
+    }
+}
+
+/// Returns the index into `c.matrices` for `(data, parity)`, constructing and caching it on first use.
+pub fn RsCache.get_index(mut c: RsCache, data: u64, parity: u64) -> u64 fails { Error } {
+    let key = (data << 8u64) | parity
+    if c.keys.lookup(key) is .Some(idx) {
+        return idx
+    }
+    let mat = RsMatrix.new(data, parity)?
+    let idx = c.matrices.len()
+    c.matrices.push(move mat)
+    c.keys.insert(key, idx)
+    idx
+}

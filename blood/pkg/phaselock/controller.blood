@@ -1,0 +1,194 @@
+namespace planck.phaselock
+
+/// Host-side knowledge of the stream it steers.
+@derive(Copy, Eq, Show)
+pub struct ControllerConfig {
+    pub frame_period: i64 = 0i64,
+    pub steerable: bool = false,
+}
+
+/// Current state of `Controller`.
+@derive(Eq, Show)
+pub struct State {
+    pub active: bool = false,
+    pub reason: str = "",
+    pub error_ns: i64 = 0i64,
+    pub moved_ns: i64 = 0i64,
+    pub trim_ns: i64 = 0i64,
+    pub corrections: i64 = 0i64,
+}
+
+priv const DEADBAND: i64 = 300000i64
+priv const LATE_DEADBAND: i64 = 150000i64
+priv const GAIN_NUM: i64 = 7i64
+priv const GAIN_DEN: i64 = 10i64
+priv const SLEW_DIV: i64 = 64i64
+priv const TRIM_DIV: i64 = 2000i64
+priv const TRIM_SPAN: i64 = 240i64
+priv const TRIM_NUM: i64 = 1i64
+priv const TRIM_DEN: i64 = 2i64
+priv const RATE_TOLERANCE: f64 = 0.005
+priv const MAX_MULTIPLE: f64 = 4.0
+priv const NOISY_DIV: i64 = 4i64
+priv const QUIET_DIV: i64 = 6i64
+
+@inline
+@overflow(wrap)
+priv fn u32_diff_i32(a: u32, b: u32) -> i32 {
+    (a - b).to_i32()
+}
+
+@inline
+@overflow(wrap)
+priv fn u32_inc(a: u32) -> u32 {
+    a + 1u32
+}
+
+priv fn fmt_fixed(v: f64, decimals: u64) -> str {
+    let scale: i64 = if decimals == 1u64 { 10i64 } else { 100i64 }
+    let neg = v < 0.0
+    let scaled = std.f64.round(std.f64.abs(v) * scale.to_f64()).to_i64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    if neg {
+        b.push_byte('-')
+    }
+    b.push_i64(whole)
+    b.push_byte('.')
+    if decimals == 2u64 && frac < 10i64 {
+        b.push_byte('0')
+    }
+    b.push_i64(frac)
+    b.into_str_lossy()
+}
+
+/// Turns client phase-lock reports into bounded moves of the host's capture phase.
+/// Wrap in `std.sync.Mutex` when `update` and `advance` run on different threads.
+pub struct Controller {
+    priv cfg: ControllerConfig,
+    priv st: State,
+    priv pending: i64,
+    priv settled: u32,
+    priv have_settled: bool,
+    priv noisy: bool,
+    priv ref_err: i64,
+    priv ref_frame: u32,
+    priv have_ref: bool,
+}
+
+pub fn Controller.new(cfg: ControllerConfig) -> Controller {
+    let reason = if !cfg.steerable {
+        "the source runs on the display's refresh"
+    } else {
+        "waiting for the client"
+    }
+    Controller {
+        cfg: cfg,
+        st: State { reason: reason },
+        pending: 0i64,
+        settled: 0u32,
+        have_settled: false,
+        noisy: false,
+        ref_err: 0i64,
+        ref_frame: 0u32,
+        have_ref: false,
+    }
+}
+
+/// Returns a snapshot of the controller's current state.
+pub fn Controller.state(c: Controller) -> State {
+    c.st.clone()
+}
+
+priv fn Controller.stop(mut c: Controller, move reason: str) {
+    c.st.active = false
+    c.st.reason = move reason
+    c.pending = 0i64
+    c.st.trim_ns = 0i64
+    c.have_ref = false
+}
+
+/// Processes one client phase-lock report.
+pub fn Controller.update(mut c: Controller, r: Report) {
+    if !c.cfg.steerable {
+        return
+    }
+    if c.cfg.frame_period <= 0i64 {
+        c.stop("no frame rate")
+        return
+    }
+    if !r.valid || r.period_ns <= 0i64 {
+        if !c.st.active {
+            c.st.reason = "the client is measuring"
+        }
+        return
+    }
+    let p = r.period_ns
+    let ratio = c.cfg.frame_period.to_f64() / p.to_f64()
+    let k = std.f64.round(ratio)
+    if k < 1.0 || k > MAX_MULTIPLE || std.f64.abs(ratio - k) > RATE_TOLERANCE * k {
+        let fps_s = fmt_fixed(1e9 / c.cfg.frame_period.to_f64(), 2u64)
+        let hz_s = fmt_fixed(r.refresh_hz(), 2u64)
+        c.stop("the stream's $fps_s fps is not the display's $hz_s Hz or a whole fraction of it")
+        return
+    }
+    if c.noisy && r.jitter_ns < p / QUIET_DIV {
+        c.noisy = false
+    } else if !c.noisy && r.jitter_ns > p / NOISY_DIV {
+        c.noisy = true
+    }
+    if c.noisy {
+        let jit_s = fmt_fixed(r.jitter_ns.to_f64() / 1e6, 1u64)
+        c.stop("arrival jitter $jit_s ms is too high")
+        return
+    }
+    if c.pending != 0i64 || (c.have_settled && u32_diff_i32(r.oldest, c.settled) < 0i32) {
+        return
+    }
+    c.st.active = true
+    c.st.reason = ""
+    c.st.error_ns = r.error_ns
+    let e = r.error_ns
+    if e > DEADBAND || e < -LATE_DEADBAND {
+        c.pending = std.num.min(std.num.max(e * GAIN_NUM / GAIN_DEN, -(p / 2i64)), p / 2i64)
+        c.st.corrections += 1i64
+        c.have_ref = false
+        return
+    }
+    if !c.have_ref {
+        c.ref_err = e
+        c.ref_frame = r.newest
+        c.have_ref = true
+        return
+    }
+    let span = u32_diff_i32(r.newest, c.ref_frame).to_i64()
+    if span >= TRIM_SPAN {
+        let drift = (e - c.ref_err) / span
+        let lim = p / TRIM_DIV
+        c.st.trim_ns = std.num.min(std.num.max(c.st.trim_ns + drift * TRIM_NUM / TRIM_DEN, -lim), lim)
+        c.ref_err = e
+        c.ref_frame = r.newest
+    }
+}
+
+/// Called once before each frame is captured, returning how many nanoseconds later
+/// than nominal cadence to capture it (negative means earlier).
+pub fn Controller.advance(mut c: Controller, frame: u32) -> i64 {
+    if !c.st.active {
+        return 0i64
+    }
+    let step = c.st.trim_ns
+    if c.pending != 0i64 {
+        let lim = c.cfg.frame_period / SLEW_DIV
+        let d = std.num.min(std.num.max(c.pending, -lim), lim)
+        c.pending -= d
+        step += d
+        if c.pending == 0i64 {
+            c.settled = u32_inc(frame)
+            c.have_settled = true
+        }
+    }
+    c.st.moved_ns += step
+    step
+}

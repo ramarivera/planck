@@ -1,0 +1,823 @@
+namespace planck.fec
+
+priv const TEST_SHARD: u64 = 1091u64
+
+@overflow(wrap)
+priv fn gen_xorshift_bytes(n: u64, seed: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(n)
+    let x = seed
+    for _ in 0u64..n {
+        x = x ^ (x >> 12u64)
+        x = x ^ (x << 25u64)
+        x = x ^ (x >> 27u64)
+        b.push_byte(((x * 0x2545F4914F6CDD1Du64) >> 56u64).to_u8())
+    }
+    b.into_vec()
+}
+
+priv fn hex_encode(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    let digits: [u8] = "0123456789abcdef"
+    for i in 0u64..data.len() {
+        let v = data[i].to_u64()
+        b.push_byte(digits[v >> 4u64])
+        b.push_byte(digits[v & 0x0fu64])
+    }
+    b.into_str_lossy()
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Scalar reference for GF(2^8) multiply-add used to verify SIMD kernels.
+priv fn ref_gf_mul_add_slice(
+    src: [u8], src_off: u64,
+    mut dst: [u8], dst_off: u64,
+    len: u64, coeff: u8,
+) {
+    for i in 0u64..len {
+        dst[dst_off + i] = dst[dst_off + i] ^ gf_mul(coeff, src[src_off + i])
+    }
+}
+
+priv fn verify_rs_vector(
+    data: u64,
+    parity: u64,
+    shard_len: u64,
+    seed: u64,
+    want_sha256: str,
+) fails { Error } {
+    let raw_data = gen_xorshift_bytes(data * shard_len, seed)
+    let parity_buf = std.bytes.Bytes.with_capacity(parity * shard_len)
+    parity_buf.resize(parity * shard_len, 0u8)
+    let mat = RsMatrix.new(data, parity)?
+    {
+        let p_mut = parity_buf.slice_mut(0u64, parity * shard_len)
+        mat.encode_slabs(raw_data.view_of(), 0u64, shard_len, mut p_mut, 0u64, shard_len, shard_len)
+    }
+    let digest = std.crypto.sha256(parity_buf.view_of())
+    let got = hex_encode(digest)
+    assert got == want_sha256
+
+    // Verify full reconstruction when losing up to `parity` data shards (first min(data, parity) shards).
+    let lose = std.num.min(data, parity)
+    let lost_data = std.bytes.Bytes.with_capacity(data * shard_len)
+    lost_data.resize(data * shard_len, 0u8)
+    let present: [u64; 4] = [0u64; 4]
+    for i in lose..data {
+        present[i / 64u64] = present[i / 64u64] | (1u64 << (i % 64u64))
+        lost_data.copy_from_slice(i * shard_len, raw_data.view_of(), i * shard_len, shard_len)
+    }
+    for q in 0u64..parity {
+        let idx = data + q
+        present[idx / 64u64] = present[idx / 64u64] | (1u64 << (idx % 64u64))
+    }
+    let work = RsWork.new()
+    let m = mat.reconstruct_into_scratch(
+        present,
+        lost_data.view_of(),
+        parity_buf.view_of(),
+        shard_len,
+        mut work,
+    )?
+    assert m == lose
+    let scratch = work.recon_scratch.view_of()
+    for a in 0u64..m {
+        let dst_shard = work.missing_index(a)
+        lost_data.copy_from_slice(dst_shard * shard_len, scratch, a * shard_len, shard_len)
+    }
+    assert bytes_equal(lost_data.view_of(), raw_data.view_of())
+}
+
+test "SIMD GF256 kernels match scalar reference across widths and coefficients" {
+    let widths: [u64; 10] = [0u64, 1u64, 7u64, 15u64, 16u64, 17u64, 31u64, 32u64, 49u64, 131u64]
+    let src_vec = gen_xorshift_bytes(256u64, 0xCAFEBABE12345678u64)
+    let src = src_vec.view_of()
+
+    // Exhaustive check over all 256 coefficients on width 67 (hits 64B + tail).
+    let d1 = std.bytes.Bytes.with_capacity(67u64)
+    d1.resize(67u64, 0u8)
+    let r1 = std.bytes.Bytes.with_capacity(67u64)
+    r1.resize(67u64, 0u8)
+    for c in 0u64..256u64 {
+        let coeff = c.to_u8()
+        {
+            let dm = d1.slice_mut(0u64, 67u64)
+            let rm = r1.slice_mut(0u64, 67u64)
+            for j in 0u64..67u64 {
+                rm[j] = 0u8
+            }
+            gf_mul_set_1(src, 3u64, mut dm, 0u64, 67u64, coeff)
+            ref_gf_mul_add_slice(src, 3u64, mut rm, 0u64, 67u64, coeff)
+        }
+        assert bytes_equal(d1.view_of(), r1.view_of())
+        {
+            let dm = d1.slice_mut(0u64, 67u64)
+            let rm = r1.slice_mut(0u64, 67u64)
+            gf_mul_add_1(src, 19u64, mut dm, 0u64, 67u64, coeff)
+            ref_gf_mul_add_slice(src, 19u64, mut rm, 0u64, 67u64, coeff)
+        }
+        assert bytes_equal(d1.view_of(), r1.view_of())
+    }
+
+    // Check 1/2/4-output set and add across all tail widths.
+    let dst4 = std.bytes.Bytes.with_capacity(4u64 * 160u64)
+    dst4.resize(4u64 * 160u64, 0u8)
+    let ref4 = std.bytes.Bytes.with_capacity(4u64 * 160u64)
+    ref4.resize(4u64 * 160u64, 0u8)
+    for wi in 0u64..10u64 {
+        let len = widths[wi]
+        let c0 = ((wi * 37u64 + 1u64) & 0xffu64).to_u8()
+        let c1 = ((wi * 73u64 + 0u64) & 0xffu64).to_u8()
+        let c2 = ((wi * 113u64 + 2u64) & 0xffu64).to_u8()
+        let c3 = ((wi * 197u64 + 255u64) & 0xffu64).to_u8()
+        {
+            let dm = dst4.slice_mut(0u64, 4u64 * 160u64)
+            let rm = ref4.slice_mut(0u64, 4u64 * 160u64)
+            for j in 0u64..(4u64 * 160u64) {
+                dm[j] = 0x5au8
+                rm[j] = 0x5au8
+            }
+            gf_mul_set_4(src, 5u64, mut dm, 0u64, 160u64, 320u64, 480u64, len, c0, c1, c2, c3)
+            for k in 0u64..len {
+                rm[k] = 0u8
+                rm[160u64 + k] = 0u8
+                rm[320u64 + k] = 0u8
+                rm[480u64 + k] = 0u8
+            }
+            ref_gf_mul_add_slice(src, 5u64, mut rm, 0u64, len, c0)
+            ref_gf_mul_add_slice(src, 5u64, mut rm, 160u64, len, c1)
+            ref_gf_mul_add_slice(src, 5u64, mut rm, 320u64, len, c2)
+            ref_gf_mul_add_slice(src, 5u64, mut rm, 480u64, len, c3)
+            gf_mul_add_4(src, 11u64, mut dm, 0u64, 160u64, 320u64, 480u64, len, c3, c2, c1, c0)
+            ref_gf_mul_add_slice(src, 11u64, mut rm, 0u64, len, c3)
+            ref_gf_mul_add_slice(src, 11u64, mut rm, 160u64, len, c2)
+            ref_gf_mul_add_slice(src, 11u64, mut rm, 320u64, len, c1)
+            ref_gf_mul_add_slice(src, 11u64, mut rm, 480u64, len, c0)
+        }
+        assert bytes_equal(dst4.view_of(), ref4.view_of())
+
+        {
+            let dm = dst4.slice_mut(0u64, 2u64 * 160u64)
+            let rm = ref4.slice_mut(0u64, 2u64 * 160u64)
+            for j in 0u64..(2u64 * 160u64) {
+                dm[j] = 0xa5u8
+                rm[j] = 0xa5u8
+            }
+            gf_mul_set_2(src, 7u64, mut dm, 0u64, 160u64, len, c1, c2)
+            for k in 0u64..len {
+                rm[k] = 0u8
+                rm[160u64 + k] = 0u8
+            }
+            ref_gf_mul_add_slice(src, 7u64, mut rm, 0u64, len, c1)
+            ref_gf_mul_add_slice(src, 7u64, mut rm, 160u64, len, c2)
+            gf_mul_add_2(src, 13u64, mut dm, 0u64, 160u64, len, c0, c3)
+            ref_gf_mul_add_slice(src, 13u64, mut rm, 0u64, len, c0)
+            ref_gf_mul_add_slice(src, 13u64, mut rm, 160u64, len, c3)
+        }
+        assert bytes_equal(dst4.view_range(0u64, 320u64), ref4.view_range(0u64, 320u64))
+    }
+}
+
+test "Reed-Solomon parity matches Go klauspost/reedsolomon v1.14.2 vectors byte-for-byte" {
+    verify_rs_vector(1u64, 1u64, 37u64, 0x216f3ed463ae99acu64, "70659bcd5e7b5bd6519999b35dc478ea489b1f67585659fcb4e1760ebbfabf06")?
+    verify_rs_vector(4u64, 1u64, 64u64, 0xe087f7634683b767u64, "a57029a25948727cbea1876c811bf7f92c4b71b2d38f68a23c5d2b9093c6e6f3")?
+    verify_rs_vector(4u64, 1u64, 1091u64, 0xa03faffe29e4cd3eu64, "24c19c3d384c079ed9a314375bdd08358f70f253961e58fba5ce63aa4411e91b")?
+    verify_rs_vector(10u64, 3u64, 97u64, 0x6356640d0cd9eaf1u64, "6da7a174e88e730bf2b1de870e46c0a0ff0a49ea357b84f2a924faa873e15e7c")?
+    verify_rs_vector(10u64, 3u64, 1091u64, 0x228e1c98ef320088u64, "9a585c6297fd9c2cb355163c31b2bdfc01a331d971fcdcc052aed1675ecd2c37")?
+    verify_rs_vector(18u64, 4u64, 1091u64, 0xe226d537d2171e43u64, "c1dd8a353d5414d4204cec819233fb2b0f0500865df5ec8ea31e91a94074b397")?
+    verify_rs_vector(32u64, 6u64, 131u64, 0xa55e8a42b508341au64, "1ce726f8a254b17dc218dfaf20a17bcdcb4c121c01118750b407cc4665ea6cb2")?
+    verify_rs_vector(32u64, 6u64, 1091u64, 0x64f542d1986d51ddu64, "5bb2f8b7d671ace7ecc440c55cb7662935aaf40bb355a02f67b2dd9c27628ccd")?
+    verify_rs_vector(72u64, 16u64, 1091u64, 0x242dfb6f7b466f94u64, "3275bc670a6b137940bde707c5c2badb3a478b322b5434b949f7c8d1d34021d7")?
+    verify_rs_vector(128u64, 32u64, 1091u64, 0xe745b3fa5fba852fu64, "2e4340acf089962ce303de253d374ad3c9e41fe9b87ee4db2fec967ca84db256")?
+    verify_rs_vector(128u64, 127u64, 67u64, 0xa6fc6809429fa2e6u64, "2ff11dc6cbad1b758ff04065a66748ac679264932cf252492836255410b546b4")?
+}
+
+priv fn verify_wire_vector(
+    mut enc: Encoder,
+    idx: u64,
+    size: u64,
+    slices: u8,
+    keyframe: bool,
+    recovery: bool,
+    epoch: u8,
+    fixed_pct: i64,
+    want_pkts: u64,
+    want_sha256: str,
+    want_first_hdr: str,
+) fails { Error } {
+    let frame = gen_xorshift_bytes(size, 0x123456789ABCDEF0u64 ^ (idx + 1u64))
+    let info = VideoInfo {
+        frame_id: (100u64 + idx).to_u32(),
+        keyframe: keyframe,
+        capture_ts: 1234567890123i64,
+        encode_ts: 1234567999456i64,
+        slice_count: slices,
+        recovery: recovery,
+        epoch: epoch,
+    }
+    let hasher = std.crypto.Sha256.new()
+    let count: u64 = 0u64
+    let first_hdr = ""
+    let n = enc.encode_frame(info, frame.view_of(), fixed(fixed_pct), { mut pkt: [u8] =>
+        let plain = pkt[9u64..pkt.len()]
+        if count == 0u64 {
+            first_hdr = hex_encode(plain[0u64..VIDEO_HEADER_LEN])
+        }
+        hasher.update(plain)
+        count += 1u64
+    })?
+    assert n == want_pkts
+    assert count == want_pkts
+    assert first_hdr == want_first_hdr
+    let digest = hasher.finish()
+    assert hex_encode(digest) == want_sha256
+}
+
+test "Encoder wire datagrams match Go pkg/fec.Encoder byte-for-byte" {
+    let enc = Encoder.new(TEST_SHARD, 9u64, 16u64)
+    verify_wire_vector(
+        mut enc, 0u64, 4000u64, 1u8, false, false, 0u8, 20i64, 5u64,
+        "64c79ce934f109fba8d6993248d42b12dbb6538cb6c438cb297464c3ece98126",
+        "1100000100010004010004430000006400000fa00000011f71fb04cb0000011f71fcafe0",
+    )?
+    verify_wire_vector(
+        mut enc, 1u64, 78000u64, 4u8, true, true, 3u8, 20i64, 88u64,
+        "53bea839f900942f772737c59450d2106cfb7b956c64f6f43a616f4c863b53ec",
+        "1103000400010012040304430000006500004c2c0000011f71fb04cb0000011f71fcafe0",
+    )?
+    verify_wire_vector(
+        mut enc, 2u64, 200000u64, 1u8, false, false, 7u8, 10i64, 204u64,
+        "91a276d4f42a840dc79232974f9e07f97e17ee99335077a905938e583f8635e3",
+        "110000010002005c0a07044300000066000188140000011f71fb04cb0000011f71fcafe0",
+    )?
+}
+
+test "policy scales with loss" {
+    let p = Policy.new()
+    assert p.parity(30u64) == 0u64
+    p.set_loss(0.01)
+    let p1 = p.parity(30u64)
+    assert p1 >= 3u64 && p1 <= 6u64
+    p.set_loss(0.05)
+    assert p.parity(30u64) == 7u64
+    assert p.parity(10u64) >= 4u64
+    p.max_ratio = 0.2
+    assert p.parity(30u64) == 6u64
+    let p_cap = Policy.with_target(1e-3)
+    p_cap.set_loss(0.5)
+    assert p_cap.parity(200u64) <= MAX_SHARDS - 200u64
+    assert fixed(20i64).parity(30u64) == 6u64
+}
+
+test "policy observe tracks loss" {
+    let p = Policy.new()
+    for _ in 0u64..50u64 {
+        p.observe(98u64, 100u64)
+    }
+    let l = p.loss()
+    assert l >= 0.015 && l <= 0.025
+
+    let risen = Policy.new()
+    risen.observe(90u64, 100u64)
+    let fell = Policy.new()
+    fell.set_loss(0.1)
+    fell.observe(100u64, 100u64)
+    let rise = risen.loss()
+    let drop = 0.1 - fell.loss()
+    assert rise > drop * 3.0
+
+    for _ in 0u64..500u64 {
+        p.observe(100u64, 100u64)
+    }
+    assert p.loss() <= 0.001 && p.parity(30u64) == 0u64
+}
+
+test "first loss raises estimate at once" {
+    let p = Policy.new()
+    p.observe(99u64, 100u64)
+    assert std.f64.abs(p.loss() - 0.01) <= 1e-9
+    assert p.parity(30u64) > 0u64
+}
+
+test "keyframes carry parity on clean path" {
+    for k in 0u64..2u64 {
+        let key = k == 1u64
+        let enc = Encoder.new(TEST_SHARD, 9u64, 16u64)
+        let pkts: Vec<Vec<u8>> = []
+        let info = VideoInfo { frame_id: 1u32, keyframe: key, slice_count: 2u8 }
+        let frame = gen_xorshift_bytes(10u64 * TEST_SHARD, 1u64)
+        let _ = enc.encode_frame(info, frame.view_of(), Policy.new(), { mut pkt: [u8] =>
+            let copy_b = std.bytes.Bytes.with_capacity(pkt.len() - 9u64)
+            copy_b.push_bytes(pkt[9u64..pkt.len()])
+            pkts.push(copy_b.into_vec())
+        })?
+        let parity_cnt: u64 = 0u64
+        for i in 0u64..pkts.len() {
+            let h = VideoHeader.parse(pkts[i].view_of())?
+            if h.shard_index >= h.data_shards {
+                parity_cnt += 1u64
+            }
+        }
+        let want: u64 = if key { 2u64 } else { 0u64 }
+        assert parity_cnt == want
+    }
+}
+
+priv fn round_trip_shape(size: u64, slices: u8, pct: i64) fails { Error } {
+    let enc = Encoder.new(TEST_SHARD, 9u64, 16u64)
+    let frame = gen_xorshift_bytes(size, size)
+    let pkts: Vec<Vec<u8>> = []
+    let info = VideoInfo {
+        frame_id: 7u32,
+        keyframe: true,
+        capture_ts: 11i64,
+        encode_ts: 22i64,
+        slice_count: slices,
+    }
+    let n = enc.encode_frame(info, frame.view_of(), fixed(pct), { mut pkt: [u8] =>
+        let copy_b = std.bytes.Bytes.with_capacity(pkt.len() - 9u64)
+        copy_b.push_bytes(pkt[9u64..pkt.len()])
+        pkts.push(copy_b.into_vec())
+    })?
+    assert n == pkts.len()
+
+    let dec = Decoder.new(TEST_SHARD)
+    let last = PushResult {}
+    for step in 0u64..pkts.len() {
+        let i = pkts.len() - 1u64 - step
+        let res = dec.push(pkts[i].view_of())?
+        if res.frame_complete {
+            last = res
+        }
+    }
+    assert last.frame_complete
+    assert last.frame_bytes == size
+    assert last.info == info
+    let out = std.bytes.Bytes.with_capacity(size)
+    let ok = dec.append_frame(mut out, 7u32)
+    assert ok
+    assert bytes_equal(out.view_of(), frame.view_of())
+}
+
+test "round trip shapes" {
+    round_trip_shape(5u64, 1u8, 0i64)?
+    round_trip_shape(TEST_SHARD, 1u8, 20i64)?
+    round_trip_shape(80000u64, 4u8, 20i64)?
+    round_trip_shape(300000u64, 16u8, 10i64)?
+    round_trip_shape(900000u64, 1u8, 10i64)?
+}
+
+test "recovers loss within parity" {
+    let enc = Encoder.new(TEST_SHARD, 0u64, 0u64)
+    let dec = Decoder.new(TEST_SHARD)
+    let frame = gen_xorshift_bytes(200000u64, 1u64)
+    let info = VideoInfo { frame_id: 1u32, slice_count: 4u8 }
+    let pkts: Vec<Vec<u8>> = []
+    let _ = enc.encode_frame(info, frame.view_of(), fixed(20i64), { mut pkt: [u8] =>
+        let copy_b = std.bytes.Bytes.with_capacity(pkt.len())
+        copy_b.push_bytes(pkt)
+        pkts.push(copy_b.into_vec())
+    })?
+    let recovered: u64 = 0u64
+    for i in 0u64..pkts.len() {
+        let h = VideoHeader.parse(pkts[i].view_of())?
+        if h.shard_index < h.parity_shards && (h.shard_index % 2u8) == 0u8 {
+            continue
+        }
+        let res = dec.push(pkts[i].view_of())?
+        if res.slice_ready && res.recovered {
+            recovered += 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(200000u64)
+    let ok = dec.append_frame(mut out, 1u32)
+    assert ok
+    assert bytes_equal(out.view_of(), frame.view_of())
+    assert recovered == 4u64
+}
+
+test "unrecoverable loss is reported" {
+    let stats: Vec<FrameStats> = []
+    let enc = Encoder.new(TEST_SHARD, 0u64, 0u64)
+    let dec = Decoder.new(TEST_SHARD)
+    let max_id = 2u32 + REASSEMBLY_WINDOW.to_u32()
+    for id_u64 in 1u64..=(max_id.to_u64()) {
+        let id = id_u64.to_u32()
+        let pkts: Vec<Vec<u8>> = []
+        let info = VideoInfo { frame_id: id, slice_count: 2u8 }
+        let frame = gen_xorshift_bytes(20000u64, id_u64)
+        let _ = enc.encode_frame(info, frame.view_of(), fixed(0i64), { mut pkt: [u8] =>
+            let copy_b = std.bytes.Bytes.with_capacity(pkt.len())
+            copy_b.push_bytes(pkt)
+            pkts.push(copy_b.into_vec())
+        })?
+        for i in 0u64..pkts.len() {
+            if id == 1u32 && i == 0u64 {
+                continue
+            }
+            let _ = dec.push_with(pkts[i].view_of(), { st: FrameStats => stats.push(st) })?
+        }
+    }
+    assert stats.len() >= 1u64
+    assert stats[0u64].frame_id == 1u32
+    let s = stats[0u64]
+    assert !s.complete
+    assert s.slices_lost == 1u64
+    assert s.recv_shards == s.sent_shards - 1u64
+    if stats.len() > 1u64 {
+        assert stats[1u64].complete
+    }
+    assert dec.slice(1u32, 0u64).is_none()
+}
+
+test "rejects late and invalid shards" {
+    let enc = Encoder.new(TEST_SHARD, 0u64, 0u64)
+    let dec = Decoder.new(TEST_SHARD)
+
+    let old_pkts: Vec<Vec<u8>> = []
+    let f1 = gen_xorshift_bytes(3000u64, 1u64)
+    let _ = enc.encode_frame(VideoInfo { frame_id: 1u32, slice_count: 1u8 }, f1.view_of(), fixed(0i64), { mut pkt: [u8] =>
+        let b = std.bytes.Bytes.with_capacity(pkt.len())
+        b.push_bytes(pkt)
+        old_pkts.push(b.into_vec())
+    })?
+
+    let new_pkts: Vec<Vec<u8>> = []
+    let new_id = 1u32 + REASSEMBLY_WINDOW.to_u32()
+    let f_new = gen_xorshift_bytes(3000u64, new_id.to_u64())
+    let _ = enc.encode_frame(VideoInfo { frame_id: new_id, slice_count: 1u8 }, f_new.view_of(), fixed(0i64), { mut pkt: [u8] =>
+        let b = std.bytes.Bytes.with_capacity(pkt.len())
+        b.push_bytes(pkt)
+        new_pkts.push(b.into_vec())
+    })?
+    for i in 0u64..new_pkts.len() {
+        let _ = dec.push(new_pkts[i].view_of())?
+    }
+    let late_res = dec.push(old_pkts[0u64].view_of())?
+    assert !late_res.slice_ready
+    assert dec.late == 1u64
+
+    let other = Decoder.new(500u64)
+    let wrong_size_err = try {
+        let _ = other.push(old_pkts[0u64].view_of())?
+        false
+    } catch {
+        Error.BadShard => true
+        _ => ?
+    }
+    assert wrong_size_err
+    assert other.invalid == 1u64
+
+    let f20_pkts: Vec<Vec<u8>> = []
+    let f20 = gen_xorshift_bytes(3000u64, 20u64)
+    let _ = enc.encode_frame(VideoInfo { frame_id: 20u32, slice_count: 1u8 }, f20.view_of(), fixed(0i64), { mut pkt: [u8] =>
+        let b = std.bytes.Bytes.with_capacity(pkt.len())
+        b.push_bytes(pkt)
+        f20_pkts.push(b.into_vec())
+    })?
+    let _ = dec.push(f20_pkts[0u64].view_of())?
+
+    let bad = std.bytes.Bytes.with_capacity(old_pkts[1u64].len())
+    bad.push_bytes(old_pkts[1u64].view_of())
+    bad.set(3u64, 2u8)
+    bad.set(12u64, 0u8)
+    bad.set(13u64, 0u8)
+    bad.set(14u64, 0u8)
+    bad.set(15u64, 20u8)
+    let conflict_err = try {
+        let _ = dec.push(bad.view_of())?
+        false
+    } catch {
+        Error.BadShard => true
+        _ => ?
+    }
+    assert conflict_err
+}
+
+test "frame id wraps cleanly across u32 max" {
+    let enc = Encoder.new(TEST_SHARD, 0u64, 0u64)
+    let dec = Decoder.new(TEST_SHARD)
+    let ids: [u32; 6] = [0xFFFFFFFDu32, 0xFFFFFFFEu32, 0xFFFFFFFFu32, 0u32, 1u32, 2u32]
+    for k in 0u64..6u64 {
+        let id = ids[k]
+        let frame = gen_xorshift_bytes(4000u64, k + 10u64)
+        let info = VideoInfo { frame_id: id, slice_count: 1u8 }
+        let completed = false
+        let _ = enc.encode_frame(info, frame.view_of(), fixed(20i64), { mut pkt: [u8] =>
+            let res = dec.push(pkt)?
+            if res.frame_complete {
+                completed = true
+            }
+        })?
+        assert completed
+        let out = std.bytes.Bytes.with_capacity(4000u64)
+        assert dec.append_frame(mut out, id)
+        assert bytes_equal(out.view_of(), frame.view_of())
+    }
+    dec.flush()
+    let flushed: u64 = 0u64
+    while dec.pop_finalized() is .Some(st) {
+        assert st.complete
+        flushed += 1u64
+    }
+    assert flushed == 6u64
+}
+
+test "encode slice errors" {
+    let enc = Encoder.new(100u64, 0u64, 0u64)
+    let one: [u8; 1] = [1u8]
+    let e1 = try {
+        let _ = enc.encode_slice(VideoInfo { slice_count: 1u8 }, 1u64, one, fixed(0i64), { mut _: [u8] => () })?
+        false
+    } catch {
+        Error.SliceOutOfRange => true
+        _ => ?
+    }
+    assert e1
+
+    let empty_b = std.bytes.Bytes.new()
+    let e2 = try {
+        let _ = enc.encode_slice(VideoInfo { slice_count: 1u8 }, 0u64, empty_b.view_of(), fixed(0i64), { mut _: [u8] => () })?
+        false
+    } catch {
+        Error.EmptySlice => true
+        _ => ?
+    }
+    assert e2
+
+    let huge = std.bytes.Bytes.with_capacity(100u64 * MAX_DATA_PER_BLOCK * MAX_BLOCKS + 1u64)
+    huge.resize(100u64 * MAX_DATA_PER_BLOCK * MAX_BLOCKS + 1u64, 0u8)
+    let e3 = try {
+        let _ = enc.encode_slice(VideoInfo { slice_count: 1u8 }, 0u64, huge.view_of(), fixed(0i64), { mut _: [u8] => () })?
+        false
+    } catch {
+        Error.TooLarge => true
+        _ => ?
+    }
+    assert e3
+}
+
+test "tailroom sealing and zero-copy slice access" {
+    let enc = Encoder.new(TEST_SHARD, 9u64, 16u64)
+    assert enc.shard_size() == TEST_SHARD
+    assert enc.headroom() == 9u64
+    assert enc.tailroom() == 16u64
+
+    let dec = Decoder.new(TEST_SHARD)
+    let frame = gen_xorshift_bytes(150000u64, 42u64)
+    let info = VideoInfo { frame_id: 5u32, keyframe: false, slice_count: 2u8 }
+    let pkts = enc.encode_frame_with_tailroom(info, frame.view_of(), fixed(20i64), { (mut pkt: [u8], plain_end: u64) -> () =>
+        assert plain_end == 9u64 + VIDEO_HEADER_LEN + TEST_SHARD
+        assert pkt.len() == plain_end + 16u64
+        // Write into headroom and tailroom (as AEAD sealing does) to confirm no overlap across slots.
+        for j in 0u64..9u64 {
+            pkt[j] = 0xaau8
+        }
+        for j in plain_end..pkt.len() {
+            pkt[j] = 0xbbu8
+        }
+        let _ = dec.push(pkt[9u64..plain_end])?
+    })?
+    assert pkts > 0u64
+    assert dec.slice(5u32, 0u64) is .Some(s0) && bytes_equal(s0, frame.view_of()[0u64..75000u64])
+    assert dec.slice(5u32, 1u64) is .Some(s1) && bytes_equal(s1, frame.view_of()[75000u64..150000u64])
+    assert dec.slice(5u32, 2u64).is_none()
+    assert dec.slice(99u32, 0u64).is_none()
+}
+
+test "interleaved blocks survive 6-datagram burst at every offset" {
+    let burst: u64 = 6u64
+    let frame = gen_xorshift_bytes(200u64 * TEST_SHARD - 123u64, 9u64)
+    let enc = Encoder.new(TEST_SHARD, 0u64, 0u64)
+    let pkts: Vec<Vec<u8>> = []
+    let info = VideoInfo { frame_id: 1u32, slice_count: 1u8 }
+    let _ = enc.encode_frame(info, frame.view_of(), Policy.new(), { mut pkt: [u8] =>
+        let b = std.bytes.Bytes.with_capacity(pkt.len())
+        b.push_bytes(pkt)
+        pkts.push(b.into_vec())
+    })?
+    let first = VideoHeader.parse(pkts[0u64].view_of())?
+    assert first.block_count == 2u8
+
+    let dec = Decoder.new(TEST_SHARD)
+    let out = std.bytes.Bytes.with_capacity(frame.len())
+    for start in 0u64..(pkts.len() - burst + 1u64) {
+        let fid = (start + 1u64).to_u32()
+        for i in 0u64..pkts.len() {
+            if i >= start && i < start + burst {
+                continue
+            }
+            // Rewrite FrameID in-place so we reuse one Decoder across all burst positions cleanly.
+            let p_mut = pkts[i].items.slice_u8_mut(0u64, pkts[i].len())
+            p_mut[12u64] = (fid >> 24u32).to_u8()
+            p_mut[13u64] = ((fid >> 16u32) & 0xffu32).to_u8()
+            p_mut[14u64] = ((fid >> 8u32) & 0xffu32).to_u8()
+            p_mut[15u64] = (fid & 0xffu32).to_u8()
+            let _ = dec.push(pkts[i].view_of())?
+        }
+        out.clear()
+        let ok = dec.append_frame(mut out, fid)
+        assert ok
+        assert bytes_equal(out.view_of(), frame.view_of())
+    }
+}
+
+test "blocks interleave on the wire" {
+    let enc = Encoder.new(TEST_SHARD, 0u64, 0u64)
+    let pkts: Vec<Vec<u8>> = []
+    let frame = gen_xorshift_bytes(300u64 * TEST_SHARD, 2u64)
+    let _ = enc.encode_frame(VideoInfo { frame_id: 1u32, slice_count: 1u8 }, frame.view_of(), fixed(0i64), { mut pkt: [u8] =>
+        let b = std.bytes.Bytes.with_capacity(pkt.len())
+        b.push_bytes(pkt)
+        pkts.push(b.into_vec())
+    })?
+    let prev_blk: u8 = 255u8
+    for i in 0u64..pkts.len() {
+        let h = VideoHeader.parse(pkts[i].view_of())?
+        assert h.block_count == 3u8
+        if i > 0u64 {
+            assert h.block_index != prev_blk
+        }
+        prev_blk = h.block_index
+    }
+}
+
+test "single-block P frames survive burst at every offset" {
+    let data_cases: [u64; 5] = [32u64, 63u64, 64u64, 90u64, 128u64]
+    let burst_cases: [u64; 5] = [4u64, 4u64, 6u64, 6u64, 6u64]
+    let dec = Decoder.new(TEST_SHARD)
+    let next_fid: u32 = 1u32
+    let out = std.bytes.Bytes.new()
+    for ci in 0u64..5u64 {
+        let d_cnt = data_cases[ci]
+        let burst = burst_cases[ci]
+        let frame = gen_xorshift_bytes(d_cnt * TEST_SHARD - 17u64, d_cnt)
+        let enc = Encoder.new(TEST_SHARD, 0u64, 0u64)
+        let pkts: Vec<Vec<u8>> = []
+        let _ = enc.encode_frame(VideoInfo { frame_id: 1u32, slice_count: 1u8 }, frame.view_of(), Policy.new(), { mut pkt: [u8] =>
+            let b = std.bytes.Bytes.with_capacity(pkt.len())
+            b.push_bytes(pkt)
+            pkts.push(b.into_vec())
+        })?
+        for start in 0u64..(pkts.len() - burst + 1u64) {
+            let fid = next_fid
+            next_fid += 1u32
+            for i in 0u64..pkts.len() {
+                if i >= start && i < start + burst {
+                    continue
+                }
+                let p_mut = pkts[i].items.slice_u8_mut(0u64, pkts[i].len())
+                p_mut[12u64] = (fid >> 24u32).to_u8()
+                p_mut[13u64] = ((fid >> 16u32) & 0xffu32).to_u8()
+                p_mut[14u64] = ((fid >> 8u32) & 0xffu32).to_u8()
+                p_mut[15u64] = (fid & 0xffu32).to_u8()
+                let _ = dec.push(pkts[i].view_of())?
+            }
+            out.clear()
+            let ok = dec.append_frame(mut out, fid)
+            assert ok
+            assert bytes_equal(out.view_of(), frame.view_of())
+        }
+    }
+}
+
+test "append_partial zero-fills lost shards without leaking stale slot bytes" {
+    let shards: u64 = 30u64
+    let enc = Encoder.new(TEST_SHARD, 0u64, 0u64)
+    let dec = Decoder.new(TEST_SHARD)
+
+    let stale_frame = gen_xorshift_bytes(shards * TEST_SHARD, 99u64)
+    let _ = enc.encode_frame(VideoInfo { frame_id: 1u32, slice_count: 3u8 }, stale_frame.view_of(), fixed(0i64), { mut pkt: [u8] =>
+        let _ = dec.push(pkt)?
+    })?
+
+    let frame = gen_xorshift_bytes(shards * TEST_SHARD, 7u64)
+    let id = 1u32 + RING_SIZE.to_u32()
+    let info = VideoInfo { frame_id: id, slice_count: 3u8 }
+    let pkts: Vec<Vec<u8>> = []
+    let ends: [u64; 3] = [10u64 * TEST_SHARD, 20u64 * TEST_SHARD, 30u64 * TEST_SHARD]
+    let lo: u64 = 0u64
+    for s in 0u64..3u64 {
+        let end = ends[s]
+        let pol = if s == 0u64 { fixed(20i64) } else { fixed(0i64) }
+        let _ = enc.encode_slice(info, s, frame.view_of()[lo..end], pol, { mut pkt: [u8] =>
+            let b = std.bytes.Bytes.with_capacity(pkt.len())
+            b.push_bytes(pkt)
+            pkts.push(b.into_vec())
+        })?
+        lo = end
+    }
+    for i in 0u64..pkts.len() {
+        let h = VideoHeader.parse(pkts[i].view_of())?
+        let lost = (h.slice_index == 0u8 && h.shard_index == 3u8)
+            || (h.slice_index == 1u8 && (h.shard_index == 2u8 || h.shard_index == 9u8))
+            || h.slice_index == 2u8
+        if lost {
+            continue
+        }
+        let _ = dec.push(pkts[i].view_of())?
+    }
+    let got = std.bytes.Bytes.with_capacity(20u64 * TEST_SHARD)
+    let (missing, ok) = dec.append_partial(mut got, id)
+    assert ok
+    assert missing == 2u64
+
+    let want = std.bytes.Bytes.with_capacity(20u64 * TEST_SHARD)
+    want.push_bytes(frame.view_of()[0u64..(20u64 * TEST_SHARD)])
+    {
+        let w_mut = want.slice_mut(0u64, want.len())
+        for j in (12u64 * TEST_SHARD)..(13u64 * TEST_SHARD) {
+            w_mut[j] = 0u8
+        }
+        for j in (19u64 * TEST_SHARD)..(20u64 * TEST_SHARD) {
+            w_mut[j] = 0u8
+        }
+    }
+    assert bytes_equal(got.view_of(), want.view_of())
+
+    let unused = std.bytes.Bytes.new()
+    let (_, ok2) = dec.append_partial(mut unused, id + 1u32)
+    assert !ok2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_warm_cycle(
+    mut enc: Encoder,
+    mut dec: Decoder,
+    frame: [u8],
+    policy: Fixed,
+    drop_every: u64,
+    start_id: u32,
+    frames: u32,
+) -> u64 fails { Error } {
+    let total_pkts: u64 = 0u64
+    let seen: u64 = 0u64
+    for i in 0u32..frames {
+        let id = start_id + i
+        let info = VideoInfo { frame_id: id, slice_count: 4u8 }
+        let n = enc.encode_frame(info, frame, policy, { mut pkt: [u8] =>
+            seen += 1u64
+            if drop_every > 0u64 && (seen % drop_every) == 0u64 {
+                return
+            }
+            let _ = dec.push_with(pkt[9u64..pkt.len()], { _: FrameStats => () })?
+        })?
+        total_pkts += n
+    }
+    total_pkts
+}
+
+test "warm encode+decode performs zero heap allocations across fec0, fec20, and fec20/loss6pct" {
+    let frame = gen_xorshift_bytes(78000u64, 3u64)
+
+    // Case 1: fec0
+    let enc0 = Encoder.new(TEST_SHARD, 9u64, 16u64)
+    let dec0 = Decoder.new(TEST_SHARD)
+    for i in 0u32..32u32 {
+        let info = VideoInfo { frame_id: i + 1u32, slice_count: 4u8 }
+        let _ = enc0.encode_frame(info, frame.view_of(), fixed(0i64), { mut pkt: [u8] =>
+            let _ = dec0.push_with(pkt[9u64..pkt.len()], { _: FrameStats => () })?
+        })?
+    }
+    let pkts0 = run_warm_cycle(mut enc0, mut dec0, frame.view_of(), fixed(0i64), 0u64, 100u32, 64u32)?
+    assert pkts0 == 64u64 * 72u64
+
+    // Case 2: fec20 (no loss)
+    let enc20 = Encoder.new(TEST_SHARD, 9u64, 16u64)
+    let dec20 = Decoder.new(TEST_SHARD)
+    for i in 0u32..32u32 {
+        let info = VideoInfo { frame_id: i + 1u32, slice_count: 4u8 }
+        let _ = enc20.encode_frame(info, frame.view_of(), fixed(20i64), { mut pkt: [u8] =>
+            let _ = dec20.push_with(pkt[9u64..pkt.len()], { _: FrameStats => () })?
+        })?
+    }
+    let pkts20 = run_warm_cycle(mut enc20, mut dec20, frame.view_of(), fixed(20i64), 0u64, 100u32, 64u32)?
+    assert pkts20 == 64u64 * 88u64
+
+    // Case 3: fec20 with 6% packet loss (triggers RS recovery on every frame!)
+    let enc_loss = Encoder.new(TEST_SHARD, 9u64, 16u64)
+    let dec_loss = Decoder.new(TEST_SHARD)
+    let warm_seen: u64 = 0u64
+    for i in 0u32..32u32 {
+        let info = VideoInfo { frame_id: i + 1u32, slice_count: 4u8 }
+        let _ = enc_loss.encode_frame(info, frame.view_of(), fixed(20i64), { mut pkt: [u8] =>
+            warm_seen += 1u64
+            if (warm_seen % 17u64) == 0u64 {
+                return
+            }
+            let _ = dec_loss.push_with(pkt[9u64..pkt.len()], { _: FrameStats => () })?
+        })?
+    }
+    let pkts_loss = run_warm_cycle(mut enc_loss, mut dec_loss, frame.view_of(), fixed(20i64), 17u64, 100u32, 64u32)?
+    assert pkts_loss == 64u64 * 88u64
+}

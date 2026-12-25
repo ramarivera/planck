@@ -1,0 +1,192 @@
+namespace planck.fec
+
+/// Plaintext media datagram kind byte for video shards (matches `pkg/wire/media.go`).
+pub const KIND_VIDEO: u8 = 0x11u8
+
+/// Maximum codec slices per frame.
+pub const MAX_SLICES: u64 = 16u64
+
+/// Maximum Reed-Solomon blocks per slice.
+pub const MAX_BLOCKS: u64 = 32u64
+
+/// Maximum total shards (data + parity) per Reed-Solomon block.
+pub const MAX_SHARDS: u64 = 255u64
+
+/// Fixed plaintext video shard header length in bytes.
+pub const VIDEO_HEADER_LEN: u64 = 36u64
+
+priv const FLAG_KEYFRAME: u8 = 1u8
+priv const FLAG_RECOVERY: u8 = 2u8
+
+/// Errors returned by `planck.fec` header parsing, Reed-Solomon math, encoding, and decoding.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    BadDatagram,
+    BadShard,
+    TooLarge,
+    EmptySlice,
+    SliceOutOfRange,
+    InvalidSliceCount,
+    InvalidShardCount,
+    TooFewShards,
+    SingularMatrix,
+}
+
+/// Per-frame metadata carried in every video shard header.
+@derive(Copy, Eq, Show)
+pub struct VideoInfo {
+    pub frame_id: u32 = 0u32,
+    pub keyframe: bool = false,
+    pub capture_ts: i64 = 0i64,
+    pub encode_ts: i64 = 0i64,
+    pub slice_count: u8 = 0u8,
+    pub recovery: bool = false,
+    pub epoch: u8 = 0u8,
+}
+
+pub fn VideoInfo.empty() -> VideoInfo {
+    VideoInfo {
+        frame_id: 0u32,
+        keyframe: false,
+        capture_ts: 0i64,
+        encode_ts: 0i64,
+        slice_count: 0u8,
+        recovery: false,
+        epoch: 0u8,
+    }
+}
+
+/// 36-byte wire header preceding each video shard payload (exact layout of `pkg/wire/media.go`).
+@derive(Copy, Eq, Show)
+pub struct VideoHeader {
+    pub info: VideoInfo = VideoInfo.empty(),
+    pub slice_index: u8 = 0u8,
+    pub block_index: u8 = 0u8,
+    pub block_count: u8 = 0u8,
+    pub shard_index: u8 = 0u8,
+    pub data_shards: u8 = 0u8,
+    pub parity_shards: u8 = 0u8,
+    pub shard_len: u16 = 0u16,
+    pub block_len: u32 = 0u32,
+}
+
+@inline
+priv fn put_u16_be(mut dst: [u8], at: u64, v: u16) requires at + 2u64 <= dst.len {
+    dst[at] = (v >> 8u16).to_u8()
+    dst[at + 1u64] = (v & 0xffu16).to_u8()
+}
+
+@inline
+priv fn put_u32_be(mut dst: [u8], at: u64, v: u32) requires at + 4u64 <= dst.len {
+    dst[at] = (v >> 24u32).to_u8()
+    dst[at + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[at + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[at + 3u64] = (v & 0xffu32).to_u8()
+}
+
+@inline
+priv fn put_u64_be(mut dst: [u8], at: u64, v: u64) requires at + 8u64 <= dst.len {
+    dst[at] = (v >> 56u64).to_u8()
+    dst[at + 1u64] = ((v >> 48u64) & 0xffu64).to_u8()
+    dst[at + 2u64] = ((v >> 40u64) & 0xffu64).to_u8()
+    dst[at + 3u64] = ((v >> 32u64) & 0xffu64).to_u8()
+    dst[at + 4u64] = ((v >> 24u64) & 0xffu64).to_u8()
+    dst[at + 5u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    dst[at + 6u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    dst[at + 7u64] = (v & 0xffu64).to_u8()
+}
+
+/// Writes the 36-byte wire video header into `dst[at..at + 36]`.
+@inline
+pub fn VideoHeader.put_at(h: VideoHeader, mut dst: [u8], at: u64) requires at + VIDEO_HEADER_LEN <= dst.len {
+    dst[at] = KIND_VIDEO
+    let flags: u8 = 0u8
+    if h.info.keyframe {
+        flags = flags | FLAG_KEYFRAME
+    }
+    if h.info.recovery {
+        flags = flags | FLAG_RECOVERY
+    }
+    dst[at + 1u64] = flags
+    dst[at + 2u64] = h.slice_index
+    dst[at + 3u64] = h.info.slice_count
+    dst[at + 4u64] = h.block_index
+    dst[at + 5u64] = h.block_count
+    dst[at + 6u64] = h.shard_index
+    dst[at + 7u64] = h.data_shards
+    dst[at + 8u64] = h.parity_shards
+    dst[at + 9u64] = h.info.epoch
+    put_u16_be(mut dst, at + 10u64, h.shard_len)
+    put_u32_be(mut dst, at + 12u64, h.info.frame_id)
+    put_u32_be(mut dst, at + 16u64, h.block_len)
+    put_u64_be(mut dst, at + 20u64, h.info.capture_ts.to_u64())
+    put_u64_be(mut dst, at + 28u64, h.info.encode_ts.to_u64())
+}
+
+/// Writes the 36-byte wire video header into `dst[0..36]`.
+@inline
+pub fn VideoHeader.put(h: VideoHeader, mut dst: [u8]) requires VIDEO_HEADER_LEN <= dst.len {
+    h.put_at(mut dst, 0u64)
+}
+
+/// Parses and validates a video header from a full plaintext shard datagram.
+pub fn VideoHeader.parse(b: [u8]) -> VideoHeader fails { Error } {
+    if b.len() < VIDEO_HEADER_LEN || b[0u64] != KIND_VIDEO {
+        fail .BadDatagram
+    }
+    let flags = b[1u64]
+    let slice_index = b[2u64]
+    let slice_count = b[3u64]
+    let block_index = b[4u64]
+    let block_count = b[5u64]
+    let shard_index = b[6u64]
+    let data_shards = b[7u64]
+    let parity_shards = b[8u64]
+    let epoch = b[9u64]
+    let shard_len = std.bytes.load_u16_be(b, 10u64)
+    let frame_id = std.bytes.load_u32_be(b, 12u64)
+    let block_len = std.bytes.load_u32_be(b, 16u64)
+    let capture_ts = std.bytes.load_u64_be(b, 20u64).to_i64()
+    let encode_ts = std.bytes.load_u64_be(b, 28u64).to_i64()
+
+    let total = data_shards.to_u64() + parity_shards.to_u64()
+    let ss = shard_len.to_u64()
+    let d = data_shards.to_u64()
+    let bl = block_len.to_u64()
+    let sc = slice_count.to_u64()
+    let bc = block_count.to_u64()
+    if sc == 0u64 || slice_index.to_u64() >= sc || sc > MAX_SLICES {
+        fail .BadDatagram
+    }
+    if bc == 0u64 || block_index.to_u64() >= bc || bc > MAX_BLOCKS {
+        fail .BadDatagram
+    }
+    if d == 0u64 || shard_index.to_u64() >= total || total > MAX_SHARDS {
+        fail .BadDatagram
+    }
+    if ss == 0u64 || ss != b.len() - VIDEO_HEADER_LEN {
+        fail .BadDatagram
+    }
+    if bl > d * ss || bl <= (d - 1u64) * ss {
+        fail .BadDatagram
+    }
+    VideoHeader {
+        info: VideoInfo {
+            frame_id: frame_id,
+            keyframe: (flags & FLAG_KEYFRAME) != 0u8,
+            capture_ts: capture_ts,
+            encode_ts: encode_ts,
+            slice_count: slice_count,
+            recovery: (flags & FLAG_RECOVERY) != 0u8,
+            epoch: epoch,
+        },
+        slice_index: slice_index,
+        block_index: block_index,
+        block_count: block_count,
+        shard_index: shard_index,
+        data_shards: data_shards,
+        parity_shards: parity_shards,
+        shard_len: shard_len,
+        block_len: block_len,
+    }
+}

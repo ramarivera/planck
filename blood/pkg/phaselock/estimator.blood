@@ -1,0 +1,478 @@
+namespace planck.phaselock
+
+// Client-side phase-lock estimator: aligns host frame capture with client
+// display scan-out and distinguishes direct scan-out from composited display.
+
+/// A display's refresh grid: `anchor + k * period` on the client's screen clock.
+@derive(Copy, Eq, Show)
+pub struct Grid {
+    pub period: i64 = 0i64,
+    pub anchor: i64 = 0i64,
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b) != 0i64 && (a < 0i64) != (b < 0i64) {
+        q - 1i64
+    } else {
+        q
+    }
+}
+
+/// First refresh strictly after `t`.
+pub fn Grid.next(g: Grid, t: i64) -> i64 {
+    g.anchor + (floor_div(t - g.anchor, g.period) + 1i64) * g.period
+}
+
+/// Brings `d` into `[-period/2, period/2)`.
+pub fn wrap(d: i64, period: i64) -> i64 {
+    if period <= 0i64 {
+        return d
+    }
+    let r = d % period
+    let half = period / 2i64
+    if r >= half {
+        r - period
+    } else if r < -half {
+        r + period
+    } else {
+        r
+    }
+}
+
+/// How the system presents decoded pictures to the screen.
+@derive(Copy, Eq, Hash, Show)
+pub enum Mode {
+    Unknown,
+    Direct,
+    Composited,
+}
+
+pub fn Mode.to_str(m: Mode) -> str {
+    match m {
+        .Direct => "direct"
+        .Composited => "composited"
+        .Unknown => "unknown"
+    }
+}
+
+/// One picture that reached the screen, on the screen clock.
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    pub frame: u32 = 0u32,
+    pub ready: i64 = 0i64,
+    pub gpu_done: i64 = 0i64,
+    pub glass: i64 = 0i64,
+}
+
+/// Estimator summary of recent pictures.
+@derive(Show)
+pub struct Report {
+    pub valid: bool = false,
+    pub locked: bool = false,
+    pub mode: Mode = Mode.Unknown,
+    pub period_ns: i64 = 0i64,
+    pub slack_ns: i64 = 0i64,
+    pub target_ns: i64 = 0i64,
+    pub error_ns: i64 = 0i64,
+    pub jitter_ns: i64 = 0i64,
+    pub late_pct: f64 = 0.0,
+    pub composited_pct: f64 = 0.0,
+    pub oldest: u32 = 0u32,
+    pub newest: u32 = 0u32,
+    pub samples: i64 = 0i64,
+}
+
+/// Display refresh rate in Hz, or 0 before the period is known.
+pub fn Report.refresh_hz(r: Report) -> f64 {
+    if r.period_ns <= 0i64 {
+        return 0.0
+    }
+    1e9 / r.period_ns.to_f64()
+}
+
+priv const WINDOW: u64 = 32u64
+priv const MODE_WINDOW: u64 = 120u64
+priv const MODE_RING: u64 = 512u64
+priv const MODE_SPAN: i64 = 4000000000i64
+priv const MIN_SAMPLES: u64 = 16u64
+priv const MIN_MODE_SET: u64 = 30u64
+
+priv const MIN_TARGET: i64 = 1200000i64
+priv const START_MARGIN: i64 = 500000i64
+priv const MIN_MARGIN: i64 = 250000i64
+priv const MARGIN_STEP: i64 = 250000i64
+priv const MARGIN_DECAY: i64 = 10000i64
+
+/// Phase error threshold within which the estimator reports `locked = true`.
+pub const LOCK_TOLERANCE: i64 = 500000i64
+
+priv const UNLOCK_AT: i64 = 1000000i64
+priv const LATE_ABOVE: f64 = 0.02
+
+priv const DIRECT_BELOW: i64 = 38i64
+priv const COMPOSITED_FROM: i64 = 41i64
+priv const COMPOSITED_ABOVE: i64 = 44i64
+
+priv const DIRECT_SURFACE_BELOW: i64 = 62i64
+priv const DIRECT_SURFACE_FROM: i64 = 68i64
+priv const DIRECT_SURFACE_ABOVE: i64 = 75i64
+
+priv const ON_REFRESH_TOLERANCE: i64 = 350000i64
+priv const STALL_REFRESHES: i64 = 3i64
+priv const HELD_MOST: f64 = 0.75
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+/// Brings a measured refresh period to the display's nominal period, folding integer
+/// multiples and rejecting sub-nominal harmonics.
+pub fn harmonic(period: i64, nominal: i64, tolerance: i64) -> (i64, bool) {
+    if nominal <= 0i64 || period <= 0i64 {
+        return (period, true)
+    }
+    if period < nominal - tolerance {
+        return (0i64, false)
+    }
+    let k = (period + nominal / 2i64) / nominal
+    if k >= 2i64 && abs_i64(period - k * nominal) <= k * tolerance {
+        return (period / k, true)
+    }
+    (period, true)
+}
+
+/// Measures phase of pictures against the display's refreshes and classifies
+/// direct vs composited scan-out. Wrap in `std.sync.Mutex` for shared cross-thread use.
+pub struct Estimator {
+    priv slack: [i64; 32],
+    priv render: [i64; 32],
+    priv frames: [u32; 32],
+    priv n: u64,
+    priv i: u64,
+
+    priv extra: [i8; 512],
+    priv to_glass: [i64; 512],
+    priv glass: [i64; 512],
+    priv gridded: [bool; 512],
+    priv held: [bool; 512],
+    priv nm: u64,
+    priv im: u64,
+    priv nominal: i64,
+    priv direct: bool,
+
+    priv last_glass: i64,
+    priv holding: bool,
+    priv pending: u64,
+
+    priv period: i64,
+    priv margin: i64,
+    priv mode: Mode,
+    priv locked: bool,
+
+    priv scratch: Vec<i64>,
+}
+
+pub fn Estimator.new() -> Estimator {
+    let scratch: Vec<i64> = Vec.with_capacity(MODE_RING)
+    for _ in 0u64..MODE_RING {
+        scratch.push(0i64)
+    }
+    Estimator {
+        slack: [0i64; 32],
+        render: [0i64; 32],
+        frames: [0u32; 32],
+        n: 0u64,
+        i: 0u64,
+        extra: [0i8; 512],
+        to_glass: [0i64; 512],
+        glass: [0i64; 512],
+        gridded: [false; 512],
+        held: [false; 512],
+        nm: 0u64,
+        im: 0u64,
+        nominal: 0i64,
+        direct: false,
+        last_glass: 0i64,
+        holding: false,
+        pending: 0u64,
+        period: 0i64,
+        margin: 0i64,
+        mode: .Unknown,
+        locked: false,
+        scratch: move scratch,
+    }
+}
+
+pub fn Estimator.set_nominal_period(mut e: Estimator, ns: i64) {
+    e.nominal = ns
+}
+
+pub fn Estimator.set_direct_surface(mut e: Estimator, on: bool) {
+    e.direct = on
+}
+
+/// Forgets every picture measured and the presentation mode while keeping nominal period
+/// and direct-surface preference.
+pub fn Estimator.reset(mut e: Estimator) {
+    e.n = 0u64
+    e.i = 0u64
+    e.nm = 0u64
+    e.im = 0u64
+    e.period = 0i64
+    e.margin = 0i64
+    e.last_glass = 0i64
+    e.mode = .Unknown
+    e.locked = false
+    e.holding = false
+    e.pending = 0u64
+}
+
+priv fn Estimator.hold_gap(mut e: Estimator, gpu_done: i64, glass: i64, p: i64) -> (bool, bool) {
+    let prev = e.last_glass
+    e.last_glass = glass
+    if p <= 0i64 || prev <= 0i64 || glass <= prev {
+        return (false, false)
+    }
+    let d = glass - prev
+    let k = (d + p / 2i64) / p
+    if k < 2i64 || abs_i64(d - k * p) > ON_REFRESH_TOLERANCE {
+        return (false, false)
+    }
+    let early = gpu_done > 0i64 && gpu_done < prev + std.num.min(2i64 * k - 1i64, 4i64) * p / 2i64
+    (true, early)
+}
+
+/// Records one picture that reached the screen and the current refresh grid (zero `Grid` if unknown).
+pub fn Estimator.observe(mut e: Estimator, s: Sample, g: Grid) {
+    if s.ready == 0i64 || s.glass == 0i64 {
+        return
+    }
+    let grid = g
+    let (hp, ok) = harmonic(grid.period, e.nominal, e.nominal / 100i64)
+    if ok {
+        grid.period = hp
+    } else {
+        grid = Grid {}
+    }
+    let p = grid.period
+    if p <= 0i64 {
+        p = e.nominal
+    }
+    if p <= 0i64 {
+        p = e.period
+    }
+    let (gap, early) = e.hold_gap(s.gpu_done, s.glass, p)
+    if grid.period > 0i64 && e.period != 0i64 && abs_i64(grid.period - e.period) * 100i64 > e.period {
+        e.n = 0u64
+        e.i = 0u64
+        if e.nominal <= 0i64 {
+            e.nm = 0u64
+            e.im = 0u64
+            e.pending = 0u64
+        }
+    }
+    let held = gap && early && e.holding
+    if gap && e.pending > 0u64 {
+        e.held[e.pending - 1u64] = true
+    }
+    e.holding = gap
+    e.pending = 0u64
+    if gap && early && !held {
+        e.pending = e.im + 1u64
+    }
+    e.to_glass[e.im] = -1i64
+    if s.gpu_done > 0i64 && s.glass >= s.gpu_done {
+        e.to_glass[e.im] = s.glass - s.gpu_done
+    }
+    e.glass[e.im] = s.glass
+    e.gridded[e.im] = grid.period > 0i64
+    e.held[e.im] = held
+    e.extra[e.im] = -1i8
+    if grid.period > 0i64 {
+        e.period = grid.period
+        e.slack[e.i] = grid.next(s.ready) - s.ready
+        e.render[e.i] = -1i64
+        e.frames[e.i] = s.frame
+        if s.gpu_done >= s.ready && s.gpu_done - s.ready < grid.period * 4i64 {
+            e.render[e.i] = s.gpu_done - s.ready
+            let k = (s.glass - grid.next(s.gpu_done) + grid.period / 2i64) / grid.period
+            e.extra[e.im] = std.num.min(std.num.max(k, 0i64), 3i64).to_i8()
+        }
+        e.i = (e.i + 1u64) % WINDOW
+        e.n = std.num.min(e.n + 1u64, WINDOW)
+    }
+    e.im = (e.im + 1u64) % MODE_RING
+    e.nm = std.num.min(e.nm + 1u64, MODE_RING)
+}
+
+/// Summarizes the last pictures and adapts the safety margin to the late-picture share.
+pub fn Estimator.report(mut e: Estimator) -> Report {
+    let r = Report { period_ns: e.period, samples: e.n.to_i64() }
+    if e.margin == 0i64 {
+        e.margin = START_MARGIN
+    }
+    e.update_mode(mut r)
+    if !e.update_late(mut r) {
+        r.period_ns = e.nominal
+        r.samples = 0i64
+        r.mode = e.mode
+        return r
+    }
+    if e.n < MIN_SAMPLES || e.period <= 0i64 {
+        r.mode = e.mode
+        return r
+    }
+    let p = e.period
+    let start = (e.i + WINDOW - e.n) % WINDOW
+    r.oldest = e.frames[start]
+    r.newest = e.frames[(e.i + WINDOW - 1u64) % WINDOW]
+
+    let sx = 0.0
+    let sy = 0.0
+    for k in 0u64..e.n {
+        let a = 2.0 * std.f64.PI * e.slack[k].to_f64() / p.to_f64()
+        sx = sx + std.f64.cos(a)
+        sy = sy + std.f64.sin(a)
+    }
+    let mean = (std.f64.atan2(sy, sx) / (2.0 * std.f64.PI) * p.to_f64()).to_i64()
+
+    let nr: u64 = 0u64
+    for k in 0u64..e.n {
+        e.scratch[k] = mean + wrap(e.slack[k] - mean, p)
+        if e.render[k] >= 0i64 {
+            e.scratch[WINDOW + nr] = e.render[k]
+            nr += 1u64
+        }
+    }
+    {
+        let s = e.scratch.items.slice_mut(0u64, e.n)
+        std.slice.sort_i64(mut s)
+    }
+    r.slack_ns = e.scratch[e.n / 2u64]
+    r.jitter_ns = (e.scratch[e.n * 9u64 / 10u64] - e.scratch[e.n / 10u64]) / 2i64
+    if r.slack_ns <= 0i64 {
+        r.slack_ns += p
+    } else if r.slack_ns > p {
+        r.slack_ns -= p
+    }
+
+    let render_p90: i64 = 0i64
+    if nr > 0u64 {
+        let rs = e.scratch.items.slice_mut(WINDOW, WINDOW + nr)
+        std.slice.sort_i64(mut rs)
+        render_p90 = e.scratch[WINDOW + nr * 9u64 / 10u64]
+    }
+    if r.late_pct > 100.0 * LATE_ABOVE {
+        e.margin = std.num.min(e.margin + MARGIN_STEP, p / 3i64)
+    } else if r.late_pct == 0.0 {
+        e.margin = std.num.max(e.margin - MARGIN_DECAY, MIN_MARGIN)
+    }
+    r.target_ns = std.num.min(std.num.max(render_p90 + 2i64 * r.jitter_ns + e.margin, MIN_TARGET), p / 2i64)
+    r.error_ns = wrap(r.slack_ns - r.target_ns, p)
+    if abs_i64(r.error_ns) <= LOCK_TOLERANCE {
+        e.locked = true
+    } else if abs_i64(r.error_ns) > UNLOCK_AT {
+        e.locked = false
+    }
+    r.valid = true
+    r.locked = e.locked
+    r.mode = e.mode
+    r
+}
+
+@inline
+priv fn Estimator.slot(e: Estimator, back: u64) -> u64 {
+    (e.im + 2u64 * MODE_RING - 1u64 - back) % MODE_RING
+}
+
+priv fn Estimator.update_mode(mut e: Estimator, mut r: Report) {
+    let p = if e.nominal > 0i64 { e.nominal } else { e.period }
+    if p <= 0i64 || e.nm == 0u64 {
+        return
+    }
+    let cutoff = e.glass[e.slot(0u64)] - MODE_SPAN
+    let n: u64 = 0u64
+    while n < e.nm && e.glass[e.slot(n)] > cutoff {
+        n += 1u64
+    }
+    let skip = e.skip_held(n)
+    let kept: u64 = 0u64
+    let timed: u64 = 0u64
+    for b in 0u64..n {
+        let k = e.slot(b)
+        let v = e.to_glass[k]
+        if v < 0i64 {
+            continue
+        }
+        timed += 1u64
+        if v <= STALL_REFRESHES * p && !(skip && e.held[k]) {
+            e.scratch[kept] = v
+            kept += 1u64
+        }
+    }
+    if timed < MIN_MODE_SET || kept < MIN_MODE_SET / 2u64 {
+        return
+    }
+    {
+        let vs = e.scratch.items.slice_mut(0u64, kept)
+        std.slice.sort_i64(mut vs)
+    }
+    let below = if e.direct { DIRECT_SURFACE_BELOW } else { DIRECT_BELOW }
+    let from = if e.direct { DIRECT_SURFACE_FROM } else { COMPOSITED_FROM }
+    let above = if e.direct { DIRECT_SURFACE_ABOVE } else { COMPOSITED_ABOVE }
+    let over: u64 = 0u64
+    for idx in 0u64..kept {
+        if e.scratch[idx] * 100i64 > from * p {
+            over += 1u64
+        }
+    }
+    r.composited_pct = 100.0 * over.to_f64() / kept.to_f64()
+    let med = e.scratch[kept / 2u64] * 100i64
+    if med > above * p {
+        e.mode = .Composited
+    } else if med < below * p {
+        e.mode = .Direct
+    }
+}
+
+priv fn Estimator.update_late(e: Estimator, mut r: Report) -> bool {
+    let n = std.num.min(e.nm, MODE_WINDOW)
+    let gridded_cnt: u64 = 0u64
+    for b in 0u64..n {
+        if e.gridded[e.slot(b)] {
+            gridded_cnt += 1u64
+        }
+    }
+    if gridded_cnt * 2u64 < n {
+        return false
+    }
+    let skip = e.skip_held(n)
+    let base: i8 = if e.mode == .Composited { 1i8 } else { 0i8 }
+    let known: u64 = 0u64
+    let late: u64 = 0u64
+    for b in 0u64..n {
+        let k = e.slot(b)
+        let x = e.extra[k]
+        if x >= 0i8 && !(skip && e.held[k]) {
+            known += 1u64
+            if x > base {
+                late += 1u64
+            }
+        }
+    }
+    if known >= MIN_MODE_SET {
+        r.late_pct = 100.0 * late.to_f64() / known.to_f64()
+    }
+    true
+}
+
+priv fn Estimator.skip_held(e: Estimator, n: u64) -> bool {
+    let held_cnt: u64 = 0u64
+    for b in 0u64..n {
+        if e.held[e.slot(b)] {
+            held_cnt += 1u64
+        }
+    }
+    n < MODE_WINDOW || held_cnt.to_f64() <= HELD_MOST * n.to_f64()
+}

@@ -1,0 +1,571 @@
+namespace planck.fec
+
+/// Number of frames kept open for late shards. When a frame newer than
+/// `id + REASSEMBLY_WINDOW` arrives, frame `id` is finalized.
+pub const REASSEMBLY_WINDOW: u64 = 8u64
+
+priv const RING_SIZE: u64 = 16u64
+
+/// Reports what one shard completed.
+@derive(Copy, Eq, Show)
+pub struct PushResult {
+    pub info: VideoInfo = VideoInfo.empty(),
+    pub slice_ready: bool = false,
+    pub slice_index: u64 = 0u64,
+    pub recovered: bool = false,
+    pub frame_complete: bool = false,
+    pub frame_bytes: u64 = 0u64,
+}
+
+/// Reported once per frame when it leaves the reassembly window.
+/// `sent_shards` counts only blocks that delivered at least one shard.
+@derive(Copy, Eq, Show)
+pub struct FrameStats {
+    pub frame_id: u32 = 0u32,
+    pub keyframe: bool = false,
+    pub complete: bool = false,
+    pub recv_shards: u64 = 0u64,
+    pub sent_shards: u64 = 0u64,
+    pub slices: u64 = 0u64,
+    pub slices_recovered: u64 = 0u64,
+    pub slices_lost: u64 = 0u64,
+}
+
+priv struct BlockSlot {
+    seen: bool,
+    ready: bool,
+    recovered: bool,
+    data: u64,
+    parity: u64,
+    block_len: u64,
+    have: u64,
+    present: [u64; 4],
+    data_buf: std.bytes.Bytes,
+    parity_buf: std.bytes.Bytes,
+}
+
+priv fn BlockSlot.new() -> BlockSlot {
+    BlockSlot {
+        seen: false,
+        ready: false,
+        recovered: false,
+        data: 0u64,
+        parity: 0u64,
+        block_len: 0u64,
+        have: 0u64,
+        present: [0u64; 4],
+        data_buf: std.bytes.Bytes.new(),
+        parity_buf: std.bytes.Bytes.new(),
+    }
+}
+
+priv struct SliceSlot {
+    seen: bool,
+    ready: bool,
+    recovered: bool,
+    block_count: u64,
+    blocks_ready: u64,
+    blocks: Vec<BlockSlot>,
+    joined: std.bytes.Bytes,
+}
+
+priv fn SliceSlot.new() -> SliceSlot {
+    SliceSlot {
+        seen: false,
+        ready: false,
+        recovered: false,
+        block_count: 0u64,
+        blocks_ready: 0u64,
+        blocks: [],
+        joined: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn SliceSlot.out_view(s: SliceSlot) -> [u8] from { s } {
+    if s.block_count == 1u64 {
+        s.blocks[0u64].data_buf.view_range(0u64, s.blocks[0u64].block_len)
+    } else {
+        s.joined.view_of()
+    }
+}
+
+priv fn SliceSlot.out_len(s: SliceSlot) -> u64 {
+    if s.block_count == 1u64 {
+        s.blocks[0u64].block_len
+    } else {
+        s.joined.len()
+    }
+}
+
+priv struct FrameSlot {
+    active: bool,
+    info: VideoInfo,
+    slices_ready: u64,
+    recv: u64,
+    sent: u64,
+    bytes: u64,
+    slices: Vec<SliceSlot>,
+}
+
+priv fn FrameSlot.new() -> FrameSlot {
+    let slices: Vec<SliceSlot> = Vec.with_capacity(MAX_SLICES)
+    for _ in 0u64..MAX_SLICES {
+        slices.push(SliceSlot.new())
+    }
+    FrameSlot {
+        active: false,
+        info: VideoInfo.empty(),
+        slices_ready: 0u64,
+        recv: 0u64,
+        sent: 0u64,
+        bytes: 0u64,
+        slices: move slices,
+    }
+}
+
+/// Rebuilds video slices and frames from shard datagrams, using Reed-Solomon
+/// reconstruction when data shards are missing. Single-block slices are stored
+/// contiguously so `slice()` needs no copy. Warm pushes and recoveries allocate
+/// zero heap memory.
+pub struct Decoder {
+    priv shard_size: u64,
+    priv rs: RsCache,
+    priv work: RsWork,
+    priv ring: Vec<FrameSlot>,
+    priv newest: u32,
+    priv started: bool,
+    priv finalized: [FrameStats; 16],
+    priv fin_head: u64,
+    priv fin_len: u64,
+    pub late: u64,
+    pub invalid: u64,
+}
+
+pub fn Decoder.new(shard_size: u64) -> Decoder {
+    let ring: Vec<FrameSlot> = Vec.with_capacity(RING_SIZE)
+    for _ in 0u64..RING_SIZE {
+        ring.push(FrameSlot.new())
+    }
+    Decoder {
+        shard_size: shard_size,
+        rs: RsCache.new(),
+        work: RsWork.new(),
+        ring: move ring,
+        newest: 0u32,
+        started: false,
+        finalized: [FrameStats {}; 16],
+        fin_head: 0u64,
+        fin_len: 0u64,
+        late: 0u64,
+        invalid: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn newer(a: u32, b: u32) -> bool {
+    (a - b).to_i32() > 0i32
+}
+
+@inline
+@overflow(wrap)
+priv fn frame_add(id: u32, delta: u32) -> u32 {
+    id + delta
+}
+
+priv fn Decoder.record_finalized(mut d: Decoder, st: FrameStats) {
+    if d.fin_len == RING_SIZE {
+        d.finalized[d.fin_head] = st
+        d.fin_head = (d.fin_head + 1u64) % RING_SIZE
+    } else {
+        let slot = (d.fin_head + d.fin_len) % RING_SIZE
+        d.finalized[slot] = st
+        d.fin_len += 1u64
+    }
+}
+
+/// Pops the oldest queued `FrameStats` recorded by `push()` / `flush()`.
+pub fn Decoder.pop_finalized(mut d: Decoder) -> Option<FrameStats> {
+    if d.fin_len == 0u64 {
+        return .None
+    }
+    let st = d.finalized[d.fin_head]
+    d.fin_head = (d.fin_head + 1u64) % RING_SIZE
+    d.fin_len -= 1u64
+    .Some(st)
+}
+
+/// Consumes one plaintext video datagram (36-byte header + shard payload).
+/// Any frames evicted from the reassembly window are queued for `pop_finalized()`.
+pub fn Decoder.push(mut d: Decoder, plain: [u8]) -> PushResult fails { Error } {
+    let evicted: [FrameStats; 16] = [FrameStats {}; 16]
+    let n_evicted: u64 = 0u64
+    let res = d.push_with(plain, { st: FrameStats =>
+        if n_evicted < 16u64 {
+            evicted[n_evicted] = st
+            n_evicted += 1u64
+        }
+    })?
+    for i in 0u64..n_evicted {
+        d.record_finalized(evicted[i])
+    }
+    res
+}
+
+/// Consumes one plaintext video datagram, invoking `on_final` immediately for each
+/// frame that leaves the reassembly window.
+pub fn Decoder.push_with(
+    mut d: Decoder,
+    plain: [u8],
+    on_final: (FrameStats) -> () fails E,
+) -> PushResult fails { Error, E } {
+    let h = try { VideoHeader.parse(plain)? } catch {
+        _ => {
+            d.invalid += 1u64
+            fail .BadShard
+        }
+    }
+    if h.shard_len.to_u64() != d.shard_size {
+        d.invalid += 1u64
+        fail .BadShard
+    }
+    let res = PushResult { info: h.info }
+    if d.started && !newer(frame_add(h.info.frame_id, REASSEMBLY_WINDOW.to_u32()), d.newest) {
+        d.late += 1u64
+        return res
+    }
+    if !d.started || newer(h.info.frame_id, d.newest) {
+        d.advance_with(h.info.frame_id, on_final)?
+    }
+
+    let slot_idx = h.info.frame_id.to_u64() % RING_SIZE
+    if !d.ring[slot_idx].active || d.ring[slot_idx].info.frame_id != h.info.frame_id {
+        if take_final_stats(mut d.ring[slot_idx]) is .Some(st) {
+            on_final(st)?
+        }
+        open_frame(mut d.ring[slot_idx], h)
+    }
+
+    if h.info.slice_count != d.ring[slot_idx].info.slice_count {
+        d.invalid += 1u64
+        fail .BadShard
+    }
+    res.info = d.ring[slot_idx].info
+
+    let s_idx = h.slice_index.to_u64()
+    let b_idx = h.block_index.to_u64()
+    let bc = h.block_count.to_u64()
+    if !d.ring[slot_idx].slices[s_idx].seen {
+        open_slice(mut d.ring[slot_idx].slices[s_idx], bc)
+    } else if d.ring[slot_idx].slices[s_idx].block_count != bc {
+        d.invalid += 1u64
+        fail .BadShard
+    }
+
+    let d_cnt = h.data_shards.to_u64()
+    let p_cnt = h.parity_shards.to_u64()
+    let bl = h.block_len.to_u64()
+    if !d.ring[slot_idx].slices[s_idx].blocks[b_idx].seen {
+        open_block(mut d.ring[slot_idx].slices[s_idx].blocks[b_idx], d_cnt, p_cnt, bl, d.shard_size)
+        d.ring[slot_idx].sent += d_cnt + p_cnt
+    } else {
+        let cur_d = d.ring[slot_idx].slices[s_idx].blocks[b_idx].data
+        let cur_p = d.ring[slot_idx].slices[s_idx].blocks[b_idx].parity
+        let cur_bl = d.ring[slot_idx].slices[s_idx].blocks[b_idx].block_len
+        if cur_d != d_cnt || cur_p != p_cnt || cur_bl != bl {
+            d.invalid += 1u64
+            fail .BadShard
+        }
+    }
+
+    d.ring[slot_idx].recv += 1u64
+    let idx = h.shard_index.to_u64()
+    let word = idx / 64u64
+    let bit = 1u64 << (idx % 64u64)
+    if d.ring[slot_idx].slices[s_idx].blocks[b_idx].ready
+        || (d.ring[slot_idx].slices[s_idx].blocks[b_idx].present[word] & bit) != 0u64
+    {
+        return res
+    }
+
+    d.ring[slot_idx].slices[s_idx].blocks[b_idx].present[word] =
+        d.ring[slot_idx].slices[s_idx].blocks[b_idx].present[word] | bit
+    d.ring[slot_idx].slices[s_idx].blocks[b_idx].have += 1u64
+    if idx < d_cnt {
+        d.ring[slot_idx].slices[s_idx].blocks[b_idx].data_buf.copy_from_slice(
+            idx * d.shard_size,
+            plain,
+            VIDEO_HEADER_LEN,
+            d.shard_size,
+        )
+    } else {
+        d.ring[slot_idx].slices[s_idx].blocks[b_idx].parity_buf.copy_from_slice(
+            (idx - d_cnt) * d.shard_size,
+            plain,
+            VIDEO_HEADER_LEN,
+            d.shard_size,
+        )
+    }
+
+    if d.ring[slot_idx].slices[s_idx].blocks[b_idx].have < d_cnt {
+        return res
+    }
+
+    complete_block(
+        mut d.ring[slot_idx].slices[s_idx].blocks[b_idx],
+        mut d.rs,
+        mut d.work,
+        d.shard_size,
+    )?
+
+    let blk_rec = d.ring[slot_idx].slices[s_idx].blocks[b_idx].recovered
+    d.ring[slot_idx].slices[s_idx].blocks_ready += 1u64
+    if blk_rec {
+        d.ring[slot_idx].slices[s_idx].recovered = true
+    }
+    if d.ring[slot_idx].slices[s_idx].blocks_ready < d.ring[slot_idx].slices[s_idx].block_count {
+        return res
+    }
+
+    d.ring[slot_idx].slices[s_idx].ready = true
+    if d.ring[slot_idx].slices[s_idx].block_count > 1u64 {
+        join_blocks(mut d.ring[slot_idx].slices[s_idx])
+    }
+    let slice_bytes = d.ring[slot_idx].slices[s_idx].out_len()
+    d.ring[slot_idx].slices_ready += 1u64
+    d.ring[slot_idx].bytes += slice_bytes
+    res.slice_ready = true
+    res.slice_index = s_idx
+    res.recovered = d.ring[slot_idx].slices[s_idx].recovered
+    if d.ring[slot_idx].slices_ready == d.ring[slot_idx].info.slice_count.to_u64() {
+        res.frame_complete = true
+        res.frame_bytes = d.ring[slot_idx].bytes
+    }
+    res
+}
+
+priv fn complete_block(
+    mut b: BlockSlot,
+    mut rs: RsCache,
+    mut work: RsWork,
+    ss: u64,
+) fails { Error } {
+    let missing_data = for i in 0u64..b.data {
+        if (b.present[i / 64u64] & (1u64 << (i % 64u64))) == 0u64 {
+            break true
+        }
+    } else {
+        false
+    }
+    if missing_data {
+        let rs_idx = rs.get_index(b.data, b.parity)?
+        let miss_cnt = rs.matrices[rs_idx].reconstruct_into_scratch(
+            b.present,
+            b.data_buf.view_of(),
+            b.parity_buf.view_of(),
+            ss,
+            mut work,
+        )?
+        let scratch = work.recon_scratch.view_of()
+        for a in 0u64..miss_cnt {
+            let dst_shard = work.missing_index(a)
+            b.data_buf.copy_from_slice(dst_shard * ss, scratch, a * ss, ss)
+        }
+        b.recovered = true
+    }
+    b.ready = true
+}
+
+priv fn join_blocks(mut s: SliceSlot) {
+    s.joined.clear()
+    for i in 0u64..s.block_count {
+        let bl = s.blocks[i].block_len
+        s.joined.push_bytes(s.blocks[i].data_buf.view_range(0u64, bl))
+    }
+}
+
+/// Returns a zero-copy view of a ready slice, or `.None` if not ready or evicted.
+pub fn Decoder.slice(d: Decoder, frame_id: u32, slice: u64) -> Option<[u8]> from { d } {
+    let idx = frame_id.to_u64() % RING_SIZE
+    let f = d.ring[idx]
+    if !f.active || f.info.frame_id != frame_id || slice >= f.info.slice_count.to_u64() {
+        return .None
+    }
+    if !f.slices[slice].ready {
+        return .None
+    }
+    .Some(f.slices[slice].out_view())
+}
+
+/// Appends every slice of a complete frame to `dst`. Returns `false`, leaving `dst`
+/// unchanged, if the frame is not complete or has left the window.
+pub fn Decoder.append_frame(d: Decoder, mut dst: std.bytes.Bytes, frame_id: u32) -> bool {
+    let idx = frame_id.to_u64() % RING_SIZE
+    if !d.ring[idx].active
+        || d.ring[idx].info.frame_id != frame_id
+        || d.ring[idx].slices_ready != d.ring[idx].info.slice_count.to_u64()
+    {
+        return false
+    }
+    let sc = d.ring[idx].info.slice_count.to_u64()
+    for i in 0u64..sc {
+        dst.push_bytes(d.ring[idx].slices[i].out_view())
+    }
+    true
+}
+
+/// Appends what is known of `frame_id` to `dst`: ready slices whole, and in other
+/// slices each seen block's data shards with zeros for missing shards.
+/// Returns `(missing_shards, ok)` where `ok` is `false` once the frame leaves the window.
+pub fn Decoder.append_partial(d: Decoder, mut dst: std.bytes.Bytes, frame_id: u32) -> (u64, bool) {
+    let idx = frame_id.to_u64() % RING_SIZE
+    if !d.ring[idx].active || d.ring[idx].info.frame_id != frame_id {
+        return (0u64, false)
+    }
+    let ss = d.shard_size
+    let missing: u64 = 0u64
+    let sc = d.ring[idx].info.slice_count.to_u64()
+    for i in 0u64..sc {
+        if !d.ring[idx].slices[i].seen {
+            continue
+        }
+        if d.ring[idx].slices[i].ready {
+            dst.push_bytes(d.ring[idx].slices[i].out_view())
+            continue
+        }
+        let bc = d.ring[idx].slices[i].block_count
+        for j in 0u64..bc {
+            if !d.ring[idx].slices[i].blocks[j].seen {
+                continue
+            }
+            let bl = d.ring[idx].slices[i].blocks[j].block_len
+            if d.ring[idx].slices[i].blocks[j].ready {
+                dst.push_bytes(d.ring[idx].slices[i].blocks[j].data_buf.view_range(0u64, bl))
+                continue
+            }
+            let d_cnt = d.ring[idx].slices[i].blocks[j].data
+            for k in 0u64..d_cnt {
+                let lo = k * ss
+                let hi = std.num.min((k + 1u64) * ss, bl)
+                let present = d.ring[idx].slices[i].blocks[j].present
+                if (present[k / 64u64] & (1u64 << (k % 64u64))) != 0u64 {
+                    dst.push_bytes(d.ring[idx].slices[i].blocks[j].data_buf.view_range(lo, hi))
+                } else {
+                    dst.resize(dst.len() + (hi - lo), 0u8)
+                    missing += 1u64
+                }
+            }
+        }
+    }
+    (missing, true)
+}
+
+/// Finalizes every open frame, queueing their `FrameStats` for `pop_finalized()`.
+pub fn Decoder.flush(mut d: Decoder) {
+    for i in 0u64..RING_SIZE {
+        if take_final_stats(mut d.ring[i]) is .Some(st) {
+            d.record_finalized(st)
+        }
+    }
+}
+
+/// Finalizes every open frame, invoking `on_final` for each active frame.
+pub fn Decoder.flush_with(mut d: Decoder, on_final: (FrameStats) -> () fails E) fails E {
+    for i in 0u64..RING_SIZE {
+        if take_final_stats(mut d.ring[i]) is .Some(st) {
+            on_final(st)?
+        }
+    }
+}
+
+priv fn Decoder.advance_with(
+    mut d: Decoder,
+    id: u32,
+    on_final: (FrameStats) -> () fails E,
+) fails E {
+    if d.started {
+        for i in 0u64..RING_SIZE {
+            if d.ring[i].active && !newer(frame_add(d.ring[i].info.frame_id, REASSEMBLY_WINDOW.to_u32()), id) {
+                if take_final_stats(mut d.ring[i]) is .Some(st) {
+                    on_final(st)?
+                }
+            }
+        }
+    }
+    d.newest = id
+    d.started = true
+}
+
+priv fn open_frame(mut f: FrameSlot, h: VideoHeader) {
+    f.active = true
+    f.info = h.info
+    f.slices_ready = 0u64
+    f.recv = 0u64
+    f.sent = 0u64
+    f.bytes = 0u64
+    let sc = h.info.slice_count.to_u64()
+    for i in 0u64..sc {
+        f.slices[i].seen = false
+        f.slices[i].ready = false
+    }
+}
+
+priv fn open_slice(mut s: SliceSlot, block_count: u64) {
+    s.seen = true
+    s.ready = false
+    s.recovered = false
+    s.block_count = block_count
+    s.blocks_ready = 0u64
+    while s.blocks.len() < block_count {
+        s.blocks.push(BlockSlot.new())
+    }
+    for i in 0u64..block_count {
+        s.blocks[i].seen = false
+    }
+}
+
+priv fn open_block(mut b: BlockSlot, data: u64, parity: u64, block_len: u64, ss: u64) {
+    b.seen = true
+    b.ready = false
+    b.recovered = false
+    b.data = data
+    b.parity = parity
+    b.block_len = block_len
+    b.have = 0u64
+    b.present = [0u64; 4]
+    let need_data = data * ss
+    if b.data_buf.len() < need_data {
+        b.data_buf.resize(need_data, 0u8)
+    }
+    let need_parity = parity * ss
+    if b.parity_buf.len() < need_parity {
+        b.parity_buf.resize(need_parity, 0u8)
+    }
+}
+
+priv fn take_final_stats(mut f: FrameSlot) -> Option<FrameStats> {
+    if !f.active {
+        return .None
+    }
+    f.active = false
+    let sc = f.info.slice_count.to_u64()
+    let rec: u64 = 0u64
+    let lost: u64 = 0u64
+    for i in 0u64..sc {
+        if f.slices[i].ready && f.slices[i].recovered {
+            rec += 1u64
+        } else if !f.slices[i].ready {
+            lost += 1u64
+        }
+    }
+    .Some(FrameStats {
+        frame_id: f.info.frame_id,
+        keyframe: f.info.keyframe,
+        complete: f.slices_ready == sc,
+        recv_shards: f.recv,
+        sent_shards: f.sent,
+        slices: sc,
+        slices_recovered: rec,
+        slices_lost: lost,
+    })
+}
