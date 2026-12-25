@@ -1,0 +1,374 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// Unit tests for `planck.win_io` Milestone 2: Win32 input injection, SAS,
+/// WH_KEYBOARD_LL hook, raw mouse, ViGEmBus & XInput gamepads, Win32 clipboard
+/// (UTF-8/UTF-16LE, sequence tracker, secret filtering, PNG/DIB), D3D11/DXGI
+/// player hooks, and FFI stub boundary verification.
+namespace planck.win_io
+
+test "Win32 SendInput keycode/scancode mapping, SAS flag, SPI repeat, LLHook, and RawMouse" {
+    // Standard key A -> Set-1 scan 0x1E, KEYEVENTF_SCANCODE, INJECT_MARKER
+    let ka = match try build_win_key_record(planck.input.KeyEvent {
+        usage: planck.input.KEY_A, pressed: true, modifiers: 0u8, system_key_capture: false,
+    }) {
+        .Ok(r) => r
+        .Err(_) => { assert(false); WinKeyRecord {} }
+    }
+    assert(ka.vk == 0u16 && ka.scan == 0x1Eu16)
+    assert(ka.flags == KEYEVENTF_SCANCODE)
+    assert(ka.extra_info == planck.input.INJECT_MARKER.to_u64())
+
+    // Extended key release (Right Arrow -> scan 0x4D, extended + keyup + scancode)
+    let kr = match try build_win_key_record(planck.input.KeyEvent {
+        usage: planck.input.KEY_RIGHT, pressed: false, modifiers: 0u8, system_key_capture: false,
+    }) {
+        .Ok(r) => r
+        .Err(_) => { assert(false); WinKeyRecord {} }
+    }
+    assert(kr.scan == 0x4Du16 && kr.vk == 0u16)
+    assert(kr.flags == (KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP))
+
+    // VK-only key (Pause has scan == 0, vk == 0x13)
+    let kp = match try build_win_key_record(planck.input.KeyEvent {
+        usage: planck.input.KEY_PAUSE, pressed: true, modifiers: 0u8, system_key_capture: false,
+    }) {
+        .Ok(r) => r
+        .Err(_) => { assert(false); WinKeyRecord {} }
+    }
+    assert(kp.vk == 0x13u16 && kp.scan == 0u16 && kp.flags == 0u32)
+
+    // Unknown HID usage fails with Unsupported
+    let bad = try build_win_key_record(planck.input.KeyEvent {
+        usage: 0xFFFFu16, pressed: true, modifiers: 0u8, system_key_capture: false,
+    })
+    assert(bad is .Err(.Unsupported { .. }))
+
+    // SendSAS AsUser flag: LocalSystem -> 0 (FALSE), normal user -> 1 (TRUE)
+    assert(sas_as_user_flag(true) == 0u32)
+    assert(sas_as_user_flag(false) == 1u32)
+
+    // SPI keyboard repeat mapping
+    let (d0, i0) = keyboard_repeat_from_spi(0u32, 0u32)
+    assert(d0 == 250_000_000u64 && i0 == 400_000_000u64)
+    let (d3, i31) = keyboard_repeat_from_spi(3u32, 31u32)
+    assert(d3 == 1_000_000_000u64 && i31 >= 33_000_000u64 && i31 <= 34_000_000u64)
+
+    // WH_KEYBOARD_LL filtering
+    let self_inj = CWinLlHookEvent {
+        vk: 0x41u32, scan: 0x1Eu32, flags: LLKHF_INJECTED,
+        chord: 0u32, extra_info: planck.input.INJECT_MARKER.to_u64(), alt_gr: 0u32, pad0: 0u32,
+    }
+    assert(decode_llhook_event(self_inj) is .None)
+
+    // Synthetic E0-prefixed Left Shift (scan 0x2A + extended) must be filtered out
+    let fake_shift = CWinLlHookEvent {
+        vk: 0xA0u32, scan: 0x2Au32, flags: LLKHF_EXTENDED,
+        chord: 0u32, extra_info: 0u64, alt_gr: 0u32, pad0: 0u32,
+    }
+    assert(decode_llhook_event(fake_shift) is .None)
+
+    // Real Left GUI press -> KEY_LEFT_GUI
+    let lgui = CWinLlHookEvent {
+        vk: 0x5Bu32, scan: 0x5Bu32, flags: LLKHF_EXTENDED,
+        chord: 1u32, extra_info: 0u64, alt_gr: 0u32, pad0: 0u32,
+    }
+    let tap = decode_llhook_event(lgui)
+    assert(tap is .Some(WinTapEvent { usage: planck.input.KEY_LEFT_GUI, down: true, chord: 1u8, alt_gr: false }))
+
+    // RAWMOUSE relative motion + X1/X2 side buttons + ignoring absolute packets
+    let rm_rel = parse_raw_mouse(0u16, RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_UP, 12i32, -7i32)
+    assert(rm_rel.has_rel_motion && rm_rel.dx == 12i32 && rm_rel.dy == -7i32)
+    assert(rm_rel.buttons.len() == 2u64)
+    assert(rm_rel.buttons[0u64].button is .X1 && rm_rel.buttons[0u64].pressed)
+    assert(rm_rel.buttons[1u64].button is .X2 && !rm_rel.buttons[1u64].pressed)
+
+    let rm_abs = parse_raw_mouse(RI_MOUSE_MOVE_ABSOLUTE, 0u16, 100i32, 200i32)
+    assert(!rm_abs.has_rel_motion && rm_abs.dx == 0i32 && rm_abs.dy == 0i32)
+}
+
+test "Win32 SendInput mouse absolute/virtual-desk scaling, buttons, and wheel" {
+    let primary = build_win_abs_move(
+        planck.input.MouseMoveAbs { x: 32768u16, y: 16384u16 },
+        planck.input.Rect {},
+        planck.input.Rect {},
+    )
+    assert(primary.dx == 32768i32 && primary.dy == 16384i32)
+    assert(primary.flags == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE))
+
+    // Multi-monitor: left monitor [-1920, 0) + primary [0, 1920) -> virtual desktop [-1920, 1920) w=3840
+    let left_disp = planck.input.Rect { x: -1920i32, y: 0i32, w: 1920i32, h: 1080i32 }
+    let full_desk = planck.input.Rect { x: -1920i32, y: 0i32, w: 3840i32, h: 1080i32 }
+    let left_edge = build_win_abs_move(planck.input.MouseMoveAbs { x: 0u16, y: 0u16 }, left_disp, full_desk)
+    assert(left_edge.flags == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK))
+    assert(left_edge.dx <= 20i32)
+    let right_of_left = build_win_abs_move(planck.input.MouseMoveAbs { x: 65535u16, y: 65535u16 }, left_disp, full_desk)
+    assert(right_of_left.dx >= 32740i32 && right_of_left.dx <= 32770i32)
+    assert(right_of_left.dy >= 65450i32 && right_of_left.dy <= 65535i32)
+
+    let rel = build_win_rel_move(planck.input.MouseMoveRel { dx: -15i16, dy: 22i16 })
+    assert(rel.dx == -15i32 && rel.dy == 22i32 && rel.flags == MOUSEEVENTF_MOVE)
+
+    let bx1 = match try build_win_button(planck.input.MouseButton { button: .X1, pressed: true }) {
+        .Ok(r) => r
+        .Err(_) => { assert(false); WinMouseRecord {} }
+    }
+    assert(bx1.flags == MOUSEEVENTF_XDOWN && bx1.mouse_data == XBUTTON1)
+
+    let bx2 = match try build_win_button(planck.input.MouseButton { button: .X2, pressed: false }) {
+        .Ok(r) => r
+        .Err(_) => { assert(false); WinMouseRecord {} }
+    }
+    assert(bx2.flags == MOUSEEVENTF_XUP && bx2.mouse_data == XBUTTON2)
+
+    let wheels = build_win_wheel(planck.input.MouseWheel { dx: -120i16, dy: 240i16 })
+    assert(wheels.len() == 2u64)
+    assert(wheels[0u64].flags == MOUSEEVENTF_WHEEL && wheels[0u64].mouse_data == 240u32)
+    assert(wheels[1u64].flags == MOUSEEVENTF_HWHEEL && wheels[1u64].mouse_data == (-120i32).to_u32())
+}
+
+test "ViGEmBus IOCTLs, XUSB/DS4 report packing, retry state machine, and XInput conversion" {
+    assert(vigem_ioctl(VIGEM_BASE + 0x000u32, VIGEM_FILE_WRITE_DATA) == IOCTL_VIGEM_PLUGIN_TARGET)
+    assert(vigem_ioctl(VIGEM_BASE + 0x001u32, VIGEM_FILE_WRITE_DATA) == IOCTL_VIGEM_UNPLUG_TARGET)
+    assert(vigem_ioctl(VIGEM_BASE + 0x002u32, VIGEM_FILE_WRITE_DATA) == IOCTL_VIGEM_CHECK_VERSION)
+    assert(vigem_ioctl(VIGEM_BASE + 0x003u32, VIGEM_FILE_WRITE_DATA) == IOCTL_VIGEM_WAIT_DEVICE_READY)
+    assert(vigem_ioctl(VIGEM_BASE + 0x200u32, VIGEM_FILE_WRITE_DATA | VIGEM_FILE_READ_DATA) == IOCTL_VIGEM_XUSB_NOTIFICATION)
+    assert(vigem_ioctl(VIGEM_BASE + 0x201u32, VIGEM_FILE_WRITE_DATA) == IOCTL_VIGEM_XUSB_SUBMIT_REPORT)
+    assert(vigem_ioctl(VIGEM_BASE + 0x202u32, VIGEM_FILE_WRITE_DATA) == IOCTL_VIGEM_DS4_SUBMIT_REPORT)
+    assert(vigem_ioctl(VIGEM_BASE + 0x203u32, VIGEM_FILE_WRITE_DATA) == IOCTL_VIGEM_DS4_NOTIFICATION)
+
+    let (t_xb, vid_xb, pid_xb) = vigem_target_ids(.Xbox360)
+    assert(t_xb == VIGEM_TARGET_XBOX360 && vid_xb == 0x045Eu16 && pid_xb == 0x028Eu16)
+    let (t_ds, vid_ds, pid_ds) = vigem_target_ids(.DualSense)
+    assert(t_ds == VIGEM_TARGET_DS4 && vid_ds == 0x054Cu16 && pid_ds == 0x05C4u16)
+
+    // Pack XUSB 20-byte report
+    let st = planck.gamepad.State {
+        buttons: planck.gamepad.BUTTON_A | planck.gamepad.BUTTON_DPAD_UP | planck.gamepad.BUTTON_GUIDE,
+        lt: 128u8,
+        rt: 255u8,
+        lx: -32768i16,
+        ly: 32767i16,
+        rx: 1234i16,
+        ry: -5678i16,
+    }
+    let xusb = pack_xusb_submit_report(3u32, st)
+    assert(std.bytes.load_u32_le(xusb, 0u64) == 20u32)
+    assert(std.bytes.load_u32_le(xusb, 4u64) == 3u32)
+    assert(std.bytes.load_u16_le(xusb, 8u64) == (st.buttons & 0xFFFFu32).to_u16())
+    assert(xusb[10u64] == 128u8 && xusb[11u64] == 255u8)
+    assert(std.bytes.load_i16_le(xusb, 12u64) == -32768i16)
+    assert(std.bytes.load_i16_le(xusb, 14u64) == 32767i16)
+    assert(std.bytes.load_i16_le(xusb, 16u64) == 1234i16)
+    assert(std.bytes.load_i16_le(xusb, 18u64) == -5678i16)
+
+    // Pack DS4 20-byte report
+    let ds4 = pack_ds4_submit_report(4u32, st)
+    assert(std.bytes.load_u32_le(ds4, 0u64) == 20u32)
+    assert(std.bytes.load_u32_le(ds4, 4u64) == 4u32)
+    assert(ds4[8u64] == 0u8)   // lx = -32768 -> 0
+    assert(ds4[9u64] == 0u8)   // ly = +32767 -> ds4_axis=255 -> inverted 255-255 = 0
+    let ds4_btns = std.bytes.load_u16_le(ds4, 12u64)
+    assert((ds4_btns & 0x0Fu16) == 0u16) // DPad Up -> hat north = 0
+    assert((ds4_btns & planck.gamepad.DS4_CROSS) != 0u16)
+    assert((ds4_btns & planck.gamepad.DS4_TRIGGER_LEFT) != 0u16)
+    assert((ds4_btns & planck.gamepad.DS4_TRIGGER_RIGHT) != 0u16)
+    assert(ds4[14u64] == planck.gamepad.DS4_SPECIAL_PS)
+    assert(ds4[15u64] == 128u8 && ds4[16u64] == 255u8)
+
+    // Resubmit state machine
+    let rs = VigemResubmitState {}
+    rs.on_no_more_items(st, 1_000_000u64)
+    assert(!rs.is_settled() && rs.has_pending)
+    assert(rs.take_retry(500_000_000u64) is .Some(_))
+    rs.on_delivered()
+    assert(rs.is_settled())
+    rs.on_no_more_items(st, 1_000_000u64)
+    assert(rs.take_retry(1_001_000_001u64) is .None && rs.lost)
+
+    // VirtualPadStatus
+    let st_off = virtual_pad_status_win(false)
+    assert(!st_off.installed && !st_off.install_hint.is_empty())
+    let st_on = virtual_pad_status_win(true)
+    assert(st_on.installed && st_on.supported_types.len() == 2u64 && st_on.effective(.DualSense) is .Ds4)
+
+    // XInput -> RawState + Rumble + Battery Info
+    let xi = CXInputState {
+        packet: 9u32,
+        buttons: (planck.gamepad.BUTTON_A | planck.gamepad.BUTTON_DPAD_RIGHT).to_u16() | XINPUT_GUIDE_BIT,
+        lt: 64u8, rt: 200u8, lx: 1000i16, ly: 32767i16, rx: -500i16, ry: -32768i16,
+    }
+    let raw = xinput_state_to_raw(xi)
+    assert(raw.buttons.len() == 11u64 && raw.buttons[0u64] && raw.buttons[10u64]) // A & Guide
+    assert(raw.axes.len() == 6u64)
+    assert(raw.axes[0u64].value == 1000i32)
+    assert(raw.axes[1u64].value == -32768i32) // flipped +32767 -> -32768
+    assert(raw.axes[3u64].value == 32767i32)  // flipped -32768 -> +32767
+    assert(raw.axes[4u64].value == 64i32 && raw.axes[5u64].value == 200i32)
+    assert(raw.hats[0u64] == planck.gamepad.HAT_RIGHT)
+
+    let (lm, rm) = xinput_rumble_motors(255u8, 128u8)
+    assert(lm == 65535u16 && rm == 32896u16)
+
+    let info_w = xinput_info_to_controller(CXInputInfo {
+        slot: 1u32, subtype: 1u8, battery_type: 2u8, battery_level: 3u8, connected: 1u8,
+    })
+    assert(info_w.id == 1i32 && info_w.connection is .Wireless && info_w.battery_pct == 100i32)
+    let info_u = xinput_info_to_controller(CXInputInfo {
+        slot: 0u32, subtype: 1u8, battery_type: XINPUT_BATTERY_WIRED, battery_level: 0u8, connected: 1u8,
+    })
+    assert(info_u.connection is .Usb && info_u.battery_pct == -1i32)
+}
+
+test "Win32 clipboard UTF-8/UTF-16LE codec, secret exclusion, sequence tracker, and PNG/DIB" {
+    // Roundtrip ASCII + BMP accented + CJK + supplementary plane emoji (U+1F680 🚀)
+    let sample = "Hello café 日本語 🚀!"
+    let src_bytes: [u8] = sample
+    let u16_nul = utf8_to_utf16le_nul(src_bytes)
+    // Last two bytes must be NUL code unit
+    assert(u16_nul.len() >= 2u64)
+    assert(u16_nul[u16_nul.len() - 2u64] == 0u8 && u16_nul[u16_nul.len() - 1u64] == 0u8)
+    let back_bytes = utf16le_to_utf8(u16_nul.view_of())
+    assert(std.text.from_utf8_lossy(back_bytes.view_of()) == sample)
+
+    // Unpaired high surrogate -> U+FFFD (EF BF BD)
+    let bad_surr: [u8; 4] = [0x00u8, 0xD8u8, 0x41u8, 0x00u8]
+    let dec_surr = utf16le_to_utf8(bad_surr)
+    assert(dec_surr.len() == 4u64 && dec_surr[0u64] == 0xEFu8 && dec_surr[1u64] == 0xBFu8 && dec_surr[2u64] == 0xBDu8 && dec_surr[3u64] == 65u8)
+
+    // Password-manager secret filtering
+    assert(should_skip_clipboard(ClipboardSecretFlags { has_exclude_monitor: true }))
+    assert(should_skip_clipboard(ClipboardSecretFlags { has_viewer_ignore: true }))
+    assert(should_skip_clipboard(ClipboardSecretFlags { has_can_include_history: true, can_include_history_dword: 0u32 }))
+    assert(!should_skip_clipboard(ClipboardSecretFlags { has_can_include_history: true, can_include_history_dword: 1u32 }))
+    assert(!should_skip_clipboard(ClipboardSecretFlags {}))
+
+    // Sequence tracker & retry backoff cap at 1000 ms
+    let tr = ClipboardSeqTracker.new(10u32)
+    assert(!tr.is_new_change(10u32))
+    assert(tr.is_new_change(11u32))
+    assert(tr.next_busy_retry_ms() == 50u32)
+    assert(tr.next_busy_retry_ms() == 100u32)
+    assert(tr.next_busy_retry_ms() == 200u32)
+    assert(tr.next_busy_retry_ms() == 400u32)
+    assert(tr.next_busy_retry_ms() == 800u32)
+    assert(tr.next_busy_retry_ms() == 1000u32)
+    assert(tr.next_busy_retry_ms() == 1000u32)
+    tr.record_seq(11u32)
+    assert(!tr.is_new_change(11u32) && tr.retry_delay_ms == 50u32)
+
+    // Text payload decode + oversize preservation
+    let item_txt = decode_win_clipboard_payload(WIN_CLIP_FMT_TEXT, u16_nul.view_of(), u16_nul.len())
+    assert(item_txt is .Some(_))
+    if item_txt is .Some(it) {
+        assert(it.format is .Text && std.text.from_utf8_lossy(it.data.view_of()) == sample)
+    }
+    let big_txt = decode_win_clipboard_payload(WIN_CLIP_FMT_TEXT, [], planck.clipboard.MAX_SIZE + 5u64)
+    assert(big_txt is .Some(_))
+    if big_txt is .Some(it) {
+        assert(it.too_large() && it.data.is_empty())
+    }
+
+    // PNG -> CF_DIB write plan -> CF_DIB decode back to PNG
+    let img = planck.clipboard.RgbaImage {
+        width: 2u32, height: 2u32,
+        pixels: [
+            255u8, 0u8, 0u8, 255u8,   0u8, 255u8, 0u8, 255u8,
+            0u8, 0u8, 255u8, 255u8,   255u8, 255u8, 255u8, 255u8,
+        ],
+    }
+    let png: Vec<u8> = match try planck.clipboard.encode_png_rgba(img) {
+        .Ok(p) => p
+        .Err(_) => { assert(false); [] }
+    }
+    let plan = match try prepare_win_clipboard_write(planck.clipboard.Item.new(.Png, move png)) {
+        .Ok(p) => p
+        .Err(_) => { assert(false); WinClipboardWritePlan { format: .Png, primary: [], secondary_dib: [] } }
+    }
+    assert(!plan.primary.is_empty() && plan.secondary_dib.len() == 40u64 + 16u64)
+    let from_dib = decode_win_clipboard_payload(WIN_CLIP_FMT_DIB, plan.secondary_dib.view_of(), plan.secondary_dib.len())
+    assert(from_dib is .Some(_))
+    if from_dib is .Some(it) {
+        assert(it.format is .Png && !it.data.is_empty())
+    }
+}
+
+test "Windows D3D11/DXGI player routing, DPI scaling, tearing flags, and encoder API names" {
+    assert(COMPOSE_UNDER_UI)
+    assert(win_nominal_period_ns() == 0i64)
+    assert(select_win_decoder_route(.PyroWave) is .PyroWaveD3D11)
+    assert(select_win_decoder_route(.Hevc) is .MediaFoundationD3D11)
+    assert(select_win_decoder_route(.Av1) is .MediaFoundationD3D11)
+
+    assert(win_encoder_api_name(planck.gpu.Vendor.nvidia()) is .Some("NVENC"))
+    assert(win_encoder_api_name(planck.gpu.Vendor.amd()) is .Some("AMF"))
+    assert(win_encoder_api_name(planck.gpu.Vendor.intel()) is .Some("Quick Sync"))
+    assert(win_encoder_api_name(planck.gpu.Vendor.apple()) is .None)
+
+    let (w96, h96) = window_pixels_from_dpi(1280i32, 720i32, 0u32)
+    assert(w96 == 1280i32 && h96 == 720i32)
+    let (w144, h144) = window_pixels_from_dpi(1280i32, 720i32, 144u32)
+    assert(w144 == 1920i32 && h144 == 1080i32)
+    let (w192, h192) = window_pixels_from_dpi(1000i32, 500i32, 192u32)
+    assert(w192 == 2000i32 && h192 == 1000i32)
+
+    let (sc1, pr1) = win_present_flags(WinPresentMode { allow_tearing: true, composite: false })
+    assert(sc1 == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING && pr1 == DXGI_PRESENT_ALLOW_TEARING)
+    let (sc2, pr2) = win_present_flags(WinPresentMode { allow_tearing: true, composite: true })
+    assert(sc2 == 0u32 && pr2 == 0u32)
+    let (sc3, pr3) = win_present_flags(WinPresentMode { allow_tearing: false, composite: false })
+    assert(sc3 == 0u32 && pr3 == 0u32)
+}
+
+test "Milestone 2 FFI stubs return UnsupportedPlatform on non-Windows" {
+    provide { Native } {
+        // Input + SAS + Hook + Pointer
+        let inj = SendInputInjector.new()
+        let key_ev = planck.input.Event {
+            kind: .Key,
+            key: planck.input.KeyEvent { usage: planck.input.KEY_A, pressed: true },
+        }
+        assert((try inj.inject(key_ev, 1_000u64)) is .Err(.UnsupportedPlatform { .. }))
+        inj.trace_enabled = true
+        let move_ev = planck.input.Event {
+            kind: .MouseMoveRel,
+            mouse_rel: planck.input.MouseMoveRel { dx: 5i16, dy: -3i16 },
+        }
+        assert((try inj.inject(move_ev, 2_000u64)) is .Err(.UnsupportedPlatform { .. }))
+        assert(inj.trace_log.len() == 1u64 && inj.trace_log[0u64].dx == 5i32)
+        inj.close()
+        assert((try inj.inject(key_ev, 3_000u64)) is .Err(.Closed))
+
+        assert((try send_sas()) is .Err(.UnsupportedPlatform { .. }))
+        match try WinKeyHook.open(1u64) {
+            .Ok(h) => { WinKeyHook.close(move h); assert(false) }
+            .Err(e) => assert(e is .UnsupportedPlatform { .. })
+        }
+        assert((try clip_cursor(.None)) is .Err(.UnsupportedPlatform { .. }))
+        assert((try set_cursor_pos(10i32, 20i32)) is .Err(.UnsupportedPlatform { .. }))
+        assert((try show_cursor(true)) is .Err(.UnsupportedPlatform { .. }))
+
+        // Gamepad (ViGEmBus & XInput)
+        assert((try virtual_pad_status()) is .Err(.UnsupportedPlatform { .. }))
+        match try VigemBus.open() {
+            .Ok(b) => { VigemBus.close(move b); assert(false) }
+            .Err(e) => assert(e is .UnsupportedPlatform { .. })
+        }
+        match try XInputCapture.open() {
+            .Ok(x) => { XInputCapture.close(move x); assert(false) }
+            .Err(e) => assert(e is .UnsupportedPlatform { .. })
+        }
+
+        // Clipboard
+        match try WinClipboard.open() {
+            .Ok(c) => { WinClipboard.close(move c); assert(false) }
+            .Err(e) => assert(e is .UnsupportedPlatform { .. })
+        }
+
+        // Player
+        match try WinPlayerSurface.open(1u64, true) {
+            .Ok(p) => { WinPlayerSurface.close(move p); assert(false) }
+            .Err(e) => assert(e is .UnsupportedPlatform { .. })
+        }
+        assert((try window_dpi(1u64)) is .Err(.UnsupportedPlatform { .. }))
+    }
+}

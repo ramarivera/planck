@@ -1,0 +1,356 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// Windows power management (`SetThreadExecutionState`, `LockWorkStation`),
+/// network interface link classification (`GetAdaptersAddresses`), NVIDIA DRS
+/// GPU high-performance power guard (`nvapi64.dll`), thread input-desktop sync
+/// (`OpenInputDesktop`/`SetThreadDesktop`), and Per-Monitor-V2 DPI awareness.
+///
+/// Ported from `pkg/power/power_windows.go`, `pkg/linkinfo/link_windows.go`,
+/// `pkg/gpu/power_windows.go`, and `internal/win/desktop.go`.
+namespace planck.win_io
+
+// --- Power constants (`pkg/power/power_windows.go`) ---
+pub const ES_SYSTEM_REQUIRED: u32 = 0x00000001u32
+pub const ES_DISPLAY_REQUIRED: u32 = 0x00000002u32
+pub const ES_CONTINUOUS: u32 = 0x80000000u32
+pub const ES_KEEP_AWAKE_FLAGS: u32 = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+
+// --- LinkInfo constants (`pkg/linkinfo/link_windows.go`) ---
+pub const IF_TYPE_ETHERNET_CSMACD: u32 = 6u32
+pub const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24u32
+pub const IF_TYPE_IEEE80211: u32 = 71u32
+pub const IF_TYPE_TUNNEL: u32 = 131u32
+pub const LINK_SPEED_UNKNOWN: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+// --- NVIDIA DRS GPU Power constants (`pkg/gpu/power_windows.go`) ---
+pub const NVAPI_OK: i32 = 0i32
+pub const NVAPI_SETTING_NOT_FOUND: i32 = -160i32
+pub const NVAPI_PROFILE_NOT_FOUND: i32 = -163i32
+pub const NVAPI_EXECUTABLE_MISSING: i32 = -166i32
+pub const NVAPI_PREFERRED_PSTATE_ID: u32 = 0x1057EB71u32
+pub const NVAPI_PREFERRED_PSTATE_PREF_MAX: u32 = 1u32
+pub const NVAPI_POWER_PROFILE_NAME: str = "Planck"
+pub const NVAPI_SIZE_DRS_SETTING: u32 = 12320u32
+pub const NVAPI_SIZE_DRS_PROFILE: u32 = 4116u32
+pub const NVAPI_SIZE_DRS_APPLICATION: u32 = 12296u32
+
+/// Overflow-safe conversion of `QueryPerformanceCounter` ticks to nanoseconds.
+pub fn qpc_ticks_to_ns(ticks: u64, freq: u64) -> i64 {
+    if freq == 0u64 {
+        return 0i64
+    }
+    let whole_secs = ticks / freq
+    let rem = ticks % freq
+    (whole_secs * 1_000_000_000u64 + (rem * 1_000_000_000u64) / freq).to_i64()
+}
+
+/// Encodes an NVAPI versioned struct tag (`size | (version << 16)`).
+@inline
+pub fn nv_struct_version(size: u32, version: u32) -> u32 {
+    size | (version << 16u32)
+}
+
+/// Linear guard keeping Windows awake on a dedicated thread holding
+/// `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)`.
+pub linear struct WakeGuard {
+    priv ptr: std.ffi.MutPtr<u8>,
+    priv released: bool,
+}
+
+/// Keeps the Windows machine and display awake until `release` or `close`.
+pub fn keep_awake(keep_display: bool) -> WakeGuard needs { Native } fails { Error } {
+    let flags = if keep_display {
+        ES_KEEP_AWAKE_FLAGS
+    } else {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    }
+    let err_code: i32 = 0i32
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let opt = Native.power_keep_awake(
+        flags,
+        mut err_code,
+        mut win32_err,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    let .Some(ptr) = opt else {
+        fail error_from_sys(err_code, win32_err, "power_keep_awake", err_buf.view_of())
+    }
+    WakeGuard { ptr, released: false }
+}
+
+/// Releases the wake guard early without consuming it (idempotent).
+pub fn WakeGuard.release(mut g: WakeGuard) needs { Native } {
+    if g.released {
+        return
+    }
+    g.released = true
+    Native.power_release_awake(g.ptr)
+}
+
+/// Releases the wake guard if still active and consumes the linear handle.
+pub fn WakeGuard.close(move g: WakeGuard) needs { Native } {
+    let WakeGuard { ptr, released } = move g
+    if !released {
+        Native.power_release_awake(ptr)
+    }
+}
+
+/// Locks the Windows workstation (`LockWorkStation`, equivalent to Win+L).
+pub fn lock_screen() needs { Native } fails { Error } {
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.power_lock_screen(mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "power_lock_screen", err_buf.view_of())
+    }
+}
+
+/// Moves the calling OS thread onto the currently active input desktop
+/// (`Default` normally, `Winlogon` during UAC/lock screen when running as LocalSystem).
+pub fn sync_thread_desktop() needs { Native } fails { Error } {
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.sync_thread_desktop(mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "sync_thread_desktop", err_buf.view_of())
+    }
+}
+
+/// Linear guard holding the previous Win32 thread DPI awareness context.
+pub linear struct DpiAwarenessGuard {
+    pub prev_ctx: u64,
+    priv restored: bool,
+}
+
+/// Enters `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` on the calling thread.
+pub fn enter_per_monitor_dpi() -> DpiAwarenessGuard needs { Native } fails { Error } {
+    let prev: u64 = 0u64
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.dpi_enter_per_monitor_v2(
+        mut prev,
+        mut win32_err,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "dpi_enter_per_monitor_v2", err_buf.view_of())
+    }
+    DpiAwarenessGuard { prev_ctx: prev, restored: false }
+}
+
+/// Restores the prior DPI awareness context and consumes the guard.
+pub fn DpiAwarenessGuard.close(move g: DpiAwarenessGuard) needs { Native } {
+    let DpiAwarenessGuard { prev_ctx, restored } = move g
+    if !restored && prev_ctx != 0u64 {
+        let win32_err: u32 = 0u32
+        let err_buf = std.bytes.Bytes.zeroed(256u64)
+        let _ = Native.dpi_restore(prev_ctx, mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+    }
+}
+
+// --- LinkInfo classification (`pkg/linkinfo/link_windows.go`) ---
+
+/// Classifies a Windows `IP_ADAPTER_ADDRESSES` record into `planck.defaults.Link`:
+/// - `IfType == 6` (`IF_TYPE_ETHERNET_CSMACD`) is wired; `71` (Wi-Fi) and others are not
+/// - link speed is `min(tx_bps, rx_bps)`, treating `LINK_SPEED_UNKNOWN` (`^uint64(0)`) as `0`
+/// - `speed_mbps = speed / 1_000_000`
+pub fn classify_win_link(if_type: u32, tx_bps: u64, rx_bps: u64) -> planck.defaults.Link {
+    let raw = if tx_bps < rx_bps { tx_bps } else { rx_bps }
+    let speed = if raw == LINK_SPEED_UNKNOWN { 0u64 } else { raw }
+    planck.defaults.Link {
+        wired: if_type == IF_TYPE_ETHERNET_CSMACD,
+        speed_mbps: (speed / 1_000_000u64).to_i64(),
+    }
+}
+
+/// Converts a C-ABI `CWinLinkInfo` into `planck.linkinfo.InterfaceInfo`.
+pub fn interface_info_from_c(c: CWinLinkInfo) -> planck.linkinfo.InterfaceInfo {
+    let name = fixed_cstr(c.name, c.name_len.to_u64())
+    let link = classify_win_link(c.if_type, c.tx_link_speed_bps, c.rx_link_speed_bps)
+    let mtu = c.mtu.to_i64()
+    planck.linkinfo.InterfaceInfo {
+        name,
+        link,
+        mtu,
+        lan_datagram: link.wired && mtu >= planck.linkinfo.LAN_DATAGRAM_MIN_MTU,
+    }
+}
+
+/// Probes a Windows network adapter by its IPv4 or IPv6 interface index.
+pub fn probe_interface_by_index(if_index: u32) -> planck.linkinfo.InterfaceInfo needs { Native } fails { Error } {
+    if if_index == 0u32 {
+        fail Error.InvalidArg { detail: "linkinfo: interface index must be non-zero" }
+    }
+    let info = CWinLinkInfo {}
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.link_probe_index(
+        if_index,
+        mut info,
+        mut win32_err,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "link_probe_index", err_buf.view_of())
+    }
+    interface_info_from_c(info)
+}
+
+/// Lists all Windows network adapters returned by `GetAdaptersAddresses`.
+pub fn list_interfaces() -> Vec<planck.linkinfo.InterfaceInfo> needs { Native } fails { Error } {
+    let raw: Vec<CWinLinkInfo> = Vec.with_capacity(64u64)
+    for _ in 0u64..64u64 {
+        raw.push(CWinLinkInfo {})
+    }
+    let count = std.ffi.CSize.from_u64(0u64)
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.link_list_adapters(
+        mut raw.view_of_mut(),
+        mut count,
+        mut win32_err,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "link_list_adapters", err_buf.view_of())
+    }
+    let n = count.to_u64()
+    let lim = if n <= 64u64 { n } else { 64u64 }
+    let out: Vec<planck.linkinfo.InterfaceInfo> = Vec.with_capacity(lim)
+    for i in 0u64..lim {
+        out.push(interface_info_from_c(raw[i]))
+    }
+    out
+}
+
+/// Resolves the Windows network adapter that routes to `remote` using `GetBestInterfaceEx`
+/// + `GetAdaptersAddresses`.
+pub fn route_interface(remote: std.sys.IpAddr) -> planck.linkinfo.InterfaceInfo needs { Native } fails { Error } {
+    let clean = planck.linkinfo.unmap_ip(remote)
+    let info = CWinLinkInfo {}
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = match clean {
+        .V4(v4) => {
+            let octs: [u8; 4] = v4.octets()
+            Native.link_route_for_addr(0u32, octs, mut info, mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+        }
+        .V6(v6) => {
+            let octs: [u8; 16] = v6.octets()
+            Native.link_route_for_addr(1u32, octs, mut info, mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+        }
+    }
+    if rc != RC_OK {
+        fail error_from_sys(rc, win32_err, "link_route_for_addr", err_buf.view_of())
+    }
+    interface_info_from_c(info)
+}
+
+// --- NVIDIA DRS GPU Power Guard (`pkg/gpu/power_windows.go`) ---
+
+/// High-performance power guard outcome.
+@derive(Copy, Eq, Show)
+pub enum GpuPowerMode {
+    NotNeeded,
+    MaxPerformance,
+}
+
+/// Reports whether a GPU adapter needs the Windows NVIDIA DRS P-state profile.
+@inline
+pub fn adapter_needs_drs_power_guard(adapter: planck.gpu.Adapter) -> bool {
+    adapter.vendor.id == planck.gpu.VENDOR_NVIDIA
+}
+
+/// Linear guard holding an NVIDIA DRS profile adjustment (`PREFERRED_PSTATE = PREF_MAX`).
+pub linear struct GpuPowerGuard {
+    pub mode: GpuPowerMode,
+    pub executable: str,
+    priv ptr: Option<std.ffi.MutPtr<u8>>,
+    priv restored: bool,
+}
+
+/// Acquires `PREFERRED_PSTATE = PREF_MAX` for `exe_name` on NVIDIA adapters
+/// via `nvapi64.dll`. Non-NVIDIA adapters immediately succeed with `.NotNeeded`.
+pub fn acquire_gpu_high_perf(
+    adapter: planck.gpu.Adapter,
+    exe_name: str,
+) -> GpuPowerGuard needs { Native } fails { Error } {
+    if !adapter_needs_drs_power_guard(adapter) {
+        return GpuPowerGuard {
+            mode: .NotNeeded,
+            executable: exe_name.clone(),
+            ptr: .None,
+            restored: true,
+        }
+    }
+    if exe_name.is_empty() {
+        fail Error.InvalidArg { detail: "gpu: executable name must be non-empty for DRS profile" }
+    }
+    let exe_bytes: [u8] = exe_name
+    let err_code: i32 = 0i32
+    let nv_status: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let opt = Native.gpu_drs_acquire(
+        exe_bytes,
+        mut err_code,
+        mut nv_status,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    let .Some(ptr) = opt else {
+        if err_code == RC_ERR_UNSUPPORTED {
+            fail Error.UnsupportedPlatform { op: "gpu_drs_acquire" }
+        }
+        fail Error.Backend {
+            code: nv_status,
+            detail: cstr_to_str(err_buf.view_of()),
+        }
+    }
+    GpuPowerGuard {
+        mode: .MaxPerformance,
+        executable: exe_name.clone(),
+        ptr: .Some(ptr),
+        restored: false,
+    }
+}
+
+/// Restores the NVIDIA DRS profile setting and consumes the linear guard.
+pub fn GpuPowerGuard.close(move g: GpuPowerGuard) needs { Native } {
+    let GpuPowerGuard { mode: _, executable: _, ptr, restored } = move g
+    if !restored {
+        if ptr is .Some(p) {
+            let nv_status: i32 = 0i32
+            let err_buf = std.bytes.Bytes.zeroed(256u64)
+            let _ = Native.gpu_drs_release(p, mut nv_status, mut err_buf.slice_mut(0u64, 256u64))
+        }
+    }
+}
+
+/// Reads the current NVIDIA DRS `PREFERRED_PSTATE` setting for `exe_name`.
+pub fn read_gpu_pstate(exe_name: str) -> (u32, bool) needs { Native } fails { Error } {
+    if exe_name.is_empty() {
+        fail Error.InvalidArg { detail: "gpu: executable name must be non-empty" }
+    }
+    let exe_bytes: [u8] = exe_name
+    let value: u32 = 0u32
+    let is_set: u32 = 0u32
+    let nv_status: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.gpu_drs_read_pstate(
+        exe_bytes,
+        mut value,
+        mut is_set,
+        mut nv_status,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        if rc == RC_ERR_UNSUPPORTED {
+            fail Error.UnsupportedPlatform { op: "gpu_drs_read_pstate" }
+        }
+        fail Error.Backend {
+            code: nv_status,
+            detail: cstr_to_str(err_buf.view_of()),
+        }
+    }
+    (value, is_set != 0u32)
+}

@@ -1,0 +1,381 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// Windows clipboard listener (`WM_CLIPBOARDUPDATE` message-only window),
+/// sequence-number deduplication, password-manager secret exclusion, full
+/// UTF-8 <-> UTF-16LE conversion, and PNG/CF_DIB interop.
+///
+/// Ported from `pkg/clipboard/clipboard_windows.go`.
+namespace planck.win_io
+
+pub const CF_DIB: u32 = 8u32
+pub const CF_UNICODETEXT: u32 = 13u32
+pub const CF_DIBV5: u32 = 17u32
+
+/// Internal FFI format tags matching `PLANCK_WIN_CLIP_FMT_*`.
+pub const WIN_CLIP_FMT_TEXT: u32 = 1u32
+pub const WIN_CLIP_FMT_PNG: u32 = 2u32
+pub const WIN_CLIP_FMT_DIB: u32 = 3u32
+
+/// Registered Windows clipboard format names honored for secret filtering & PNG.
+pub const CLIP_FMT_EXCLUDE_MONITOR: str = "ExcludeClipboardContentFromMonitorProcessing"
+pub const CLIP_FMT_CAN_INCLUDE_HISTORY: str = "CanIncludeInClipboardHistory"
+pub const CLIP_FMT_VIEWER_IGNORE: str = "Clipboard Viewer Ignore"
+pub const CLIP_FMT_PNG_NAME: str = "PNG"
+
+/// Maximum DIB byte size allowed for clipboard image reads (`4 * MAX_PIXELS + 1024`).
+pub const MAX_DIB_BYTES: u64 = 4u64 * planck.clipboard.MAX_PIXELS + 1024u64
+
+pub const CLIP_RETRY_INITIAL_MS: u32 = 50u32
+pub const CLIP_RETRY_MAX_MS: u32 = 1000u32
+
+/// Password-manager secret-format flags observed on the open Windows clipboard.
+@derive(Copy, Eq, Show)
+pub struct ClipboardSecretFlags {
+    pub has_exclude_monitor: bool = false,
+    pub has_viewer_ignore: bool = false,
+    pub has_can_include_history: bool = false,
+    pub can_include_history_dword: u32 = 1u32,
+}
+
+/// Reports whether the clipboard holds a secret that Planck must never sync
+/// (`pkg/clipboard/clipboard_windows.go:readOpen`).
+pub fn should_skip_clipboard(f: ClipboardSecretFlags) -> bool {
+    if f.has_exclude_monitor || f.has_viewer_ignore {
+        return true
+    }
+    f.has_can_include_history && f.can_include_history_dword == 0u32
+}
+
+/// Tracks `GetClipboardSequenceNumber` and busy-clipboard retry backoff
+/// (`50 -> 100 -> 200 -> 400 -> 800 -> 1000 ms`).
+@derive(Copy, Eq, Show)
+pub struct ClipboardSeqTracker {
+    pub last_seq: u32 = 0u32,
+    pub retry_delay_ms: u32 = CLIP_RETRY_INITIAL_MS,
+}
+
+pub fn ClipboardSeqTracker.new(initial_seq: u32) -> ClipboardSeqTracker {
+    ClipboardSeqTracker { last_seq: initial_seq, retry_delay_ms: CLIP_RETRY_INITIAL_MS }
+}
+
+/// Returns `true` when `seq` differs from `last_seq` (i.e. an external change).
+pub fn ClipboardSeqTracker.is_new_change(t: ClipboardSeqTracker, seq: u32) -> bool {
+    seq != t.last_seq
+}
+
+/// Resets backoff on a fresh `WM_CLIPBOARDUPDATE` notification.
+pub fn ClipboardSeqTracker.on_update_event(mut t: ClipboardSeqTracker) {
+    t.retry_delay_ms = CLIP_RETRY_INITIAL_MS
+}
+
+/// Records a completed read or Planck's own write so it is not re-dispatched.
+pub fn ClipboardSeqTracker.record_seq(mut t: ClipboardSeqTracker, seq: u32) {
+    t.last_seq = seq
+    t.retry_delay_ms = CLIP_RETRY_INITIAL_MS
+}
+
+/// Returns the current retry delay and doubles it up to `CLIP_RETRY_MAX_MS`.
+pub fn ClipboardSeqTracker.next_busy_retry_ms(mut t: ClipboardSeqTracker) -> u32 {
+    let cur = t.retry_delay_ms
+    let doubled = cur * 2u32
+    t.retry_delay_ms = if doubled > CLIP_RETRY_MAX_MS { CLIP_RETRY_MAX_MS } else { doubled }
+    cur
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Encodes UTF-8 bytes into NUL-terminated UTF-16LE bytes for Win32 `CF_UNICODETEXT`
+/// (handles BMP, surrogate pairs for U+10000..U+10FFFF, and U+FFFD for invalid UTF-8).
+pub fn utf8_to_utf16le_nul(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() * 2u64 + 2u64)
+    let i: u64 = 0u64
+    let n = src.len()
+    while i < n {
+        let b0 = src[i]
+        let cp: u32 = 0xFFFDu32
+        if b0 < 0x80u8 {
+            cp = b0.to_u32()
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n && (src[i + 1u64] & 0xC0u8) == 0x80u8 {
+            let v = ((b0 & 0x1Fu8).to_u32() << 6u32) | (src[i + 1u64] & 0x3Fu8).to_u32()
+            cp = if v >= 0x80u32 { v } else { 0xFFFDu32 }
+            i += 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8
+            && i + 2u64 < n
+            && (src[i + 1u64] & 0xC0u8) == 0x80u8
+            && (src[i + 2u64] & 0xC0u8) == 0x80u8
+        {
+            let v = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((src[i + 1u64] & 0x3Fu8).to_u32() << 6u32)
+                | (src[i + 2u64] & 0x3Fu8).to_u32()
+            cp = if v >= 0x800u32 && !(v >= 0xD800u32 && v <= 0xDFFFu32) { v } else { 0xFFFDu32 }
+            i += 3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8
+            && i + 3u64 < n
+            && (src[i + 1u64] & 0xC0u8) == 0x80u8
+            && (src[i + 2u64] & 0xC0u8) == 0x80u8
+            && (src[i + 3u64] & 0xC0u8) == 0x80u8
+        {
+            let v = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((src[i + 1u64] & 0x3Fu8).to_u32() << 12u32)
+                | ((src[i + 2u64] & 0x3Fu8).to_u32() << 6u32)
+                | (src[i + 3u64] & 0x3Fu8).to_u32()
+            cp = if v >= 0x10000u32 && v <= 0x10FFFFu32 { v } else { 0xFFFDu32 }
+            i += 4u64
+        } else {
+            i += 1u64
+        }
+
+        if cp <= 0xFFFFu32 {
+            push_u16_le(mut out, cp.to_u16())
+        } else {
+            let u = cp - 0x10000u32
+            let hi = (0xD800u32 + (u >> 10u32)).to_u16()
+            let lo = (0xDC00u32 + (u & 0x3FFu32)).to_u16()
+            push_u16_le(mut out, hi)
+            push_u16_le(mut out, lo)
+        }
+    }
+    push_u16_le(mut out, 0u16)
+    out
+}
+
+/// Decodes UTF-16LE bytes (stopping at the first NUL code unit) into UTF-8 bytes,
+/// matching Go's `utf16.Decode` with surrogate pair handling and U+FFFD replacement.
+pub fn utf16le_to_utf8(raw: [u8]) -> Vec<u8> {
+    let units = raw.len() / 2u64
+    let out: Vec<u8> = Vec.with_capacity(units)
+    let i: u64 = 0u64
+    while i < units {
+        let u = std.bytes.load_u16_le(raw, i * 2u64).to_u32()
+        if u == 0u32 {
+            break
+        }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if i + 1u64 < units {
+                let lo = std.bytes.load_u16_le(raw, (i + 1u64) * 2u64).to_u32()
+                if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                    let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                    push_utf8_cp(mut out, cp)
+                    i += 2u64
+                    continue
+                }
+            }
+            push_utf8_cp(mut out, 0xFFFDu32)
+            i += 1u64
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            push_utf8_cp(mut out, 0xFFFDu32)
+            i += 1u64
+        } else {
+            push_utf8_cp(mut out, u)
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Converts a raw Windows clipboard payload into a canonical `planck.clipboard.Item`.
+/// Oversize payloads return an `Item` with `size > MAX_SIZE` and empty `data`.
+pub fn decode_win_clipboard_payload(
+    win_fmt: u32,
+    raw: [u8],
+    reported_size: u64,
+) -> Option<planck.clipboard.Item> {
+    if win_fmt == WIN_CLIP_FMT_TEXT {
+        if raw.is_empty() && reported_size > planck.clipboard.MAX_SIZE {
+            return .Some(planck.clipboard.Item { format: .Text, data: [], size: reported_size })
+        }
+        let text = utf16le_to_utf8(raw)
+        let sz = text.len()
+        if sz > planck.clipboard.MAX_SIZE {
+            return .Some(planck.clipboard.Item { format: .Text, data: [], size: sz })
+        }
+        return .Some(planck.clipboard.Item { format: .Text, data: text, size: sz })
+    }
+    if win_fmt == WIN_CLIP_FMT_PNG {
+        if raw.is_empty() && reported_size > planck.clipboard.MAX_SIZE {
+            return .Some(planck.clipboard.Item { format: .Png, data: [], size: reported_size })
+        }
+        if raw.len() > planck.clipboard.MAX_SIZE {
+            return .Some(planck.clipboard.Item { format: .Png, data: [], size: raw.len() })
+        }
+        let copy = Vec.with_capacity(raw.len())
+        for b in raw {
+            copy.push(b)
+        }
+        return .Some(planck.clipboard.Item { format: .Png, data: copy, size: raw.len() })
+    }
+    if win_fmt == WIN_CLIP_FMT_DIB {
+        if raw.is_empty() && reported_size > 0u64 {
+            return .Some(planck.clipboard.Item { format: .Png, data: [], size: reported_size })
+        }
+        let png_res = try planck.clipboard.dib_to_png(raw)
+        match move png_res {
+            .Ok(png) => {
+                let sz = png.len()
+                if sz > planck.clipboard.MAX_SIZE {
+                    return .Some(planck.clipboard.Item { format: .Png, data: [], size: sz })
+                }
+                return .Some(planck.clipboard.Item { format: .Png, data: png, size: sz })
+            }
+            .Err(_) => return .None
+        }
+    }
+    .None
+}
+
+/// Prepared Win32 clipboard write payload (UTF-16LE for text, or PNG + optional CF_DIB for image).
+@derive(Eq, Show)
+pub struct WinClipboardWritePlan {
+    pub format: planck.clipboard.Format,
+    pub primary: Vec<u8>,
+    pub secondary_dib: Vec<u8>,
+}
+
+/// Builds the Win32 clipboard write buffers for `item`, matching `board.Write`.
+pub fn prepare_win_clipboard_write(item: planck.clipboard.Item) -> WinClipboardWritePlan fails { Error } {
+    if item.data.len() > planck.clipboard.MAX_SIZE {
+        fail Error.TooLarge
+    }
+    match item.format {
+        .Text => WinClipboardWritePlan {
+            format: .Text,
+            primary: utf8_to_utf16le_nul(item.data.view_of()),
+            secondary_dib: [],
+        },
+        .Png => {
+            let dib: Vec<u8> = match try planck.clipboard.png_to_dib(item.data.view_of()) {
+                .Ok(d) => d
+                .Err(_) => []
+            }
+            WinClipboardWritePlan {
+                format: .Png,
+                primary: item.data.clone(),
+                secondary_dib: dib,
+            }
+        }
+        .Unknown(_) => fail Error.InvalidFormat { detail: "clipboard: unsupported format" },
+    }
+}
+
+/// Linear handle owning the Windows clipboard message-only window thread and
+/// sequence tracker.
+pub linear struct WinClipboard {
+    priv ptr: std.ffi.MutPtr<u8>,
+    pub seq: ClipboardSeqTracker,
+}
+
+pub fn WinClipboard.open() -> WinClipboard needs { Native } fails { Error } {
+    let err_code: i32 = 0i32
+    let win32_err: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let opt = Native.clip_open(mut err_code, mut win32_err, mut err_buf.slice_mut(0u64, 256u64))
+    let .Some(ptr) = opt else {
+        fail error_from_sys(err_code, win32_err, "clip_open", err_buf.view_of())
+    }
+    let init_seq: u32 = 0u32
+    let _ = Native.clip_sequence(ptr, mut init_seq)
+    WinClipboard { ptr, seq: ClipboardSeqTracker.new(init_seq) }
+}
+
+pub fn WinClipboard.sequence(b: WinClipboard) -> u32 needs { Native } fails { Error } {
+    let s: u32 = 0u32
+    let rc = Native.clip_sequence(b.ptr, mut s)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "clip_sequence", [])
+    }
+    s
+}
+
+/// Reads the current clipboard item (if non-secret and Text/PNG/DIB) via the
+/// owning message-window thread.
+pub fn WinClipboard.read(mut b: WinClipboard) -> Option<planck.clipboard.Item> needs { Native } fails { Error } {
+    let cap: u64 = 1024u64 * 1024u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let out_len = std.ffi.CSize.from_u64(0u64)
+    let reported: u64 = 0u64
+    let fmt: u32 = 0u32
+    let has_item: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.clip_read(
+        b.ptr, planck.clipboard.MAX_SIZE.to_u32(),
+        mut buf.slice_mut(0u64, cap), mut out_len, mut reported, mut fmt, mut has_item,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "clip_read", err_buf.view_of())
+    }
+    if has_item == 0u32 {
+        return .None
+    }
+    let cur_seq: u32 = 0u32
+    if Native.clip_sequence(b.ptr, mut cur_seq) == RC_OK {
+        b.seq.record_seq(cur_seq)
+    }
+    let n = out_len.to_u64()
+    let slice_lim = if n <= cap { n } else { cap }
+    decode_win_clipboard_payload(fmt, buf.view_of()[0u64..slice_lim], reported)
+}
+
+/// Writes `item` to the Windows clipboard and advances `seq` so the listener
+/// ignores Planck's own write.
+pub fn WinClipboard.write(mut b: WinClipboard, item: planck.clipboard.Item) needs { Native } fails { Error } {
+    let plan = prepare_win_clipboard_write(item)?
+    let seq_after: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = match plan.format {
+        .Text => Native.clip_write_text(
+            b.ptr, plan.primary.view_of(), mut seq_after, mut err_buf.slice_mut(0u64, 256u64),
+        )
+        .Png => Native.clip_write_image(
+            b.ptr, plan.primary.view_of(), plan.secondary_dib.view_of(),
+            mut seq_after, mut err_buf.slice_mut(0u64, 256u64),
+        )
+        .Unknown(_) => RC_ERR_FORMAT
+    }
+    if rc != RC_OK {
+        fail error_from_rc(rc, "clip_write", err_buf.view_of())
+    }
+    b.seq.record_seq(seq_after)
+}
+
+/// Waits up to `timeout_ms` for an external clipboard sequence change.
+pub fn WinClipboard.poll_changed(mut b: WinClipboard, timeout_ms: u32) -> bool needs { Native } fails { Error } {
+    let changed: u32 = 0u32
+    let cur_seq: u32 = 0u32
+    let rc = Native.clip_poll_changed(b.ptr, timeout_ms, mut changed, mut cur_seq)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "clip_poll_changed", [])
+    }
+    if changed != 0u32 && b.seq.is_new_change(cur_seq) {
+        b.seq.on_update_event()
+        return true
+    }
+    false
+}
+
+pub fn WinClipboard.close(move b: WinClipboard) needs { Native } {
+    let WinClipboard { ptr, seq: _ } = move b
+    Native.clip_close(ptr)
+}
