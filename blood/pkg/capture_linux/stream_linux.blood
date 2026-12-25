@@ -1,0 +1,181 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PipeWire ScreenCast stream consumer emitting `planck.capture.Frame` with
+/// zero-copy `DmaBuf` fd handoff (or MemFd/MemPtr fallback)
+/// (`pkg/capture/pipewire/stream_linux.go`).
+namespace planck.capture_linux
+
+priv const PW_NEGOTIATE_TIMEOUT_MS: u32 = 10000u32
+
+/// Reports the installed `libpipewire-0.3` runtime version string.
+pub fn pipewire_version() -> str needs { Native } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(64u64)
+    let len = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.pw_available(mut buf.slice_mut(0u64, 64u64), mut len)
+    if rc != SHIM_OK {
+        fail Error { kind: .Unsupported, detail: "pipewire: libpipewire-0.3 unavailable" }
+    }
+    std.text.from_utf8_lossy(buf.view_range(0u64, len.to_u64()))
+}
+
+/// Linear PipeWire capture stream backed by an active ScreenCast portal session.
+pub linear struct PipeWireSource {
+    priv cast: ScreenCastSession,
+    priv stream_ptr: std.ffi.MutPtr<u8>,
+    priv disp: planck.capture.Display,
+}
+
+/// Starts a ScreenCast portal session and connects a PipeWire video stream to
+/// it, negotiating linear DMA-BUFs first and falling back to shared memory.
+pub fn PipeWireSource.open(fps: u32) -> PipeWireSource needs { std.sys.Fs, std.sys.Env, Native } fails { Error } {
+    let _ = pipewire_version()?
+    let cast = ScreenCastSession.start()?
+    let w: u32 = if cast.w > 0i32 && cast.h > 0i32 { cast.w.to_u32() } else { 1920u32 }
+    let h: u32 = if cast.w > 0i32 && cast.h > 0i32 { cast.h.to_u32() } else { 1080u32 }
+    let target_fps: u32 = if fps > 0u32 { fps } else { 1u32 }
+
+    let mods: [i64; 1] = [planck.capture.MODIFIER_LINEAR.to_i64()]
+    let empty_mods: Vec<i64> = []
+    let p_dmabuf = enum_format(w, h, target_fps, mods)
+    let p_shm = enum_format(w, h, target_fps, empty_mods.view_of())
+
+    let neg_w: u32 = 0u32
+    let neg_h: u32 = 0u32
+    let neg_fourcc: u32 = 0u32
+    let neg_mod: u64 = 0u64
+    let neg_has_mod: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+
+    let opened = Native.pw_stream_open(
+        cast.pw_fd,
+        cast.node_id,
+        p_dmabuf.view_of(),
+        p_shm.view_of(),
+        PW_NEGOTIATE_TIMEOUT_MS,
+        mut neg_w,
+        mut neg_h,
+        mut neg_fourcc,
+        mut neg_mod,
+        mut neg_has_mod,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    let .Some(stream_ptr) = opened else {
+        cast.close()
+        let msg = cstr_buf_to_str(err_buf.view_of())
+        fail Error { kind: .Backend, detail: if msg.is_empty() { "pipewire: stream open failed" } else { msg } }
+    }
+
+    let refresh_hz = if fps >= 60u32 { fps.to_f64() } else { 60.0 }
+    let disp = planck.capture.Display {
+        id: "portal",
+        name: "Portal screen",
+        adapter: planck.gpu.Adapter.empty(),
+        x: cast.x,
+        y: cast.y,
+        width: neg_w,
+        height: neg_h,
+        refresh: refresh_hz,
+        hdr: false,
+        primary: true,
+    }
+    PipeWireSource {
+        cast: move cast,
+        stream_ptr,
+        disp: move disp,
+    }
+}
+
+pub fn PipeWireSource.display(s: PipeWireSource) -> planck.capture.Display {
+    clone_display(s.disp)
+}
+
+/// Waits up to `timeout_ns` for the compositor's next frame.
+/// When PipeWire delivers `SPA_DATA_DmaBuf`, `dmabuf.has_fds()` is true with
+/// zero-copy DMA-BUF file descriptors; otherwise `dmabuf.memory` is true and
+/// `cpu_addr` points to the mapped plane.
+pub fn PipeWireSource.next(s: PipeWireSource, timeout_ns: u64) -> CapturedFrame needs { Native } fails { Error } {
+    let timeout_ms: u32 = if timeout_ns == 0u64 {
+        0u32
+    } else {
+        let ms = (timeout_ns + 999999u64) / 1000000u64
+        if ms > 0xffffffffu64 { 0xffffffffu32 } else { ms.to_u32() }
+    }
+    let fourcc: u32 = 0u32
+    let modifier: u64 = 0u64
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let planes: u32 = 0u32
+    let fds = [-1i32; 4]
+    let offsets = [0u32; 4]
+    let pitches = [0u32; 4]
+    let memory: u32 = 0u32
+    let serial: u64 = 0u64
+    let cpu_addr: u64 = 0u64
+    let presented_ns: u64 = 0u64
+    let acquired_ns: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+
+    let rc = Native.pw_stream_next(
+        s.stream_ptr,
+        timeout_ms,
+        mut fourcc,
+        mut modifier,
+        mut width,
+        mut height,
+        mut planes,
+        mut fds,
+        mut offsets,
+        mut pitches,
+        mut memory,
+        mut serial,
+        mut cpu_addr,
+        mut presented_ns,
+        mut acquired_ns,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, cstr_buf_to_str(err_buf.view_of()), "capture: no new frame")
+    }
+    let dmabuf = planck.capture.DmaBuf {
+        fourcc,
+        modifier,
+        width,
+        height,
+        planes,
+        fds,
+        offsets,
+        pitches,
+        memory: memory != 0u32,
+        serial,
+    }
+    let surface_handle = if dmabuf.has_fds() { serial } else { cpu_addr }
+    let frame = planck.capture.Frame {
+        surface: surface_handle,
+        adapter: planck.gpu.Luid.zero(),
+        format: .Bgra8,
+        width,
+        height,
+        hdr: false,
+        presented_ns,
+        acquired_ns,
+        dirty: [],
+    }
+    CapturedFrame {
+        frame,
+        dmabuf,
+        cpu_addr,
+    }
+}
+
+/// Returns the currently held PipeWire buffer back to the stream pool.
+pub fn PipeWireSource.release(s: PipeWireSource) needs { Native } {
+    let _ = Native.pw_stream_release(s.stream_ptr)
+}
+
+/// Stops the PipeWire loop thread and closes the ScreenCast portal session.
+pub fn PipeWireSource.close(move s: PipeWireSource) needs { Native } {
+    let PipeWireSource { cast, stream_ptr, disp: _ } = move s
+    Native.pw_stream_close(stream_ptr)
+    cast.close()
+}

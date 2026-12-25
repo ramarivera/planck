@@ -1,0 +1,282 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood SPA POD builder and parser matching `pkg/capture/pipewire/pod.go`
+/// and `libspa`'s `spa_pod_builder` binary wire layout.
+namespace planck.capture_linux
+
+// SPA POD types and keys (`spa/utils/type.h`, `spa/param/`).
+pub const POD_ID: u32 = 3u32
+pub const POD_INT: u32 = 4u32
+pub const POD_LONG: u32 = 5u32
+pub const POD_RECTANGLE: u32 = 10u32
+pub const POD_FRACTION: u32 = 11u32
+pub const POD_OBJECT: u32 = 15u32
+pub const POD_CHOICE: u32 = 19u32
+
+pub const OBJECT_FORMAT: u32 = 0x40003u32
+pub const OBJECT_BUFFERS: u32 = 0x40004u32
+pub const PARAM_ENUM_FORMAT: u32 = 3u32
+pub const PARAM_FORMAT: u32 = 4u32
+pub const PARAM_BUFFERS: u32 = 5u32
+
+pub const FORMAT_MEDIA_TYPE: u32 = 1u32
+pub const FORMAT_MEDIA_SUBTYPE: u32 = 2u32
+pub const FORMAT_VIDEO_FORMAT: u32 = 0x20001u32
+pub const FORMAT_MODIFIER: u32 = 0x20002u32
+pub const FORMAT_SIZE: u32 = 0x20003u32
+pub const FORMAT_FRAMERATE: u32 = 0x20004u32
+pub const MEDIA_TYPE_VIDEO: u32 = 2u32
+pub const MEDIA_SUBTYPE_RAW: u32 = 1u32
+
+pub const CHOICE_RANGE: u32 = 1u32
+pub const CHOICE_ENUM: u32 = 3u32
+
+pub const PROP_MANDATORY: u32 = 8u32
+pub const PROP_DONT_FIXATE: u32 = 16u32
+
+pub const BUFFERS_DATA_TYPE: u32 = 6u32
+
+pub const DATA_MEM_PTR: u32 = 1u32
+pub const DATA_MEM_FD: u32 = 2u32
+pub const DATA_DMA_BUF: u32 = 3u32
+
+// SPA video formats (`spa/param/video/raw.h`).
+pub const VIDEO_RGBX: u32 = 7u32
+pub const VIDEO_BGRX: u32 = 8u32
+pub const VIDEO_RGBA: u32 = 11u32
+pub const VIDEO_BGRA: u32 = 12u32
+
+/// Encodes a single SPA POD with type `typ` wrapping `body`, zero-padded to an
+/// 8-byte boundary.
+pub fn pod(typ: u32, body: [u8]) -> Vec<u8> {
+    let total = 8u64 + ((body.len() + 7u64) & 0xfffffffffffffff8u64)
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(typ)
+    out.push_bytes(body)
+    while (out.len() & 7u64) != 0u64 {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn u32_bytes(vals: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for v in vals {
+        out.push_u32_le(v)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn u64_bytes(v: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u64_le(v)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn id_pod(v: u32) -> Vec<u8> {
+    let body = u32_bytes([v])
+    pod(POD_ID, body.view_of())
+}
+
+pub fn int_pod(v: i32) -> Vec<u8> {
+    let body = u32_bytes([v.to_u32()])
+    pod(POD_INT, body.view_of())
+}
+
+pub fn long_pod(v: i64) -> Vec<u8> {
+    let body = u64_bytes(v.to_u64())
+    pod(POD_LONG, body.view_of())
+}
+
+pub fn rect_pod(w: u32, h: u32) -> Vec<u8> {
+    let body = u32_bytes([w, h])
+    pod(POD_RECTANGLE, body.view_of())
+}
+
+pub fn frac_pod(num: u32, denom: u32) -> Vec<u8> {
+    let body = u32_bytes([num, denom])
+    pod(POD_FRACTION, body.view_of())
+}
+
+/// Encodes a SPA Choice POD (`kind`, child type/size, and concatenated child bodies).
+pub fn choice_pod(kind: u32, child_type: u32, child_size: u32, values: [Vec<u8>]) -> Vec<u8> {
+    let cap: u64 = 16u64
+    for v in values {
+        cap += v.len()
+    }
+    let body = std.bytes.Bytes.with_capacity(cap)
+    body.push_u32_le(kind)
+    body.push_u32_le(0u32)
+    body.push_u32_le(child_size)
+    body.push_u32_le(child_type)
+    for v in values {
+        body.push_bytes(v.view_of())
+    }
+    pod(POD_CHOICE, body.view_of())
+}
+
+/// One property entry inside a SPA Object POD.
+pub struct PodProp {
+    pub key: u32,
+    pub flags: u32,
+    pub value: Vec<u8>,
+}
+
+/// Encodes a SPA Object POD (`obj_type`, `id`, and properties).
+pub fn object_pod(obj_type: u32, id: u32, props: [PodProp]) -> Vec<u8> {
+    let cap: u64 = 8u64
+    for p in props {
+        cap += 8u64 + p.value.len()
+    }
+    let body = std.bytes.Bytes.with_capacity(cap)
+    body.push_u32_le(obj_type)
+    body.push_u32_le(id)
+    for p in props {
+        body.push_u32_le(p.key)
+        body.push_u32_le(p.flags)
+        body.push_bytes(p.value.view_of())
+    }
+    pod(POD_OBJECT, body.view_of())
+}
+
+/// Builds the `EnumFormat` param a PipeWire capture stream offers: 8-bit RGB
+/// (BGRx preferred, plus RGBx/BGRA/RGBA) at any size/rate with `w x h` and `fps`
+/// defaults. Passing non-empty `modifiers` requests DMA-BUFs with those DRM
+/// modifiers; passing empty `modifiers` requests shared memory.
+pub fn enum_format(w: u32, h: u32, fps: u32, modifiers: [i64]) -> Vec<u8> {
+    let fmt_vals: Vec<Vec<u8>> = [
+        u32_bytes([VIDEO_BGRX]),
+        u32_bytes([VIDEO_BGRX]),
+        u32_bytes([VIDEO_RGBX]),
+        u32_bytes([VIDEO_BGRA]),
+        u32_bytes([VIDEO_RGBA]),
+    ]
+    let props: Vec<PodProp> = Vec.with_capacity(6u64)
+    props.push(PodProp { key: FORMAT_MEDIA_TYPE, flags: 0u32, value: id_pod(MEDIA_TYPE_VIDEO) })
+    props.push(PodProp { key: FORMAT_MEDIA_SUBTYPE, flags: 0u32, value: id_pod(MEDIA_SUBTYPE_RAW) })
+    props.push(PodProp {
+        key: FORMAT_VIDEO_FORMAT,
+        flags: 0u32,
+        value: choice_pod(CHOICE_ENUM, POD_ID, 4u32, fmt_vals.view_of()),
+    })
+    if modifiers.len() > 0u64 {
+        let mod_vals: Vec<Vec<u8>> = Vec.with_capacity(modifiers.len() + 1u64)
+        mod_vals.push(u64_bytes(modifiers[0u64].to_u64()))
+        for m in modifiers {
+            mod_vals.push(u64_bytes(m.to_u64()))
+        }
+        props.push(PodProp {
+            key: FORMAT_MODIFIER,
+            flags: PROP_MANDATORY | PROP_DONT_FIXATE,
+            value: choice_pod(CHOICE_ENUM, POD_LONG, 8u32, mod_vals.view_of()),
+        })
+    }
+    let size_vals: Vec<Vec<u8>> = [
+        u32_bytes([w, h]),
+        u32_bytes([1u32, 1u32]),
+        u32_bytes([8192u32, 8192u32]),
+    ]
+    props.push(PodProp {
+        key: FORMAT_SIZE,
+        flags: 0u32,
+        value: choice_pod(CHOICE_RANGE, POD_RECTANGLE, 8u32, size_vals.view_of()),
+    })
+    let fps_vals: Vec<Vec<u8>> = [
+        u32_bytes([fps, 1u32]),
+        u32_bytes([0u32, 1u32]),
+        u32_bytes([1000u32, 1u32]),
+    ]
+    props.push(PodProp {
+        key: FORMAT_FRAMERATE,
+        flags: 0u32,
+        value: choice_pod(CHOICE_RANGE, POD_FRACTION, 8u32, fps_vals.view_of()),
+    })
+    object_pod(OBJECT_FORMAT, PARAM_ENUM_FORMAT, props.view_of())
+}
+
+/// Builds a `Buffers` param requesting buffers of `data_types` bitmask (`1 << DATA_*`).
+pub fn buffers_param(data_types: i32) -> Vec<u8> {
+    let props: Vec<PodProp> = [
+        PodProp { key: BUFFERS_DATA_TYPE, flags: 0u32, value: int_pod(data_types) },
+    ]
+    object_pod(OBJECT_BUFFERS, PARAM_BUFFERS, props.view_of())
+}
+
+/// Negotiated SPA video format parsed from a PipeWire `Format` object POD.
+@derive(Copy, Eq, Show)
+pub struct VideoFormat {
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub modifier: i64,
+    pub has_modifier: bool,
+}
+
+/// Maps a SPA raw video format ID (`VIDEO_*`) to its DRM FourCC (`planck.capture.FOURCC_*`).
+pub fn drm_fourcc(spa_format: u32) -> Option<u32> {
+    if spa_format == VIDEO_BGRX {
+        .Some(planck.capture.FOURCC_XRGB8888)
+    } else if spa_format == VIDEO_RGBX {
+        .Some(planck.capture.FOURCC_XBGR8888)
+    } else if spa_format == VIDEO_BGRA {
+        .Some(planck.capture.FOURCC_ARGB8888)
+    } else if spa_format == VIDEO_RGBA {
+        .Some(planck.capture.FOURCC_ABGR8888)
+    } else {
+        .None
+    }
+}
+
+/// Parses a SPA `Format` object POD, extracting the video format, dimensions,
+/// and optional DRM modifier (selecting the first/default value of any Choice).
+pub fn parse_format(b: [u8]) -> VideoFormat fails { Error } {
+    if b.len() < 16u64 || std.bytes.load_u32_le(b, 4u64) != POD_OBJECT {
+        fail Error { kind: .MalformedPod, detail: "pipewire: malformed format" }
+    }
+    let body_size = std.bytes.load_u32_le(b, 0u64).to_u64()
+    let end = 8u64 + body_size
+    if end > b.len() {
+        fail Error { kind: .MalformedPod, detail: "pipewire: malformed format" }
+    }
+    let f = VideoFormat {
+        format: 0u32,
+        width: 0u32,
+        height: 0u32,
+        modifier: 0i64,
+        has_modifier: false,
+    }
+    let off: u64 = 16u64
+    while off + 16u64 <= end {
+        let key = std.bytes.load_u32_le(b, off)
+        let size = std.bytes.load_u32_le(b, off + 8u64).to_u64()
+        let typ = std.bytes.load_u32_le(b, off + 12u64)
+        let body = off + 16u64
+        if body + size > end {
+            fail Error { kind: .MalformedPod, detail: "pipewire: malformed format" }
+        }
+        let val_off = body
+        let val_len = size
+        let val_typ = typ
+        if val_typ == POD_CHOICE && val_len >= 16u64 {
+            val_typ = std.bytes.load_u32_le(b, val_off + 12u64)
+            val_off += 16u64
+            val_len -= 16u64
+        }
+        if key == FORMAT_VIDEO_FORMAT && val_typ == POD_ID && val_len >= 4u64 {
+            f.format = std.bytes.load_u32_le(b, val_off)
+        } else if key == FORMAT_SIZE && val_typ == POD_RECTANGLE && val_len >= 8u64 {
+            f.width = std.bytes.load_u32_le(b, val_off)
+            f.height = std.bytes.load_u32_le(b, val_off + 4u64)
+        } else if key == FORMAT_MODIFIER && val_typ == POD_LONG && val_len >= 8u64 {
+            f.modifier = std.bytes.load_u64_le(b, val_off).to_i64()
+            f.has_modifier = true
+        }
+        off = body + ((size + 7u64) & 0xfffffffffffffff8u64)
+    }
+    if f.format == 0u32 || f.width == 0u32 || f.height == 0u32 {
+        fail Error { kind: .MalformedPod, detail: "pipewire: malformed format" }
+    }
+    f
+}

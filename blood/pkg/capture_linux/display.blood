@@ -1,0 +1,191 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unified Linux display chooser selecting XDG Desktop Portal / PipeWire on
+/// Wayland vs MIT-SHM on X11 (`pkg/capture/display/{display.go,open_linux.go}`).
+namespace planck.capture_linux
+
+pub const BACKEND_X11: str = "x11"
+pub const BACKEND_PORTAL: str = "portal"
+
+/// Options configuring `DisplaySource.open`.
+@derive(Copy, Eq, Show)
+pub struct DisplayOptions {
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub fps: u32 = 0u32,
+    pub nv12: bool = false,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for ch in b {
+        if ch >= 'A' && ch <= 'Z' {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Session environment inputs for selecting the Linux capture backend.
+@derive(Eq, Show)
+pub struct SessionEnv {
+    pub forced: str = "",
+    pub session_type: str = "",
+    pub wayland_display: str = "",
+    pub x11_display: str = "",
+}
+
+/// Pure backend selector taking explicit environment variable values
+/// (`PLANCK_CAPTURE_BACKEND`, `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`).
+pub fn backend_from_env(env: SessionEnv) -> str {
+    let f = ascii_lower(env.forced)
+    if !f.is_empty() {
+        return f
+    }
+    if env.session_type == "wayland" || !env.wayland_display.is_empty() {
+        return BACKEND_PORTAL
+    }
+    if !env.x11_display.is_empty() {
+        return BACKEND_X11
+    }
+    ""
+}
+
+/// Returns the active Linux capture backend for this session.
+pub fn backend() -> str needs { std.sys.Env } {
+    backend_from_env(SessionEnv {
+        forced: std.sys.Env.var("PLANCK_CAPTURE_BACKEND") ?? "",
+        session_type: std.sys.Env.var("XDG_SESSION_TYPE") ?? "",
+        wayland_display: std.sys.Env.var("WAYLAND_DISPLAY") ?? "",
+        x11_display: std.sys.Env.var("DISPLAY") ?? "",
+    })
+}
+
+/// Lists capturable displays for the active Linux session backend.
+pub fn list_displays() -> Vec<planck.capture.Display> needs { std.sys.Fs, std.sys.Env, Native } fails { Error } {
+    let b = backend()
+    if b == BACKEND_X11 {
+        return x11_displays()?
+    }
+    if b == BACKEND_PORTAL {
+        return portal_displays()?
+    }
+    if b.is_empty() {
+        fail Error {
+            kind: .NoDisplay,
+            detail: "display: no graphical session (neither WAYLAND_DISPLAY nor DISPLAY is set)",
+        }
+    }
+    fail Error { kind: .Unsupported, detail: "display: unknown capture backend \"$b\"" }
+}
+
+/// Unified linear Linux display capture source (X11 MIT-SHM or Wayland PipeWire).
+pub linear struct DisplaySource {
+    priv disp: planck.capture.Display,
+    priv x11: Option<X11Source>,
+    priv pipewire: Option<PipeWireSource>,
+}
+
+/// Opens the display matching `id` (empty opens the primary display) using the
+/// session's capture backend, guarding against rootless XWayland.
+pub fn DisplaySource.open(id: str, opts: DisplayOptions) -> DisplaySource needs { std.sys.Fs, std.sys.Env, Native } fails { Error } {
+    let b = backend()
+    if b == BACKEND_X11 {
+        let forced = std.sys.Env.var("PLANCK_CAPTURE_BACKEND") ?? ""
+        if forced.is_empty() && x11_is_xwayland() {
+            fail Error {
+                kind: .Unsupported,
+                detail: "display: the X server is XWayland, which keeps no root image; capture through the desktop portal",
+            }
+        }
+        let src = X11Source.open(id, opts.fps)?
+        let disp = src.display()
+        return DisplaySource { disp: move disp, x11: .Some(move src), pipewire: .None }
+    }
+    if b == BACKEND_PORTAL {
+        let src = PipeWireSource.open(opts.fps)?
+        let disp = src.display()
+        return DisplaySource { disp: move disp, x11: .None, pipewire: .Some(move src) }
+    }
+    if b.is_empty() {
+        fail Error {
+            kind: .NoDisplay,
+            detail: "display: no graphical session (neither WAYLAND_DISPLAY nor DISPLAY is set)",
+        }
+    }
+    fail Error { kind: .Unsupported, detail: "display: unknown capture backend \"$b\"" }
+}
+
+pub fn DisplaySource.display(s: DisplaySource) -> planck.capture.Display {
+    clone_display(s.disp)
+}
+
+priv fn put_back_x11(mut slot: Option<X11Source>, move src: X11Source) needs { Native } {
+    let old = std.mem.replace(mut slot, .Some(move src))
+    match old {
+        .Some(o) => o.close()
+        .None => {}
+    }
+}
+
+priv fn put_back_pw(mut slot: Option<PipeWireSource>, move src: PipeWireSource) needs { Native } {
+    let old = std.mem.replace(mut slot, .Some(move src))
+    match old {
+        .Some(o) => o.close()
+        .None => {}
+    }
+}
+
+pub fn DisplaySource.next(mut s: DisplaySource, timeout_ns: u64) -> CapturedFrame needs { Native } fails { Error } {
+    if s.x11.is_some() {
+        let .Some(src) = s.x11.take() else {
+            fail Error { kind: .Closed, detail: "capture: display source closed" }
+        }
+        let res = try src.next(timeout_ns)
+        put_back_x11(mut s.x11, move src)
+        return res?
+    }
+    if s.pipewire.is_some() {
+        let .Some(src) = s.pipewire.take() else {
+            fail Error { kind: .Closed, detail: "capture: display source closed" }
+        }
+        let res = try src.next(timeout_ns)
+        put_back_pw(mut s.pipewire, move src)
+        return res?
+    }
+    fail Error { kind: .Closed, detail: "capture: display source closed" }
+}
+
+pub fn DisplaySource.release(mut s: DisplaySource) needs { Native } {
+    match s.x11.take() {
+        .Some(src) => {
+            src.release()
+            put_back_x11(mut s.x11, move src)
+            return
+        }
+        .None => {}
+    }
+    match s.pipewire.take() {
+        .Some(src) => {
+            src.release()
+            put_back_pw(mut s.pipewire, move src)
+        }
+        .None => {}
+    }
+}
+
+pub fn DisplaySource.close(move s: DisplaySource) needs { Native } {
+    let DisplaySource { disp: _, x11, pipewire } = move s
+    match x11 {
+        .Some(src) => src.close()
+        .None => {}
+    }
+    match pipewire {
+        .Some(src) => src.close()
+        .None => {}
+    }
+}

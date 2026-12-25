@@ -1,0 +1,417 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// X11 MIT-SHM + RandR + XFixes Linux screen & cursor capture
+/// (`pkg/capture/x11/x11_linux.go`).
+namespace planck.capture_linux
+
+pub const RANDR_FLAG_INTERLACE: u64 = 0x10u64
+pub const RANDR_FLAG_DBLSCAN: u64 = 0x20u64
+
+priv const NS_PER_SEC: u64 = 1000000000u64
+
+priv fn round_pos_i64(x: f64) -> i64 {
+    if x <= 0.0 {
+        return 0i64
+    }
+    (x + 0.5).to_i64()
+}
+
+/// Computes a RandR mode's refresh rate in Hz (rounded to 2 decimal places)
+/// from its pixel clock, totals, and flags, matching `xrandr` and `modeRate`.
+pub fn mode_rate(dot_clock: u64, h_total: u32, v_total: u32, flags: u64) -> f64 {
+    let v = v_total.to_f64()
+    if (flags & RANDR_FLAG_DBLSCAN) != 0u64 {
+        v = v * 2.0
+    }
+    if (flags & RANDR_FLAG_INTERLACE) != 0u64 {
+        v = v / 2.0
+    }
+    if h_total == 0u32 || v == 0.0 {
+        return 0.0
+    }
+    let hz = dot_clock.to_f64() / (h_total.to_f64() * v)
+    round_pos_i64(hz * 100.0).to_f64() / 100.0
+}
+
+/// Parses `Xft.dpi` from an X11 `RESOURCE_MANAGER` property string, returning
+/// `96` when absent or invalid.
+pub fn parse_dpi(resources: str) -> i32 {
+    for line in resources.lines() {
+        let colon = try {
+            line.find(":")?
+        } catch {
+            NotFound => continue
+        }
+        let key: view str = line[0u64..colon]
+        let val: view str = line[colon + 1u64..line.len()]
+        if key.trim() == "Xft.dpi" {
+            let parsed = try {
+                std.num.parse_f64(val.trim())?
+            } catch {
+                std.Malformed { .. } => 0.0
+            }
+            if parsed > 0.0 {
+                return round_pos_i64(parsed).to_i32()
+            }
+        }
+    }
+    96i32
+}
+
+/// Reports whether an X server answers on `$DISPLAY`.
+pub fn x11_available() needs { Native } fails { Error } {
+    let rc = Native.x11_available()
+    if rc != SHIM_OK {
+        fail shim_error(rc, "", "x11: no X display")
+    }
+}
+
+/// Reports whether the active X server is XWayland (`XWAYLAND` extension present).
+pub fn x11_is_xwayland() -> bool needs { Native } {
+    Native.x11_is_xwayland() != 0i32
+}
+
+/// Reads the desktop's Xft DPI from `RESOURCE_MANAGER`, defaulting to `96`.
+pub fn x11_dpi() -> i32 needs { Native } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let needed = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.x11_resource_manager(mut buf.items.slice_mut(0u64, 4096u64), mut needed)
+    if rc == SHIM_ERR_BUF_TOO_SMALL {
+        let cap = needed.to_u64()
+        buf = Vec.filled(cap, 0u8)
+        rc = Native.x11_resource_manager(mut buf.items.slice_mut(0u64, cap), mut needed)
+    }
+    if rc != SHIM_OK || needed.to_u64() == 0u64 {
+        return 96i32
+    }
+    let text = std.text.from_utf8_lossy(buf.view_of()[0..needed.to_u64()])
+    parse_dpi(text)
+}
+
+priv fn decode_x11_displays(buf: [u8]) -> Vec<planck.capture.Display> {
+    let out: Vec<planck.capture.Display> = []
+    let pos: u64 = 0u64
+    let n = buf.len()
+    let any_primary = false
+    while pos + 23u64 <= n {
+        let x = std.bytes.load_i32_le(buf, pos)
+        let y = std.bytes.load_i32_le(buf, pos + 4u64)
+        let width = std.bytes.load_u32_le(buf, pos + 8u64)
+        let height = std.bytes.load_u32_le(buf, pos + 12u64)
+        let centihz = std.bytes.load_u32_le(buf, pos + 16u64)
+        let primary = buf[pos + 20u64] != 0u8
+        let id_len = std.bytes.load_u16_le(buf, pos + 21u64).to_u64()
+        let id_start = pos + 23u64
+        let id_end = id_start + id_len
+        if id_end > n {
+            break
+        }
+        let id = std.text.from_utf8_lossy(buf[id_start..id_end])
+        let name = if id == "screen" { "X screen" } else { id.clone() }
+        if primary {
+            any_primary = true
+        }
+        out.push(planck.capture.Display {
+            id,
+            name,
+            adapter: planck.gpu.Adapter.empty(),
+            x,
+            y,
+            width,
+            height,
+            refresh: centihz.to_f64() / 100.0,
+            hdr: false,
+            primary,
+        })
+        pos = id_end
+    }
+    if out.len() > 0u64 && !any_primary {
+        out[0u64].primary = true
+    }
+    out
+}
+
+/// Lists the X screen's monitors via RandR (or the whole X screen if RandR is unavailable).
+pub fn x11_displays() -> Vec<planck.capture.Display> needs { Native } fails { Error } {
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let needed = std.ffi.CSize.from_u64(0u64)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.x11_list_displays(
+        mut buf.items.slice_mut(0u64, 2048u64),
+        mut needed,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc == SHIM_ERR_BUF_TOO_SMALL {
+        let cap = needed.to_u64()
+        buf = Vec.filled(cap, 0u8)
+        rc = Native.x11_list_displays(
+            mut buf.items.slice_mut(0u64, cap),
+            mut needed,
+            mut err_buf.slice_mut(0u64, 256u64),
+        )
+    }
+    if rc != SHIM_OK {
+        fail shim_error(rc, cstr_buf_to_str(err_buf.view_of()), "x11: failed to list displays")
+    }
+    decode_x11_displays(buf.view_of()[0..needed.to_u64()])
+}
+
+/// Returns the X11 root-window pointer coordinates `(x, y)`.
+pub fn x11_pointer() -> (i32, i32) needs { Native } fails { Error } {
+    let x: i32 = 0i32
+    let y: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.x11_pointer(mut x, mut y, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != SHIM_OK {
+        fail shim_error(rc, cstr_buf_to_str(err_buf.view_of()), "x11: pointer query failed")
+    }
+    (x, y)
+}
+
+/// Cursor image returned by XFixes (`pkg/capture/x11.CursorImage`).
+@derive(Eq, Show)
+pub struct X11CursorImage {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub hot_x: i32,
+    pub hot_y: i32,
+    pub serial: u64,
+    /// Premultiplied ARGB words (`w * h` entries when `with_pixels` was true).
+    pub argb: Vec<u32>,
+}
+
+/// Reads the XFixes cursor image, optionally including `w * h` premultiplied ARGB pixels.
+pub fn x11_cursor_image(with_pixels: bool) -> X11CursorImage needs { Native } fails { Error } {
+    let meta = [0i32; 6]
+    let serial: u64 = 0u64
+    let pixels: Vec<u32> = if with_pixels { Vec.filled(4096u64, 0u32) } else { [] }
+    let needed = std.ffi.CSize.from_u64(0u64)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let want: u32 = if with_pixels { 1u32 } else { 0u32 }
+
+    let rc = if with_pixels {
+        Native.x11_cursor_image(
+            want,
+            mut meta,
+            mut serial,
+            mut pixels.items.slice_mut(0u64, 4096u64),
+            mut needed,
+            mut err_buf.slice_mut(0u64, 256u64),
+        )
+    } else {
+        let dummy = [0u32; 1]
+        Native.x11_cursor_image(
+            want,
+            mut meta,
+            mut serial,
+            mut dummy,
+            mut needed,
+            mut err_buf.slice_mut(0u64, 256u64),
+        )
+    }
+    if with_pixels && rc == SHIM_ERR_BUF_TOO_SMALL {
+        let cap = needed.to_u64()
+        pixels = Vec.filled(cap, 0u32)
+        rc = Native.x11_cursor_image(
+            want,
+            mut meta,
+            mut serial,
+            mut pixels.items.slice_mut(0u64, cap),
+            mut needed,
+            mut err_buf.slice_mut(0u64, 256u64),
+        )
+    }
+    if rc != SHIM_OK {
+        fail shim_error(rc, cstr_buf_to_str(err_buf.view_of()), "x11: cursor image failed")
+    }
+    if with_pixels {
+        pixels.truncate(needed.to_u64())
+    }
+    X11CursorImage {
+        x: meta[0u64],
+        y: meta[1u64],
+        w: meta[2u64],
+        h: meta[3u64],
+        hot_x: meta[4u64],
+        hot_y: meta[5u64],
+        serial,
+        argb: move pixels,
+    }
+}
+
+/// Captured frame bundled with its Linux DMA-BUF / CPU memory descriptor.
+@derive(Eq, Show)
+pub struct CapturedFrame {
+    pub frame: planck.capture.Frame,
+    pub dmabuf: planck.capture.DmaBuf,
+    /// Host pointer address for CPU-mapped SHM/MemFd/MemPtr plane 0 (`0` for pure DMA-BUF).
+    pub cpu_addr: u64,
+}
+
+priv fn clone_display(d: planck.capture.Display) -> planck.capture.Display {
+    planck.capture.Display {
+        id: d.id.clone(),
+        name: d.name.clone(),
+        adapter: planck.gpu.Adapter {
+            luid: d.adapter.luid,
+            vendor: d.adapter.vendor,
+            device_id: d.adapter.device_id,
+            name: d.adapter.name.clone(),
+            vram_bytes: d.adapter.vram_bytes,
+            software: d.adapter.software,
+        },
+        x: d.x,
+        y: d.y,
+        width: d.width,
+        height: d.height,
+        refresh: d.refresh,
+        hdr: d.hdr,
+        primary: d.primary,
+    }
+}
+
+/// Linear X11 MIT-SHM capture source for a single monitor.
+pub linear struct X11Source {
+    priv ptr: std.ffi.MutPtr<u8>,
+    priv disp: planck.capture.Display,
+    priv pitch: u32,
+    priv cpu_addr: u64,
+    priv period_ns: u64,
+    priv next_ns: std.sync.Atomic<u64>,
+    priv serial: u64,
+    priv held: std.sync.Atomic<u8>,
+}
+
+/// Opens MIT-SHM capture on monitor `id` (empty string opens the primary monitor)
+/// polling at `fps` Hz (0 uses the monitor's refresh rate, at least 60 Hz).
+pub fn X11Source.open(id: str, fps: u32) -> X11Source needs { Native } fails { Error } {
+    let all = x11_displays()?
+    let picked: Option<planck.capture.Display> = .None
+    for d in all {
+        if d.id == id || (id.is_empty() && d.primary) {
+            picked = .Some(clone_display(d))
+        }
+    }
+    let .Some(disp) = move picked else {
+        fail Error { kind: .NoDisplay, detail: "x11: no X display: no monitor \"$id\"" }
+    }
+    let target_fps = if fps > 0u32 {
+        fps
+    } else {
+        let r = round_pos_i64(disp.refresh).to_u32()
+        if r < 60u32 { 60u32 } else { r }
+    }
+    let pitch: u32 = 0u32
+    let cpu_addr: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let .Some(ptr) = Native.x11_source_open(
+        disp.x,
+        disp.y,
+        disp.width,
+        disp.height,
+        mut pitch,
+        mut cpu_addr,
+        mut err_buf.slice_mut(0u64, 256u64),
+    ) else {
+        let msg = cstr_buf_to_str(err_buf.view_of())
+        fail Error { kind: .Backend, detail: if msg.is_empty() { "x11: open failed" } else { msg } }
+    }
+    X11Source {
+        ptr,
+        disp: move disp,
+        pitch,
+        cpu_addr,
+        period_ns: NS_PER_SEC / target_fps.to_u64(),
+        next_ns: std.sync.Atomic.new(0u64),
+        serial: 1u64,
+        held: std.sync.Atomic.new(0u8),
+    }
+}
+
+pub fn X11Source.display(s: X11Source) -> planck.capture.Display {
+    clone_display(s.disp)
+}
+
+/// Waits for the next capture tick (bounded by `timeout_ns`) and reads the
+/// monitor into the attached MIT-SHM segment.
+pub fn X11Source.next(s: X11Source, timeout_ns: u64) -> CapturedFrame needs { Native } fails { Error } {
+    let now = Native.x11_mono_ns()
+    let next_ns = s.next_ns.load(.Relaxed)
+    if next_ns == 0u64 {
+        next_ns = now
+        s.next_ns.store(next_ns, .Relaxed)
+    }
+    if next_ns > now && (next_ns - now) > timeout_ns {
+        Native.x11_sleep_ns(timeout_ns)
+        fail Error { kind: .Timeout, detail: "capture: no new frame" }
+    }
+    if next_ns > now {
+        Native.x11_sleep_ns(next_ns - now)
+    }
+    let after_wait = Native.x11_mono_ns()
+    if after_wait > next_ns && (after_wait - next_ns) > 4u64 * s.period_ns {
+        next_ns = after_wait
+    }
+    s.next_ns.store(next_ns + s.period_ns, .Relaxed)
+
+    let presented_ns: u64 = 0u64
+    let acquired_ns: u64 = 0u64
+    let xerr: u32 = 0u32
+    let rc = Native.x11_source_grab(s.ptr, mut presented_ns, mut acquired_ns, mut xerr)
+    if rc != SHIM_OK {
+        fail Error {
+            kind: .AccessLost,
+            detail: "capture: access lost: XShmGetImage failed (X error $xerr)",
+        }
+    }
+    s.held.store(1u8, .Relaxed)
+    let dmabuf = planck.capture.DmaBuf {
+        fourcc: planck.capture.FOURCC_XRGB8888,
+        modifier: planck.capture.MODIFIER_LINEAR,
+        width: s.disp.width,
+        height: s.disp.height,
+        planes: 1u32,
+        fds: [-1i32, -1i32, -1i32, -1i32],
+        offsets: [0u32, 0u32, 0u32, 0u32],
+        pitches: [s.pitch, 0u32, 0u32, 0u32],
+        memory: true,
+        serial: s.serial,
+    }
+    let frame = planck.capture.Frame {
+        surface: s.cpu_addr,
+        adapter: planck.gpu.Luid.zero(),
+        format: .Bgra8,
+        width: s.disp.width,
+        height: s.disp.height,
+        hdr: false,
+        presented_ns,
+        acquired_ns,
+        dirty: [],
+    }
+    CapturedFrame {
+        frame,
+        dmabuf,
+        cpu_addr: s.cpu_addr,
+    }
+}
+
+/// Copies the current SHM frame bytes into `dst` (safe Blood pixel readback).
+pub fn X11Source.copy_pixels(s: X11Source, mut dst: [u8]) needs { Native } fails { Error } {
+    let rc = Native.x11_source_copy_pixels(s.ptr, mut dst)
+    if rc != SHIM_OK {
+        fail shim_error(rc, "", "x11: copy pixels failed")
+    }
+}
+
+pub fn X11Source.release(s: X11Source) {
+    s.held.store(0u8, .Relaxed)
+}
+
+/// Detaches the MIT-SHM segment and closes the XCB connection.
+pub fn X11Source.close(move s: X11Source) needs { Native } {
+    let X11Source { ptr, .. } = move s
+    Native.x11_source_close(ptr)
+}
