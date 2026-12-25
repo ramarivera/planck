@@ -1,10 +1,16 @@
 // Copyright Planck Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Linux memfd + mmap backing for `planck.decode.HostBufPool`, matching
+// Linux memfd + mmap (and portable POSIX unlinked-temp mmap / Windows heap)
+// backing for `planck.decode.HostBufPool`, matching
 // `pkg/decode/internal/hostbuf/hostbuf_linux.go`.
 
+#if defined(__linux__)
 #define _GNU_SOURCE
+#elif !defined(_WIN32)
+#define _DARWIN_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -12,12 +18,16 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <unistd.h>
-
+#endif
+#if defined(__linux__)
+#include <sys/syscall.h>
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
+#endif
 #endif
 
 #define FOURCC_NV12 0x3231564EU
@@ -37,6 +47,7 @@ typedef struct planck_hostbuf {
 
 static atomic_uint_fast64_t g_hostbuf_serial = 0;
 
+#if defined(__linux__)
 static int create_memfd(const char *name) {
 #ifdef SYS_memfd_create
     return (int)syscall(SYS_memfd_create, name, (unsigned int)MFD_CLOEXEC);
@@ -44,6 +55,18 @@ static int create_memfd(const char *name) {
     return memfd_create(name, MFD_CLOEXEC);
 #endif
 }
+#elif !defined(_WIN32)
+static int create_memfd(const char *name) {
+    (void)name;
+    char tmpl[] = "/tmp/planck-hb-XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd >= 0) {
+        (void)unlink(tmpl);
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    return fd;
+}
+#endif
 
 static size_t bytes_per_sample(uint32_t fourcc) {
     return (fourcc == FOURCC_P010) ? 2u : 1u;
@@ -71,6 +94,13 @@ uint64_t planck_hostbuf_alloc(
         return 0;
     }
 
+#if defined(_WIN32)
+    int fd = -1;
+    void *mem = calloc(1u, size);
+    if (!mem) {
+        return 0;
+    }
+#else
     int fd = create_memfd("planck-picture");
     if (fd < 0) {
         return 0;
@@ -84,11 +114,16 @@ uint64_t planck_hostbuf_alloc(
         close(fd);
         return 0;
     }
+#endif
 
     planck_hostbuf_t *hb = (planck_hostbuf_t *)calloc(1u, sizeof(planck_hostbuf_t));
     if (!hb) {
+#if defined(_WIN32)
+        free(mem);
+#else
         munmap(mem, size);
         close(fd);
+#endif
         return 0;
     }
     hb->mem = (uint8_t *)mem;
@@ -122,11 +157,17 @@ void planck_hostbuf_free(uint64_t handle) {
         return;
     }
     if (hb->mem && hb->size > 0u) {
+#if defined(_WIN32)
+        free(hb->mem);
+#else
         munmap(hb->mem, hb->size);
+#endif
     }
+#if !defined(_WIN32)
     if (hb->fd >= 0) {
         close(hb->fd);
     }
+#endif
     free(hb);
 }
 
