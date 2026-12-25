@@ -1,0 +1,235 @@
+/// Linux power management: keeps the host awake via `org.freedesktop.ScreenSaver`
+/// and `org.freedesktop.login1`, and locks the active session via logind.
+///
+/// Ported from Go's `pkg/power/power.go` and `pkg/power/power_linux.go`.
+namespace planck.power
+
+pub const LOGIN_NAME: str = "org.freedesktop.login1"
+pub const LOGIN_PATH: str = "/org/freedesktop/login1"
+pub const LOGIN_SESSION_AUTO: str = "/org/freedesktop/login1/session/auto"
+pub const SCREEN_SAVER: str = "org.freedesktop.ScreenSaver"
+pub const SCREEN_SAVER_PATHS: [str; 2] = ["/org/freedesktop/ScreenSaver", "/ScreenSaver"]
+pub const APP_NAME: str = "Planck"
+pub const INHIBIT_KINDS: str = "idle:sleep"
+pub const INHIBIT_MODE: str = "block"
+
+/// Errors reported by wake inhibition and session locking.
+@derive(Eq, Show)
+pub enum Error {
+    Unsupported { msg: str },
+    Dbus { code: i32, msg: str },
+    InhibitFailed { msg: str },
+}
+
+/// Raw C11 `libdbus-1` symbols (`power_dbus_shim.c`).
+pub shareable extern service PowerFFI {
+    fn screensaver_inhibit(
+        app: [u8],
+        reason: [u8],
+        mut out_conn: u64,
+        mut out_cookie: u32,
+    ) -> i32 = "planck_power_screensaver_inhibit";
+    fn screensaver_uninhibit(conn: u64, cookie: u32) -> i32 = "planck_power_screensaver_uninhibit";
+    fn logind_inhibit(
+        what: [u8],
+        who: [u8],
+        why: [u8],
+        mode: [u8],
+        mut out_conn: u64,
+        mut out_fd: i32,
+    ) -> i32 = "planck_power_logind_inhibit";
+    fn logind_uninhibit(conn: u64, fd: i32) -> i32 = "planck_power_logind_uninhibit";
+    fn logind_lock_session() -> i32 = "planck_power_logind_lock_session";
+}
+
+/// Mockable D-Bus power backend service (defaults to `PowerSys.Live` over `libdbus-1`).
+pub shareable service PowerSys default PowerSys.Live {
+    fn screensaver_inhibit(app: str, reason: str, mut out_conn: u64, mut out_cookie: u32) -> i32;
+    fn screensaver_uninhibit(conn: u64, cookie: u32) -> i32;
+    fn logind_inhibit(
+        what: str,
+        who: str,
+        why: str,
+        mode: str,
+        mut out_conn: u64,
+        mut out_fd: i32,
+    ) -> i32;
+    fn logind_uninhibit(conn: u64, fd: i32) -> i32;
+    fn logind_lock_session() -> i32;
+}
+
+/// Production `PowerSys` layer delegating to `power_dbus_shim.c`.
+pub layer PowerSys.Live: PowerSys needs { PowerFFI } {
+    fn screensaver_inhibit(app: str, reason: str, mut out_conn: u64, mut out_cookie: u32) -> i32 {
+        let app_b = std.bytes.of_str(app)
+        let reason_b = std.bytes.of_str(reason)
+        PowerFFI.screensaver_inhibit(app_b.view_of(), reason_b.view_of(), mut out_conn, mut out_cookie)
+    }
+
+    fn screensaver_uninhibit(conn: u64, cookie: u32) -> i32 {
+        PowerFFI.screensaver_uninhibit(conn, cookie)
+    }
+
+    fn logind_inhibit(
+        what: str,
+        who: str,
+        why: str,
+        mode: str,
+        mut out_conn: u64,
+        mut out_fd: i32,
+    ) -> i32 {
+        let what_b = std.bytes.of_str(what)
+        let who_b = std.bytes.of_str(who)
+        let why_b = std.bytes.of_str(why)
+        let mode_b = std.bytes.of_str(mode)
+        PowerFFI.logind_inhibit(
+            what_b.view_of(),
+            who_b.view_of(),
+            why_b.view_of(),
+            mode_b.view_of(),
+            mut out_conn,
+            mut out_fd,
+        )
+    }
+
+    fn logind_uninhibit(conn: u64, fd: i32) -> i32 {
+        PowerFFI.logind_uninhibit(conn, fd)
+    }
+
+    fn logind_lock_session() -> i32 {
+        PowerFFI.logind_lock_session()
+    }
+}
+
+@derive(Copy)
+priv struct InhibitorState {
+    ss_conn: u64,
+    ss_cookie: u32,
+    has_ss: bool,
+    logind_conn: u64,
+    logind_fd: i32,
+    has_ld: bool,
+    released: bool,
+}
+
+/// Active Linux wake inhibitor holding a `ScreenSaver` cookie and/or a `logind` FD lock.
+///
+/// `release` is thread-safe and idempotent: calling it multiple times releases each held
+/// backend at most once. Call `close` (e.g. via `defer Inhibitor.close(move inh)`) to
+/// guarantee cleanup and consume the linear handle.
+pub struct Inhibitor {
+    priv state: std.sync.Mutex<InhibitorState>,
+}
+
+/// Reports whether this inhibitor currently holds a `org.freedesktop.ScreenSaver` cookie.
+pub fn Inhibitor.has_screensaver(inh: Inhibitor) -> bool {
+    std.sync.Mutex.with(inh.state) { mut st => !st.released && st.has_ss }
+}
+
+/// Reports whether this inhibitor currently holds a `org.freedesktop.login1` inhibitor FD.
+pub fn Inhibitor.has_logind(inh: Inhibitor) -> bool {
+    std.sync.Mutex.with(inh.state) { mut st => !st.released && st.has_ld }
+}
+
+/// Reports whether this inhibitor is still active (not yet released).
+pub fn Inhibitor.is_active(inh: Inhibitor) -> bool {
+    std.sync.Mutex.with(inh.state) { mut st => !st.released && (st.has_ss || st.has_ld) }
+}
+
+/// Releases all held D-Bus inhibitors. Safe and idempotent to call more than once.
+pub fn Inhibitor.release(inh: Inhibitor) needs { PowerSys } {
+    let snap = std.sync.Mutex.with(inh.state) { mut st =>
+        if st.released {
+            return InhibitorState {
+                ss_conn: 0u64,
+                ss_cookie: 0u32,
+                has_ss: false,
+                logind_conn: 0u64,
+                logind_fd: -1i32,
+                has_ld: false,
+                released: true,
+            }
+        }
+        let copy = st
+        st.released = true
+        copy
+    }
+    if snap.released {
+        return
+    }
+    if snap.has_ss {
+        let _ = PowerSys.screensaver_uninhibit(snap.ss_conn, snap.ss_cookie)
+    }
+    if snap.has_ld {
+        let _ = PowerSys.logind_uninhibit(snap.logind_conn, snap.logind_fd)
+    }
+}
+
+/// Releases any still-held D-Bus inhibitors and consumes the `Inhibitor`.
+pub fn Inhibitor.close(move inh: Inhibitor) needs { PowerSys } {
+    inh.release()
+    let _ = std.sync.Mutex.into_inner<InhibitorState>(move inh.state)
+}
+
+/// Stops the screen saver and idle suspend until the returned `Inhibitor` is released,
+/// using both `org.freedesktop.ScreenSaver` (session bus) and `org.freedesktop.login1`
+/// (system bus). Succeeds whenever either backend takes hold.
+pub fn keep_awake(reason: str) -> Inhibitor needs { PowerSys } fails { Error } {
+    let ss_conn: u64 = 0u64
+    let ss_cookie: u32 = 0u32
+    let ss_rc = PowerSys.screensaver_inhibit(APP_NAME, reason, mut ss_conn, mut ss_cookie)
+    let has_ss = ss_rc == 0i32
+
+    let ld_conn: u64 = 0u64
+    let ld_fd: i32 = -1i32
+    let ld_rc = PowerSys.logind_inhibit(
+        INHIBIT_KINDS,
+        APP_NAME,
+        reason,
+        INHIBIT_MODE,
+        mut ld_conn,
+        mut ld_fd,
+    )
+    let has_ld = ld_rc == 0i32
+
+    if !has_ss && !has_ld {
+        fail Error.InhibitFailed {
+            msg: "power: nothing took the inhibitor (screensaver rc=$ss_rc, logind rc=$ld_rc)",
+        }
+    }
+
+    Inhibitor {
+        state: std.sync.Mutex.new<InhibitorState>(InhibitorState {
+            ss_conn,
+            ss_cookie,
+            has_ss,
+            logind_conn: ld_conn,
+            logind_fd: ld_fd,
+            has_ld,
+            released: false,
+        }),
+    }
+}
+
+/// Locks this process's login session via `org.freedesktop.login1.Session.Lock`
+/// on `/org/freedesktop/login1/session/auto`.
+pub fn lock_screen() needs { PowerSys } fails { Error } {
+    let rc = PowerSys.logind_lock_session()
+    if rc != 0i32 {
+        fail Error.Dbus { code: rc, msg: "power: lock the session failed (rc=$rc)" }
+    }
+}
+
+/// Builds a `systemd-inhibit` command without executing it (useful for CLI wrappers and tests).
+pub fn systemd_inhibit_command(what: str, who: str, why: str, cmd_args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("systemd-inhibit")
+    std.sys.arg(mut cmd, "--what=$what")
+    std.sys.arg(mut cmd, "--who=$who")
+    std.sys.arg(mut cmd, "--why=$why")
+    std.sys.arg(mut cmd, "--mode=$INHIBIT_MODE")
+    std.sys.arg(mut cmd, "--")
+    for a in cmd_args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd
+}

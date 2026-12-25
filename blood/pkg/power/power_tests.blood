@@ -1,0 +1,225 @@
+/// Unit tests for `planck.power`. All tests run against a mocked `PowerSys`
+/// layer so the live host desktop session is never locked or inhibited.
+namespace planck.power
+
+priv struct FakePowerState {
+    ss_rc: i32,
+    ld_rc: i32,
+    lock_rc: i32,
+    next_conn: u64,
+    next_cookie: u32,
+    next_fd: i32,
+    ss_inhibit_calls: Vec<str>,
+    ss_uninhibit_calls: Vec<u32>,
+    ld_inhibit_calls: Vec<str>,
+    ld_uninhibit_calls: Vec<i32>,
+    lock_calls: u64,
+}
+
+priv fn fake_power_new(ss_rc: i32, ld_rc: i32, lock_rc: i32) -> std.sync.Shared<std.sync.Mutex<FakePowerState>> {
+    std.sync.Shared.new_mutex(FakePowerState {
+        ss_rc,
+        ld_rc,
+        lock_rc,
+        next_conn: 100u64,
+        next_cookie: 42u32,
+        next_fd: 17i32,
+        ss_inhibit_calls: [],
+        ss_uninhibit_calls: [],
+        ld_inhibit_calls: [],
+        ld_uninhibit_calls: [],
+        lock_calls: 0u64,
+    })
+}
+
+priv fn drop_fake_power(move st: std.sync.Shared<std.sync.Mutex<FakePowerState>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+priv layer MockPowerSys(move st: std.sync.Shared<std.sync.Mutex<FakePowerState>>): PowerSys {
+    defer drop_fake_power(move st)
+
+    fn screensaver_inhibit(app: str, reason: str, mut out_conn: u64, mut out_cookie: u32) -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.ss_inhibit_calls.push("$app|$reason")
+            if s.ss_rc != 0i32 {
+                out_conn = 0u64
+                out_cookie = 0u32
+                return s.ss_rc
+            }
+            s.next_conn += 1u64
+            s.next_cookie += 1u32
+            out_conn = s.next_conn
+            out_cookie = s.next_cookie
+            0i32
+        }
+    }
+
+    fn screensaver_uninhibit(_conn: u64, cookie: u32) -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.ss_uninhibit_calls.push(cookie)
+            0i32
+        }
+    }
+
+    fn logind_inhibit(
+        what: str,
+        who: str,
+        why: str,
+        mode: str,
+        mut out_conn: u64,
+        mut out_fd: i32,
+    ) -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.ld_inhibit_calls.push("$what|$who|$why|$mode")
+            if s.ld_rc != 0i32 {
+                out_conn = 0u64
+                out_fd = -1i32
+                return s.ld_rc
+            }
+            s.next_conn += 1u64
+            s.next_fd += 1i32
+            out_conn = s.next_conn
+            out_fd = s.next_fd
+            0i32
+        }
+    }
+
+    fn logind_uninhibit(_conn: u64, fd: i32) -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.ld_uninhibit_calls.push(fd)
+            0i32
+        }
+    }
+
+    fn logind_lock_session() -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.lock_calls += 1u64
+            s.lock_rc
+        }
+    }
+}
+
+test "keep_awake acquires both backends and release is idempotent" {
+    let st = fake_power_new(0i32, 0i32, 0i32)
+    let st_run = std.sync.Shared.share(st)
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { PowerSys = MockPowerSys(move st_run) } {
+        let inh = keep_awake("hosting a Planck session")?
+        defer Inhibitor.close(move inh)
+
+        assert inh.is_active()
+        assert inh.has_screensaver()
+        assert inh.has_logind()
+
+        std.sync.Shared.with_mutex(st) { mut s =>
+            std.test.assert_eq("ss call", s.ss_inhibit_calls, ["Planck|hosting a Planck session"])
+            std.test.assert_eq("ld call", s.ld_inhibit_calls, ["idle:sleep|Planck|hosting a Planck session|block"])
+            std.test.assert_eq("ss uninhibit before", s.ss_uninhibit_calls.len(), 0u64)
+            std.test.assert_eq("ld uninhibit before", s.ld_uninhibit_calls.len(), 0u64)
+        }
+
+        // First release uninhibits both backends.
+        inh.release()
+        assert !inh.is_active()
+        assert !inh.has_screensaver()
+        assert !inh.has_logind()
+
+        // Second release must be a complete no-op.
+        inh.release()
+    }
+
+    // Even after defer Inhibitor.close(), each backend was released exactly once.
+    std.sync.Shared.with_mutex(st) { mut s =>
+        std.test.assert_eq("ss uninhibit once", s.ss_uninhibit_calls, [43u32])
+        std.test.assert_eq("ld uninhibit once", s.ld_uninhibit_calls, [18i32])
+    }
+}
+
+test "keep_awake succeeds when only ScreenSaver succeeds" {
+    let st = fake_power_new(0i32, 2i32, 0i32)
+    let st_run = std.sync.Shared.share(st)
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { PowerSys = MockPowerSys(move st_run) } {
+        let inh = keep_awake("hosting")?
+        assert inh.is_active()
+        assert inh.has_screensaver()
+        assert !inh.has_logind()
+        Inhibitor.close(move inh)
+    }
+
+    std.sync.Shared.with_mutex(st) { mut s =>
+        std.test.assert_eq("ss released", s.ss_uninhibit_calls.len(), 1u64)
+        std.test.assert_eq("ld not released", s.ld_uninhibit_calls.len(), 0u64)
+    }
+}
+
+test "keep_awake succeeds when only logind succeeds" {
+    let st = fake_power_new(1i32, 0i32, 0i32)
+    let st_run = std.sync.Shared.share(st)
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { PowerSys = MockPowerSys(move st_run) } {
+        let inh = keep_awake("hosting")?
+        assert inh.is_active()
+        assert !inh.has_screensaver()
+        assert inh.has_logind()
+        Inhibitor.close(move inh)
+    }
+
+    std.sync.Shared.with_mutex(st) { mut s =>
+        std.test.assert_eq("ss not released", s.ss_uninhibit_calls.len(), 0u64)
+        std.test.assert_eq("ld released", s.ld_uninhibit_calls.len(), 1u64)
+    }
+}
+
+test "keep_awake fails when both ScreenSaver and logind fail" {
+    let st = fake_power_new(1i32, 2i32, 0i32)
+    provide { PowerSys = MockPowerSys(move st) } {
+        let failed = match try keep_awake("hosting") {
+            .Ok(inh) => {
+                Inhibitor.close(move inh)
+                false
+            },
+            .Err(Error.InhibitFailed { .. }) => true,
+            .Err(_) => false,
+        }
+        assert failed
+    }
+}
+
+test "lock_screen delegates to logind and reports D-Bus failure" {
+    let st_ok = fake_power_new(0i32, 0i32, 0i32)
+    let st_ok_run = std.sync.Shared.share(st_ok)
+    defer std.sync.Shared.release_mutex(move st_ok)
+    provide { PowerSys = MockPowerSys(move st_ok_run) } {
+        lock_screen()?
+    }
+    std.sync.Shared.with_mutex(st_ok) { mut s =>
+        std.test.assert_eq("lock count", s.lock_calls, 1u64)
+    }
+
+    let st_err = fake_power_new(0i32, 0i32, 2i32)
+    provide { PowerSys = MockPowerSys(move st_err) } {
+        let res = try lock_screen()
+        assert res is .Err(Error.Dbus { code: 2i32, .. })
+    }
+}
+
+test "systemd_inhibit_command constructs expected argv without executing" {
+    let cmd_args: Vec<str> = ["planck", "host"]
+    let cmd = systemd_inhibit_command(INHIBIT_KINDS, APP_NAME, "remote session", cmd_args.view_of())
+    std.test.assert_eq("program", cmd.program, "systemd-inhibit")
+    let want: Vec<str> = [
+        "--what=idle:sleep",
+        "--who=Planck",
+        "--why=remote session",
+        "--mode=block",
+        "--",
+        "planck",
+        "host",
+    ]
+    std.test.assert_eq("args", cmd.args, want)
+}
