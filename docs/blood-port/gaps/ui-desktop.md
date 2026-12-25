@@ -8,9 +8,10 @@ Tracked toolkit, host-ABI, and workspace gaps encountered while porting Planck's
 
 | Desktop Requirement (Planck) | `pkg/ui` `0.0.22` Status | Exact Source Citation | `planck.ui_app` Integration |
 |---|---|---|---|
+| **External Linux `Dep { name: "ui", source: .Blood }` native compile/test** | **CRITICAL BLOCKER (Linux native emit fails)** — compiler forces `-fno-gnu-inline-asm` on external C sources while `pkg/ui/linux/ui_linux.h` uses `__asm__` in `UI_LINUX_DEP_LIB` | `compiler/emit/native/compile.blood:16,465,518`, `compiler/emit/native/probe.blood:388,601`, `compiler/emit/native/probe/external.blood:368-371`, `pkg/ui/linux/ui_linux.h:73-75`, `pkg/ui/linux/shell_linux.c:12-19` | `blood check` + `blood lint` + `blood test --engine vm -k "pure:"` pass; native Linux builds blocked until upstream fixes `UI_LINUX_DEP_LIB` (see Section 0) |
 | GPU-accelerated retained layout, theme tokens, typography, rounded cards, borders, alpha glass, clipping, scroll, text fields, sliders, switches, vector canvas (`ui.View`, `ui.kit`, `ui.tokens`) | **Native** (Metal / D3D12 / wgpu-Vulkan + headless `ui.Window.headless`) | `pkg/ui/view.blood`, `pkg/ui/canvas.blood`, `pkg/ui/kit/*.blood` | Used directly across every view in `blood/pkg/ui_app/` |
-| Headless deterministic UI & allocation tests (`ui.Window.headless`, `ui.OutlineText`, `ui.Scene`) | **Native** (zero GUI window / no focus steal) | `pkg/ui/window/shell.blood`, `pkg/ui/step.blood` | Exercised in `blood/pkg/ui_app/ui_app_tests.blood` |
-| Native subview slot placement (`View.surface(key, slot_id, w, h)`) | **Native layout placement** (`Scene.surface(slot_id)` returns logical `Rect`) | `pkg/ui/view.blood`, `pkg/ui/window/surface.blood` | `stream_overlay.blood` reserves the video slot via `v.surface` |
+| Headless deterministic UI & allocation tests (`ui.FakeShell`, `ui.Window.headless`, `ui.OutlineText`, `ui.Scene`) | **Native (blocked on external Linux by Section 0; VM runs pure tests)** | `pkg/ui/window/shell.blood`, `pkg/ui/inspect/tape.blood`, `pkg/ui/step.blood` | Pure MVU tests execute on VM; scene & GPU tests ready for native once Section 0 is fixed |
+| Native subview slot placement (`View.surface(key, slot_id, w, h)`) | **Native layout placement** (`w.slab.shown.surfaces` / `sh.core.last_surfaces` carry logical `SurfacePlacement`) | `pkg/ui/view.blood`, `pkg/ui/slab/slab.blood:1212`, `pkg/ui/window/core.blood:179` | `stream_overlay.blood` reserves the video slot via `v.surface_styled` |
 | Right / Middle / X1 / X2 mouse buttons & horizontal scroll | **Gap (left button + vertical scroll only on all 3 OS hosts)** | `pkg/ui/view.blood` (`MouseButton` doc), `linux/wayland_linux.c:574-586`, `linux/x11_linux.c:1221-1226`, `mac/shell_mac.m:1389-1406`, `win/shell_win.c:1234-1244` | `WindowBridgeCaps.secondary_mouse_buttons` + native input capture bridge |
 | Raw relative mouse / pointer lock & confinement for gaming | **Gap (no lock/confine/warp/relative-delta API in `ui.Window`)** | `pkg/ui/window/shell.blood` (`set_cursor` only) | `WindowBridgeCaps.raw_relative_pointer_lock` + `CursorLockMode` in `backend.blood` |
 | Zero-copy external video textures (DMA-BUF / IOSurface / D3D11) | **Partial gap (macOS Metal IOSurface/CVPixelBuffer yes; Win32 CPU-upload only; Linux stubbed `0`)** | `mac/shell_mac.m:3582-3606`, `win/shell_win.c:3386-3397`, `linux/shell_linux.c:2255-2263,2644-2652` | `VideoSurfaceBridge` (`slot_id`, `external_bound`, `frame_width`, `frame_height`) |
@@ -20,6 +21,66 @@ Tracked toolkit, host-ABI, and workspace gaps encountered while porting Planck's
 | Linux GPU host build deps & Wayland IME / modifier remapping | **Environment & host gap (`wgpu-native` v29 in `/usr/local`, no `text-input-v3`, `Ctrl`->`Cmd` bit 0)** | `pkg/ui/package.blood:27-44`, `pkg/ui/linux/AGENTS.md` | Headless tests run with zero GPU/display libs; live desktop build notes below |
 | Per-canvas vector primitive budget (`CTX_STROKES = 256`, `CTX_TRIS = 128`) | **Hard limit** (overflow drops primitives and flags `LayoutRule.CanvasOverflow`) | `pkg/ui/canvas.blood` | Telemetry charts downsample to `<= 96` points before drawing |
 | Workspace-root `package.lock` required for any `source: .Blood` member | **Workspace tooling rule** (`pkg_lock_check` looks only at `<ws_root>/package.lock`) | `compiler/drive_core/workspace/discover.blood:279-284,430-440` | Documented in Section 8 below |
+
+---
+
+## 0. CRITICAL BLOCKER: External Linux Packages Importing `Dep { name: "ui", source: .Blood }` Cannot Compile or Link Natively
+
+### Observed Failure (Live Reproduction on `x86_64-pc-linux-gnu`, `blood 0.0.22`, `clang 23.1.5`)
+
+Running `blood test --release blood/pkg/ui_app/` or `blood test --dev blood/pkg/ui_app/` passes type-checking (`ok: check`) and lint (`ok: 0 lint findings`), then fails during native C emission of Blood's own official `ui` package (`linux/shell_linux.c`):
+
+```text
+[lower] rejected emit: cc exit 1: .blood/pkgs/<hash>/linux/shell_linux.c:12:1:
+  error: GNU-style inline assembly is disabled
+   12 | UI_LINUX_DEP_LIB("wayland-client");
+      | ^
+.blood/pkgs/<hash>/linux/ui_linux.h:75:6: note: expanded from macro 'UI_LINUX_DEP_LIB'
+   75 |      __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")
+      |      ^
+```
+
+### Root Cause in Blood `0.0.22`
+
+1. **External native C compile sandbox** (`compiler/emit/native/compile.blood:16,19,465,518`, `compiler/emit/native/probe.blood:388,600-601`):
+   ```blood
+   priv const NATIVE_EXTERNAL_NO_ASM_FLAGS: [str; 3] = [
+       "-fno-gnu-inline-asm", "-fno-asm-blocks", "-fno-autolink"
+   ]
+   ```
+   Blood unconditionally appends `-fno-gnu-inline-asm` to every C source compiled for an external dependency (`s.external == true`), and `compiler/emit/native/probe/external.blood:368-371` rejects any manifest flag attempting to re-enable `-fgnu-inline-asm`.
+2. **Official `pkg/ui` Linux C sources rely on GNU inline `__asm__`** (`pkg/ui/linux/ui_linux.h:73-75`):
+   ```c
+   #if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
+   #  define UI_LINUX_DEP_LIB(lib) \
+        __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")
+   #endif
+   ```
+   This macro is expanded across `shell_linux.c:12-19`, `wayland_linux.c:8`, `x11_linux.c:7,9`, `wgpu_linux.c:30,2175-2177`, `text_linux.c:11-13`, `a11y_linux.c:10`, and `protocols_linux.c:6`.
+3. **Why Blood's own monorepo tests do not catch this**: inside the `blood` repo, `pkg/ui` is an internal workspace package (`s.external == false`), so `native_with_external_no_asm` is a no-op (`native_probe_tests.blood:1396`). Any external Linux project following `docs/guide/ui.md:45` and `pkg/ui/README.md:59` (`Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }`) sets `s.external = true` and fails immediately on `clang`. (macOS and Windows do not compile `linux/*.c`.)
+
+### Minimal Reproducer
+
+```blood
+// package.blood in any external Linux repo:
+Package {
+    name: "repro.ui_linux"
+    deps: [
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+    ]
+}
+// Any native `blood build` or `blood test --release` fails at shell_linux.c:12 with:
+//   error: GNU-style inline assembly is disabled
+```
+
+### Upstream Fix Needed in Blood
+
+Replace the `__asm__(".section .deplibs,...")` macro in `pkg/ui/linux/ui_linux.h` with a mechanism compatible with `-fno-gnu-inline-asm` (for example, `#pragma comment(lib, ...)` with a safe allowlist or compiler-driven optional library probing from `pkg/ui/package.blood`'s `optional=<lib>` list rather than inline assembly in C sources).
 
 ---
 
@@ -165,4 +226,18 @@ No OS drag-enter, drag-leave, or dropped-file-path event is emitted by `shell_li
 
 ### Evidence in Blood `0.0.22`
 
-In `compiler/drive_core/workspace/discover.blood:279-284,430-440`, `pkg_found_checked` resolves `package.lock` exclusively at the workspace root (`join_root_rel(clean, "package.lock")`). Whenever any workspace member declares an external `Dep { source: .Blood }` (such as `planck.ui_app` depending on `ui` and `ui.tokens`), `blood check` / `blood test` / `blood lint` requires a workspace-root `package.lock` generated by `blood pkg lock` (otherwise failing with `error: package.lock: external dependency needs blood pkg lock`).
+In `compiler/drive_core/workspace/discover.blood:279-284,430-440`, `pkg_found_checked` resolves `package.lock` exclusively at the workspace root (`join_root_rel(clean, "package.lock")`). Whenever any workspace member declares an external `Dep { source: .Blood }` (such as `planck.ui_app` depending on `ui` and `ui.tokens`), `blood check` / `blood test` / `blood lint` requires a workspace-root `package.lock` generated by `blood pkg lock` and populated with `blood pkg fetch` (otherwise failing with `error: package.lock: external dependency needs blood pkg lock`).
+
+---
+
+## 9. Verification Matrix (`x86_64-pc-linux-gnu`, `blood 0.0.22`)
+
+Run after `blood pkg lock && blood pkg fetch` with `BLOOD_JOBS=2` under `MemoryMax=6G`:
+
+| Command | Result | Notes |
+|---|---|---|
+| `blood check blood/pkg/ui_app/` | **PASS** (`ok: check`) | Full type-check across all 24 `.blood` files including `ui_app_scene_tests.blood` (`ui.Scene`, `ui.FakeShell`, `ui.Window.headless`, `ui.OutlineText`, `std.perf.heap_allocs`) |
+| `blood lint blood/pkg/ui_app/` | **PASS** (`ok: 0 lint findings`) | Zero lint warnings or errors across the entire package |
+| `blood test --engine vm -k "pure:" blood/pkg/ui_app/` | **PASS** (`9/9 passed, 0 failed, 0 skipped, 0 refused`) | Exercises theme tokens, anchor/snap/dock geometry, formatters, host sorting, overrides, hotkeys, navigation, hosting capsule, Hosts CRUD, PIN & tailnet pairing, all 7 Settings tabs + search, Statistics, Calibration wizard, File Transfer drop/offer/accept/cancel, and Stream Overlay / HUD / bridge intents |
+| `blood test --engine vm blood/pkg/ui_app/` | **9 passed / 5 refused** (`host effects require native execution`) | The 4 `scene:*` tests and 1 `native:*` test in `ui_app_scene_tests.blood` transitively touch `pkg/ui` host effects / `SystemFs` / `std.perf.heap_allocs` and require native execution |
+| `blood test --release blood/pkg/ui_app/` | **BLOCKED (14/14 refused by Section 0)** | Fails in Blood's own external `pkg/ui/linux/shell_linux.c:12` with `error: GNU-style inline assembly is disabled` on `UI_LINUX_DEP_LIB(...)` |
