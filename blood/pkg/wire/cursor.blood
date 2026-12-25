@@ -1,0 +1,101 @@
+/// CursorShape control message codec (zlib-compressed RGBA or cache reference).
+namespace planck.wire
+
+/// Maximum width and height of a CursorShape image in pixels.
+pub const MAX_CURSOR_SIDE: u16 = 256u16
+
+/// LRU cursor shape cache size shared between host and client.
+pub const CURSOR_CACHE_SIZE: u64 = 32u64
+
+priv const CURSOR_ENC_ZLIB: u8 = 1u8
+priv const CURSOR_HAS_IMAGE: u8 = 1u8 << 0u8
+
+/// Host cursor bitmap (non-premultiplied top-down RGBA) or reference by ID.
+/// `rgba` is `.None` for a cache reference.
+@derive(Eq, Show)
+pub struct CursorShape {
+    pub id: u64 = 0u64,
+    pub width: u16 = 0u16,
+    pub height: u16 = 0u16,
+    pub hot_x: u16 = 0u16,
+    pub hot_y: u16 = 0u16,
+    pub dpi: u16 = 0u16,
+    pub rgba: Option<Vec<u8>> = .None,
+}
+
+/// Reports whether `m` refers to a previously transmitted cursor shape by ID.
+pub fn CursorShape.is_ref(m: CursorShape) -> bool {
+    m.rgba is .None
+}
+
+priv fn cursor_shape_too_large(m: CursorShape) -> bool {
+    !m.is_ref() && (m.width > MAX_CURSOR_SIDE || m.height > MAX_CURSOR_SIDE)
+}
+
+priv fn append_cursor_shape_body(mut out: std.bytes.Bytes, m: CursorShape) {
+    out.push_u64_be(m.id)
+    let .Some(px) = m.rgba else {
+        out.push_byte(0u8)
+        return
+    }
+    out.push_byte(CURSOR_HAS_IMAGE)
+    out.push_u16_be(m.width)
+    out.push_u16_be(m.height)
+    out.push_u16_be(m.hot_x)
+    out.push_u16_be(m.hot_y)
+    out.push_u16_be(m.dpi)
+    let z = std.compress.deflate.deflate_zlib_level(px.view_of(), 9u8)
+    out.push_byte(CURSOR_ENC_ZLIB)
+    out.push_u32_be(z.len().to_u32())
+    out.push_bytes(z.view_of())
+}
+
+priv fn decode_cursor_shape_body(body: [u8], mut st: DecodeState) -> CursorShape {
+    let id = dec_u64(body, mut st)
+    let flags = dec_u8(body, mut st)
+    if (flags & CURSOR_HAS_IMAGE) == 0u8 {
+        return CursorShape { id }
+    }
+    let width = dec_u16(body, mut st)
+    let height = dec_u16(body, mut st)
+    let hot_x = dec_u16(body, mut st)
+    let hot_y = dec_u16(body, mut st)
+    let dpi = dec_u16(body, mut st)
+    let enc = dec_u8(body, mut st)
+    let n = dec_u32(body, mut st).to_u64()
+    if dec_is_bad(st) {
+        return CursorShape { id }
+    }
+    if width == 0u16 || height == 0u16 || width > MAX_CURSOR_SIDE || height > MAX_CURSOR_SIDE
+        || hot_x >= width || hot_y >= height || dpi == 0u16
+        || enc != CURSOR_ENC_ZLIB || n > dec_remaining(body, st)
+    {
+        dec_mark_bad(mut st)
+        return CursorShape { id }
+    }
+    let .Some(z) = dec_take(body, mut st, n) else { return CursorShape { id } }
+    let want = width.to_u64() * height.to_u64() * 4u64
+    let opts = std.compress.deflate.Options {
+        max_out: want,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: want,
+    }
+    let px: Vec<u8> = try {
+        std.compress.deflate.inflate_zlib(z, opts)?
+    } catch {
+        std.compress.deflate.Error.Malformed
+        | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.OutputTooLarge
+        | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.BlockLimit
+        | std.compress.deflate.Error.UnsupportedDictionary => {
+            dec_mark_bad(mut st)
+            return CursorShape { id }
+        }
+    }
+    if px.len() != want {
+        dec_mark_bad(mut st)
+        return CursorShape { id }
+    }
+    CursorShape { id, width, height, hot_x, hot_y, dpi, rgba: .Some(px) }
+}

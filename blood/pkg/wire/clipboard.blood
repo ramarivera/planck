@@ -1,0 +1,146 @@
+/// Unidirectional QUIC clipboard stream framing.
+namespace planck.wire
+
+/// First byte of a unidirectional QUIC stream carrying clipboard items.
+pub const STREAM_CLIPBOARD: u8 = 0x01u8
+
+/// Maximum payload length of one clipboard item (16 MiB).
+pub const MAX_CLIP: u64 = 16_777_216u64
+
+/// Fixed clipboard item frame header length: format (1) + origin (16) + sha256 (32) + len (4).
+pub const CLIP_HEADER_LEN: u64 = 53u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ClipFormat {
+    Text,
+    Png,
+    Unknown(u8),
+}
+
+pub fn ClipFormat.from_u8(v: u8) -> ClipFormat {
+    match v {
+        1u8 => .Text,
+        2u8 => .Png,
+        other => .Unknown(other),
+    }
+}
+
+pub fn ClipFormat.to_u8(f: ClipFormat) -> u8 {
+    match f {
+        .Text => 1u8,
+        .Png => 2u8,
+        .Unknown(other) => other,
+    }
+}
+
+pub fn ClipFormat.is_valid(f: ClipFormat) -> bool {
+    f is .Text | .Png
+}
+
+/// 53-byte frame header preceding one clipboard payload on a clipboard stream.
+@derive(Copy, Eq, Show)
+pub struct ClipHeader {
+    pub format: ClipFormat = .Text,
+    pub origin: [u8; 16] = [0u8; 16],
+    pub hash: [u8; 32] = [0u8; 32],
+    pub len: u32 = 0u32,
+}
+
+/// Writes the 53-byte clipboard item header into `b`.
+pub fn ClipHeader.put(h: ClipHeader, mut b: [u8]) requires b.len >= CLIP_HEADER_LEN {
+    b[0] = h.format.to_u8()
+    for i in 0..16u64 {
+        b[1u64 + i] = h.origin[i]
+    }
+    for i in 0..32u64 {
+        b[17u64 + i] = h.hash[i]
+    }
+    std.bytes.store_u32_be_slice(mut b, 49u64, h.len)
+}
+
+/// Parses a 53-byte clipboard item header from `b`.
+pub fn ClipHeader.parse(b: [u8]) -> ClipHeader fails { Error } {
+    if b.len() < CLIP_HEADER_LEN {
+        fail Error.Malformed
+    }
+    let origin = [0u8; 16]
+    for i in 0..16u64 {
+        origin[i] = b[1u64 + i]
+    }
+    let hash = [0u8; 32]
+    for i in 0..32u64 {
+        hash[i] = b[17u64 + i]
+    }
+    ClipHeader {
+        format: ClipFormat.from_u8(b[0]),
+        origin,
+        hash,
+        len: std.bytes.load_u32_be(b, 49u64),
+    }
+}
+
+/// One clipboard item. `origin` identifies the device that copied it, and
+/// `hash` is the SHA-256 digest of `data`.
+@derive(Eq, Show)
+pub struct Clip {
+    pub format: ClipFormat = .Text,
+    pub origin: [u8; 16] = [0u8; 16],
+    pub hash: [u8; 32] = [0u8; 32],
+    pub data: Vec<u8> = [],
+}
+
+/// Constructs a clipboard item and stamps `hash` with `SHA-256(data)`.
+pub fn Clip.new(format: ClipFormat, origin: [u8; 16], move data: Vec<u8>) -> Clip {
+    let hash = std.crypto.sha256(data.view_of())
+    Clip { format, origin, hash, data }
+}
+
+/// Appends one clipboard item frame onto `out`. Fails without writing any bytes
+/// if `c.format` is unknown or `c.data.len() > MAX_CLIP`.
+pub fn append_clip(mut out: std.bytes.Bytes, c: Clip) fails { Error } {
+    if !c.format.is_valid() {
+        fail Error.ClipFormat { format: c.format.to_u8() }
+    }
+    if c.data.len() > MAX_CLIP {
+        fail Error.ClipTooLarge
+    }
+    out.push_byte(c.format.to_u8())
+    out.push_bytes(c.origin)
+    out.push_bytes(c.hash)
+    out.push_u32_be(c.data.len().to_u32())
+    out.push_bytes(c.data.view_of())
+}
+
+/// Reads one clipboard item frame from `r`, enforcing `limit` (clamped to `MAX_CLIP`;
+/// `0` means `MAX_CLIP`). Returns `.None` at clean EOF.
+///
+/// Mirrors Go's `ReadClip`: an item exceeding `limit`, carrying an unknown format, or
+/// failing its SHA-256 digest still advances `r` past its payload so the stream
+/// remains usable for subsequent items.
+pub fn read_clip(mut r: std.bytes.Reader, limit: u64) -> Option<Clip> fails { Error } {
+    let cap = if limit == 0u64 || limit > MAX_CLIP { MAX_CLIP } else { limit }
+    if r.is_empty() {
+        return .None
+    }
+    let .Some(hdr_bytes) = r.take(CLIP_HEADER_LEN) else {
+        fail Error.Malformed
+    }
+    let hdr = ClipHeader.parse(hdr_bytes)?
+    let n = hdr.len.to_u64()
+    if n > cap || !hdr.format.is_valid() {
+        let .Some(_) = r.skip(n) else {
+            fail Error.Malformed
+        }
+        if !hdr.format.is_valid() {
+            fail Error.ClipFormat { format: hdr.format.to_u8() }
+        }
+        fail Error.ClipTooLarge
+    }
+    let .Some(payload) = r.take(n) else {
+        fail Error.Malformed
+    }
+    if std.crypto.sha256(payload) != hdr.hash {
+        fail Error.ClipHash
+    }
+    .Some(Clip { format: hdr.format, origin: hdr.origin, hash: hdr.hash, data: payload.to_vec() })
+}

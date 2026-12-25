@@ -1,0 +1,521 @@
+/// Plaintext layouts and zero-allocation codecs for Planck v1 AEAD-sealed
+/// media UDP datagrams (video, audio, input, rumble, ping, pong, feedback).
+namespace planck.wire
+
+/// Largest media UDP payload sent by default (fits 1280B Tailscale MTU).
+pub const MAX_DATAGRAM: u64 = 1_152u64
+
+/// Media UDP payload on a LAN path with a 1500B MTU (negotiated via FEATURE_LAN_DATAGRAM).
+pub const MAX_LAN_DATAGRAM: u64 = 1_452u64
+
+// Media datagram kind bytes (first plaintext byte).
+pub const KIND_VIDEO: u8 = 0x11u8
+pub const KIND_AUDIO: u8 = 0x12u8
+pub const KIND_INPUT: u8 = 0x13u8
+pub const KIND_RUMBLE: u8 = 0x14u8
+pub const KIND_PING: u8 = 0x15u8
+pub const KIND_PONG: u8 = 0x16u8
+pub const KIND_FEEDBACK: u8 = 0x17u8
+
+// Video shard structural limits.
+pub const MAX_SLICES: u8 = 16u8
+pub const MAX_BLOCKS: u8 = 32u8
+pub const MAX_SHARDS: u8 = 255u8
+
+// Fixed datagram / header lengths.
+pub const VIDEO_HEADER_LEN: u64 = 36u64
+pub const AUDIO_HEADER_LEN: u64 = 16u64
+pub const INPUT_LEN: u64 = 32u64
+pub const RUMBLE_LEN: u64 = 12u64
+pub const PING_LEN: u64 = 16u64
+pub const PONG_LEN: u64 = 32u64
+pub const FEEDBACK_LEN: u64 = 28u64
+
+priv const FLAG_KEYFRAME: u8 = 1u8
+priv const FLAG_RECOVERY: u8 = 2u8
+priv const FLAG_FEEDBACK_HAS_FINAL: u8 = 1u8
+priv const FLAG_FEEDBACK_FINAL_OK: u8 = 2u8
+
+/// Per-frame metadata carried in every video shard header.
+@derive(Copy, Eq, Show)
+pub struct VideoInfo {
+    pub frame_id: u32 = 0u32,
+    pub keyframe: bool = false,
+    pub capture_ts: i64 = 0i64,
+    pub encode_ts: i64 = 0i64,
+    pub slice_count: u8 = 0u8,
+    pub recovery: bool = false,
+    pub epoch: u8 = 0u8,
+}
+
+/// 36-byte big-endian plaintext header preceding one Reed-Solomon video shard.
+@derive(Copy, Eq, Show)
+pub struct VideoHeader {
+    pub info: VideoInfo = VideoInfo {},
+    pub slice_index: u8 = 0u8,
+    pub block_index: u8 = 0u8,
+    pub block_count: u8 = 0u8,
+    pub shard_index: u8 = 0u8,
+    pub data_shards: u8 = 0u8,
+    pub parity_shards: u8 = 0u8,
+    pub shard_len: u16 = 0u16,
+    pub block_len: u32 = 0u32,
+}
+
+/// Writes the 36-byte big-endian video shard header into `b`.
+@inline
+pub fn VideoHeader.put(h: VideoHeader, mut b: [u8]) requires b.len >= VIDEO_HEADER_LEN {
+    b[0] = KIND_VIDEO
+    let flags: u8 = 0u8
+    if h.info.keyframe { flags = FLAG_KEYFRAME }
+    if h.info.recovery { flags |= FLAG_RECOVERY }
+    b[1] = flags
+    b[2] = h.slice_index
+    b[3] = h.info.slice_count
+    b[4] = h.block_index
+    b[5] = h.block_count
+    b[6] = h.shard_index
+    b[7] = h.data_shards
+    b[8] = h.parity_shards
+    b[9] = h.info.epoch
+    std.bytes.store_u16_be_slice(mut b, 10u64, h.shard_len)
+    std.bytes.store_u32_be_slice(mut b, 12u64, h.info.frame_id)
+    std.bytes.store_u32_be_slice(mut b, 16u64, h.block_len)
+    std.bytes.store_u64_be_slice(mut b, 20u64, h.info.capture_ts.to_u64())
+    std.bytes.store_u64_be_slice(mut b, 28u64, h.info.encode_ts.to_u64())
+}
+
+/// Decodes and validates a video header against the full shard datagram `b`.
+@inline
+pub fn VideoHeader.parse(b: [u8]) -> VideoHeader fails { Error } {
+    if b.len() < VIDEO_HEADER_LEN || b[0] != KIND_VIDEO {
+        fail Error.BadDatagram
+    }
+    let flags = b[1]
+    let slice_index = b[2]
+    let slice_count = b[3]
+    let block_index = b[4]
+    let block_count = b[5]
+    let shard_index = b[6]
+    let data_shards = b[7]
+    let parity_shards = b[8]
+    let epoch = b[9]
+    let shard_len = std.bytes.load_u16_be(b, 10u64)
+    let frame_id = std.bytes.load_u32_be(b, 12u64)
+    let block_len = std.bytes.load_u32_be(b, 16u64)
+    let capture_ts = std.bytes.load_i64_be(b, 20u64)
+    let encode_ts = std.bytes.load_i64_be(b, 28u64)
+    let total = data_shards.to_u64() + parity_shards.to_u64()
+    if slice_count == 0u8 || slice_index >= slice_count || slice_count > MAX_SLICES {
+        fail Error.BadDatagram
+    }
+    if block_count == 0u8 || block_index >= block_count || block_count > MAX_BLOCKS {
+        fail Error.BadDatagram
+    }
+    if data_shards == 0u8 || shard_index.to_u64() >= total || total > MAX_SHARDS.to_u64() {
+        fail Error.BadDatagram
+    }
+    let shard_len_u64 = shard_len.to_u64()
+    if shard_len == 0u16 || shard_len_u64 != b.len() - VIDEO_HEADER_LEN {
+        fail Error.BadDatagram
+    }
+    let ds = data_shards.to_u64()
+    let bl = block_len.to_u64()
+    if bl > ds * shard_len_u64 || bl <= (ds - 1u64) * shard_len_u64 {
+        fail Error.BadDatagram
+    }
+    VideoHeader {
+        info: VideoInfo {
+            frame_id,
+            keyframe: (flags & FLAG_KEYFRAME) != 0u8,
+            capture_ts,
+            encode_ts,
+            slice_count,
+            recovery: (flags & FLAG_RECOVERY) != 0u8,
+            epoch,
+        },
+        slice_index,
+        block_index,
+        block_count,
+        shard_index,
+        data_shards,
+        parity_shards,
+        shard_len,
+        block_len,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AudioFlow {
+    Desktop,
+    Mic,
+    Unknown(u8),
+}
+
+pub fn AudioFlow.from_u8(v: u8) -> AudioFlow {
+    match v {
+        0u8 => .Desktop,
+        1u8 => .Mic,
+        other => .Unknown(other),
+    }
+}
+
+pub fn AudioFlow.to_u8(f: AudioFlow) -> u8 {
+    match f {
+        .Desktop => 0u8,
+        .Mic => 1u8,
+        .Unknown(other) => other,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AudioCodec {
+    Opus,
+    Pcm16,
+    Unknown(u8),
+}
+
+pub fn AudioCodec.from_u8(v: u8) -> AudioCodec {
+    match v {
+        0u8 => .Opus,
+        1u8 => .Pcm16,
+        other => .Unknown(other),
+    }
+}
+
+pub fn AudioCodec.to_u8(c: AudioCodec) -> u8 {
+    match c {
+        .Opus => 0u8,
+        .Pcm16 => 1u8,
+        .Unknown(other) => other,
+    }
+}
+
+/// 16-byte big-endian header preceding one audio packet.
+@derive(Copy, Eq, Show)
+pub struct AudioHeader {
+    pub flow: AudioFlow = .Desktop,
+    pub codec: AudioCodec = .Opus,
+    pub frame_quarter_ms: u8 = 0u8,
+    pub seq: u32 = 0u32,
+    pub timestamp: i64 = 0i64,
+}
+
+@inline
+pub fn AudioHeader.put(h: AudioHeader, mut b: [u8]) requires b.len >= AUDIO_HEADER_LEN {
+    b[0] = KIND_AUDIO
+    b[1] = h.flow.to_u8()
+    b[2] = h.codec.to_u8()
+    b[3] = h.frame_quarter_ms
+    std.bytes.store_u32_be_slice(mut b, 4u64, h.seq)
+    std.bytes.store_u64_be_slice(mut b, 8u64, h.timestamp.to_u64())
+}
+
+@inline
+pub fn AudioHeader.parse(b: [u8]) -> AudioHeader fails { Error } {
+    if b.len() < AUDIO_HEADER_LEN || b[0] != KIND_AUDIO {
+        fail Error.BadDatagram
+    }
+    AudioHeader {
+        flow: AudioFlow.from_u8(b[1]),
+        codec: AudioCodec.from_u8(b[2]),
+        frame_quarter_ms: b[3],
+        seq: std.bytes.load_u32_be(b, 4u64),
+        timestamp: std.bytes.load_i64_be(b, 8u64),
+    }
+}
+
+/// Parses an audio datagram, returning the header and a zero-copy payload view into `b`.
+@inline
+pub fn parse_audio(b: [u8]) -> (AudioHeader, [u8]) from { b } fails { Error } {
+    let hdr = AudioHeader.parse(b)?
+    (hdr, b[AUDIO_HEADER_LEN..b.len()])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum InputType {
+    Key,
+    MouseRel,
+    MouseAbs,
+    MouseButton,
+    Scroll,
+    Gamepad,
+}
+
+pub fn InputType.from_u8(v: u8) -> Option<InputType> {
+    match v {
+        1u8 => .Some(.Key),
+        2u8 => .Some(.MouseRel),
+        3u8 => .Some(.MouseAbs),
+        4u8 => .Some(.MouseButton),
+        5u8 => .Some(.Scroll),
+        6u8 => .Some(.Gamepad),
+        _ => .None,
+    }
+}
+
+pub fn InputType.to_u8(t: InputType) -> u8 {
+    match t {
+        .Key => 1u8,
+        .MouseRel => 2u8,
+        .MouseAbs => 3u8,
+        .MouseButton => 4u8,
+        .Scroll => 5u8,
+        .Gamepad => 6u8,
+    }
+}
+
+/// Fixed 32-byte input event datagram from client to host.
+@derive(Copy, Eq, Show)
+pub struct Input {
+    pub kind: InputType = .Key,
+    pub seq: u32 = 0u32,
+    pub timestamp: i64 = 0i64,
+    pub code: u16 = 0u16,
+    pub mods: u16 = 0u16,
+    pub down: bool = false,
+    pub x: i32 = 0i32,
+    pub y: i32 = 0i32,
+    pub button: u8 = 0u8,
+    pub pad: u8 = 0u8,
+    pub buttons: u32 = 0u32,
+    pub lt: u8 = 0u8,
+    pub rt: u8 = 0u8,
+    pub lx: i16 = 0i16,
+    pub ly: i16 = 0i16,
+    pub rx: i16 = 0i16,
+    pub ry: i16 = 0i16,
+}
+
+/// Encodes `input` into the first `INPUT_LEN` bytes of `b`.
+@inline
+pub fn Input.put(input: Input, mut b: [u8]) requires b.len >= INPUT_LEN {
+    for i in 0..INPUT_LEN {
+        b[i] = 0u8
+    }
+    b[0] = KIND_INPUT
+    b[1] = input.kind.to_u8()
+    b[3] = bool_byte(input.down)
+    std.bytes.store_u32_be_slice(mut b, 4u64, input.seq)
+    std.bytes.store_u64_be_slice(mut b, 8u64, input.timestamp.to_u64())
+    match input.kind {
+        .Key => {
+            std.bytes.store_u16_be_slice(mut b, 16u64, input.code)
+            std.bytes.store_u16_be_slice(mut b, 18u64, input.mods)
+        },
+        .MouseRel | .MouseAbs | .Scroll => {
+            std.bytes.store_u32_be_slice(mut b, 16u64, input.x.to_u32())
+            std.bytes.store_u32_be_slice(mut b, 20u64, input.y.to_u32())
+        },
+        .MouseButton => {
+            b[2] = input.button
+        },
+        .Gamepad => {
+            b[2] = input.pad
+            std.bytes.store_u32_be_slice(mut b, 16u64, input.buttons)
+            b[20] = input.lt
+            b[21] = input.rt
+            std.bytes.store_u16_be_slice(mut b, 22u64, input.lx.to_u16())
+            std.bytes.store_u16_be_slice(mut b, 24u64, input.ly.to_u16())
+            std.bytes.store_u16_be_slice(mut b, 26u64, input.rx.to_u16())
+            std.bytes.store_u16_be_slice(mut b, 28u64, input.ry.to_u16())
+        },
+    }
+}
+
+/// Decodes a 32-byte input event datagram from `b`.
+@inline
+pub fn Input.parse(b: [u8]) -> Input fails { Error } {
+    if b.len() != INPUT_LEN || b[0] != KIND_INPUT {
+        fail Error.BadDatagram
+    }
+    let .Some(kind) = InputType.from_u8(b[1]) else {
+        fail Error.BadDatagram
+    }
+    let down = b[3] != 0u8
+    let seq = std.bytes.load_u32_be(b, 4u64)
+    let timestamp = std.bytes.load_i64_be(b, 8u64)
+    match kind {
+        .Key => Input {
+            kind,
+            seq,
+            timestamp,
+            down,
+            code: std.bytes.load_u16_be(b, 16u64),
+            mods: std.bytes.load_u16_be(b, 18u64),
+        },
+        .MouseRel | .MouseAbs | .Scroll => Input {
+            kind,
+            seq,
+            timestamp,
+            down,
+            x: std.bytes.load_i32_be(b, 16u64),
+            y: std.bytes.load_i32_be(b, 20u64),
+        },
+        .MouseButton => Input {
+            kind,
+            seq,
+            timestamp,
+            down,
+            button: b[2],
+        },
+        .Gamepad => Input {
+            kind,
+            seq,
+            timestamp,
+            down,
+            pad: b[2],
+            buttons: std.bytes.load_u32_be(b, 16u64),
+            lt: b[20],
+            rt: b[21],
+            lx: std.bytes.load_i16_be(b, 22u64),
+            ly: std.bytes.load_i16_be(b, 24u64),
+            rx: std.bytes.load_i16_be(b, 26u64),
+            ry: std.bytes.load_i16_be(b, 28u64),
+        },
+    }
+}
+
+/// Fixed 12-byte gamepad rumble datagram.
+@derive(Copy, Eq, Show)
+pub struct Rumble {
+    pub pad: u8 = 0u8,
+    pub seq: u32 = 0u32,
+    pub low: u16 = 0u16,
+    pub high: u16 = 0u16,
+    pub duration_ms: u16 = 0u16,
+}
+
+@inline
+pub fn Rumble.put(r: Rumble, mut b: [u8]) requires b.len >= RUMBLE_LEN {
+    b[0] = KIND_RUMBLE
+    b[1] = r.pad
+    std.bytes.store_u16_be_slice(mut b, 2u64, r.low)
+    std.bytes.store_u16_be_slice(mut b, 4u64, r.high)
+    std.bytes.store_u16_be_slice(mut b, 6u64, r.duration_ms)
+    std.bytes.store_u32_be_slice(mut b, 8u64, r.seq)
+}
+
+@inline
+pub fn Rumble.parse(b: [u8]) -> Rumble fails { Error } {
+    if b.len() != RUMBLE_LEN || b[0] != KIND_RUMBLE {
+        fail Error.BadDatagram
+    }
+    Rumble {
+        pad: b[1],
+        low: std.bytes.load_u16_be(b, 2u64),
+        high: std.bytes.load_u16_be(b, 4u64),
+        duration_ms: std.bytes.load_u16_be(b, 6u64),
+        seq: std.bytes.load_u32_be(b, 8u64),
+    }
+}
+
+/// Fixed 16-byte NTP-style ping datagram.
+@derive(Copy, Eq, Show)
+pub struct Ping {
+    pub seq: u32 = 0u32,
+    pub t0: i64 = 0i64,
+}
+
+@inline
+pub fn Ping.put(p: Ping, mut b: [u8]) requires b.len >= PING_LEN {
+    b[0] = KIND_PING
+    b[1] = 0u8
+    b[2] = 0u8
+    b[3] = 0u8
+    std.bytes.store_u32_be_slice(mut b, 4u64, p.seq)
+    std.bytes.store_u64_be_slice(mut b, 8u64, p.t0.to_u64())
+}
+
+@inline
+pub fn Ping.parse(b: [u8]) -> Ping fails { Error } {
+    if b.len() != PING_LEN || b[0] != KIND_PING {
+        fail Error.BadDatagram
+    }
+    Ping {
+        seq: std.bytes.load_u32_be(b, 4u64),
+        t0: std.bytes.load_i64_be(b, 8u64),
+    }
+}
+
+/// Fixed 32-byte NTP-style pong datagram.
+@derive(Copy, Eq, Show)
+pub struct Pong {
+    pub seq: u32 = 0u32,
+    pub t0: i64 = 0i64,
+    pub t1: i64 = 0i64,
+    pub t2: i64 = 0i64,
+}
+
+@inline
+pub fn Pong.put(p: Pong, mut b: [u8]) requires b.len >= PONG_LEN {
+    b[0] = KIND_PONG
+    b[1] = 0u8
+    b[2] = 0u8
+    b[3] = 0u8
+    std.bytes.store_u32_be_slice(mut b, 4u64, p.seq)
+    std.bytes.store_u64_be_slice(mut b, 8u64, p.t0.to_u64())
+    std.bytes.store_u64_be_slice(mut b, 16u64, p.t1.to_u64())
+    std.bytes.store_u64_be_slice(mut b, 24u64, p.t2.to_u64())
+}
+
+@inline
+pub fn Pong.parse(b: [u8]) -> Pong fails { Error } {
+    if b.len() != PONG_LEN || b[0] != KIND_PONG {
+        fail Error.BadDatagram
+    }
+    Pong {
+        seq: std.bytes.load_u32_be(b, 4u64),
+        t0: std.bytes.load_i64_be(b, 8u64),
+        t1: std.bytes.load_i64_be(b, 16u64),
+        t2: std.bytes.load_i64_be(b, 24u64),
+    }
+}
+
+/// Fixed 28-byte frame arrival and loss feedback datagram.
+@derive(Copy, Eq, Show)
+pub struct Feedback {
+    pub frame_id: u32 = 0u32,
+    pub arrival_ts: i64 = 0i64,
+    pub bytes: u32 = 0u32,
+    pub has_final: bool = false,
+    pub final_ok: bool = false,
+    pub final_frame_id: u32 = 0u32,
+    pub final_recv: u16 = 0u16,
+    pub final_sent: u16 = 0u16,
+}
+
+@inline
+pub fn Feedback.put(f: Feedback, mut b: [u8]) requires b.len >= FEEDBACK_LEN {
+    b[0] = KIND_FEEDBACK
+    let flags: u8 = 0u8
+    if f.has_final { flags |= FLAG_FEEDBACK_HAS_FINAL }
+    if f.final_ok { flags |= FLAG_FEEDBACK_FINAL_OK }
+    b[1] = flags
+    b[2] = 0u8
+    b[3] = 0u8
+    std.bytes.store_u32_be_slice(mut b, 4u64, f.frame_id)
+    std.bytes.store_u64_be_slice(mut b, 8u64, f.arrival_ts.to_u64())
+    std.bytes.store_u32_be_slice(mut b, 16u64, f.bytes)
+    std.bytes.store_u32_be_slice(mut b, 20u64, f.final_frame_id)
+    std.bytes.store_u16_be_slice(mut b, 24u64, f.final_recv)
+    std.bytes.store_u16_be_slice(mut b, 26u64, f.final_sent)
+}
+
+@inline
+pub fn Feedback.parse(b: [u8]) -> Feedback fails { Error } {
+    if b.len() != FEEDBACK_LEN || b[0] != KIND_FEEDBACK {
+        fail Error.BadDatagram
+    }
+    let flags = b[1]
+    Feedback {
+        has_final: (flags & FLAG_FEEDBACK_HAS_FINAL) != 0u8,
+        final_ok: (flags & FLAG_FEEDBACK_FINAL_OK) != 0u8,
+        frame_id: std.bytes.load_u32_be(b, 4u64),
+        arrival_ts: std.bytes.load_i64_be(b, 8u64),
+        bytes: std.bytes.load_u32_be(b, 16u64),
+        final_frame_id: std.bytes.load_u32_be(b, 20u64),
+        final_recv: std.bytes.load_u16_be(b, 24u64),
+        final_sent: std.bytes.load_u16_be(b, 26u64),
+    }
+}
