@@ -1,0 +1,137 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Deterministic packet loss and FIFO jitter impairment injector for testing and calibration.
+/// Port of Go `pkg/transport/impair.go`.
+namespace planck.transport
+
+/// Synthetic network impairment parameters applied to outgoing media datagrams.
+@derive(Copy, Eq, Show)
+pub struct Impairment {
+    /// Independent per-packet drop probability in `[0.0, 1.0]`.
+    pub loss_rate: f64 = 0.0,
+    /// Upper bound of uniform per-packet added delay in nanoseconds (`0` disables jitter).
+    pub jitter_ns: u64 = 0u64,
+    /// Deterministic PRNG seed (`0` uses a non-zero default seed).
+    pub seed: u64 = 0u64,
+}
+
+/// Returns `true` when neither loss nor jitter is enabled.
+@inline
+pub fn Impairment.is_zero(imp: Impairment) -> bool {
+    imp.loss_rate <= 0.0 && imp.jitter_ns == 0u64
+}
+
+/// One delayed packet queued in `Impairer`.
+pub struct DelayedPacket {
+    pub due_ns: u64,
+    pub data: Vec<u8>,
+}
+
+/// Deterministic xorshift64* loss + FIFO jitter injector.
+/// Preserves packet order by clamping each packet's release time to `>= last_due_ns`.
+pub struct Impairer {
+    priv cfg: Impairment,
+    priv rng: u64,
+    priv last_due_ns: u64,
+    priv queue: Vec<DelayedPacket>,
+    priv head: u64,
+    pub dropped: u64,
+    pub delayed: u64,
+}
+
+pub fn Impairer.new(cfg: Impairment) -> Impairer {
+    let seed = if cfg.seed == 0u64 { 0x9e37_79b9_7f4a_7c15u64 } else { cfg.seed }
+    Impairer {
+        cfg,
+        rng: seed,
+        last_due_ns: 0u64,
+        queue: [],
+        head: 0u64,
+        dropped: 0u64,
+        delayed: 0u64,
+    }
+}
+
+pub fn Impairer.is_active(imp: Impairer) -> bool {
+    !imp.cfg.is_zero()
+}
+
+@inline
+@overflow(wrap)
+priv fn Impairer.next_u64(mut imp: Impairer) -> u64 {
+    let x = imp.rng
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    imp.rng = x
+    x * 0x2545_f491_4f6c_dd1du64
+}
+
+/// Returns a uniform float in `[0.0, 1.0)`.
+priv fn Impairer.next_unit_f64(mut imp: Impairer) -> f64 {
+    let bits = imp.next_u64() >> 11u64
+    bits.to_f64() / 9007199254740992.0
+}
+
+/// Decides whether the next packet should be dropped (`None`) or sent at monotonic timestamp
+/// `Some(due_ns)` (where `due_ns == now_ns` means send immediately).
+pub fn Impairer.decide(mut imp: Impairer, now_ns: u64) -> Option<u64> {
+    if imp.cfg.loss_rate > 0.0 {
+        if imp.cfg.loss_rate >= 1.0 || imp.next_unit_f64() < imp.cfg.loss_rate {
+            imp.dropped += 1u64
+            return .None
+        }
+    }
+    if imp.cfg.jitter_ns == 0u64 {
+        return .Some(now_ns)
+    }
+    let delta = imp.next_u64() % (imp.cfg.jitter_ns + 1u64)
+    let due = std.u64.saturating_add(now_ns, delta)
+    if due < imp.last_due_ns {
+        due = imp.last_due_ns
+    }
+    imp.last_due_ns = due
+    imp.delayed += 1u64
+    .Some(due)
+}
+
+/// Enqueues a packet for delayed delivery at `due_ns`.
+pub fn Impairer.enqueue(mut imp: Impairer, due_ns: u64, data: [u8]) {
+    imp.queue.push(DelayedPacket { due_ns, data: data.to_vec() })
+}
+
+/// Returns the number of packets currently queued awaiting their jitter deadline.
+pub fn Impairer.pending(imp: Impairer) -> u64 {
+    if imp.head >= imp.queue.len() { 0u64 } else { imp.queue.len() - imp.head }
+}
+
+/// Pops the next queued packet whose `due_ns <= now_ns`.
+pub fn Impairer.pop_ready(mut imp: Impairer, now_ns: u64) -> Option<Vec<u8>> {
+    if imp.head >= imp.queue.len() {
+        if imp.queue.len() > 0u64 {
+            imp.queue.clear()
+            imp.head = 0u64
+        }
+        return .None
+    }
+    if imp.queue[imp.head].due_ns > now_ns {
+        return .None
+    }
+    let pkt = std.mem.take(mut imp.queue[imp.head].data)
+    imp.head += 1u64
+    if imp.head >= imp.queue.len() {
+        imp.queue.clear()
+        imp.head = 0u64
+    } else if imp.head >= 64u64 && imp.head * 2u64 >= imp.queue.len() {
+        let rem = imp.queue.len() - imp.head
+        for i in 0u64..rem {
+            imp.queue[i] = std.mem.replace(
+                mut imp.queue[imp.head + i],
+                DelayedPacket { due_ns: 0u64, data: [] },
+            )
+        }
+        imp.queue.truncate(rem)
+        imp.head = 0u64
+    }
+    .Some(pkt)
+}

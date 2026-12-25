@@ -1,0 +1,1695 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Full bidirectional Planck v1 media + control `Session`:
+/// - Zero-allocation video frame/slice FEC + AEAD + `sendmmsg` batching + pacing
+/// - Zero-allocation `recvmmsg` + AEAD open + Reed-Solomon reassembly + partial frames + ref-invalidation
+/// - Bidirectional desktop/mic audio, redundant input + `SeqWindow` dedup, gamepad rumble
+/// - `Ping`/`Pong` clock sync (`ClockEstimator`), `Feedback` -> `ratectl.Controller` + `fec.Policy`
+/// - Route calibration `Probe` bursts, `SetStream` epoch switching, clipboard (`0x01`) & file (`0x02`) streams.
+namespace planck.transport
+
+priv const PING_INTERVAL_NS: u64 = 250_000_000u64
+priv const PLI_MIN_INTERVAL_NS: u64 = 200_000_000u64
+priv const WAIT_MEDIA_PING_INTERVAL_NS: u64 = 20_000_000u64
+priv const SENT_FRAME_RING: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+priv struct SentFrameRecord {
+    valid: bool = false,
+    frame_id: u32 = 0u32,
+    send_ts: i64 = 0i64,
+    bytes: u64 = 0u64,
+}
+
+/// Snapshot of live session media, FEC, clock-sync, and rate-control telemetry.
+@derive(Copy, Show)
+pub struct SessionStats {
+    pub packets_sent: u64 = 0u64,
+    pub bytes_sent: u64 = 0u64,
+    pub packets_received: u64 = 0u64,
+    pub bytes_received: u64 = 0u64,
+    pub packets_bad_aead: u64 = 0u64,
+    pub frames_sent: u64 = 0u64,
+    pub frames_complete: u64 = 0u64,
+    pub frames_recovered: u64 = 0u64,
+    pub frames_partial: u64 = 0u64,
+    pub frames_dropped: u64 = 0u64,
+    pub slices_ready: u64 = 0u64,
+    pub slices_recovered: u64 = 0u64,
+    pub rtt_ns: i64 = 0i64,
+    pub min_rtt_ns: i64 = 0i64,
+    pub clock_offset_ns: i64 = 0i64,
+    pub clock_ready: bool = false,
+    pub target_kbps: i64 = 0i64,
+    pub delivered_kbps: i64 = 0i64,
+    pub queue_delay_ns: i64 = 0i64,
+    pub fec_loss: f64 = 0.0,
+    pub socket_buffers: planck.transport_core.SocketBuffers = planck.transport_core.SocketBuffers { recv: 0u64, send: 0u64 },
+}
+
+/// Callback trait invoked by `Session.poll_media` / `Session.poll_control` / `Session.pump`.
+/// All methods have empty defaults so callers only implement the events they handle.
+pub trait SessionHandler {
+    fn on_video_frame(mut h: Self, meta: VideoFrameMeta, data: [u8]) {}
+    fn on_video_slice(mut h: Self, meta: VideoSliceMeta, data: [u8]) {}
+    fn on_audio(mut h: Self, hdr: planck.wire.AudioHeader, payload: [u8]) {}
+    fn on_input(mut h: Self, input: planck.wire.Input) {}
+    fn on_rumble(mut h: Self, rumble: planck.wire.Rumble) {}
+    fn on_control(mut h: Self, msg: planck.wire.Message) {}
+    fn on_pli(mut h: Self) {}
+    fn on_ref_invalidate(mut h: Self, inv: planck.wire.RefInvalidate) {}
+    fn on_bitrate(mut h: Self, target_kbps: i64, request_keyframe: bool) {}
+    fn on_frame_stats(mut h: Self, stats: planck.fec.FrameStats) {}
+    fn on_clipboard(mut h: Self, clip: planck.wire.Clip) {}
+    fn on_file(mut h: Self, file: ReceivedFile) {}
+    fn on_goodbye(mut h: Self, goodbye: planck.wire.Goodbye) {}
+    fn on_stream_switch(mut h: Self, stream: planck.wire.Stream) {}
+    fn on_probe_done(mut h: Self, train: ProbeTrain) {}
+}
+
+/// No-op `SessionHandler` for callers only sending or driving keepalives.
+@derive(Copy, Eq, Show)
+pub struct NoopHandler {}
+
+impl SessionHandler for NoopHandler {}
+
+@derive(Copy, Eq, Show)
+priv struct PendingUniStream {
+    id: planck.quic_mtls.StreamId,
+}
+
+priv struct ClipboardRxStream {
+    id: planck.quic_mtls.StreamId,
+    buf: ClipboardStreamBuf,
+    done: bool,
+}
+
+priv struct FileRxStream {
+    id: planck.quic_mtls.StreamId,
+    buf: std.bytes.Bytes,
+    done: bool,
+}
+
+/// Construction parameters passed internally by `client.blood` and `server.blood` to build a `Session`.
+priv linear struct SessionInit {
+    session_id: u64,
+    role: planck.wire.Role,
+    peer_name: str,
+    peer_fingerprint: [u8; 32],
+    peer_identity: str,
+    local_features: u32,
+    peer_features: u32,
+    config: planck.wire.SessionConfig,
+    shard_size: u64,
+    max_datagram: u64,
+    suite: planck.transport_core.Suite,
+    peer_caps: Vec<u8>,
+    profile_json: Vec<u8>,
+    path: planck.ratectl.Path,
+    max_bitrate_kbps: i64,
+    parity_profile: ParityProfile,
+    pacing: planck.transport_core.Pacing,
+    remote_control_addr: std.sys.SocketAddr,
+    remote_media: Option<std.sys.SocketAddr>,
+    media_sock: planck.transport_core.MediaUdpSocket,
+    sealer: planck.transport_core.Sealer,
+    opener: planck.transport_core.Opener,
+    control: ControlConn,
+    control_stream: planck.quic_mtls.StreamId,
+    control_buf: ControlBuf,
+}
+
+/// Live bidirectional Planck v1 transport session (mTLS QUIC control + AEAD batched UDP media).
+pub linear struct Session {
+    pub session_id: u64,
+    pub role: planck.wire.Role,
+    pub peer_name: str,
+    pub peer_fingerprint: [u8; 32],
+    pub peer_identity: str,
+    pub local_features: u32,
+    pub peer_features: u32,
+    pub config: planck.wire.SessionConfig,
+    pub shard_size: u64,
+    pub max_datagram: u64,
+    pub suite: planck.transport_core.Suite,
+    pub peer_caps: Vec<u8>,
+    pub profile_json: Vec<u8>,
+    pub stream_epoch: u8,
+    pub path: planck.ratectl.Path,
+    pub remote_control_addr: std.sys.SocketAddr,
+    pub remote_media: Option<std.sys.SocketAddr>,
+
+    priv media_sock: planck.transport_core.MediaUdpSocket,
+    priv sealer: planck.transport_core.Sealer,
+    priv opener: planck.transport_core.Opener,
+    priv encoders: Vec<planck.fec.Encoder>,
+    priv send_train: SendTrain,
+    priv rx_batch: planck.transport_core.UdpRecvBatch,
+    priv rx_plain: std.bytes.Bytes,
+    priv audio_plain: std.bytes.Bytes,
+    priv small_plain: [u8; 64],
+    priv small_wire: [u8; 96],
+    priv reassembler: Reassembler,
+    priv pacer: planck.transport_core.Pacer,
+    priv pacing: planck.transport_core.Pacing,
+    priv impairer: Impairer,
+    priv fec_policy: planck.fec.Policy,
+    priv parity_profile: ParityProfile,
+    priv ratectl: planck.ratectl.Controller,
+    priv clock: ClockEstimator,
+    priv input_dedup: SeqWindow,
+    priv probe_collector: ProbeCollector,
+    priv sent_frames: [SentFrameRecord; 256],
+
+    priv next_frame_id: u32,
+    priv next_audio_seq: u32,
+    priv next_mic_seq: u32,
+    priv next_input_seq: u32,
+    priv next_rumble_seq: u32,
+    priv next_ping_seq: u32,
+    priv next_probe_train: u32,
+
+    priv last_send_trace: SendTrace,
+    priv last_ping_sent_ns: u64,
+    priv last_pli_sent_ns: u64,
+    priv last_pong_seq: u32,
+    priv last_pong_rtt_ns: i64,
+    priv has_pong: bool,
+    priv recent_loss: bool,
+    priv partial_video_enabled: bool,
+    priv media_ready: bool,
+    priv closed: bool,
+    priv close_reason: Option<Error>,
+
+    // Stats counters
+    priv packets_sent: u64,
+    priv bytes_sent: u64,
+    priv packets_received: u64,
+    priv bytes_received: u64,
+    priv packets_bad_aead: u64,
+    priv frames_sent: u64,
+
+    // Control & unidirectional QUIC streams
+    priv control: ControlConn,
+    priv control_stream: planck.quic_mtls.StreamId,
+    priv control_buf: ControlBuf,
+    priv control_rx_tmp: std.bytes.Bytes,
+    priv clip_tx_stream: Option<planck.quic_mtls.StreamId>,
+    priv pending_uni: Vec<PendingUniStream>,
+    priv clip_rx: Vec<ClipboardRxStream>,
+    priv file_rx: Vec<FileRxStream>,
+    priv pending_probe_done: Option<planck.wire.ProbeDone>,
+}
+
+priv fn session_from_init(move init: SessionInit) -> Session {
+    let SessionInit {
+        session_id,
+        role,
+        peer_name,
+        peer_fingerprint,
+        peer_identity,
+        local_features,
+        peer_features,
+        config,
+        shard_size,
+        max_datagram,
+        suite,
+        peer_caps,
+        profile_json,
+        path,
+        max_bitrate_kbps,
+        parity_profile,
+        pacing,
+        remote_control_addr,
+        remote_media,
+        media_sock,
+        sealer,
+        opener,
+        control,
+        control_stream,
+        control_buf,
+    } = move init
+
+    let rc_cfg = planck.ratectl.default_config()
+    if max_bitrate_kbps > 0i64 {
+        rc_cfg.max_kbps = max_bitrate_kbps
+    }
+    if config.bitrate_kbps > 0u32 {
+        rc_cfg.start_kbps = config.bitrate_kbps.to_i64()
+    }
+    let rc = planck.ratectl.Controller.new(rc_cfg)
+    rc.set_path(path)
+
+    let max_pkt = max_datagram + 64u64
+    Session {
+        session_id,
+        role,
+        peer_name,
+        peer_fingerprint,
+        peer_identity,
+        local_features,
+        peer_features,
+        config,
+        shard_size,
+        max_datagram,
+        suite,
+        peer_caps: move peer_caps,
+        profile_json: move profile_json,
+        stream_epoch: 0u8,
+        path,
+        remote_control_addr,
+        remote_media,
+
+        media_sock: move media_sock,
+        sealer: move sealer,
+        opener: move opener,
+        encoders: [planck.fec.Encoder.new(shard_size, 0u64, 0u64)],
+        send_train: SendTrain.new(max_pkt),
+        rx_batch: planck.transport_core.UdpRecvBatch.new(planck.transport_core.UDP_BATCH_MAX, 2048u64),
+        rx_plain: std.bytes.Bytes.with_capacity(2048u64),
+        audio_plain: std.bytes.Bytes.with_capacity(2048u64),
+        small_plain: [0u8; 64],
+        small_wire: [0u8; 96],
+        reassembler: Reassembler.new(shard_size),
+        pacer: planck.transport_core.Pacer.new(0.0),
+        pacing,
+        impairer: Impairer.new(Impairment {}),
+        fec_policy: planck.fec.Policy.new(),
+        parity_profile,
+        ratectl: move rc,
+        clock: ClockEstimator.new(),
+        input_dedup: SeqWindow.new(),
+        probe_collector: ProbeCollector.new(false),
+        sent_frames: [SentFrameRecord {}; 256],
+
+        next_frame_id: 0u32,
+        next_audio_seq: 0u32,
+        next_mic_seq: 0u32,
+        next_input_seq: 0u32,
+        next_rumble_seq: 0u32,
+        next_ping_seq: 0u32,
+        next_probe_train: 0u32,
+
+        last_send_trace: SendTrace {},
+        last_ping_sent_ns: 0u64,
+        last_pli_sent_ns: 0u64,
+        last_pong_seq: 0u32,
+        last_pong_rtt_ns: 0i64,
+        has_pong: false,
+        recent_loss: false,
+        partial_video_enabled: false,
+        media_ready: false,
+        closed: false,
+        close_reason: .None,
+
+        packets_sent: 0u64,
+        bytes_sent: 0u64,
+        packets_received: 0u64,
+        bytes_received: 0u64,
+        packets_bad_aead: 0u64,
+        frames_sent: 0u64,
+
+        control: move control,
+        control_stream,
+        control_buf: move control_buf,
+        control_rx_tmp: std.bytes.Bytes.with_capacity(4096u64),
+        clip_tx_stream: .None,
+        pending_uni: [],
+        clip_rx: [],
+        file_rx: [],
+        pending_probe_done: .None,
+    }
+}
+
+/// Returns the local UDP address bound for the session's media socket.
+pub fn Session.local_media_addr(s: Session) -> std.sys.SocketAddr {
+    s.media_sock.local_addr()
+}
+
+/// Returns `true` if `feature` was advertised by BOTH local and remote peers in Hello.
+@inline
+pub fn Session.negotiated_feature(s: Session, feature: u32) -> bool {
+    has_feature(s.local_features & s.peer_features, feature)
+}
+
+/// Returns `true` if the peer advertised `feature` in Hello.
+@inline
+pub fn Session.peer_has_feature(s: Session, feature: u32) -> bool {
+    has_feature(s.peer_features, feature)
+}
+
+/// Returns `true` once UDP media bring-up (`wait_media`) has succeeded.
+@inline
+pub fn Session.is_media_ready(s: Session) -> bool { s.media_ready }
+
+/// Returns `true` once the session has been closed locally or by the peer.
+@inline
+pub fn Session.is_closed(s: Session) -> bool { s.closed }
+
+/// Returns the last recorded per-frame/per-slice send trace timestamps (`encode_end_ns`, `send_end_ns`).
+@inline
+pub fn Session.last_send_trace(s: Session) -> SendTrace { s.last_send_trace }
+
+/// Returns the current RTT estimate in nanoseconds (`0` before the first Ping/Pong).
+@inline
+pub fn Session.rtt_ns(s: Session) -> i64 { s.clock.rtt_ns() }
+
+/// Returns the current clock offset (`remote - local`) in nanoseconds.
+@inline
+pub fn Session.clock_offset_ns(s: Session) -> i64 { s.clock.offset_ns() }
+
+/// Returns the rate controller's current target video bitrate in kbps.
+@inline
+pub fn Session.target_kbps(s: Session) -> i64 { s.ratectl.target_kbps() }
+
+/// Returns the adaptive FEC policy's current smoothed shard loss estimate.
+@inline
+pub fn Session.fec_loss(s: Session) -> f64 { s.fec_policy.loss() }
+
+/// Updates the session's network path classification and rate-control ceiling.
+pub fn Session.set_path(mut s: Session, path: planck.ratectl.Path) {
+    s.path = path
+    s.ratectl.set_path(path)
+}
+
+/// Updates the session's frame pacing policy.
+pub fn Session.set_pacing(mut s: Session, pacing: planck.transport_core.Pacing) {
+    s.pacing = pacing
+}
+
+/// Configures synthetic packet loss / jitter impairment on outgoing media datagrams.
+pub fn Session.set_impairment(mut s: Session, imp: Impairment) {
+    s.impairer = Impairer.new(imp)
+}
+
+/// Updates the session's FEC parity profile (adaptive vs fixed, min/keyframe/critical floors).
+pub fn Session.set_parity_profile(mut s: Session, profile: ParityProfile) {
+    s.parity_profile = profile
+}
+
+/// Enables or disables partial-frame delivery for incomplete evicted frames.
+pub fn Session.set_partial_video(mut s: Session, enabled: bool) {
+    s.partial_video_enabled = enabled
+}
+
+/// Returns a snapshot of current session telemetry.
+pub fn Session.stats(s: Session) -> SessionStats {
+    SessionStats {
+        packets_sent: s.packets_sent,
+        bytes_sent: s.bytes_sent,
+        packets_received: s.packets_received,
+        bytes_received: s.bytes_received,
+        packets_bad_aead: s.packets_bad_aead,
+        frames_sent: s.frames_sent,
+        frames_complete: s.reassembler.frames_complete,
+        frames_recovered: s.reassembler.frames_recovered,
+        frames_partial: s.reassembler.frames_partial,
+        frames_dropped: s.reassembler.frames_dropped,
+        slices_ready: s.reassembler.slices_ready,
+        slices_recovered: s.reassembler.slices_recovered,
+        rtt_ns: s.clock.rtt_ns(),
+        min_rtt_ns: s.clock.min_rtt_ns(),
+        clock_offset_ns: s.clock.offset_ns(),
+        clock_ready: s.clock.ready(),
+        target_kbps: s.ratectl.target_kbps(),
+        delivered_kbps: s.ratectl.delivered_kbps(),
+        queue_delay_ns: s.ratectl.queue_delay_ns(),
+        fec_loss: s.fec_policy.loss(),
+        socket_buffers: s.media_sock.socket_buffers(),
+    }
+}
+
+// --------------------------------------------------------------------------
+// Low-level AEAD UDP packet send helpers (zero-alloc)
+// --------------------------------------------------------------------------
+
+priv fn Session.flush_delayed(
+    mut s: Session,
+    now_ns: u64,
+) needs { std.sys.Net } fails { Error } {
+    if !s.impairer.is_active() { return }
+    let .Some(remote) = s.remote_media else { return }
+    while s.impairer.pop_ready(now_ns) is .Some(pkt) {
+        let _ = s.media_sock.send_to(remote, pkt) catch { e => fail map_udp_err(move e) }
+        s.packets_sent += 1u64
+        s.bytes_sent += pkt.len()
+    }
+}
+
+priv fn Session.flush_train(
+    mut s: Session,
+) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if s.send_train.is_empty() { return }
+    let .Some(remote) = s.remote_media else {
+        fail Error.Protocol { detail: "media peer address unknown" }
+    }
+    if s.impairer.is_active() {
+        let now = planck.transport_core.mono_ns()
+        let n = s.send_train.flush_impaired(s.media_sock, remote, mut s.impairer, now)?
+        s.packets_sent += n
+        s.flush_delayed(now)?
+    } else {
+        let n = s.send_train.flush(s.media_sock, remote)?
+        s.packets_sent += n
+    }
+}
+
+/// Seals and immediately sends one small control/feedback/audio/input/rumble/ping/pong datagram.
+priv fn Session.send_datagram_now(
+    mut s: Session,
+    plain: [u8],
+) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if s.closed { fail .Closed }
+    let .Some(remote) = s.remote_media else {
+        fail Error.Protocol { detail: "media peer address unknown" }
+    }
+    if !s.send_train.is_empty() {
+        s.flush_train()?
+    }
+    let need = plain.len() + planck.transport_core.AEAD_OVERHEAD
+    if need <= 96u64 {
+        let n = s.sealer.seal_into(plain, mut s.small_wire) catch { e => fail map_aead_err(move e) }
+        s.bytes_sent += n
+        if s.impairer.is_active() {
+            let now = planck.transport_core.mono_ns()
+            match s.impairer.decide(now) {
+                .None => ()
+                .Some(due) => {
+                    if due <= now && s.impairer.pending() == 0u64 {
+                        let _ = s.media_sock.send_to(remote, s.small_wire[0..n]) catch { e => fail map_udp_err(move e) }
+                        s.packets_sent += 1u64
+                    } else {
+                        s.impairer.enqueue(due, s.small_wire[0..n])
+                    }
+                }
+            }
+            s.flush_delayed(now)?
+        } else {
+            let _ = s.media_sock.send_to(remote, s.small_wire[0..n]) catch { e => fail map_udp_err(move e) }
+            s.packets_sent += 1u64
+        }
+    } else {
+        let n = s.send_train.seal_append(mut s.sealer, plain)?
+        s.bytes_sent += n
+        s.flush_train()?
+    }
+}
+
+priv fn Session.record_sent_frame(mut s: Session, frame_id: u32, send_ts: i64, bytes: u64) {
+    let idx = frame_id.to_u64() % SENT_FRAME_RING
+    s.sent_frames[idx] = SentFrameRecord { valid: true, frame_id, send_ts, bytes }
+}
+
+priv fn Session.configure_frame_pacer(mut s: Session, frame_bytes: u64, keyframe: bool) {
+    let fps = s.config.fps.to_u64()
+    let target = if s.ratectl.target_kbps() > 0i64 {
+        s.ratectl.target_kbps().to_u64()
+    } else {
+        s.config.bitrate_kbps.to_u64()
+    }
+    let rate = s.pacing.rate(frame_bytes, keyframe, fps, target)
+    let burst_bytes = s.pacing.burst_datagrams * s.max_datagram
+    s.pacer.set_rate(rate, burst_bytes)
+}
+
+priv fn flush_delayed_parts(
+    media_sock: planck.transport_core.MediaUdpSocket,
+    remote: std.sys.SocketAddr,
+    mut impairer: Impairer,
+    mut packets_sent: u64,
+    mut bytes_sent: u64,
+    now_ns: u64,
+) needs { std.sys.Net } fails { Error } {
+    if !impairer.is_active() { return }
+    while impairer.pop_ready(now_ns) is .Some(pkt) {
+        let _ = media_sock.send_to(remote, pkt) catch { e => fail map_udp_err(move e) }
+        packets_sent += 1u64
+        bytes_sent += pkt.len()
+    }
+}
+
+priv fn flush_train_parts(
+    media_sock: planck.transport_core.MediaUdpSocket,
+    remote: std.sys.SocketAddr,
+    mut send_train: SendTrain,
+    mut impairer: Impairer,
+    mut packets_sent: u64,
+    mut bytes_sent: u64,
+) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if send_train.is_empty() { return }
+    if impairer.is_active() {
+        let now = planck.transport_core.mono_ns()
+        let n = send_train.flush_impaired(media_sock, remote, mut impairer, now)?
+        packets_sent += n
+        flush_delayed_parts(media_sock, remote, mut impairer, mut packets_sent, mut bytes_sent, now)?
+    } else {
+        let n = send_train.flush(media_sock, remote)?
+        packets_sent += n
+    }
+}
+
+priv fn emit_paced_shard_parts(
+    media_sock: planck.transport_core.MediaUdpSocket,
+    remote: std.sys.SocketAddr,
+    mut send_train: SendTrain,
+    mut sealer: planck.transport_core.Sealer,
+    mut pacer: planck.transport_core.Pacer,
+    mut impairer: Impairer,
+    mut packets_sent: u64,
+    mut bytes_sent: u64,
+    plain: [u8],
+    paced: bool,
+) -> u64 needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    let sealed_len = plain.len() + planck.transport_core.AEAD_OVERHEAD
+    if paced {
+        let until = pacer.reserve(sealed_len)
+        if until > 0u64 {
+            flush_train_parts(media_sock, remote, mut send_train, mut impairer, mut packets_sent, mut bytes_sent)?
+            planck.transport_core.sleep_until_mono(until)
+        }
+    }
+    if send_train.is_full() {
+        flush_train_parts(media_sock, remote, mut send_train, mut impairer, mut packets_sent, mut bytes_sent)?
+    }
+    let written = send_train.seal_append(mut sealer, plain)?
+    bytes_sent += written
+    written
+}
+
+priv fn Session.emit_paced_shard(
+    mut s: Session,
+    plain: [u8],
+    paced: bool,
+) -> u64 needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    let .Some(remote) = s.remote_media else {
+        fail Error.Protocol { detail: "media peer address unknown" }
+    }
+    emit_paced_shard_parts(
+        s.media_sock,
+        remote,
+        mut s.send_train,
+        mut s.sealer,
+        mut s.pacer,
+        mut s.impairer,
+        mut s.packets_sent,
+        mut s.bytes_sent,
+        plain,
+        paced,
+    )?
+}
+
+// --------------------------------------------------------------------------
+// Public Media Send APIs (Video, Audio, Mic, Input, Rumble, Ping, Feedback)
+// --------------------------------------------------------------------------
+
+/// Sends one complete video frame split into `info.slice_count` slices (defaulting to
+/// `config.slices` or `1`), using explicit `policy`. Zero heap allocations on the warm path.
+/// Returns the number of UDP shard datagrams transmitted.
+pub fn Session.send_video_frame_with_policy<P: planck.fec.ParityPolicy>(
+    mut s: Session,
+    info: planck.wire.VideoInfo,
+    frame: [u8],
+    policy: P,
+) -> u64 needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    if s.closed { fail .Closed }
+    let .Some(remote) = s.remote_media else {
+        fail Error.Protocol { detail: "media peer address unknown" }
+    }
+    let meta = info
+    if meta.frame_id == 0u32 {
+        s.next_frame_id = s.next_frame_id.wrapping_add(1u32)
+        if s.next_frame_id == 0u32 { s.next_frame_id = 1u32 }
+        meta.frame_id = s.next_frame_id
+    } else {
+        s.next_frame_id = meta.frame_id
+    }
+    if meta.slice_count == 0u8 {
+        meta.slice_count = if s.config.slices > 0u8 { s.config.slices } else { 1u8 }
+    }
+    if meta.epoch == 0u8 && s.stream_epoch > 0u8 {
+        meta.epoch = s.stream_epoch
+    }
+    let encode_end = planck.transport_core.mono_ns()
+    if meta.encode_ts == 0i64 {
+        meta.encode_ts = encode_end.to_i64()
+    }
+    let paced = s.pacing.share > 0.0 && s.config.fps > 0u16
+    if paced {
+        s.configure_frame_pacer(frame.len(), meta.keyframe)
+    }
+    let fec_info = wire_to_fec_video_info(meta)
+    let wire_bytes: u64 = 0u64
+    let emit_err: Option<Error> = .None
+    let enc = s.encoders.pop() catch {
+        _ => planck.fec.Encoder.new(s.shard_size, 0u64, 0u64)
+    }
+    let enc_res: Result<u64, planck.fec.Error> = try {
+        .Ok(enc.encode_frame(fec_info, frame, policy) { mut pkt =>
+            if emit_err is .None {
+                match try s.emit_paced_shard(pkt, paced) {
+                    .Ok(w) => { wire_bytes += w }
+                    .Err(e) => { emit_err = .Some(move e) }
+                }
+            }
+        }?)
+    } catch {
+        fe => .Err(fe)
+    }
+    s.encoders.push(move enc)
+    let pkts = match enc_res {
+        .Ok(n) => n,
+        .Err(fe) => fail map_fec_err(fe),
+    }
+    if emit_err is .Some(e) {
+        fail move e
+    }
+    s.flush_train()?
+    let send_end = planck.transport_core.mono_ns()
+    s.frames_sent += 1u64
+    s.record_sent_frame(meta.frame_id, send_end.to_i64(), frame.len())
+    s.last_send_trace = SendTrace {
+        frame_id: meta.frame_id,
+        slice_index: 0u8,
+        encode_end_ns: encode_end,
+        send_end_ns: send_end,
+        packets: pkts,
+        bytes: wire_bytes,
+    }
+    pkts
+}
+
+/// Sends one complete video frame using the session's active adaptive/floor `ParityProfile`.
+/// Zero heap allocations on the warm path.
+pub fn Session.send_video_frame(
+    mut s: Session,
+    info: planck.wire.VideoInfo,
+    frame: [u8],
+) -> u64 needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    let policy = select_frame_policy(s.parity_profile, s.fec_policy.loss(), info)
+    s.send_video_frame_with_policy(info, frame, policy)?
+}
+
+/// Sends one encoded video slice (sub-frame streaming path) using explicit `policy`.
+/// Zero heap allocations on the warm path.
+pub fn Session.send_video_slice_with_policy<P: planck.fec.ParityPolicy>(
+    mut s: Session,
+    info: planck.wire.VideoInfo,
+    slice_index: u64,
+    data: [u8],
+    policy: P,
+) -> u64 needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    if s.closed { fail .Closed }
+    let .Some(remote) = s.remote_media else {
+        fail Error.Protocol { detail: "media peer address unknown" }
+    }
+    let meta = info
+    if meta.slice_count == 0u8 {
+        meta.slice_count = if s.config.slices > 0u8 { s.config.slices } else { 1u8 }
+    }
+    if meta.epoch == 0u8 && s.stream_epoch > 0u8 {
+        meta.epoch = s.stream_epoch
+    }
+    let encode_end = planck.transport_core.mono_ns()
+    if meta.encode_ts == 0i64 {
+        meta.encode_ts = encode_end.to_i64()
+    }
+    let paced = s.pacing.share > 0.0 && s.config.fps > 0u16
+    if paced {
+        let est_frame = data.len() * meta.slice_count.to_u64()
+        s.configure_frame_pacer(est_frame, meta.keyframe)
+    }
+    let fec_info = wire_to_fec_video_info(meta)
+    let wire_bytes: u64 = 0u64
+    let emit_err: Option<Error> = .None
+    let enc = s.encoders.pop() catch {
+        _ => planck.fec.Encoder.new(s.shard_size, 0u64, 0u64)
+    }
+    let enc_res: Result<u64, planck.fec.Error> = try {
+        .Ok(enc.encode_slice(fec_info, slice_index, data, policy) { mut pkt =>
+            if emit_err is .None {
+                match try s.emit_paced_shard(pkt, paced) {
+                    .Ok(w) => { wire_bytes += w }
+                    .Err(e) => { emit_err = .Some(move e) }
+                }
+            }
+        }?)
+    } catch {
+        fe => .Err(fe)
+    }
+    s.encoders.push(move enc)
+    let pkts = match enc_res {
+        .Ok(n) => n,
+        .Err(fe) => fail map_fec_err(fe),
+    }
+    if emit_err is .Some(e) {
+        fail move e
+    }
+    s.flush_train()?
+    let send_end = planck.transport_core.mono_ns()
+    if slice_index + 1u64 == meta.slice_count.to_u64() {
+        s.frames_sent += 1u64
+        s.record_sent_frame(meta.frame_id, send_end.to_i64(), data.len() * meta.slice_count.to_u64())
+    }
+    s.last_send_trace = SendTrace {
+        frame_id: meta.frame_id,
+        slice_index: slice_index.to_u8(),
+        encode_end_ns: encode_end,
+        send_end_ns: send_end,
+        packets: pkts,
+        bytes: wire_bytes,
+    }
+    pkts
+}
+
+/// Sends one encoded video slice using the session's active `ParityProfile`.
+pub fn Session.send_video_slice(
+    mut s: Session,
+    info: planck.wire.VideoInfo,
+    slice_index: u64,
+    data: [u8],
+) -> u64 needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    let policy = select_frame_policy(s.parity_profile, s.fec_policy.loss(), info)
+    s.send_video_slice_with_policy(info, slice_index, data, policy)?
+}
+
+/// Sends a pre-sliced multi-slice video frame (e.g. from a hardware encoder returning N separate
+/// NAL slice buffers). Sets `info.slice_count = slices.len()`.
+pub fn Session.send_chunked_frame(
+    mut s: Session,
+    info: planck.wire.VideoInfo,
+    slices: Vec<Vec<u8>>,
+) -> u64 needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    if slices.len() == 0u64 || slices.len() > planck.fec.MAX_SLICES {
+        fail Error.Fec(.InvalidSliceCount)
+    }
+    let meta = info
+    if meta.frame_id == 0u32 {
+        s.next_frame_id = s.next_frame_id.wrapping_add(1u32)
+        if s.next_frame_id == 0u32 { s.next_frame_id = 1u32 }
+        meta.frame_id = s.next_frame_id
+    } else {
+        s.next_frame_id = meta.frame_id
+    }
+    meta.slice_count = slices.len().to_u8()
+    let total_pkts: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let policy = select_frame_policy(s.parity_profile, s.fec_policy.loss(), meta)
+    for i in 0u64..slices.len() {
+        let p = s.send_video_slice_with_policy(meta, i, slices[i].view_of(), policy)?
+        total_pkts += p
+        total_bytes += slices[i].len()
+    }
+    s.record_sent_frame(meta.frame_id, planck.transport_core.mono_ns().to_i64(), total_bytes)
+    total_pkts
+}
+
+/// Sends one audio packet (`Desktop` or `Mic` flow) over AEAD UDP.
+pub fn Session.send_audio(
+    mut s: Session,
+    flow: planck.wire.AudioFlow,
+    codec: planck.wire.AudioCodec,
+    frame_quarter_ms: u8,
+    timestamp: i64,
+    payload: [u8],
+) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if s.closed { fail .Closed }
+    let seq = match flow {
+        .Mic => {
+            s.next_mic_seq = s.next_mic_seq.wrapping_add(1u32)
+            s.next_mic_seq
+        }
+        _ => {
+            s.next_audio_seq = s.next_audio_seq.wrapping_add(1u32)
+            s.next_audio_seq
+        }
+    }
+    let hdr = planck.wire.AudioHeader {
+        flow,
+        codec,
+        frame_quarter_ms,
+        seq,
+        timestamp,
+    }
+    let total = planck.wire.AUDIO_HEADER_LEN + payload.len()
+    s.audio_plain.clear()
+    s.audio_plain.resize(planck.wire.AUDIO_HEADER_LEN, 0u8)
+    hdr.put(mut s.audio_plain.slice_mut(0u64, planck.wire.AUDIO_HEADER_LEN))
+    s.audio_plain.push_bytes(payload)
+    let view = s.audio_plain.view_range(0u64, total)
+    s.send_datagram_now(view)?
+}
+
+/// Shorthand for sending a microphone audio packet (`AudioFlow.Mic`).
+pub fn Session.send_mic(
+    mut s: Session,
+    codec: planck.wire.AudioCodec,
+    frame_quarter_ms: u8,
+    timestamp: i64,
+    payload: [u8],
+) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    s.send_audio(.Mic, codec, frame_quarter_ms, timestamp, payload)?
+}
+
+/// Sends one input event datagram. Automatically assigns a monotonic sequence number when
+/// `input.seq == 0`, and transmits a redundant duplicate when recent packet loss was observed
+/// and the peer supports `FEATURE_INPUT_DEDUP`.
+pub fn Session.send_input(
+    mut s: Session,
+    input: planck.wire.Input,
+) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if s.closed { fail .Closed }
+    let ev = input
+    if ev.seq == 0u32 {
+        s.next_input_seq = s.next_input_seq.wrapping_add(1u32)
+        if s.next_input_seq == 0u32 { s.next_input_seq = 1u32 }
+        ev.seq = s.next_input_seq
+    } else {
+        s.next_input_seq = ev.seq
+    }
+    ev.put(mut s.small_plain)
+    s.send_datagram_now(s.small_plain[0..planck.wire.INPUT_LEN])?
+    if s.recent_loss && s.peer_has_feature(planck.wire.FEATURE_INPUT_DEDUP) {
+        s.send_datagram_now(s.small_plain[0..planck.wire.INPUT_LEN])?
+    }
+}
+
+/// Sends one gamepad rumble datagram.
+pub fn Session.send_rumble(
+    mut s: Session,
+    rumble: planck.wire.Rumble,
+) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if s.closed { fail .Closed }
+    let r = rumble
+    if r.seq == 0u32 {
+        s.next_rumble_seq = s.next_rumble_seq.wrapping_add(1u32)
+        r.seq = s.next_rumble_seq
+    }
+    r.put(mut s.small_plain)
+    s.send_datagram_now(s.small_plain[0..planck.wire.RUMBLE_LEN])?
+}
+
+/// Sends one NTP-style `Ping` datagram and returns its sequence number.
+pub fn Session.send_ping(
+    mut s: Session,
+) -> u32 needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if s.closed { fail .Closed }
+    s.next_ping_seq = s.next_ping_seq.wrapping_add(1u32)
+    if s.next_ping_seq == 0u32 { s.next_ping_seq = 1u32 }
+    let now = planck.transport_core.mono_ns()
+    s.last_ping_sent_ns = now
+    let ping = planck.wire.Ping { seq: s.next_ping_seq, t0: now.to_i64() }
+    ping.put(mut s.small_plain)
+    s.send_datagram_now(s.small_plain[0..planck.wire.PING_LEN])?
+    ping.seq
+}
+
+/// Sends one `Ping` and pumps media until its matching `Pong` arrives, returning the measured
+/// round-trip time in nanoseconds.
+pub fn Session.ping(
+    mut s: Session,
+    timeout_ms: u64,
+) -> i64 needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let seq = s.send_ping()?
+    let deadline = std.u64.saturating_add(planck.transport_core.mono_ns(), timeout_ms * 1_000_000u64)
+    let noop = NoopHandler {}
+    loop {
+        let _ = s.poll_media(mut noop)?
+        if s.has_pong && s.last_pong_seq == seq {
+            return s.last_pong_rtt_ns
+        }
+        if planck.transport_core.mono_ns() >= deadline {
+            fail .Timeout
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+/// Sends one `Feedback` datagram to the host.
+pub fn Session.send_feedback(
+    mut s: Session,
+    fb: planck.wire.Feedback,
+) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if s.closed { fail .Closed }
+    fb.put(mut s.small_plain)
+    s.send_datagram_now(s.small_plain[0..planck.wire.FEEDBACK_LEN])?
+}
+
+// --------------------------------------------------------------------------
+// Control, Stream Switch, Clipboard, File Transfer, and Probe APIs
+// --------------------------------------------------------------------------
+
+/// Writes one length-prefixed control message onto the session's QUIC control stream.
+pub fn Session.send_control(
+    mut s: Session,
+    msg: planck.wire.Message,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if s.closed { fail .Closed }
+    let frame = encode_control_frame(msg)?
+    s.control.stream_write_all(s.control_stream, frame.view_of(), false)?
+}
+
+/// Sends a Picture Loss Indication (`Pli`) control message.
+pub fn Session.send_pli(
+    mut s: Session,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    s.last_pli_sent_ns = planck.transport_core.mono_ns()
+    s.send_control(.Pli)?
+}
+
+/// Sends a `RefInvalidate` control message, clamping `through` to `0` if the peer does not
+/// advertise `FEATURE_REF_INVALIDATE_THROUGH`, or falling back to `Pli` if the peer lacks
+/// `FEATURE_REF_INVALIDATE`.
+pub fn Session.send_ref_invalidate(
+    mut s: Session,
+    frame_id: u32,
+    through: u32,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if !s.peer_has_feature(planck.wire.FEATURE_REF_INVALIDATE) {
+        s.send_pli()?
+        return
+    }
+    let eff_through = if s.peer_has_feature(planck.wire.FEATURE_REF_INVALIDATE_THROUGH) {
+        through
+    } else {
+        0u32
+    }
+    s.send_control(.RefInvalidate(planck.wire.RefInvalidate { frame_id, through: eff_through }))?
+}
+
+/// Switches the active video stream profile mid-session (host side), incrementing `stream_epoch`,
+/// updating config, bitrate ceiling, parity profile, and pacing, and notifying the client via
+/// `Message.Stream`. Returns the new epoch.
+pub fn Session.set_stream(
+    mut s: Session,
+    cfg: planck.wire.SessionConfig,
+    profile_json: Vec<u8>,
+    max_bitrate_kbps: i64,
+    parity: ParityProfile,
+    pacing: Option<planck.transport_core.Pacing>,
+) -> u8 needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    s.stream_epoch = s.stream_epoch.wrapping_add(1u8)
+    s.config = cfg
+    s.profile_json = profile_json.clone()
+    s.parity_profile = parity
+    if max_bitrate_kbps > 0i64 || cfg.bitrate_kbps > 0u32 {
+        s.ratectl.set_limits(max_bitrate_kbps, cfg.bitrate_kbps.to_i64())
+    }
+    if pacing is .Some(pc) {
+        s.pacing = pc
+    }
+    s.send_control(.Stream(planck.wire.Stream {
+        epoch: s.stream_epoch,
+        profile: profile_json.clone(),
+    }))?
+    s.stream_epoch
+}
+
+/// Sends one clipboard item over a unidirectional QUIC clipboard stream (`STREAM_CLIPBOARD = 0x01`),
+/// lazily opening the stream on the first call.
+pub fn Session.send_clipboard(
+    mut s: Session,
+    clip: planck.wire.Clip,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if s.closed { fail .Closed }
+    let encoded = encode_clipboard_item(clip)?
+    let sid = match s.clip_tx_stream {
+        .Some(id) => id,
+        .None => {
+            let id = s.control.open_uni_stream()?
+            let prefix: [u8; 1] = [planck.wire.STREAM_CLIPBOARD]
+            s.control.stream_write_all(id, prefix, false)?
+            s.clip_tx_stream = .Some(id)
+            id
+        }
+    }
+    s.control.stream_write_all(sid, encoded.view_of(), false)?
+}
+
+/// Sends one file on a dedicated unidirectional QUIC stream (`STREAM_FILE_TRANSFER = 0x02`)
+/// with 20-byte `FileHeader`, payload bytes, trailing 32-byte SHA-256 digest, and stream FIN.
+pub fn Session.send_file(
+    mut s: Session,
+    transfer_id: u64,
+    file_index: u32,
+    data: [u8],
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if s.closed { fail .Closed }
+    let payload = encode_file_stream(transfer_id, file_index, data)?
+    let sid = s.control.open_uni_stream()?
+    s.control.stream_write_all(sid, payload.view_of(), true)?
+}
+
+/// Host-side execution of a `ProbeRequest`: blasts `req.count` AEAD-sealed `KIND_PROBE` datagrams
+/// of `req.size` bytes paced at `req.rate_kbps` and returns the corresponding `ProbeDone`.
+pub fn Session.send_probe_train(
+    mut s: Session,
+    req: planck.wire.ProbeRequest,
+) -> planck.wire.ProbeDone needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    if s.closed { fail .Closed }
+    if s.remote_media is .None {
+        fail Error.Protocol { detail: "media peer address unknown" }
+    }
+    let count = std.num.min(req.count, planck.wire.MAX_PROBE_COUNT)
+    let max_plain = s.max_datagram - planck.transport_core.AEAD_OVERHEAD
+    let req_wire = req.size.to_u64()
+    let plain_len = if req_wire > planck.transport_core.AEAD_OVERHEAD {
+        std.num.min(req_wire - planck.transport_core.AEAD_OVERHEAD, max_plain)
+    } else {
+        planck.wire.PROBE_HEADER_LEN
+    }
+    if plain_len < planck.wire.PROBE_HEADER_LEN {
+        plain_len = planck.wire.PROBE_HEADER_LEN
+    }
+    let buf = std.bytes.Bytes.zeroed(plain_len)
+    let probe_pacer = planck.transport_core.Pacer.new(
+        if req.rate_kbps > 0u32 { req.rate_kbps.to_f64() * 1000.0 / 8.0 } else { 0.0 },
+    )
+    let paced = req.rate_kbps > 0u32
+    let start_ns = planck.transport_core.mono_ns()
+    let sent: u32 = 0u32
+    for i in 0u32..count {
+        let now = planck.transport_core.mono_ns()
+        let hdr = planck.wire.ProbeHeader {
+            train: req.train,
+            index: i,
+            count,
+            sent_ts: now.to_i64(),
+        }
+        hdr.put(mut buf.slice_mut(0u64, planck.wire.PROBE_HEADER_LEN))
+        if paced {
+            let until = probe_pacer.reserve(plain_len + planck.transport_core.AEAD_OVERHEAD)
+            if until > 0u64 {
+                s.flush_train()?
+                planck.transport_core.sleep_until_mono(until)
+            }
+        }
+        if s.send_train.is_full() {
+            s.flush_train()?
+        }
+        let w = s.send_train.seal_append(mut s.sealer, buf.view_of())?
+        s.bytes_sent += w
+        sent += 1u32
+    }
+    s.flush_train()?
+    let end_ns = planck.transport_core.mono_ns()
+    planck.wire.ProbeDone {
+        train: req.train,
+        sent,
+        send_ns: end_ns - start_ns,
+    }
+}
+
+/// Client-side calibration probe: sends `ProbeRequest`, collects incoming `KIND_PROBE` UDP
+/// datagrams until `ProbeDone` arrives on the control stream (plus a brief drain tail), and
+/// returns the measured `ProbeTrain`.
+pub fn Session.probe(
+    mut s: Session,
+    spec: ProbeSpec,
+    timeout_ms: u64,
+) -> ProbeTrain needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if !s.peer_has_feature(planck.wire.FEATURE_CALIBRATION) {
+        fail .CalibrationUnsupported
+    }
+    if spec.count == 0u32 || spec.count > planck.wire.MAX_PROBE_COUNT {
+        fail Error.ProbeFailed { detail: "invalid probe count" }
+    }
+    s.next_probe_train = s.next_probe_train.wrapping_add(1u32)
+    if s.next_probe_train == 0u32 { s.next_probe_train = 1u32 }
+    let train_id = s.next_probe_train
+    let size = if spec.size == 0u16 { s.max_datagram.to_u16() } else { spec.size }
+    s.probe_collector.begin(train_id, spec.count, size)
+    s.pending_probe_done = .None
+    s.send_control(.ProbeRequest(planck.wire.ProbeRequest {
+        train: train_id,
+        count: spec.count,
+        size,
+        rate_kbps: spec.rate_kbps,
+    }))?
+
+    let deadline = std.u64.saturating_add(planck.transport_core.mono_ns(), timeout_ms * 1_000_000u64)
+    let noop = NoopHandler {}
+    loop {
+        let _ = s.poll_media(mut noop)?
+        let _ = s.poll_control(mut noop, 2u64)?
+        if s.pending_probe_done is .Some(done) && done.train == train_id {
+            s.pending_probe_done = .None
+            // Drain any trailing in-flight probe packets briefly (5 ms)
+            let tail_end = std.u64.saturating_add(planck.transport_core.mono_ns(), 5_000_000u64)
+            while planck.transport_core.mono_ns() < tail_end {
+                let got = s.poll_media(mut noop)?
+                if got == 0u64 {
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                }
+            }
+            return s.probe_collector.finish(done.sent, done.send_ns)
+        }
+        if planck.transport_core.mono_ns() >= deadline {
+            fail .Timeout
+        }
+    }
+}
+
+// --------------------------------------------------------------------------
+// Media Bring-Up (`wait_media`) and Receive Loops (`poll_media`, `poll_control`, `pump`)
+// --------------------------------------------------------------------------
+
+/// Completes UDP media bring-up:
+/// - Client sends AEAD-sealed `Ping` every 20 ms until an authenticated `Pong` arrives.
+/// - Host waits for the first authenticated UDP packet, latches `remote_media`, and replies `Pong`.
+pub fn Session.wait_media(
+    mut s: Session,
+    timeout_ms: u64,
+) needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if s.media_ready { return }
+    let deadline = std.u64.saturating_add(planck.transport_core.mono_ns(), timeout_ms * 1_000_000u64)
+    let next_ping_ns: u64 = 0u64
+    let noop = NoopHandler {}
+    loop {
+        let now = planck.transport_core.mono_ns()
+        if s.role is .Client {
+            if now >= next_ping_ns {
+                let _ = s.send_ping()?
+                next_ping_ns = std.u64.saturating_add(now, WAIT_MEDIA_PING_INTERVAL_NS)
+            }
+        }
+        let got = s.poll_media(mut noop)?
+        if s.media_ready {
+            return
+        }
+        if planck.transport_core.mono_ns() >= deadline {
+            fail .Timeout
+        }
+        // Pump QUIC control briefly so handshake ACKs/close frames keep flowing.
+        let _ = try s.control.drive_once(if got > 0u64 { 0u64 } else { 2u64 })
+        if s.control.is_closed() {
+            fail .Closed
+        }
+    }
+}
+
+priv fn Session.handle_decrypted_datagram<H: SessionHandler>(
+    mut s: Session,
+    mut handler: H,
+    from: std.sys.SocketAddr,
+    now_ns: u64,
+) needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let plen = s.rx_plain.len()
+    if plen == 0u64 { return }
+    if s.remote_media is .None {
+        s.remote_media = .Some(from)
+        s.media_ready = true
+    }
+    let kind = s.rx_plain.view_range(0u64, 1u64)[0]
+    match kind {
+        planck.wire.KIND_VIDEO => {
+            s.handle_video_datagram(mut handler, now_ns)?
+        }
+        planck.wire.KIND_AUDIO => {
+            let parsed = try planck.wire.parse_audio(s.rx_plain.view_of())
+            if parsed is .Ok((hdr, payload)) {
+                handler.on_audio(hdr, payload)
+            }
+        }
+        planck.wire.KIND_INPUT => {
+            let parsed = try planck.wire.Input.parse(s.rx_plain.view_of())
+            if parsed is .Ok(ev) {
+                if ev.seq == 0u32 || s.input_dedup.accept(ev.seq) {
+                    handler.on_input(ev)
+                }
+            }
+        }
+        planck.wire.KIND_RUMBLE => {
+            let parsed = try planck.wire.Rumble.parse(s.rx_plain.view_of())
+            if parsed is .Ok(r) {
+                handler.on_rumble(r)
+            }
+        }
+        planck.wire.KIND_PING => {
+            let parsed = try planck.wire.Ping.parse(s.rx_plain.view_of())
+            if parsed is .Ok(p) {
+                let t2 = planck.transport_core.mono_ns().to_i64()
+                let pong = planck.wire.Pong { seq: p.seq, t0: p.t0, t1: now_ns.to_i64(), t2 }
+                pong.put(mut s.small_plain)
+                let _ = try s.send_datagram_now(s.small_plain[0..planck.wire.PONG_LEN])
+            }
+        }
+        planck.wire.KIND_PONG => {
+            let parsed = try planck.wire.Pong.parse(s.rx_plain.view_of())
+            if parsed is .Ok(p) {
+                let t3 = now_ns.to_i64()
+                s.clock.sample(p.t0, p.t1, p.t2, t3)
+                let rtt = (t3 - p.t0) - (p.t2 - p.t1)
+                if rtt >= 0i64 {
+                    s.last_pong_seq = p.seq
+                    s.last_pong_rtt_ns = rtt
+                    s.has_pong = true
+                }
+                s.media_ready = true
+            }
+        }
+        planck.wire.KIND_FEEDBACK => {
+            let parsed = try planck.wire.Feedback.parse(s.rx_plain.view_of())
+            if parsed is .Ok(fb) {
+                s.handle_feedback(mut handler, fb, now_ns)
+            }
+        }
+        planck.wire.KIND_PROBE => {
+            let parsed = try planck.wire.ProbeHeader.parse(s.rx_plain.view_of())
+            if parsed is .Ok(hdr) {
+                let wire_bytes = (plen + planck.transport_core.AEAD_OVERHEAD).to_u16()
+                s.probe_collector.record(hdr, wire_bytes, now_ns.to_i64(), s.clock)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn Session.handle_video_datagram<H: SessionHandler>(
+    mut s: Session,
+    mut handler: H,
+    now_ns: u64,
+) needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    // Before pushing into decoder, if partial delivery is enabled, check whether this shard will
+    // evict incomplete frames (handled via pop_finalized below). Note that Decoder.push populates
+    // finalized stats after eviction, so for partial frames we assemble on demand when requested
+    // or before eviction via a dedicated peek. Here we push first for zero-alloc hot path.
+    let res = try s.reassembler.push(s.rx_plain.view_of())
+    let .Ok(out) = res else { return }
+
+    let has_final = false
+    let final_st = planck.fec.FrameStats {}
+    let lost_first: u32 = 0u32
+    let lost_last: u32 = 0u32
+    let lost_count: u64 = 0u64
+
+    while s.reassembler.pop_finalized() is .Some(st) {
+        handler.on_frame_stats(st)
+        has_final = true
+        final_st = st
+        if st.sent_shards > 0u64 && st.recv_shards < st.sent_shards {
+            s.recent_loss = true
+        } else if st.sent_shards > 0u64 && st.recv_shards == st.sent_shards {
+            s.recent_loss = false
+        }
+        if !st.complete {
+            if lost_count == 0u64 {
+                lost_first = st.frame_id
+                lost_last = st.frame_id
+            } else {
+                lost_last = st.frame_id
+            }
+            lost_count += 1u64
+        }
+    }
+
+    if out.slice_ready {
+        if s.reassembler.slice(out.info.frame_id, out.slice_index) is .Some(sl) {
+            handler.on_video_slice(
+                VideoSliceMeta {
+                    info: out.info,
+                    slice_index: out.slice_index,
+                    recovered: out.recovered,
+                    frame_complete: out.frame_complete,
+                    frame_bytes: out.frame_bytes,
+                    arrival_ts: now_ns.to_i64(),
+                },
+                sl,
+            )
+        }
+    }
+
+    if out.frame_complete {
+        if s.reassembler.assemble_frame(out.info.frame_id) {
+            let meta = VideoFrameMeta {
+                info: out.info,
+                recovered: out.recovered,
+                partial: false,
+                missing_shards: 0u64,
+                bytes: s.reassembler.frame_buf.len(),
+                arrival_ts: now_ns.to_i64(),
+            }
+            handler.on_video_frame(meta, s.reassembler.frame_buf.view_of())
+        }
+        let fb = planck.wire.Feedback {
+            frame_id: out.info.frame_id,
+            arrival_ts: now_ns.to_i64(),
+            bytes: out.frame_bytes.to_u32(),
+            has_final,
+            final_ok: final_st.complete,
+            final_frame_id: final_st.frame_id,
+            final_recv: final_st.recv_shards.to_u16(),
+            final_sent: final_st.sent_shards.to_u16(),
+        }
+        let _ = try s.send_feedback(fb)
+    } else if has_final {
+        let fb = planck.wire.Feedback {
+            frame_id: 0u32,
+            arrival_ts: 0i64,
+            bytes: 0u32,
+            has_final: true,
+            final_ok: final_st.complete,
+            final_frame_id: final_st.frame_id,
+            final_recv: final_st.recv_shards.to_u16(),
+            final_sent: final_st.sent_shards.to_u16(),
+        }
+        let _ = try s.send_feedback(fb)
+    }
+
+    if lost_count > 0u64 {
+        if s.peer_has_feature(planck.wire.FEATURE_REF_INVALIDATE) {
+            let through = if lost_count > 1u64 { lost_last } else { 0u32 }
+            let _ = try s.send_ref_invalidate(lost_first, through)
+        } else if now_ns - s.last_pli_sent_ns >= PLI_MIN_INTERVAL_NS {
+            let _ = try s.send_pli()
+        }
+    }
+}
+
+priv fn Session.handle_feedback<H: SessionHandler>(
+    mut s: Session,
+    mut handler: H,
+    fb: planck.wire.Feedback,
+    now_ns: u64,
+) {
+    let loss = -1.0
+    let frame_lost = false
+    if fb.has_final && fb.final_sent > 0u16 {
+        let recv = fb.final_recv.to_u64()
+        let sent = fb.final_sent.to_u64()
+        s.fec_policy.observe(recv, sent)
+        let clamped = std.num.min(recv, sent)
+        loss = 1.0 - clamped.to_f64() / sent.to_f64()
+        frame_lost = !fb.final_ok
+        s.recent_loss = recv < sent
+    }
+    let send_ts: i64 = 0i64
+    let bytes: i64 = fb.bytes.to_i64()
+    let arrival_local: i64 = 0i64
+    if fb.frame_id != 0u32 && fb.arrival_ts != 0i64 {
+        let rec = s.sent_frames[fb.frame_id.to_u64() % SENT_FRAME_RING]
+        if rec.valid && rec.frame_id == fb.frame_id {
+            send_ts = rec.send_ts
+            if bytes == 0i64 { bytes = rec.bytes.to_i64() }
+            if s.clock.ready() {
+                arrival_local = s.clock.to_local(fb.arrival_ts)
+            }
+        }
+    }
+    let dec = s.ratectl.update(planck.ratectl.Ack {
+        now: now_ns.to_i64(),
+        send_ts,
+        arrival_ts: arrival_local,
+        bytes,
+        rtt_ns: s.clock.rtt_ns(),
+        loss,
+        frame_lost,
+    })
+    handler.on_bitrate(dec.target_kbps, dec.request_keyframe)
+}
+
+/// Non-blockingly drains all currently queued UDP media packets via `recvmmsg`, decrypts and
+/// dispatches them to `handler`, and flushes any due impaired packets. Returns packets processed.
+pub fn Session.poll_media<H: SessionHandler>(
+    mut s: Session,
+    mut handler: H,
+) -> u64 needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if s.closed { return 0u64 }
+    let now = planck.transport_core.mono_ns()
+    s.flush_delayed(now)?
+    let total: u64 = 0u64
+    let rounds: u64 = 0u64
+    while rounds < 16u64 {
+        let got = s.media_sock.recv_batch(mut s.rx_batch) catch { e => fail map_udp_err(move e) }
+        if got == 0u64 { break }
+        let rx_now = planck.transport_core.mono_ns()
+        for i in 0u64..got {
+            let off = s.rx_batch.packet_offset(i)
+            let plen = s.rx_batch.packet_len(i)
+            let .Some(from) = s.rx_batch.packet_addr(i) else { continue }
+            let pkt = s.rx_batch.buf.view_range(off, off + plen)
+            let open_res = try s.opener.open_into_bytes(pkt, mut s.rx_plain)
+            match open_res {
+                .Ok(_) => {
+                    s.packets_received += 1u64
+                    s.bytes_received += plen
+                    total += 1u64
+                    s.handle_decrypted_datagram(mut handler, from, rx_now)?
+                }
+                .Err(_) => {
+                    s.packets_bad_aead += 1u64
+                }
+            }
+        }
+        if got < planck.transport_core.UDP_BATCH_MAX { break }
+        rounds += 1u64
+    }
+    total
+}
+
+/// Attempts partial-frame assembly for a still-open frame in the reassembly window.
+/// Useful for callers inspecting or decoding partial frames before eviction.
+pub fn Session.assemble_partial_frame(mut s: Session, frame_id: u32) -> Option<(u64, Vec<u8>)> {
+    let (missing, ok) = s.reassembler.assemble_partial(frame_id)
+    if !ok { return .None }
+    .Some((missing, s.reassembler.frame_buf.view_of().to_vec()))
+}
+
+/// Drives QUIC control for `timeout_ms` and dispatches all incoming control messages, clipboard
+/// items, and completed file-transfer streams to `handler`. Returns number of items dispatched.
+pub fn Session.poll_control<H: SessionHandler>(
+    mut s: Session,
+    mut handler: H,
+    timeout_ms: u64,
+) -> u64 needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if s.closed { return 0u64 }
+    let step: Result<(), Error> = try { s.control.drive_once(timeout_ms)?; .Ok(()) } catch { e => .Err(move e) }
+    match move step {
+        .Ok(()) => ()
+        .Err(e) => {
+            if e.is_closed() {
+                s.closed = true
+                s.close_reason = .Some(move e)
+                return 0u64
+            }
+            fail move e
+        }
+    }
+
+    let dispatched: u64 = 0u64
+
+    // 1. Drain control bidi stream
+    loop {
+        s.control_rx_tmp.clear()
+        let rd = try s.control.stream_read(s.control_stream, mut s.control_rx_tmp, 16_384u64)
+        match move rd {
+            .Ok(r) => {
+                if r.bytes_read > 0u64 {
+                    s.control_buf.push(s.control_rx_tmp.view_of())
+                }
+                if r.fin {
+                    s.closed = true
+                }
+                if r.bytes_read == 0u64 { break }
+            }
+            .Err(_) => break,
+        }
+    }
+
+    while s.control_buf.next_message()? is .Some(msg) {
+        dispatched += 1u64
+        s.dispatch_control_message(mut handler, move msg)?
+    }
+
+    // 2. Discover newly opened peer unidirectional streams (clipboard 0x01 / file transfer 0x02)
+    let new_unis = s.control.poll_uni_streams()
+    for sid in new_unis {
+        s.pending_uni.push(PendingUniStream { id: sid })
+    }
+
+    // 3. Classify pending uni streams once their 1st kind byte arrives
+    let keep_pending: Vec<PendingUniStream> = []
+    for p in s.pending_uni {
+        s.control_rx_tmp.clear()
+        let rd = try s.control.stream_read(p.id, mut s.control_rx_tmp, 1u64)
+        match move rd {
+            .Ok(r) => {
+                if r.bytes_read == 0u64 {
+                    if !r.fin {
+                        keep_pending.push(p)
+                    }
+                } else {
+                    let kind = s.control_rx_tmp.view_range(0u64, 1u64)[0]
+                    if kind == planck.wire.STREAM_CLIPBOARD {
+                        s.clip_rx.push(ClipboardRxStream {
+                            id: p.id,
+                            buf: ClipboardStreamBuf.new_after_prefix(planck.wire.MAX_CLIP),
+                            done: r.fin,
+                        })
+                    } else if kind == planck.wire.STREAM_FILE_TRANSFER {
+                        let fbuf = std.bytes.Bytes.with_capacity(4096u64)
+                        fbuf.push_byte(planck.wire.STREAM_FILE_TRANSFER)
+                        s.file_rx.push(FileRxStream {
+                            id: p.id,
+                            buf: move fbuf,
+                            done: r.fin,
+                        })
+                    }
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    s.pending_uni = move keep_pending
+
+    // 4. Pump clipboard uni streams
+    for i in 0u64..s.clip_rx.len() {
+        if s.clip_rx[i].done { continue }
+        loop {
+            s.control_rx_tmp.clear()
+            let rd = try s.control.stream_read(s.clip_rx[i].id, mut s.control_rx_tmp, 65_536u64)
+            match move rd {
+                .Ok(r) => {
+                    if r.bytes_read > 0u64 {
+                        s.clip_rx[i].buf.push(s.control_rx_tmp.view_of())
+                    }
+                    if r.fin { s.clip_rx[i].done = true }
+                    if r.bytes_read == 0u64 { break }
+                }
+                .Err(_) => {
+                    s.clip_rx[i].done = true
+                    break
+                }
+            }
+        }
+        loop {
+            let next_res = try s.clip_rx[i].buf.next_clip()
+            match move next_res {
+                .Ok(.Some(clip)) => {
+                    dispatched += 1u64
+                    handler.on_clipboard(clip)
+                }
+                .Ok(.None) => break,
+                .Err(_) => {
+                    // Bad clip skipped by ClipboardStreamBuf; continue to next item
+                    continue
+                }
+            }
+        }
+    }
+
+    // 5. Pump file-transfer uni streams
+    for i in 0u64..s.file_rx.len() {
+        if s.file_rx[i].done { continue }
+        loop {
+            s.control_rx_tmp.clear()
+            let rd = try s.control.stream_read(s.file_rx[i].id, mut s.control_rx_tmp, 65_536u64)
+            match move rd {
+                .Ok(r) => {
+                    if r.bytes_read > 0u64 {
+                        s.file_rx[i].buf.push_bytes(s.control_rx_tmp.view_of())
+                    }
+                    if r.fin {
+                        s.file_rx[i].done = true
+                        let decoded = try decode_file_stream(s.file_rx[i].buf.view_of())
+                        if decoded is .Ok(rf) {
+                            dispatched += 1u64
+                            handler.on_file(rf)
+                        }
+                        s.file_rx[i].buf.clear()
+                    }
+                    if r.bytes_read == 0u64 { break }
+                }
+                .Err(_) => {
+                    s.file_rx[i].done = true
+                    break
+                }
+            }
+        }
+    }
+
+    dispatched
+}
+
+priv fn Session.dispatch_control_message<H: SessionHandler>(
+    mut s: Session,
+    mut handler: H,
+    move msg: planck.wire.Message,
+) needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    match move msg {
+        .Pli => {
+            handler.on_pli()
+            handler.on_control(.Pli)
+        }
+        .RefInvalidate(inv) => {
+            handler.on_ref_invalidate(inv)
+            handler.on_control(.RefInvalidate(inv))
+        }
+        .Goodbye(g) => {
+            s.closed = true
+            s.close_reason = .Some(.ClosedByPeer { reason: g.reason, message: g.message.clone() })
+            handler.on_goodbye(g.clone())
+            handler.on_control(.Goodbye(move g))
+        }
+        .Stream(st) => {
+            s.stream_epoch = st.epoch
+            s.profile_json = st.profile.clone()
+            handler.on_stream_switch(st.clone())
+            handler.on_control(.Stream(move st))
+        }
+        .ProbeRequest(req) => {
+            // Host side: execute the calibration probe burst and reply ProbeDone!
+            if s.remote_media is .Some(_) {
+                let done = s.send_probe_train(req)?
+                s.send_control(.ProbeDone(done))?
+            }
+            handler.on_control(.ProbeRequest(req))
+        }
+        .ProbeDone(done) => {
+            s.pending_probe_done = .Some(done)
+            if s.probe_collector.is_active() && s.probe_collector.train_id() == done.train {
+                let train = s.probe_collector.finish(done.sent, done.send_ns)
+                handler.on_probe_done(train)
+            }
+            handler.on_control(.ProbeDone(done))
+        }
+        other => {
+            handler.on_control(other)
+        }
+    }
+}
+
+/// Pumps media, control, uni streams, and periodic 250 ms `Ping` keepalives in one step.
+pub fn Session.pump<H: SessionHandler>(
+    mut s: Session,
+    mut handler: H,
+    timeout_ms: u64,
+) -> u64 needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let n1 = s.poll_media(mut handler)?
+    let n2 = s.poll_control(mut handler, timeout_ms)?
+    let n3 = s.poll_media(mut handler)?
+    let now = planck.transport_core.mono_ns()
+    if s.media_ready && s.remote_media is .Some(_) && now - s.last_ping_sent_ns >= PING_INTERVAL_NS {
+        let _ = try s.send_ping()
+    }
+    n1 + n2 + n3
+}
+
+/// Gracefully closes the session: sends `Goodbye` on control (best-effort), closes the QUIC
+/// control link, wipes AEAD keys, and closes the UDP media socket.
+pub fn Session.close(
+    move s: Session,
+    reason: planck.wire.GoodbyeReason,
+    message: str,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if !s.closed {
+        let gb = try encode_control_frame(.Goodbye(planck.wire.Goodbye { reason, message: message.clone() }))
+        if gb is .Ok(frame) {
+            let _ = try s.control.stream_write_all(s.control_stream, frame.view_of(), true)
+        }
+    }
+    let Session { media_sock, sealer, opener, control, .. } = move s
+    sealer.wipe()
+    opener.wipe()
+    media_sock.close()
+    control.close(planck.quic_mtls.ERR_NO_ERROR, message)
+}

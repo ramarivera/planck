@@ -1,0 +1,626 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Planck control stream framing, feature flags, clipboard & file-transfer unidirectional QUIC
+/// streams, and shared multi-connection server QUIC hub (`QuicServerHub` / `ControlConn`).
+namespace planck.transport
+
+/// Planck v1 control ALPN (`"planck-v1"`).
+pub const CONTROL_ALPN: str = planck.quic_mtls.CONTROL_ALPN
+
+/// Default feature mask advertised by Planck v1 hosts and clients.
+pub const DEFAULT_FEATURES: u32 =
+    planck.wire.FEATURE_LAN_DATAGRAM
+    | planck.wire.FEATURE_INPUT_DEDUP
+    | planck.wire.FEATURE_RESIZE
+    | planck.wire.FEATURE_PEER_STATE
+    | planck.wire.FEATURE_MIC
+    | planck.wire.FEATURE_CLIPBOARD
+    | planck.wire.FEATURE_HOST_STATS
+    | planck.wire.FEATURE_CURSOR_STATE
+    | planck.wire.FEATURE_STREAM_SWITCH
+    | planck.wire.FEATURE_RESIZE_DISPLAY
+    | planck.wire.FEATURE_CURSOR_SHAPE
+    | planck.wire.FEATURE_SWITCH_DISPLAY
+    | planck.wire.FEATURE_REF_INVALIDATE
+    | planck.wire.FEATURE_REF_INVALIDATE_THROUGH
+    | planck.wire.FEATURE_DISPLAY_PHASE
+    | planck.wire.FEATURE_CALIBRATION
+    | planck.wire.FEATURE_INPUT_TRACE
+    | planck.wire.FEATURE_INPUT_SYNC
+    | planck.wire.FEATURE_FILE_TRANSFER
+
+/// Computes the Hello feature bitmask for a peer given optional capabilities, calibration, and
+/// file-transfer toggles.
+pub fn build_features(
+    with_caps: bool,
+    with_calibration: bool,
+    disable_files: bool,
+    extra: u32,
+) -> u32 {
+    let f = DEFAULT_FEATURES | extra
+    if with_caps {
+        f = f | planck.wire.FEATURE_CAPABILITIES
+    }
+    if !with_calibration {
+        f = f & (~planck.wire.FEATURE_CALIBRATION)
+    }
+    if disable_files {
+        f = f | planck.wire.FEATURE_FILES_DISABLED
+    }
+    f
+}
+
+/// Returns `true` if `feature` bit is set in `mask`.
+@inline
+pub fn has_feature(mask: u32, feature: u32) -> bool {
+    (mask & feature) != 0u32
+}
+
+/// Incremental length-prefixed control frame buffer over a QUIC control stream.
+pub struct ControlBuf {
+    priv buf: std.bytes.Bytes,
+    priv head: u64,
+}
+
+pub fn ControlBuf.new() -> ControlBuf {
+    ControlBuf {
+        buf: std.bytes.Bytes.with_capacity(4096u64),
+        head: 0u64,
+    }
+}
+
+/// Appends raw bytes read from the QUIC control stream.
+pub fn ControlBuf.push(mut cb: ControlBuf, data: [u8]) {
+    if data.len() == 0u64 { return }
+    if cb.head > 0u64 && cb.head >= cb.buf.len() {
+        cb.buf.clear()
+        cb.head = 0u64
+    }
+    cb.buf.push_bytes(data)
+}
+
+/// Number of unparsed bytes currently buffered.
+pub fn ControlBuf.buffered(cb: ControlBuf) -> u64 {
+    if cb.head >= cb.buf.len() { 0u64 } else { cb.buf.len() - cb.head }
+}
+
+/// Decodes and removes the next complete control message, or returns `.None` if incomplete.
+pub fn ControlBuf.next_message(mut cb: ControlBuf) -> Option<planck.wire.Message> fails { Error } {
+    if cb.head >= cb.buf.len() {
+        if cb.buf.len() > 0u64 {
+            cb.buf.clear()
+            cb.head = 0u64
+        }
+        return .None
+    }
+    let rem = cb.buf.view_range(cb.head, cb.buf.len())
+    let dec = planck.wire.decode_frame(rem) catch { e => fail map_wire_err(e) }
+    match move dec {
+        .None => .None,
+        .Some(fd) => {
+            cb.head += fd.consumed
+            if cb.head >= cb.buf.len() {
+                cb.buf.clear()
+                cb.head = 0u64
+            } else if cb.head >= 4096u64 && cb.head * 2u64 >= cb.buf.len() {
+                let left = cb.buf.len() - cb.head
+                let tmp = std.bytes.Bytes.with_capacity(std.num.max(4096u64, left))
+                tmp.push_bytes(cb.buf.view_range(cb.head, cb.buf.len()))
+                cb.buf = move tmp
+                cb.head = 0u64
+            }
+            .Some(move fd.message)
+        }
+    }
+}
+
+/// Encodes one control message into a length-prefixed frame.
+pub fn encode_control_frame(msg: planck.wire.Message) -> Vec<u8> fails { Error } {
+    planck.wire.encode_message(msg) catch { e => fail map_wire_err(e) }
+}
+
+// --------------------------------------------------------------------------
+// Unidirectional QUIC streams: Clipboard (0x01) & File Transfer (0x02)
+// --------------------------------------------------------------------------
+
+/// Encodes one clipboard item frame (without the leading `STREAM_CLIPBOARD` stream-kind byte).
+pub fn encode_clipboard_item(clip: planck.wire.Clip) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(planck.wire.CLIP_HEADER_LEN + clip.data.len())
+    planck.wire.append_clip(mut out, clip) catch { e => fail map_wire_err(e) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Incremental reader for a unidirectional QUIC clipboard stream (`STREAM_CLIPBOARD = 0x01`
+/// followed by repeated length-prefixed `planck.wire.Clip` items).
+pub struct ClipboardStreamBuf {
+    priv saw_prefix: bool,
+    priv buf: std.bytes.Bytes,
+    priv head: u64,
+    priv limit: u64,
+}
+
+pub fn ClipboardStreamBuf.new(limit: u64) -> ClipboardStreamBuf {
+    let lim = if limit == 0u64 || limit > planck.wire.MAX_CLIP {
+        planck.wire.MAX_CLIP
+    } else {
+        limit
+    }
+    ClipboardStreamBuf {
+        saw_prefix: false,
+        buf: std.bytes.Bytes.with_capacity(4096u64),
+        head: 0u64,
+        limit: lim,
+    }
+}
+
+pub fn ClipboardStreamBuf.new_after_prefix(limit: u64) -> ClipboardStreamBuf {
+    let cb = ClipboardStreamBuf.new(limit)
+    cb.saw_prefix = true
+    cb
+}
+
+pub fn ClipboardStreamBuf.push(mut cb: ClipboardStreamBuf, data: [u8]) {
+    if data.len() == 0u64 { return }
+    if cb.head > 0u64 && cb.head >= cb.buf.len() {
+        cb.buf.clear()
+        cb.head = 0u64
+    }
+    cb.buf.push_bytes(data)
+}
+
+priv fn ClipboardStreamBuf.compact(mut cb: ClipboardStreamBuf) {
+    if cb.head >= cb.buf.len() {
+        cb.buf.clear()
+        cb.head = 0u64
+    } else if cb.head >= 4096u64 && cb.head * 2u64 >= cb.buf.len() {
+        let left = cb.buf.len() - cb.head
+        let tmp = std.bytes.Bytes.with_capacity(std.num.max(4096u64, left))
+        tmp.push_bytes(cb.buf.view_range(cb.head, cb.buf.len()))
+        cb.buf = move tmp
+        cb.head = 0u64
+    }
+}
+
+/// Pops the next complete clipboard item, or returns `.None` if more bytes are needed.
+/// Mirrors Go's `ReadClip`: an item exceeding `limit`, carrying an unknown format, or failing its
+/// SHA-256 hash is still skipped cleanly so subsequent items on the same stream remain readable.
+pub fn ClipboardStreamBuf.next_clip(mut cb: ClipboardStreamBuf) -> Option<planck.wire.Clip> fails { Error } {
+    if !cb.saw_prefix {
+        if cb.head >= cb.buf.len() { return .None }
+        let kind = cb.buf.view_range(cb.head, cb.head + 1u64)[0]
+        if kind != planck.wire.STREAM_CLIPBOARD {
+            fail Error.Protocol { detail: "unexpected clipboard stream prefix byte ($kind)" }
+        }
+        cb.head += 1u64
+        cb.saw_prefix = true
+    }
+    let avail = if cb.head >= cb.buf.len() { 0u64 } else { cb.buf.len() - cb.head }
+    if avail < planck.wire.CLIP_HEADER_LEN {
+        return .None
+    }
+    let hdr_slice = cb.buf.view_range(cb.head, cb.head + planck.wire.CLIP_HEADER_LEN)
+    let hdr = planck.wire.ClipHeader.parse(hdr_slice) catch { e => fail map_wire_err(e) }
+    let frame_len = planck.wire.CLIP_HEADER_LEN + hdr.len.to_u64()
+    if avail < frame_len {
+        return .None
+    }
+    let frame_view = cb.buf.view_range(cb.head, cb.head + frame_len)
+    let r = std.bytes.Reader.new(frame_view)
+    let res = try planck.wire.read_clip(mut r, cb.limit)
+    cb.head += frame_len
+    cb.compact()
+    match move res {
+        .Ok(opt) => opt,
+        .Err(e) => fail map_wire_err(e),
+    }
+}
+
+/// Decoded contents of one unidirectional QUIC file-transfer stream (`STREAM_FILE_TRANSFER = 0x02`).
+@derive(Eq, Show)
+pub struct ReceivedFile {
+    pub header: planck.wire.FileHeader,
+    pub data: Vec<u8>,
+    pub sha256: [u8; 32],
+}
+
+/// Encodes one complete file-transfer unidirectional QUIC stream:
+/// `[0x02][20B FileHeader][data][32B SHA-256(data)]`.
+pub fn encode_file_stream(
+    transfer_id: u64,
+    file_index: u32,
+    data: [u8],
+) -> std.bytes.Bytes fails { Error } {
+    if data.len() > planck.wire.MAX_FILE_BYTES {
+        fail Error.Wire(.TooLarge)
+    }
+    let hdr = planck.wire.FileHeader {
+        transfer_id,
+        file_index,
+        declared_size: data.len(),
+    }
+    let digest = std.crypto.sha256(data)
+    let out = std.bytes.Bytes.with_capacity(planck.wire.FILE_STREAM_PREFIX_LEN + data.len() + 32u64)
+    planck.wire.append_file_stream_header(mut out, hdr)
+    out.push_bytes(data)
+    out.push_bytes(digest)
+    out
+}
+
+/// Parses and verifies one complete file-transfer unidirectional QUIC stream payload,
+/// checking exact `declared_size` and constant-time SHA-256 digest match.
+pub fn decode_file_stream(raw: [u8]) -> ReceivedFile fails { Error } {
+    if raw.len() < planck.wire.FILE_STREAM_PREFIX_LEN + 32u64 {
+        fail Error.FileSizeMismatch
+    }
+    let hdr = planck.wire.parse_file_stream_header(raw) catch { e => fail map_wire_err(e) }
+    if hdr.declared_size > planck.wire.MAX_FILE_BYTES {
+        fail Error.Wire(.TooLarge)
+    }
+    let expected_len = planck.wire.FILE_STREAM_PREFIX_LEN + hdr.declared_size + 32u64
+    if raw.len() != expected_len {
+        fail Error.FileSizeMismatch
+    }
+    let body_start = planck.wire.FILE_STREAM_PREFIX_LEN
+    let body_end = body_start + hdr.declared_size
+    let payload = raw[body_start..body_end]
+    let got_hash: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        got_hash[i] = raw[body_end + i]
+    }
+    let want_hash = std.crypto.sha256(payload)
+    if !std.crypto.ct_eq_fixed(want_hash, got_hash) {
+        fail Error.FileHashMismatch
+    }
+    ReceivedFile {
+        header: hdr,
+        data: payload.to_vec(),
+        sha256: want_hash,
+    }
+}
+
+// --------------------------------------------------------------------------
+// Shared QUIC server hub & ControlConn abstraction
+// --------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ConnectedPeer {
+    conn_id: u64,
+    peer_addr: std.sys.SocketAddr,
+}
+
+/// Shared multi-connection QUIC server hub owned jointly by `Server` and its accepted `Session`s.
+/// Routes per-connection events (newly connected peers, bidi control streams, uni streams, closes)
+/// so active sessions and concurrent handshakes share one QUIC UDP listener cleanly.
+pub linear struct QuicServerHub {
+    pub server: planck.quic_mtls.Server,
+    priv connected: Vec<ConnectedPeer>,
+    priv connected_head: u64,
+    priv bidi_streams: Map<u64, Vec<planck.quic_mtls.StreamId>>,
+    priv uni_streams: Map<u64, Vec<planck.quic_mtls.StreamId>>,
+    priv closed_conns: Map<u64, bool>,
+    pub shutting_down: bool,
+}
+
+pub fn QuicServerHub.new(move server: planck.quic_mtls.Server) -> QuicServerHub {
+    QuicServerHub {
+        server: move server,
+        connected: [],
+        connected_head: 0u64,
+        bidi_streams: Map.new(),
+        uni_streams: Map.new(),
+        closed_conns: Map.new(),
+        shutting_down: false,
+    }
+}
+
+/// Drains all queued `ServerEvent`s from `hub.server` into per-connection buckets.
+pub fn QuicServerHub.route_events(mut hub: QuicServerHub) {
+    while hub.server.next_event() is .Some(ev) {
+        match ev {
+            .PeerConnected { conn_id, peer_addr } => {
+                hub.connected.push(ConnectedPeer { conn_id, peer_addr })
+            }
+            .StreamOpened { conn_id, stream_id } => {
+                if stream_id.is_bidirectional() {
+                    if hub.bidi_streams.get_cloned(conn_id) is .Some(list) {
+                        list.push(stream_id)
+                        hub.bidi_streams.insert(conn_id, move list)
+                    } else {
+                        hub.bidi_streams.insert(conn_id, [stream_id])
+                    }
+                } else {
+                    if hub.uni_streams.get_cloned(conn_id) is .Some(list) {
+                        list.push(stream_id)
+                        hub.uni_streams.insert(conn_id, move list)
+                    } else {
+                        hub.uni_streams.insert(conn_id, [stream_id])
+                    }
+                }
+            }
+            .PeerClosed { conn_id, .. } => {
+                hub.closed_conns.insert(conn_id, true)
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Drives the underlying QUIC server socket for at most `timeout_ms` and routes all emitted events.
+pub fn QuicServerHub.drive_once(
+    mut hub: QuicServerHub,
+    timeout_ms: u64,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    hub.server.drive_once(timeout_ms) catch { e => fail map_quic_err(move e) }
+    hub.route_events()
+}
+
+/// Pops the next peer whose mTLS QUIC handshake completed.
+priv fn hub_pop_connected(mut hub: QuicServerHub) -> Option<ConnectedPeer> {
+    if hub.connected_head >= hub.connected.len() {
+        if hub.connected.len() > 0u64 {
+            hub.connected.clear()
+            hub.connected_head = 0u64
+        }
+        return .None
+    }
+    let p = hub.connected[hub.connected_head]
+    hub.connected_head += 1u64
+    if hub.connected_head >= hub.connected.len() {
+        hub.connected.clear()
+        hub.connected_head = 0u64
+    }
+    .Some(p)
+}
+
+/// Pops the first peer-opened bidirectional stream for `conn_id`, if any.
+priv fn hub_pop_bidi_stream(mut hub: QuicServerHub, conn_id: u64) -> Option<planck.quic_mtls.StreamId> {
+    let .Some(list) = hub.bidi_streams.remove(conn_id) else {
+        return .None
+    }
+    if list.len() == 0u64 {
+        return .None
+    }
+    let first = list[0u64]
+    if list.len() > 1u64 {
+        let rest: Vec<planck.quic_mtls.StreamId> = Vec.with_capacity(list.len() - 1u64)
+        for i in 1u64..list.len() {
+            rest.push(list[i])
+        }
+        hub.bidi_streams.insert(conn_id, move rest)
+    }
+    .Some(first)
+}
+
+/// Takes all peer-opened unidirectional streams queued for `conn_id`.
+priv fn hub_take_uni_streams(mut hub: QuicServerHub, conn_id: u64) -> Vec<planck.quic_mtls.StreamId> {
+    match hub.uni_streams.remove(conn_id) {
+        .Some(list) => list,
+        .None => [],
+    }
+}
+
+priv fn hub_is_conn_closed(hub: QuicServerHub, conn_id: u64) -> bool {
+    hub.closed_conns.get_cloned(conn_id) ?? false
+}
+
+priv fn hub_forget_conn(mut hub: QuicServerHub, conn_id: u64) {
+    let _ = hub.bidi_streams.remove(conn_id)
+    let _ = hub.uni_streams.remove(conn_id)
+    let _ = hub.closed_conns.remove(conn_id)
+}
+
+pub fn QuicServerHub.close(
+    move hub: QuicServerHub,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let QuicServerHub { server, .. } = move hub
+    server.close()
+}
+
+/// Control connection endpoint owned by a `Session` (either direct `Client` or shared `Server` hub).
+pub linear struct ControlConn {
+    clients: Vec<planck.quic_mtls.Client>,
+    hubs: Vec<std.sync.Shared<std.sync.Mutex<QuicServerHub>>>,
+    conn_id: u64,
+}
+
+pub fn ControlConn.from_client(move cli: planck.quic_mtls.Client) -> ControlConn {
+    let clients = std.Vec.new_linear<planck.quic_mtls.Client>()
+    std.Vec.push_linear(mut clients, move cli)
+    ControlConn {
+        clients: move clients,
+        hubs: std.Vec.new_linear<std.sync.Shared<std.sync.Mutex<QuicServerHub>>>(),
+        conn_id: 0u64,
+    }
+}
+
+pub fn ControlConn.from_server(
+    move hub: std.sync.Shared<std.sync.Mutex<QuicServerHub>>,
+    conn_id: u64,
+) -> ControlConn {
+    let hubs = std.Vec.new_linear<std.sync.Shared<std.sync.Mutex<QuicServerHub>>>()
+    std.Vec.push_linear(mut hubs, move hub)
+    ControlConn {
+        clients: std.Vec.new_linear<planck.quic_mtls.Client>(),
+        hubs: move hubs,
+        conn_id,
+    }
+}
+
+pub fn ControlConn.drive_once(
+    mut c: ControlConn,
+    timeout_ms: u64,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if !std.Vec.is_empty_linear(c.clients) {
+        c.clients[0u64].drive_once(timeout_ms) catch { e => fail map_quic_err(move e) }
+        return
+    }
+    if !std.Vec.is_empty_linear(c.hubs) {
+        let res: Result<(), Error> = std.sync.Shared.with_mutex(c.hubs[0u64]) { mut h =>
+            try {
+                h.drive_once(timeout_ms)?
+                .Ok(())
+            } catch { e => .Err(move e) }
+        }
+        match move res {
+            .Ok(()) => (),
+            .Err(e) => fail move e,
+        }
+        return
+    }
+    fail .Closed
+}
+
+pub fn ControlConn.flush(
+    mut c: ControlConn,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    if !std.Vec.is_empty_linear(c.clients) {
+        c.clients[0u64].flush() catch { e => fail map_quic_err(move e) }
+        return
+    }
+    if !std.Vec.is_empty_linear(c.hubs) {
+        let res: Result<(), Error> = std.sync.Shared.with_mutex(c.hubs[0u64]) { mut h =>
+            try {
+                h.server.flush_all() catch { e => fail map_quic_err(move e) }
+                h.route_events()
+                .Ok(())
+            } catch { e => .Err(move e) }
+        }
+        match move res {
+            .Ok(()) => (),
+            .Err(e) => fail move e,
+        }
+        return
+    }
+    fail .Closed
+}
+
+pub fn ControlConn.stream_write_all(
+    mut c: ControlConn,
+    stream_id: planck.quic_mtls.StreamId,
+    data: [u8],
+    fin: bool,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if !std.Vec.is_empty_linear(c.clients) {
+        c.clients[0u64].stream_write_all(stream_id, data, fin) catch { e => fail map_quic_err(move e) }
+        return
+    }
+    if !std.Vec.is_empty_linear(c.hubs) {
+        let conn_id = c.conn_id
+        let res: Result<(), Error> = std.sync.Shared.with_mutex(c.hubs[0u64]) { mut h =>
+            try {
+                h.server.stream_write_all(conn_id, stream_id, data, fin) catch { e => fail map_quic_err(move e) }
+                h.route_events()
+                .Ok(())
+            } catch { e => .Err(move e) }
+        }
+        match move res {
+            .Ok(()) => (),
+            .Err(e) => fail move e,
+        }
+        return
+    }
+    fail .Closed
+}
+
+pub fn ControlConn.stream_read(
+    mut c: ControlConn,
+    stream_id: planck.quic_mtls.StreamId,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+) -> planck.quic_mtls.StreamRead needs { planck.quic_mtls.Native } fails { Error } {
+    if !std.Vec.is_empty_linear(c.clients) {
+        return c.clients[0u64].stream_read(stream_id, mut out, max_bytes) catch { e => fail map_quic_err(move e) }
+    }
+    if !std.Vec.is_empty_linear(c.hubs) {
+        let conn_id = c.conn_id
+        let res: Result<planck.quic_mtls.StreamRead, Error> = std.sync.Shared.with_mutex(c.hubs[0u64]) { mut h =>
+            try {
+                .Ok(h.server.stream_read(conn_id, stream_id, mut out, max_bytes) catch { e => fail map_quic_err(move e) })
+            } catch { e => .Err(move e) }
+        }
+        match move res {
+            .Ok(r) => return r,
+            .Err(e) => fail move e,
+        }
+    }
+    fail .Closed
+}
+
+pub fn ControlConn.open_uni_stream(
+    mut c: ControlConn,
+) -> planck.quic_mtls.StreamId needs { planck.quic_mtls.Native } fails { Error } {
+    if !std.Vec.is_empty_linear(c.clients) {
+        return c.clients[0u64].open_uni_stream() catch { e => fail map_quic_err(move e) }
+    }
+    if !std.Vec.is_empty_linear(c.hubs) {
+        let conn_id = c.conn_id
+        let res: Result<planck.quic_mtls.StreamId, Error> = std.sync.Shared.with_mutex(c.hubs[0u64]) { mut h =>
+            try {
+                .Ok(h.server.open_uni_stream(conn_id) catch { e => fail map_quic_err(move e) })
+            } catch { e => .Err(move e) }
+        }
+        match move res {
+            .Ok(id) => return id,
+            .Err(e) => fail move e,
+        }
+    }
+    fail .Closed
+}
+
+pub fn ControlConn.poll_uni_streams(
+    mut c: ControlConn,
+) -> Vec<planck.quic_mtls.StreamId> needs { planck.quic_mtls.Native } {
+    if !std.Vec.is_empty_linear(c.clients) {
+        let out: Vec<planck.quic_mtls.StreamId> = []
+        while c.clients[0u64].next_event() is .Some(ev) {
+            if ev is .StreamOpened { id } {
+                if id.is_unidirectional() {
+                    out.push(id)
+                }
+            }
+        }
+        return out
+    }
+    if !std.Vec.is_empty_linear(c.hubs) {
+        let conn_id = c.conn_id
+        return std.sync.Shared.with_mutex(c.hubs[0u64]) { mut h =>
+            h.route_events()
+            hub_take_uni_streams(mut h, conn_id)
+        }
+    }
+    []
+}
+
+pub fn ControlConn.is_closed(
+    c: ControlConn,
+) -> bool needs { planck.quic_mtls.Native } {
+    if !std.Vec.is_empty_linear(c.clients) {
+        return c.clients[0u64].is_closed()
+    }
+    if !std.Vec.is_empty_linear(c.hubs) {
+        let conn_id = c.conn_id
+        return std.sync.Shared.with_mutex(c.hubs[0u64]) { mut h =>
+            h.route_events()
+            hub_is_conn_closed(h, conn_id)
+        }
+    }
+    true
+}
+
+pub fn ControlConn.close(
+    move c: ControlConn,
+    app_error_code: u64,
+    reason: str,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let ControlConn { clients, hubs, conn_id } = move c
+    std.Vec.drain_with(move clients) { move cli =>
+        cli.close(app_error_code, reason)
+    }
+    std.Vec.drain_with(move hubs) { move h_shared =>
+        std.sync.Shared.with_mutex(h_shared) { mut h =>
+            let _ = try h.server.close_conn(conn_id, app_error_code, reason)
+            hub_forget_conn(mut h, conn_id)
+        }
+        std.sync.Shared.release_mutex_with(move h_shared) { move h => h.close() }
+    }
+}

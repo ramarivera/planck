@@ -1,0 +1,949 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Planck v1 transport server (`ServerConfig`, `ServerHooks`, `DefaultHooks`, `Server`):
+/// - mTLS QUIC listener (`ALPN = "planck-v1"`, mandatory client certificates)
+/// - Concurrent non-blocking per-connection handshake state machine so a stalled peer never blocks
+///   a healthy peer
+/// - Global (`MAX_HANDSHAKES = 8`) and per-IP (`MAX_HANDSHAKES_PER_IP = 3`) handshake caps
+/// - Trusted-fingerprint paired auth and constant-time mutual PIN pairing (`EXPORTER-planck-pair-v1`)
+/// - Optional Capabilities/Resolve/Profile negotiation, `PyroWave` requires-caps guard, `BeforeMedia`
+/// - Per-session dedicated tuned UDP media socket + `EXPORTER-planck-media-v1` + `wait_media`.
+namespace planck.transport
+
+/// Default global concurrent in-flight handshake limit (matches Go `maxHandshakes = 8`).
+pub const MAX_HANDSHAKES: u64 = 8u64
+
+/// Default per-IP concurrent in-flight handshake limit (matches Go `maxHandshakesPerIP = 3`).
+pub const MAX_HANDSHAKES_PER_IP: u64 = 3u64
+
+/// Decision returned by `ServerHooks.authorize`.
+@derive(Eq, Show)
+pub struct AuthDecision {
+    pub ok: bool = false,
+    pub identity: str = "",
+    pub message: str = "",
+}
+
+/// Extensible server hooks matching Go `ServerConfig`'s `Authorize`, `Negotiate`, `Resolve`,
+/// and `BeforeMedia` callbacks.
+pub trait ServerHooks {
+    fn authorize(
+        mut h: Self,
+        fingerprint: [u8; 32],
+        method: planck.wire.AuthMethod,
+        device_name: str,
+        pin_valid: bool,
+    ) -> AuthDecision {
+        AuthDecision {
+            ok: pin_valid,
+            identity: planck.quic_mtls.fingerprint_hex(fingerprint),
+            message: if pin_valid { "" } else { "unauthorized" },
+        }
+    }
+
+    fn negotiate(
+        mut h: Self,
+        req: planck.wire.SessionConfig,
+        peer_features: u32,
+    ) -> planck.wire.SessionConfig fails { Error } {
+        req
+    }
+
+    fn resolve(
+        mut h: Self,
+        req: ResolveRequest,
+    ) -> ResolveResult fails { Error } {
+        ResolveResult { config: req.requested }
+    }
+
+    fn before_media(
+        mut h: Self,
+        mut session: Session,
+    ) fails { Error } {}
+}
+
+/// Built-in `ServerHooks` supporting trusted paired fingerprints, optional active PIN, or
+/// `allow_all` for tests/benchmarks, plus optional profile/parity overrides.
+pub struct DefaultHooks {
+    pub trusted_fingerprints: Vec<[u8; 32]> = [],
+    pub allow_all: bool = false,
+    pub host_identity: str = "",
+    pub forced_config: Option<planck.wire.SessionConfig> = .None,
+    pub profile_json: Vec<u8> = [],
+    pub parity: ParityProfile = ParityProfile {},
+    pub max_bitrate_kbps: i64 = 0i64,
+    pub pacing: Option<planck.transport_core.Pacing> = .None,
+}
+
+impl ServerHooks for DefaultHooks {
+    fn authorize(
+        mut h: Self,
+        fingerprint: [u8; 32],
+        method: planck.wire.AuthMethod,
+        device_name: str,
+        pin_valid: bool,
+    ) -> AuthDecision {
+        let _ = device_name
+        let id = if h.host_identity.len() > 0u64 {
+            h.host_identity.clone()
+        } else {
+            planck.quic_mtls.fingerprint_hex(fingerprint)
+        }
+        if h.allow_all {
+            return AuthDecision { ok: true, identity: id, message: "" }
+        }
+        match method {
+            .Pin => {
+                if pin_valid {
+                    AuthDecision { ok: true, identity: id, message: "" }
+                } else {
+                    AuthDecision { ok: false, identity: "", message: "invalid pin" }
+                }
+            }
+            .Paired => {
+                for fp in h.trusted_fingerprints {
+                    if planck.quic_mtls.fingerprint_eq(fp, fingerprint) {
+                        return AuthDecision { ok: true, identity: id, message: "" }
+                    }
+                }
+                AuthDecision { ok: false, identity: "", message: "device not paired" }
+            }
+            _ => AuthDecision { ok: false, identity: "", message: "unsupported auth method" },
+        }
+    }
+
+    fn negotiate(
+        mut h: Self,
+        req: planck.wire.SessionConfig,
+        peer_features: u32,
+    ) -> planck.wire.SessionConfig fails { Error } {
+        let _ = peer_features
+        match h.forced_config {
+            .Some(cfg) => cfg,
+            .None => req,
+        }
+    }
+
+    fn resolve(
+        mut h: Self,
+        req: ResolveRequest,
+    ) -> ResolveResult fails { Error } {
+        let cfg = match h.forced_config {
+            .Some(c) => c,
+            .None => req.requested,
+        }
+        ResolveResult {
+            config: cfg,
+            profile_json: h.profile_json.clone(),
+            max_bitrate_kbps: h.max_bitrate_kbps,
+            parity: h.parity,
+            pacing: h.pacing,
+        }
+    }
+}
+
+/// Host transport listener configuration (port of Go `transport.ServerConfig`).
+pub struct ServerConfig {
+    pub identity: planck.quic_mtls.Identity,
+    pub name: str = "planck-host",
+    pub pin: str = "",
+    pub trusted_fingerprints: Vec<[u8; 32]> = [],
+    pub allow_all: bool = false,
+    pub suite: planck.transport_core.Suite = .Aes128Gcm,
+    pub lan_path: bool = true,
+    pub capabilities_json: Vec<u8> = [],
+    pub calibration: bool = true,
+    pub disable_files: bool = false,
+    pub extra_features: u32 = 0u32,
+    pub max_handshakes: u64 = MAX_HANDSHAKES,
+    pub max_handshakes_per_ip: u64 = MAX_HANDSHAKES_PER_IP,
+    pub handshake_timeout_ms: u64 = 10_000u64,
+    pub media_timeout_ms: u64 = 5_000u64,
+    pub skip_wait_media: bool = false,
+    pub media_port_min: u16 = 0u16,
+    pub media_port_max: u16 = 0u16,
+    pub pacing: planck.transport_core.Pacing = planck.transport_core.unpaced_pacing(),
+    pub transport: planck.quic_mtls.TransportConfig = planck.quic_mtls.TransportConfig {},
+}
+
+@derive(Copy, Eq, Show)
+priv enum HandshakeStage {
+    WaitStream,
+    WaitHello,
+    WaitAuth,
+    WaitCaps,
+    WaitSessionConfig,
+}
+
+priv struct PendingHandshake {
+    conn_id: u64,
+    peer_addr: std.sys.SocketAddr,
+    peer_fp: [u8; 32],
+    deadline_ns: u64,
+    stage: HandshakeStage,
+    stream_id: Option<planck.quic_mtls.StreamId>,
+    buf: ControlBuf,
+    client_hello: planck.wire.Hello,
+    peer_identity: str,
+    with_caps: bool,
+    peer_caps: Vec<u8>,
+}
+
+/// Live Planck v1 host listener accepting concurrent mTLS QUIC handshakes and producing
+/// independent bidirectional `Session` handles.
+pub linear struct Server {
+    priv hub: std.sync.Shared<std.sync.Mutex<QuicServerHub>>,
+    priv local_addr: std.sys.SocketAddr,
+    priv name: str,
+    priv host_identity: str,
+    priv pin: str,
+    priv suite: planck.transport_core.Suite,
+    priv lan_path: bool,
+    priv local_features: u32,
+    priv capabilities_json: Vec<u8>,
+    priv max_handshakes: u64,
+    priv max_handshakes_per_ip: u64,
+    priv handshake_timeout_ms: u64,
+    priv media_timeout_ms: u64,
+    priv skip_wait_media: bool,
+    priv media_port_min: u16,
+    priv media_port_max: u16,
+    priv default_pacing: planck.transport_core.Pacing,
+    priv default_hooks: DefaultHooks,
+    priv pending: Vec<PendingHandshake>,
+    priv rx_tmp: std.bytes.Bytes,
+}
+
+/// Binds a Planck v1 mTLS QUIC transport server on `local` (port `0` picks an ephemeral port).
+pub fn listen(
+    local: std.sys.SocketAddr,
+    cfg: ServerConfig,
+) -> Server needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    let q_cfg = planck.quic_mtls.ServerConfig {
+        identity: cfg.identity.clone(),
+        alpn: [CONTROL_ALPN],
+        require_client_cert: true,
+        transport: cfg.transport.clone(),
+        max_connections: planck.quic_mtls.DEFAULT_MAX_CONNECTIONS,
+    }
+    let q_srv = planck.quic_mtls.Server.bind(local, q_cfg) catch { e => fail map_quic_err(move e) }
+    let bound = q_srv.local_addr()
+    let hub = std.sync.Shared.new_mutex<QuicServerHub>(QuicServerHub.new(move q_srv))
+
+    let with_caps = cfg.capabilities_json.len() > 0u64
+    let local_features = build_features(with_caps, cfg.calibration, cfg.disable_files, cfg.extra_features)
+    let host_identity = cfg.identity.fingerprint_hex()
+
+    let max_hs = if cfg.max_handshakes == 0u64 { MAX_HANDSHAKES } else { cfg.max_handshakes }
+    let max_ip = if cfg.max_handshakes_per_ip == 0u64 { MAX_HANDSHAKES_PER_IP } else { cfg.max_handshakes_per_ip }
+
+    Server {
+        hub: move hub,
+        local_addr: bound,
+        name: cfg.name.clone(),
+        host_identity: host_identity.clone(),
+        pin: cfg.pin.clone(),
+        suite: cfg.suite,
+        lan_path: cfg.lan_path,
+        local_features,
+        capabilities_json: cfg.capabilities_json.clone(),
+        max_handshakes: max_hs,
+        max_handshakes_per_ip: max_ip,
+        handshake_timeout_ms: cfg.handshake_timeout_ms,
+        media_timeout_ms: cfg.media_timeout_ms,
+        skip_wait_media: cfg.skip_wait_media,
+        media_port_min: cfg.media_port_min,
+        media_port_max: cfg.media_port_max,
+        default_pacing: cfg.pacing,
+        default_hooks: DefaultHooks {
+            trusted_fingerprints: cfg.trusted_fingerprints.clone(),
+            allow_all: cfg.allow_all,
+            host_identity,
+        },
+        pending: [],
+        rx_tmp: std.bytes.Bytes.with_capacity(4096u64),
+    }
+}
+
+/// Returns the local UDP socket address the QUIC server is listening on.
+pub fn Server.local_addr(s: Server) -> std.sys.SocketAddr { s.local_addr }
+
+/// Updates the active pairing PIN (empty string disables PIN pairing).
+pub fn Server.set_pin(mut s: Server, pin: str) {
+    s.pin = pin.clone()
+}
+
+/// Adds a trusted client fingerprint to the server's default authorization list.
+pub fn Server.add_trusted_fingerprint(mut s: Server, fp: [u8; 32]) {
+    s.default_hooks.trusted_fingerprints.push(fp)
+}
+
+/// Returns the number of handshakes currently in progress on this server.
+pub fn Server.pending_handshakes(s: Server) -> u64 { s.pending.len() }
+
+priv fn Server.count_pending_ip(s: Server, ip: std.sys.IpAddr) -> u64 {
+    let n: u64 = 0u64
+    for p in s.pending {
+        if p.peer_addr.ip() == ip {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn Server.reject_conn(
+    mut s: Server,
+    conn_id: u64,
+    reason: str,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    std.sync.Shared.with_mutex(s.hub) { mut h =>
+        let _ = try h.server.close_conn(conn_id, planck.quic_mtls.ERR_APPLICATION_ERROR, reason)
+        hub_forget_conn(mut h, conn_id)
+    }
+}
+
+priv fn Server.send_hs_msg(
+    mut s: Server,
+    conn_id: u64,
+    sid: planck.quic_mtls.StreamId,
+    msg: planck.wire.Message,
+    fin: bool,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let frame = encode_control_frame(msg)?
+    let res: Result<(), Error> = std.sync.Shared.with_mutex(s.hub) { mut h =>
+        try {
+            h.server.stream_write_all(conn_id, sid, frame.view_of(), fin) catch { e => fail map_quic_err(move e) }
+            h.route_events()
+            .Ok(())
+        } catch { e => .Err(move e) }
+    }
+    match move res {
+        .Ok(()) => (),
+        .Err(e) => fail move e,
+    }
+}
+
+priv fn Server.admit_new_peers(
+    mut s: Server,
+    now_ns: u64,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    loop {
+        let next_peer = std.sync.Shared.with_mutex(s.hub) { mut h =>
+            hub_pop_connected(mut h)
+        }
+        let .Some(peer) = next_peer else { break }
+
+        if s.pending.len() >= s.max_handshakes
+            || s.count_pending_ip(peer.peer_addr.ip()) >= s.max_handshakes_per_ip
+        {
+            s.reject_conn(peer.conn_id, "too many concurrent handshakes")
+            continue
+        }
+
+        let fp_res = std.sync.Shared.with_mutex(s.hub) { mut h =>
+            try h.server.peer_cert_fingerprint(peer.conn_id)
+        }
+        let .Ok(peer_fp) = fp_res else {
+            s.reject_conn(peer.conn_id, "missing client certificate")
+            continue
+        }
+
+        let deadline = std.u64.saturating_add(now_ns, s.handshake_timeout_ms * 1_000_000u64)
+        s.pending.push(PendingHandshake {
+            conn_id: peer.conn_id,
+            peer_addr: peer.peer_addr,
+            peer_fp,
+            deadline_ns: deadline,
+            stage: .WaitStream,
+            stream_id: .None,
+            buf: ControlBuf.new(),
+            client_hello: planck.wire.Hello {},
+            peer_identity: "",
+            with_caps: false,
+            peer_caps: [],
+        })
+    }
+}
+
+priv fn Server.bind_media_socket(
+    s: Server,
+    peer_addr: std.sys.SocketAddr,
+) -> planck.transport_core.MediaUdpSocket needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if s.media_port_min > 0u16 && s.media_port_max >= s.media_port_min {
+        let port = s.media_port_min
+        loop {
+            let bind_addr = match peer_addr {
+                .V4 { .. } => std.sys.SocketAddr.unspecified(port),
+                .V6 { .. } => std.sys.SocketAddr.unspecified_v6(port),
+            }
+            if (try planck.transport_core.MediaUdpSocket.bind(bind_addr)) is .Ok(sock) {
+                return sock
+            }
+            if port == s.media_port_max { break }
+            port += 1u16
+        }
+        fail Error.Io { detail: "no free UDP media port in configured range" }
+    }
+    let bind_addr = match peer_addr {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0u16),
+        .V6 { .. } => std.sys.SocketAddr.unspecified_v6(0u16),
+    }
+    planck.transport_core.MediaUdpSocket.bind(bind_addr) catch { e => fail map_udp_err(move e) }
+}
+
+priv fn random_session_id() -> u64 needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(8u64) catch {
+        _ => [0x50u8, 0x4cu8, 0x4eu8, 0x4bu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8].to_vec()
+    }
+    let id = std.bytes.load_u64_be(raw.view_of(), 0u64)
+    if id == 0u64 { 1u64 } else { id }
+}
+
+/// Result of advancing one pending handshake one tick.
+priv enum StepOutcome {
+    Pending,
+    Drop,
+    Ready { req: planck.wire.SessionConfig },
+}
+
+priv fn Server.step_pending<H: ServerHooks>(
+    mut s: Server,
+    idx: u64,
+    mut hooks: H,
+    now_ns: u64,
+) -> StepOutcome needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let conn_id = s.pending[idx].conn_id
+    if now_ns >= s.pending[idx].deadline_ns {
+        s.reject_conn(conn_id, "handshake timeout")
+        return .Drop
+    }
+    let closed = std.sync.Shared.with_mutex(s.hub) { mut h => hub_is_conn_closed(h, conn_id) }
+    if closed {
+        std.sync.Shared.with_mutex(s.hub) { mut h => hub_forget_conn(mut h, conn_id) }
+        return .Drop
+    }
+
+    // Wait for client-initiated bidi control stream
+    if s.pending[idx].stage is .WaitStream {
+        let got_sid = std.sync.Shared.with_mutex(s.hub) { mut h => hub_pop_bidi_stream(mut h, conn_id) }
+        if got_sid is .Some(sid) {
+            s.pending[idx].stream_id = .Some(sid)
+            s.pending[idx].stage = .WaitHello
+        } else {
+            return .Pending
+        }
+    }
+
+    let .Some(sid) = s.pending[idx].stream_id else { return .Pending }
+
+    // Pump bytes from QUIC stream into ControlBuf
+    loop {
+        s.rx_tmp.clear()
+        let rd = std.sync.Shared.with_mutex(s.hub) { mut h =>
+            try h.server.stream_read(conn_id, sid, mut s.rx_tmp, 16_384u64)
+        }
+        match move rd {
+            .Ok(r) => {
+                if r.bytes_read > 0u64 {
+                    s.pending[idx].buf.push(s.rx_tmp.view_of())
+                }
+                if r.fin && s.pending[idx].buf.buffered() == 0u64 {
+                    s.reject_conn(conn_id, "control stream closed early")
+                    return .Drop
+                }
+                if r.bytes_read == 0u64 { break }
+            }
+            .Err(_) => {
+                s.reject_conn(conn_id, "control stream read error")
+                return .Drop
+            }
+        }
+    }
+
+    // Advance handshake stages while complete control frames are available
+    loop {
+        let msg_res = try s.pending[idx].buf.next_message()
+        let msg = match move msg_res {
+            .Ok(.Some(m)) => m,
+            .Ok(.None) => return .Pending,
+            .Err(_) => {
+                s.reject_conn(conn_id, "malformed control frame")
+                return .Drop
+            }
+        }
+        match s.pending[idx].stage {
+            .WaitHello => {
+                match move msg {
+                    .Hello(ch) => {
+                        if ch.version != planck.wire.VERSION || !(ch.role is .Client) {
+                            s.reject_conn(conn_id, "invalid client hello")
+                            return .Drop
+                        }
+                        s.pending[idx].client_hello = move ch
+                        let host_hello = planck.wire.Hello {
+                            version: planck.wire.VERSION,
+                            role: .Host,
+                            name: s.name.clone(),
+                            features: s.local_features,
+                        }
+                        if (try s.send_hs_msg(conn_id, sid, .Hello(move host_hello), false)) is .Err(_) {
+                            s.reject_conn(conn_id, "failed to send host hello")
+                            return .Drop
+                        }
+                        s.pending[idx].stage = .WaitAuth
+                    }
+                    _ => {
+                        s.reject_conn(conn_id, "expected client hello")
+                        return .Drop
+                    }
+                }
+            }
+            .WaitAuth => {
+                match move msg {
+                    .AuthRequest(ar) => {
+                        let pin_valid = false
+                        let host_proof: [u8; 32] = [0u8; 32]
+                        if (ar.method is .Pin) && s.pin.len() > 0u64 {
+                            let ekm_res = std.sync.Shared.with_mutex(s.hub) { mut h =>
+                                try h.server.export_keying_material(
+                                    conn_id,
+                                    planck.transport_core.PAIR_EXPORTER_LABEL,
+                                    .None,
+                                    planck.transport_core.PAIR_EXPORTER_LEN,
+                                )
+                            }
+                            if ekm_res is .Ok(ekm) {
+                                let want_cli = try planck.transport_core.pin_proof(ekm.view_of(), s.pin, .Client)
+                                if want_cli is .Ok(wp) && planck.transport_core.proof_equal(ar.pin_proof, wp) {
+                                    pin_valid = true
+                                    if (try planck.transport_core.pin_proof(ekm.view_of(), s.pin, .Host)) is .Ok(hp) {
+                                        host_proof = hp
+                                    }
+                                }
+                            }
+                        }
+                        let dec = hooks.authorize(s.pending[idx].peer_fp, ar.method, ar.device_name, pin_valid)
+                        if !dec.ok {
+                            let status: planck.wire.AuthStatus = if ar.method is .Paired { .PinRequired } else { .Denied }
+                            let _ = try s.send_hs_msg(conn_id, sid, .AuthResponse(planck.wire.AuthResponse {
+                                status,
+                                identity: "",
+                                pin_proof: [0u8; 32],
+                                message: dec.message,
+                            }), true)
+                            s.reject_conn(conn_id, "auth denied")
+                            return .Drop
+                        }
+                        let resp_id = if dec.identity.len() > 0u64 { dec.identity } else { s.host_identity.clone() }
+                        s.pending[idx].peer_identity = resp_id.clone()
+                        if (try s.send_hs_msg(conn_id, sid, .AuthResponse(planck.wire.AuthResponse {
+                            status: .Ok,
+                            identity: resp_id,
+                            pin_proof: host_proof,
+                            message: dec.message,
+                        }), false)) is .Err(_) {
+                            s.reject_conn(conn_id, "failed to send auth response")
+                            return .Drop
+                        }
+                        let with_caps = has_feature(s.local_features, planck.wire.FEATURE_CAPABILITIES)
+                            && has_feature(s.pending[idx].client_hello.features, planck.wire.FEATURE_CAPABILITIES)
+                        s.pending[idx].with_caps = with_caps
+                        if with_caps {
+                            if (try s.send_hs_msg(conn_id, sid, .Capabilities(planck.wire.Capabilities {
+                                role: .Host,
+                                json: s.capabilities_json.clone(),
+                            }), false)) is .Err(_) {
+                                s.reject_conn(conn_id, "failed to send host capabilities")
+                                return .Drop
+                            }
+                            s.pending[idx].stage = .WaitCaps
+                        } else {
+                            s.pending[idx].stage = .WaitSessionConfig
+                        }
+                    }
+                    .Goodbye(_) => {
+                        s.reject_conn(conn_id, "peer closed before auth")
+                        return .Drop
+                    }
+                    _ => {
+                        s.reject_conn(conn_id, "expected auth request")
+                        return .Drop
+                    }
+                }
+            }
+            .WaitCaps => {
+                match move msg {
+                    .Capabilities(c) => {
+                        s.pending[idx].peer_caps = move c.json
+                        s.pending[idx].stage = .WaitSessionConfig
+                    }
+                    .Goodbye(_) => {
+                        s.reject_conn(conn_id, "peer closed during caps")
+                        return .Drop
+                    }
+                    _ => {
+                        s.reject_conn(conn_id, "expected client capabilities")
+                        return .Drop
+                    }
+                }
+            }
+            .WaitSessionConfig => {
+                match move msg {
+                    .SessionConfig(req) => {
+                        return .Ready { req }
+                    }
+                    .Goodbye(_) => {
+                        s.reject_conn(conn_id, "peer closed before session config")
+                        return .Drop
+                    }
+                    _ => {
+                        s.reject_conn(conn_id, "expected session config")
+                        return .Drop
+                    }
+                }
+            }
+            .WaitStream => return .Pending,
+        }
+    }
+}
+
+priv fn Server.remove_pending(mut s: Server, idx: u64) -> PendingHandshake {
+    let last = s.pending.len() - 1u64
+    let popped = try s.pending.pop()
+    let .Ok(tail) = move popped else {
+        return PendingHandshake {
+            conn_id: 0u64,
+            peer_addr: s.local_addr,
+            peer_fp: [0u8; 32],
+            deadline_ns: 0u64,
+            stage: .WaitStream,
+            stream_id: .None,
+            buf: ControlBuf.new(),
+            client_hello: planck.wire.Hello {},
+            peer_identity: "",
+            with_caps: false,
+            peer_caps: [],
+        }
+    }
+    if idx == last {
+        tail
+    } else {
+        std.mem.replace(mut s.pending[idx], move tail)
+    }
+}
+
+priv fn Server.finish_session<H: ServerHooks>(
+    mut s: Server,
+    move hs: PendingHandshake,
+    req: planck.wire.SessionConfig,
+    mut hooks: H,
+) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { Error } {
+    let conn_id = hs.conn_id
+    let .Some(sid) = hs.stream_id else {
+        s.reject_conn(conn_id, "missing control stream")
+        fail Error.Protocol { detail: "missing control stream" }
+    }
+
+    // Reject PyroWave when capabilities were not negotiated (matches Go server.go).
+    if (req.codec is .PyroWave) && !hs.with_caps {
+        let _ = try s.send_hs_msg(conn_id, sid, .Goodbye(planck.wire.Goodbye {
+            reason: .ProtocolError,
+            message: "pyrowave requires capabilities negotiation",
+        }), true)
+        s.reject_conn(conn_id, "pyrowave requires capabilities")
+        fail .PyroWaveNeedsCaps
+    }
+
+    let path = planck.ratectl.classify_addr(hs.peer_addr.ip())
+    let mtu_ok = lan_datagram_ok(hs.peer_addr.ip())
+    let max_dgram = negotiate_max_datagram(s.lan_path, hs.client_hello.features, path, mtu_ok)
+    let shard_size = shard_size_for_datagram(max_dgram)
+
+    let active_cfg = req
+    let profile_json: Vec<u8> = []
+    let max_bitrate_kbps: i64 = 0i64
+    let parity_profile = ParityProfile {}
+    let pacing = s.default_pacing
+
+    if hs.with_caps {
+        let resolved = hooks.resolve(ResolveRequest {
+            client_caps: hs.peer_caps.clone(),
+            peer_ip: hs.peer_addr.ip(),
+            path,
+            max_datagram: max_dgram,
+            requested: req,
+            client_features: hs.client_hello.features,
+        }) catch {
+            e => {
+                let _ = try s.send_hs_msg(conn_id, sid, .Goodbye(planck.wire.Goodbye {
+                    reason: .ProtocolError,
+                    message: "resolve failed",
+                }), true)
+                s.reject_conn(conn_id, "resolve failed")
+                fail move e
+            }
+        }
+        active_cfg = resolved.config
+        profile_json = move resolved.profile_json
+        max_bitrate_kbps = resolved.max_bitrate_kbps
+        parity_profile = resolved.parity
+        if resolved.pacing is .Some(pc) {
+            pacing = pc
+        }
+    } else {
+        active_cfg = hooks.negotiate(req, hs.client_hello.features) catch {
+            e => {
+                let _ = try s.send_hs_msg(conn_id, sid, .Goodbye(planck.wire.Goodbye {
+                    reason: .ProtocolError,
+                    message: "negotiate failed",
+                }), true)
+                s.reject_conn(conn_id, "negotiate failed")
+                fail move e
+            }
+        }
+    }
+
+    // Bind dedicated per-session UDP media socket
+    let media_sock = s.bind_media_socket(hs.peer_addr) catch {
+        e => {
+            s.reject_conn(conn_id, "media socket bind failed")
+            fail move e
+        }
+    }
+    let media_port = media_sock.local_addr().port()
+
+    let session_id = random_session_id()
+
+    // Send SessionReady (+ Profile if with_caps)
+    s.send_hs_msg(conn_id, sid, .SessionReady(planck.wire.SessionReady {
+        session_id,
+        media_port,
+        shard_size: shard_size.to_u16(),
+        config: active_cfg,
+    }), false) catch {
+        e => {
+            media_sock.close()
+            s.reject_conn(conn_id, "failed to send SessionReady")
+            fail move e
+        }
+    }
+    if hs.with_caps {
+        s.send_hs_msg(conn_id, sid, .Profile(planck.wire.Profile {
+            json: profile_json.clone(),
+        }), false) catch {
+            e => {
+                media_sock.close()
+                s.reject_conn(conn_id, "failed to send Profile")
+                fail move e
+            }
+        }
+    }
+
+    // Export media AEAD keys (EXPORTER-planck-media-v1)
+    let ctx = planck.transport_core.media_exporter_context(s.suite)
+    let ekm_res: Result<std.bytes.Bytes, Error> = std.sync.Shared.with_mutex(s.hub) { mut h =>
+        try {
+            .Ok(h.server.export_keying_material(
+                conn_id,
+                planck.transport_core.MEDIA_EXPORTER_LABEL_V1,
+                .Some(ctx),
+                planck.transport_core.media_exporter_len(s.suite),
+            ) catch { e => fail map_quic_err(move e) })
+        } catch { e => .Err(move e) }
+    }
+    let media_ekm = match move ekm_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            media_sock.close()
+            s.reject_conn(conn_id, "media key export failed")
+            fail move e
+        }
+    }
+    let keys = planck.transport_core.derive_media_keys_for_suite(
+        s.suite,
+        media_ekm.view_of(),
+    ) catch {
+        e => {
+            media_sock.close()
+            s.reject_conn(conn_id, "media key derive failed")
+            fail map_aead_err(move e)
+        }
+    }
+    let sealer = planck.transport_core.Sealer.new(keys.server_to_client) catch {
+        e => {
+            keys.wipe()
+            media_sock.close()
+            s.reject_conn(conn_id, "sealer init failed")
+            fail map_aead_err(move e)
+        }
+    }
+    let opener = planck.transport_core.Opener.new(keys.client_to_server) catch {
+        e => {
+            keys.wipe()
+            sealer.wipe()
+            media_sock.close()
+            s.reject_conn(conn_id, "opener init failed")
+            fail map_aead_err(move e)
+        }
+    }
+    keys.wipe()
+
+    let shared_hub = std.sync.Shared.share(s.hub)
+    let sess = session_from_init(SessionInit {
+        session_id,
+        role: .Host,
+        peer_name: hs.client_hello.name,
+        peer_fingerprint: hs.peer_fp,
+        peer_identity: hs.peer_identity,
+        local_features: s.local_features,
+        peer_features: hs.client_hello.features,
+        config: active_cfg,
+        shard_size,
+        max_datagram: max_dgram,
+        suite: s.suite,
+        peer_caps: move hs.peer_caps,
+        profile_json: move profile_json,
+        path,
+        max_bitrate_kbps,
+        parity_profile,
+        pacing,
+        remote_control_addr: hs.peer_addr,
+        remote_media: .None,
+        media_sock: move media_sock,
+        sealer: move sealer,
+        opener: move opener,
+        control: ControlConn.from_server(move shared_hub, conn_id),
+        control_stream: sid,
+        control_buf: move hs.buf,
+    })
+
+    // Run BeforeMedia hook before waiting for client's first UDP media packet
+    let bm: Result<(), Error> = try {
+        hooks.before_media(mut sess)?
+        .Ok(())
+    } catch { e => .Err(move e) }
+    if bm is .Err(e) {
+        sess.close(.ProtocolError, "before_media failed")
+        fail move e
+    }
+
+    if !s.skip_wait_media {
+        let wm: Result<(), Error> = try {
+            sess.wait_media(s.media_timeout_ms)?
+            .Ok(())
+        } catch { e => .Err(move e) }
+        if wm is .Err(e) {
+            sess.close(.Timeout, "media bring-up timed out")
+            fail move e
+        }
+    }
+    sess
+}
+
+/// Drives all pending handshakes concurrently until one client completes the handshake and media
+/// bring-up (or `timeout_ms` elapses), using custom `hooks`. Stalled peers never block healthy ones.
+pub fn Server.accept_with<H: ServerHooks>(
+    mut s: Server,
+    mut hooks: H,
+    timeout_ms: u64,
+) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns = std.u64.saturating_add(
+        planck.transport_core.mono_ns(),
+        timeout_ms * 1_000_000u64,
+    )
+    loop {
+        let now = planck.transport_core.mono_ns()
+        if now >= deadline_ns {
+            fail .Timeout
+        }
+        let rem_ms = (deadline_ns - now) / 1_000_000u64
+        let wait_ms = if rem_ms == 0u64 { 1u64 } else if rem_ms > 5u64 { 5u64 } else { rem_ms }
+
+        let drv: Result<(), Error> = std.sync.Shared.with_mutex(s.hub) { mut h =>
+            try {
+                h.drive_once(wait_ms)?
+                .Ok(())
+            } catch { e => .Err(move e) }
+        }
+        if drv is .Err(e) { fail move e }
+
+        let step_now = planck.transport_core.mono_ns()
+        s.admit_new_peers(step_now)
+
+        let i: u64 = 0u64
+        while i < s.pending.len() {
+            match s.step_pending(i, mut hooks, step_now) {
+                .Pending => { i += 1u64 }
+                .Drop => {
+                    let _ = s.remove_pending(i)
+                }
+                .Ready { req } => {
+                    let hs = s.remove_pending(i)
+                    let built = try s.finish_session(move hs, req, mut hooks)
+                    match move built {
+                        .Ok(sess) => return sess,
+                        .Err(_) => {
+                            // Handshake/policy rejection for this peer; continue accepting others
+                            // (unless no other pending handshakes exist and caller wants the error
+                            //  Wait: match Go Server.Accept — rejected peers are logged & skipped
+                            //  so Accept keeps serving healthy clients!)
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Drives the server's QUIC listener and advances pending handshakes for up to `wait_ms` without
+/// blocking for an accepted session. Useful for servicing active sessions + enforcing handshake
+/// limits/timeouts in single-threaded loops.
+pub fn Server.drive_once(
+    mut s: Server,
+    wait_ms: u64,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let drv: Result<(), Error> = std.sync.Shared.with_mutex(s.hub) { mut h =>
+        try {
+            h.drive_once(wait_ms)?
+            .Ok(())
+        } catch { e => .Err(move e) }
+    }
+    if drv is .Err(e) { fail move e }
+    s.admit_new_peers(planck.transport_core.mono_ns())
+}
+
+/// Accepts the next client session using the server's configured `DefaultHooks` (trusted paired
+/// fingerprints, PIN, or `allow_all`).
+pub fn Server.accept(
+    mut s: Server,
+    timeout_ms: u64,
+) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { Error } {
+    let hooks = DefaultHooks {
+        trusted_fingerprints: s.default_hooks.trusted_fingerprints.clone(),
+        allow_all: s.default_hooks.allow_all,
+        host_identity: s.default_hooks.host_identity.clone(),
+        forced_config: s.default_hooks.forced_config,
+        profile_json: s.default_hooks.profile_json.clone(),
+        parity: s.default_hooks.parity,
+        max_bitrate_kbps: s.default_hooks.max_bitrate_kbps,
+        pacing: s.default_hooks.pacing,
+    }
+    s.accept_with(mut hooks, timeout_ms)?
+}
+
+/// Closes the server listener and rejects any pending in-flight handshakes. Already-accepted
+/// `Session`s retain their shared reference to `QuicServerHub` until closed.
+pub fn Server.close(
+    move s: Server,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let Server { hub, pending, .. } = move s
+    std.sync.Shared.with_mutex(hub) { mut h =>
+        h.shutting_down = true
+        for p in pending {
+            let _ = try h.server.close_conn(p.conn_id, planck.quic_mtls.ERR_NO_ERROR, "server shutdown")
+            hub_forget_conn(mut h, p.conn_id)
+        }
+    }
+    std.sync.Shared.release_mutex_with(move hub) { move h => h.close() }
+}
