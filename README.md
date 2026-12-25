@@ -1,5 +1,8 @@
 # Planck
 
+> [!WARNING]
+> **Blood port in progress (`ramarivera/planck` fork):** This fork is porting Planck from Go to [Blood](https://github.com/anomalyco/blood) (pinned at `0.0.22`). **Blood is early pre-alpha, and Blood's own cryptography (`std.crypto`) and TLS (`pkg/tls`) are unaudited** — do not rely on them for production security guarantees. See [docs/blood-port/package-map.md](docs/blood-port/package-map.md) and [docs/perf/blood-port-baseline.md](docs/perf/blood-port-baseline.md).
+
 Open-source, low-latency game streaming: a host and a native desktop client, written in pure Go (`CGO_ENABLED=0`) with a [MyGo](https://github.com/egoist/mygo) interface.
 
 - **Website:** [planck.gg](https://planck.gg)
