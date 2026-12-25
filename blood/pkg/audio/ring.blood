@@ -1,0 +1,364 @@
+/// Zero-allocation audio PCM ring buffers.
+///
+/// - `PcmRing`: exact port of Go's `pkg/audio/ring.go` drop-oldest bounded
+///   `i16` ring buffer. Reads never block and never pad short reads; writes
+///   past `max_samples` drop the oldest samples so queued latency stays bounded.
+/// - `SyncPcmRing`: thread-safe linear wrapper around `Shared<Mutex<PcmRing>>`
+///   for concurrent producer/consumer drop-oldest audio handoff.
+/// - `SpscPcmRing`: lock-free single-producer / single-consumer atomic `i16`
+///   ring buffer using `std.sync.Atomic` with `Acquire`/`Release` ordering and
+///   cache-line padded cursors, with zero `std.Unsafe`.
+namespace planck.audio
+
+/// Bounded drop-oldest `i16` PCM ring buffer matching `pkg/audio/ring.go`.
+pub struct PcmRing {
+    priv buf: Vec<i16>,
+    priv read_idx: u64,
+    priv count: u64,
+    priv cap: u64,
+    priv dropped_samples: u64,
+}
+
+/// Allocates a `PcmRing` holding up to `max_samples` `i16` samples.
+pub fn PcmRing.new(max_samples: u64) -> PcmRing requires max_samples > 0u64 {
+    PcmRing {
+        buf: Vec.filled(max_samples, 0i16),
+        read_idx: 0u64,
+        count: 0u64,
+        cap: max_samples,
+        dropped_samples: 0u64,
+    }
+}
+
+/// Maximum sample capacity.
+@inline
+pub fn PcmRing.capacity(q: PcmRing) -> u64 { q.cap }
+
+/// Number of queued unread samples.
+@inline
+pub fn PcmRing.len(q: PcmRing) -> u64 { q.count }
+
+/// Whether no unread samples are buffered.
+@inline
+pub fn PcmRing.is_empty(q: PcmRing) -> bool { q.count == 0u64 }
+
+/// Total samples dropped to enforce the maximum queue bound.
+@inline
+pub fn PcmRing.dropped(q: PcmRing) -> u64 { q.dropped_samples }
+
+/// Clears buffered samples without deallocating storage.
+pub fn PcmRing.clear(mut q: PcmRing) {
+    q.read_idx = 0u64
+    q.count = 0u64
+}
+
+/// Appends `pcm` into the ring, dropping the oldest buffered samples if needed
+/// so queued latency stays bounded by `capacity()`. Zero heap allocations.
+pub fn PcmRing.write(mut q: PcmRing, pcm: [i16]) {
+    let n = pcm.len()
+    if n == 0u64 {
+        return
+    }
+    let start: u64 = 0u64
+    let take: u64 = n
+    if n > q.cap {
+        q.dropped_samples += n - q.cap
+        start = n - q.cap
+        take = q.cap
+    }
+    if q.count + take > q.cap {
+        let over = q.count + take - q.cap
+        q.read_idx = (q.read_idx + over) % q.cap
+        q.count -= over
+        q.dropped_samples += over
+    }
+    let write_idx = (q.read_idx + q.count) % q.cap
+    let first_avail = q.cap - write_idx
+    let first = if take < first_avail { take } else { first_avail }
+    for i in 0..first {
+        q.buf[write_idx + i] = pcm[start + i]
+    }
+    let rest = take - first
+    for i in 0..rest {
+        q.buf[i] = pcm[start + first + i]
+    }
+    q.count += take
+}
+
+/// Copies up to `dst.len() / 2` queued samples into `dst` as little-endian `i16`
+/// and returns the number of bytes written. Never blocks and never pads short reads.
+pub fn PcmRing.read_bytes(mut q: PcmRing, mut dst: [u8]) -> u64 {
+    let want = dst.len() / 2u64
+    let have = if want < q.count { want } else { q.count }
+    if have == 0u64 {
+        return 0u64
+    }
+    let first_avail = q.cap - q.read_idx
+    let first = if have < first_avail { have } else { first_avail }
+    for i in 0..first {
+        std.bytes.store_u16_le_slice(mut dst, 2u64 * i, q.buf[q.read_idx + i].to_u16())
+    }
+    let rest = have - first
+    for i in 0..rest {
+        std.bytes.store_u16_le_slice(mut dst, 2u64 * (first + i), q.buf[i].to_u16())
+    }
+    q.read_idx = (q.read_idx + have) % q.cap
+    q.count -= have
+    2u64 * have
+}
+
+/// Copies up to `dst.len()` queued samples into `dst` and returns the sample count read.
+pub fn PcmRing.read_samples(mut q: PcmRing, mut dst: [i16]) -> u64 {
+    q.read_samples_max(mut dst, dst.len())
+}
+
+priv fn PcmRing.read_samples_max(mut q: PcmRing, mut dst: [i16], max_want: u64) -> u64 {
+    let want = if max_want < dst.len() { max_want } else { dst.len() }
+    let have = if want < q.count { want } else { q.count }
+    if have == 0u64 {
+        return 0u64
+    }
+    let first_avail = q.cap - q.read_idx
+    let first = if have < first_avail { have } else { first_avail }
+    for i in 0..first {
+        dst[i] = q.buf[q.read_idx + i]
+    }
+    let rest = have - first
+    for i in 0..rest {
+        dst[first + i] = q.buf[i]
+    }
+    q.read_idx = (q.read_idx + have) % q.cap
+    q.count -= have
+    have
+}
+
+/// Thread-safe drop-oldest `PcmRing` shared across threads via `Shared<Mutex<PcmRing>>`.
+/// Linear (must be consumed via `release`) and structurally `Portable + Shareable`.
+pub struct SyncPcmRing {
+    priv inner: std.sync.Shared<std.sync.Mutex<PcmRing>>,
+}
+
+pub fn SyncPcmRing.new(max_samples: u64) -> SyncPcmRing requires max_samples > 0u64 {
+    SyncPcmRing {
+        inner: std.sync.Shared.new_mutex(PcmRing.new(max_samples)),
+    }
+}
+
+pub fn SyncPcmRing.share(q: SyncPcmRing) -> SyncPcmRing {
+    SyncPcmRing { inner: q.inner.share() }
+}
+
+priv const SYNC_RING_CHUNK: u64 = 128u64
+
+priv struct SampleBatch {
+    len: u64,
+    data: [i16; 128],
+}
+
+pub fn SyncPcmRing.release(move q: SyncPcmRing) {
+    let SyncPcmRing { inner } = move q
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn SyncPcmRing.write(q: SyncPcmRing, pcm: [i16]) {
+    std.sync.Shared.with_mutex(q.inner) { mut ring =>
+        ring.write(pcm)
+    }
+}
+
+pub fn SyncPcmRing.read_samples(q: SyncPcmRing, mut dst: [i16]) -> u64 {
+    let total: u64 = 0u64
+    let want = dst.len()
+    while total < want {
+        let rem = want - total
+        let ask = if rem < SYNC_RING_CHUNK { rem } else { SYNC_RING_CHUNK }
+        let batch = std.sync.Shared.with_mutex(q.inner) { mut ring =>
+            let buf = [0i16; 128]
+            let got = ring.read_samples_max(mut buf, ask)
+            SampleBatch { len: got, data: buf }
+        }
+        for i in 0..batch.len {
+            dst[total + i] = batch.data[i]
+        }
+        total += batch.len
+        if batch.len < ask {
+            break
+        }
+    }
+    total
+}
+
+pub fn SyncPcmRing.read_bytes(q: SyncPcmRing, mut dst: [u8]) -> u64 {
+    let total_samples: u64 = 0u64
+    let want_samples = dst.len() / 2u64
+    while total_samples < want_samples {
+        let rem = want_samples - total_samples
+        let ask = if rem < SYNC_RING_CHUNK { rem } else { SYNC_RING_CHUNK }
+        let batch = std.sync.Shared.with_mutex(q.inner) { mut ring =>
+            let buf = [0i16; 128]
+            let got = ring.read_samples_max(mut buf, ask)
+            SampleBatch { len: got, data: buf }
+        }
+        for i in 0..batch.len {
+            std.bytes.store_u16_le_slice(mut dst, 2u64 * (total_samples + i), batch.data[i].to_u16())
+        }
+        total_samples += batch.len
+        if batch.len < ask {
+            break
+        }
+    }
+    2u64 * total_samples
+}
+
+pub fn SyncPcmRing.len(q: SyncPcmRing) -> u64 {
+    std.sync.Shared.with_mutex(q.inner) { mut ring =>
+        ring.len()
+    }
+}
+
+pub fn SyncPcmRing.dropped(q: SyncPcmRing) -> u64 {
+    std.sync.Shared.with_mutex(q.inner) { mut ring =>
+        ring.dropped()
+    }
+}
+
+/// Rounds `n` up to a power of two (minimum 2).
+priv fn next_pow2_min2(n: u64) -> u64 {
+    if n <= 2u64 { return 2u64 }
+    let p: u64 = 2u64
+    while p < n && p < 0x8000_0000_0000_0000u64 {
+        p = p * 2u64
+    }
+    p
+}
+
+/// Internal lock-free SPSC state using atomic `u32` slots and cache-line-padded cursors.
+priv struct SpscState {
+    slots: Vec<std.sync.Atomic<u32>>,
+    mask: u64,
+    cap: u64,
+    write_pos: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    read_pos: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    dropped: std.sync.CachePadded<std.sync.Atomic<u64>>,
+}
+
+/// Lock-free single-producer / single-consumer zero-allocation `i16` PCM ring buffer.
+/// Capacity rounds up to the next power of two. `push` writes as many samples as fit
+/// without blocking and records any overflow in `dropped()`.
+/// Linear (must be consumed via `release`) and structurally `Portable + Shareable`.
+pub struct SpscPcmRing {
+    priv inner: std.sync.Shared<SpscState>,
+}
+
+pub fn SpscPcmRing.new(min_capacity: u64) -> SpscPcmRing requires min_capacity > 0u64 {
+    let cap = next_pow2_min2(min_capacity)
+    let slots: Vec<std.sync.Atomic<u32>> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        slots.push(std.sync.Atomic.new(0u32))
+    }
+    let state = SpscState {
+        slots,
+        mask: cap - 1u64,
+        cap,
+        write_pos: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        read_pos: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        dropped: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+    }
+    SpscPcmRing { inner: std.sync.Shared.new(move state) }
+}
+
+pub fn SpscPcmRing.share(r: SpscPcmRing) -> SpscPcmRing {
+    SpscPcmRing { inner: r.inner.share() }
+}
+
+pub fn SpscPcmRing.release(move r: SpscPcmRing) {
+    let SpscPcmRing { inner } = move r
+    std.sync.Shared.release(move inner)
+}
+
+pub fn SpscPcmRing.capacity(r: SpscPcmRing) -> u64 {
+    r.inner.with { st => st.cap }
+}
+
+@overflow(wrap)
+priv fn spsc_used(w: u64, rd: u64) -> u64 {
+    w - rd
+}
+
+@overflow(wrap)
+priv fn spsc_advance(pos: u64, delta: u64) -> u64 {
+    pos + delta
+}
+
+pub fn SpscPcmRing.len(r: SpscPcmRing) -> u64 {
+    r.inner.with { st =>
+        let w = st.write_pos.value.load(std.sync.Ordering.Acquire)
+        let rd = st.read_pos.value.load(std.sync.Ordering.Acquire)
+        spsc_used(w, rd)
+    }
+}
+
+pub fn SpscPcmRing.dropped(r: SpscPcmRing) -> u64 {
+    r.inner.with { st =>
+        st.dropped.value.load(std.sync.Ordering.Relaxed)
+    }
+}
+
+/// Lock-free producer push. Returns the number of samples written; samples that do not
+/// fit increment `dropped()`. Must only be called from a single producer thread.
+pub fn SpscPcmRing.push(r: SpscPcmRing, pcm: [i16]) -> u64 {
+    let n = pcm.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    r.inner.with { st =>
+        let w = st.write_pos.value.load(std.sync.Ordering.Relaxed)
+        let rd = st.read_pos.value.load(std.sync.Ordering.Acquire)
+        let used = spsc_used(w, rd)
+        let avail = if used < st.cap { st.cap - used } else { 0u64 }
+        let take = if n < avail { n } else { avail }
+        let slots: [std.sync.Atomic<u32>] = st.slots.view_of()
+        for i in 0..take {
+            let idx = spsc_advance(w, i) & st.mask
+            slots[idx].store(pcm[i].to_u16().to_u32(), std.sync.Ordering.Relaxed)
+        }
+        st.write_pos.value.store(spsc_advance(w, take), std.sync.Ordering.Release)
+        if n > take {
+            let _ = st.dropped.value.fetch_add(n - take, std.sync.Ordering.Relaxed)
+        }
+        take
+    }
+}
+
+/// Lock-free consumer pop into `dst`. Returns the number of samples read.
+/// Must only be called from a single consumer thread.
+pub fn SpscPcmRing.pop(r: SpscPcmRing, mut dst: [i16]) -> u64 {
+    let total: u64 = 0u64
+    let want = dst.len()
+    while total < want {
+        let rem = want - total
+        let ask = if rem < SYNC_RING_CHUNK { rem } else { SYNC_RING_CHUNK }
+        let batch = r.inner.with { st =>
+            let buf = [0i16; 128]
+            let rd = st.read_pos.value.load(std.sync.Ordering.Relaxed)
+            let w = st.write_pos.value.load(std.sync.Ordering.Acquire)
+            let avail = spsc_used(w, rd)
+            let take = if ask < avail { ask } else { avail }
+            let slots: [std.sync.Atomic<u32>] = st.slots.view_of()
+            for i in 0..take {
+                let idx = spsc_advance(rd, i) & st.mask
+                buf[i] = slots[idx].load(std.sync.Ordering.Relaxed).to_u16().to_i16()
+            }
+            st.read_pos.value.store(spsc_advance(rd, take), std.sync.Ordering.Release)
+            SampleBatch { len: take, data: buf }
+        }
+        for i in 0..batch.len {
+            dst[total + i] = batch.data[i]
+        }
+        total += batch.len
+        if batch.len < ask {
+            break
+        }
+    }
+    total
+}

@@ -1,0 +1,152 @@
+/// Microphone helpers, virtual microphone matching, and raw PCM16 frame decoder
+/// matching `pkg/audio/mic.go`.
+namespace planck.audio
+
+/// A user-installed (or Linux PulseAudio-created) virtual audio device:
+/// Planck plays to its output/sink side (`id`, `name`) and apps record from
+/// its input/source side (`input`).
+@derive(Eq, Show)
+pub struct VirtualMic {
+    pub id: str = "",
+    pub name: str = "",
+    pub input: str = "",
+    pub input_gain_db: f32 = 0.0f32,
+}
+
+/// Playback-side substrings of known virtual input devices, best first.
+pub fn known_virtual_mics() -> Vec<str> {
+    [
+        "Planck Virtual Audio",
+        "Steam Streaming Microphone",
+        "CABLE Input",
+        "VB-Audio Virtual Cable",
+        "BlackHole",
+    ]
+}
+
+/// Picks the index in `inputs` fed by `output`: the first input whose name holds
+/// the parenthesized suffix of `output` (e.g. `"Speakers (Steam Streaming Microphone)"`
+/// -> `"Steam Streaming Microphone"`), or the entire `output` name when there are no
+/// parentheses. Returns `.None` when no input matches.
+pub fn paired_input(output: str, inputs: [str]) -> Option<u64> {
+    let key: str = try {
+        let open = std.text.rfind(output, "(")?
+        let close = std.text.rfind(output, ")")?
+        if close > open + 1u64 {
+            output[open + 1u64..close].clone()
+        } else {
+            output.clone()
+        }
+    } catch {
+        NotFound => output.clone()
+    }
+    for i in 0..inputs.len() {
+        if inputs[i].contains(key) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Chooses among output device `names`: the first containing `want` (case-insensitive)
+/// when `want` is non-empty, otherwise the highest-priority device in `known_virtual_mics()`.
+pub fn pick_virtual_mic(names: [str], want: str) -> Option<u64> {
+    if !want.is_empty() {
+        let needle = std.text.lower(want)
+        for i in 0..names.len() {
+            if std.text.lower(names[i]).contains(needle) {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    let known = known_virtual_mics()
+    for k in known {
+        for i in 0..names.len() {
+            if names[i].contains(k) {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Checks whether a virtual mic pair requires matching sample rate/channel formats.
+/// Steam Streaming Microphone copies raw bytes without converting, so mismatched
+/// formats fail with `Error.VirtualMicSetup`; Planck Virtual Audio and other
+/// converting drivers succeed.
+pub fn passthrough_format_err(
+    output: str,
+    input: str,
+    out_channels: u64,
+    out_rate: u64,
+    in_channels: u64,
+    in_rate: u64,
+) fails { Error } {
+    if !output.contains("Steam Streaming Microphone")
+        || (out_channels == in_channels && out_rate == in_rate)
+    {
+        return
+    }
+    fail Error.VirtualMicSetup {
+        detail: "\"$output\" plays $out_channels ch at $out_rate Hz but \"$input\" records $in_channels ch at $in_rate Hz; Steam's driver does not convert, so set both to the same format (Sound settings > device Properties > Advanced)",
+    }
+}
+
+/// Frame decoder for the raw PCM16 microphone codec (5 ms = 240 mono samples = 480 bytes).
+/// Conceals a lost frame by halving the previous frame's amplitude on each missing tick.
+pub struct PcmDecoder {
+    priv samples: u64,
+    priv channels: u64,
+    priv last: Vec<i16>,
+}
+
+/// Creates a `PcmDecoder` for `frame_duration_ns` and `channels` channels.
+pub fn PcmDecoder.new(frame_duration_ns: u64, channels: u64) -> PcmDecoder
+    requires channels >= 1u64
+{
+    let samples = frame_samples(frame_duration_ns)
+    PcmDecoder {
+        samples,
+        channels,
+        last: Vec.filled(samples * channels, 0i16),
+    }
+}
+
+@inline
+pub fn PcmDecoder.frame_samples(d: PcmDecoder) -> u64 { d.samples }
+
+@inline
+pub fn PcmDecoder.channels(d: PcmDecoder) -> u64 { d.channels }
+
+/// Decodes one little-endian PCM16 packet into `pcm` and returns samples per channel.
+pub fn PcmDecoder.decode(mut d: PcmDecoder, packet: [u8], mut pcm: [i16]) -> u64 fails { Error } {
+    let n = d.samples * d.channels
+    let want_bytes = 2u64 * n
+    if packet.len() != want_bytes {
+        fail Error.InvalidPacketLen { got: packet.len(), want: want_bytes }
+    }
+    if pcm.len() < n {
+        fail Error.BufferTooSmall { got: pcm.len(), want: n }
+    }
+    for i in 0..n {
+        let v = std.bytes.load_i16_le(packet, 2u64 * i)
+        pcm[i] = v
+        d.last[i] = v
+    }
+    d.samples
+}
+
+/// Conceals one lost frame by decaying the last decoded frame by 6 dB (halving each sample).
+pub fn PcmDecoder.conceal(mut d: PcmDecoder, mut pcm: [i16]) -> u64 fails { Error } {
+    let n = d.samples * d.channels
+    if pcm.len() < n {
+        fail Error.BufferTooSmall { got: pcm.len(), want: n }
+    }
+    for i in 0..n {
+        let decayed = d.last[i] / 2i16
+        d.last[i] = decayed
+        pcm[i] = decayed
+    }
+    d.samples
+}

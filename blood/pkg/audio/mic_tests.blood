@@ -1,0 +1,223 @@
+/// Unit tests for microphone helpers, virtual mic selection/pairing, format
+/// validation, and PCM/Opus mic playout mirroring `pkg/audio/mic_test.go`.
+namespace planck.audio
+
+test "pick_virtual_mic selects known drivers and queries" {
+    let names: Vec<str> = [
+        "1 - M156F1 (AMD High Definition Audio Device)",
+        "Speakers (Steam Streaming Speakers)",
+        "CABLE Input (VB-Audio Virtual Cable)",
+        "Speakers (Steam Streaming Microphone)",
+    ]
+    assert pick_virtual_mic(names.view_of(), "") == .Some(3u64)
+    assert pick_virtual_mic(names.view_of(), "cable") == .Some(2u64)
+    let first_two: Vec<str> = [names[0].clone(), names[1].clone()]
+    assert pick_virtual_mic(first_two.view_of(), "") == .None
+    let mac: Vec<str> = ["MacBook Pro Speakers", "BlackHole 2ch"]
+    assert pick_virtual_mic(mac.view_of(), "") == .Some(1u64)
+    assert pick_virtual_mic(names.view_of(), "nothing like it") == .None
+}
+
+test "paired_input matches output to virtual mic source" {
+    let inputs: Vec<str> = [
+        "Microphone (Parsec Virtual Audio)",
+        "Microphone (Steam Streaming Microphone)",
+        "CABLE Output (VB-Audio Virtual Cable)",
+    ]
+    assert paired_input("Speakers (Steam Streaming Microphone)", inputs.view_of()) == .Some(1u64)
+    assert paired_input("CABLE Input (VB-Audio Virtual Cable)", inputs.view_of()) == .Some(2u64)
+    assert paired_input("Speakers (Steam Streaming Speakers)", inputs.view_of()) == .None
+    assert paired_input("BlackHole 2ch", inputs.view_of()) == .None
+}
+
+test "pick_virtual_mic prefers Planck Virtual Audio" {
+    let names: Vec<str> = [
+        "Speakers (Steam Streaming Microphone)",
+        "CABLE Input (VB-Audio Virtual Cable)",
+        "Speakers (Realtek(R) Audio)",
+        "Speakers (Planck Virtual Audio)",
+        "BlackHole 2ch",
+    ]
+    assert pick_virtual_mic(names.view_of(), "") == .Some(3u64)
+    assert pick_virtual_mic(names.view_of(), "planck") == .Some(3u64)
+    assert pick_virtual_mic(names.view_of(), "steam") == .Some(0u64)
+
+    let without: Vec<str> = [names[0].clone(), names[1].clone(), names[2].clone(), names[4].clone()]
+    assert pick_virtual_mic(without.view_of(), "") == .Some(0u64)
+
+    assert VIRTUAL_MIC_HINT.contains("Planck Virtual Audio")
+    let p_idx = VIRTUAL_MIC_HINT.find("Planck")?
+    let s_idx = VIRTUAL_MIC_HINT.find("Steam")?
+    assert p_idx < s_idx
+}
+
+test "paired_input Planck second instance" {
+    let inputs: Vec<str> = [
+        "Microphone (Steam Streaming Microphone)",
+        "Microphone (Planck Virtual Audio)",
+        "Microphone (2- Planck Virtual Audio)",
+    ]
+    assert paired_input("Speakers (Planck Virtual Audio)", inputs.view_of()) == .Some(1u64)
+    assert paired_input("Speakers (2- Planck Virtual Audio)", inputs.view_of()) == .Some(2u64)
+}
+
+priv fn is_setup_err(
+    out_name: str,
+    in_name: str,
+    out_ch: u64,
+    out_rate: u64,
+    in_ch: u64,
+    in_rate: u64,
+) -> bool {
+    try {
+        passthrough_format_err(out_name, in_name, out_ch, out_rate, in_ch, in_rate)?
+        false
+    } catch {
+        Error.VirtualMicSetup { .. } => true
+        Error.Closed
+        | Error.AlreadyStarted
+        | Error.Unsupported
+        | Error.NoVirtualMic { .. }
+        | Error.InvalidFrameDuration { .. }
+        | Error.InvalidChannels { .. }
+        | Error.InvalidBitrate { .. }
+        | Error.InvalidSampleCount { .. }
+        | Error.InvalidPacketLen { .. }
+        | Error.EmptyPacket
+        | Error.BufferTooSmall { .. }
+        | Error.Opus { .. }
+        | Error.Pulse { .. }
+        | Error.DeviceNotFound { .. }
+        | Error.Io { .. } => false
+    }
+}
+
+test "passthrough_format_err enforces Steam Streaming format match" {
+    assert !is_setup_err("Speakers (Planck Virtual Audio)", "Microphone (Planck Virtual Audio)", 1u64, 48000u64, 2u64, 48000u64)
+    assert !is_setup_err("Speakers (Planck Virtual Audio)", "Microphone (Planck Virtual Audio)", 2u64, 48000u64, 1u64, 48000u64)
+    assert !is_setup_err("CABLE Input (VB-Audio Virtual Cable)", "CABLE Output (VB-Audio Virtual Cable)", 2u64, 48000u64, 2u64, 44100u64)
+    assert !is_setup_err("Speakers (Steam Streaming Microphone)", "Microphone (Steam Streaming Microphone)", 2u64, 48000u64, 2u64, 48000u64)
+    assert is_setup_err("Speakers (Steam Streaming Microphone)", "Microphone (Steam Streaming Microphone)", 2u64, 48000u64, 1u64, 48000u64)
+    assert is_setup_err("Speakers (Steam Streaming Microphone)", "Microphone (Steam Streaming Microphone)", 2u64, 48000u64, 2u64, 44100u64)
+}
+
+test "mic playout 5ms PCM16 with single lost packet" {
+    let frame_ns = MIC_PCM_FRAME_DURATION_NS
+    let n = frame_samples(frame_ns)
+    let dec = PcmDecoder.new(frame_ns, MIC_CHANNELS)
+    let jb = JitterBuffer.new(JitterConfig {
+        frame_duration_ns: frame_ns,
+        target_depth_ns: 2u64 * frame_ns,
+    })
+    let play = Playout.new()
+    let inp: Vec<i16> = Vec.filled(n, 0i16)
+    let out: Vec<i16> = Vec.filled(n, 0i16)
+    let pkt = [0u8; 1275]
+    let missing_count: u64 = 0u64
+    let energy: f64 = 0.0
+    let sr = SAMPLE_RATE.to_f64()
+
+    for seq in 0..60u64 {
+        for i in 0..n {
+            let t = (seq * n + i).to_f64() / sr
+            inp[i] = (8000.0 * std.f64.sin(std.f64.TAU * 440.0 * t)).to_i16()
+        }
+        let sz = put_pcm16_le(mut pkt, inp.view_of())
+        if seq != 30u64 {
+            jb.push(seq.to_u16(), pkt[0..sz])
+        }
+        let st = play.next_pcm(mut jb, mut dec, mut out.items.slice_mut(0u64, n))?
+        if st == .Missing {
+            missing_count += 1u64
+        }
+        if seq > 40u64 {
+            for i in 0..n {
+                let v = out[i].to_f64()
+                energy += v * v
+            }
+        }
+    }
+    assert missing_count == 1u64
+    assert jb.stats().lost == 1u64
+    let rms = std.f64.sqrt(energy / (19u64 * n).to_f64())
+    assert rms >= 2000.0
+}
+
+test "mic playout 10ms mono VoIP Opus with single lost packet" {
+    provide { Native } {
+        let frame_ns = DEFAULT_FRAME_DURATION_NS
+        let n = frame_samples(frame_ns)
+        let enc = OpusEncoder.open(EncoderConfig {
+            channels: MIC_CHANNELS,
+            voice: true,
+            bitrate: 32_000u32,
+        })?
+        defer enc.close()
+        let dec = OpusDecoder.open_channels(frame_ns, MIC_CHANNELS)?
+        defer dec.close()
+        let jb = JitterBuffer.new(JitterConfig {
+            frame_duration_ns: frame_ns,
+            target_depth_ns: 2u64 * frame_ns,
+        })
+        let play = Playout.new()
+        let inp: Vec<i16> = Vec.filled(n, 0i16)
+        let out: Vec<i16> = Vec.filled(n, 0i16)
+        let pkt = [0u8; 1275]
+        let missing_count: u64 = 0u64
+        let energy: f64 = 0.0
+        let sr = SAMPLE_RATE.to_f64()
+
+        for seq in 0..60u64 {
+            for i in 0..n {
+                let t = (seq * n + i).to_f64() / sr
+                inp[i] = (8000.0 * std.f64.sin(std.f64.TAU * 440.0 * t)).to_i16()
+            }
+            let sz = enc.encode(inp.view_of(), mut pkt)?
+            if seq != 30u64 {
+                jb.push(seq.to_u16(), pkt[0..sz])
+            }
+            let st = play.next_opus(mut jb, mut dec, mut out.items.slice_mut(0u64, n))?
+            if st == .Missing {
+                missing_count += 1u64
+            }
+            if seq > 40u64 {
+                for i in 0..n {
+                    let v = out[i].to_f64()
+                    energy += v * v
+                }
+            }
+        }
+        assert missing_count == 1u64
+        assert jb.stats().lost == 1u64
+        let rms = std.f64.sqrt(energy / (19u64 * n).to_f64())
+        assert rms >= 2000.0
+    }
+}
+
+test "PCM decoder rejects short packet" {
+    let dec = PcmDecoder.new(MIC_PCM_FRAME_DURATION_NS, MIC_CHANNELS)
+    let short_pkt = [0u8; 100]
+    let out: Vec<i16> = Vec.filled(dec.frame_samples(), 0i16)
+    let rejected = try {
+        let _ = dec.decode(short_pkt, mut out.items.slice_mut(0u64, dec.frame_samples()))?
+        false
+    } catch {
+        Error.InvalidPacketLen { .. } => true
+        Error.Closed
+        | Error.AlreadyStarted
+        | Error.Unsupported
+        | Error.NoVirtualMic { .. }
+        | Error.VirtualMicSetup { .. }
+        | Error.InvalidFrameDuration { .. }
+        | Error.InvalidChannels { .. }
+        | Error.InvalidBitrate { .. }
+        | Error.InvalidSampleCount { .. }
+        | Error.EmptyPacket
+        | Error.BufferTooSmall { .. }
+        | Error.Opus { .. }
+        | Error.Pulse { .. }
+        | Error.DeviceNotFound { .. }
+        | Error.Io { .. } => false
+    }
+    assert rejected
+}

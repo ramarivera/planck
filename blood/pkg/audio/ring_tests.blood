@@ -1,0 +1,151 @@
+/// Unit tests for `PcmRing`, `SyncPcmRing`, and lock-free `SpscPcmRing`
+/// mirroring `pkg/audio/ring_test.go` plus zero-allocation and concurrent checks.
+namespace planck.audio
+
+priv fn read_ring_samples(mut q: PcmRing, n: u64) -> Vec<i16> {
+    let bytes: Vec<u8> = Vec.filled(2u64 * n, 0u8)
+    let got = q.read_bytes(mut bytes.items.slice_mut(0u64, 2u64 * n))
+    let count = got / 2u64
+    let out: Vec<i16> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(std.bytes.load_i16_le(bytes.view_of(), 2u64 * i))
+    }
+    out
+}
+
+priv fn assert_i16_eq(got: [i16], want: [i16]) {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+test "ring passes samples through across wrap" {
+    let q = PcmRing.new(8u64)
+    let a: Vec<i16> = [1i16, 2i16, 3i16, 4i16, 5i16, 6i16]
+    q.write(a.view_of())
+    let g1 = read_ring_samples(mut q, 4u64)
+    let w1: Vec<i16> = [1i16, 2i16, 3i16, 4i16]
+    assert_i16_eq(g1.view_of(), w1.view_of())
+
+    let b: Vec<i16> = [-7i16, 8i16, -32768i16, 32767i16]
+    q.write(b.view_of())
+    let g2 = read_ring_samples(mut q, 6u64)
+    let w2: Vec<i16> = [5i16, 6i16, -7i16, 8i16, -32768i16, 32767i16]
+    assert_i16_eq(g2.view_of(), w2.view_of())
+    assert q.dropped() == 0u64
+}
+
+test "ring short reads without padding" {
+    let q = PcmRing.new(8u64)
+    let g0 = read_ring_samples(mut q, 4u64)
+    assert g0.is_empty()
+
+    let a: Vec<i16> = [9i16, 9i16]
+    q.write(a.view_of())
+    let g1 = read_ring_samples(mut q, 4u64)
+    assert_i16_eq(g1.view_of(), a.view_of())
+}
+
+test "ring drops oldest past max" {
+    let q = PcmRing.new(4u64)
+    let a: Vec<i16> = [1i16, 2i16, 3i16]
+    let b: Vec<i16> = [4i16, 5i16, 6i16]
+    q.write(a.view_of())
+    q.write(b.view_of())
+    let g1 = read_ring_samples(mut q, 4u64)
+    let want: Vec<i16> = [3i16, 4i16, 5i16, 6i16]
+    assert_i16_eq(g1.view_of(), want.view_of())
+
+    let c: Vec<i16> = [1i16, 2i16, 3i16, 4i16, 5i16, 6i16]
+    q.write(c.view_of())
+    let g2 = read_ring_samples(mut q, 4u64)
+    assert_i16_eq(g2.view_of(), want.view_of())
+    assert q.dropped() == 4u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ring_hot_loop(mut q: PcmRing, src: [i16], mut dst: [u8]) -> u64 {
+    let total: u64 = 0u64
+    for _ in 0..50u64 {
+        q.write(src)
+        total += q.read_bytes(mut dst)
+    }
+    total
+}
+
+test "ring steady-state write and read are zero-alloc" {
+    let q = PcmRing.new(1920u64)
+    let src = [42i16; 480]
+    let dst = [0u8; 960]
+    let total = ring_hot_loop(mut q, src, mut dst)
+    assert total == 50u64 * 960u64
+}
+
+test "sync pcm ring matches drop-oldest semantics" {
+    let q = SyncPcmRing.new(4u64)
+    let a: Vec<i16> = [10i16, 20i16, 30i16]
+    let b: Vec<i16> = [40i16, 50i16, 60i16]
+    q.write(a.view_of())
+    q.write(b.view_of())
+    let dst = [0u8; 8]
+    let nb = q.read_bytes(mut dst)
+    assert nb == 8u64
+    assert std.bytes.load_i16_le(dst, 0u64) == 30i16
+    assert std.bytes.load_i16_le(dst, 2u64) == 40i16
+    assert std.bytes.load_i16_le(dst, 4u64) == 50i16
+    assert std.bytes.load_i16_le(dst, 6u64) == 60i16
+    assert q.dropped() == 2u64
+    q.release()
+}
+
+test "lock-free SpscPcmRing passes samples concurrently" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ring = SpscPcmRing.new(256u64)
+        let total_samples: u64 = 4096u64
+        let received: u64 = 0u64
+
+        scope {
+            let p_task = fork {
+                let producer = ring.share()
+                let sent: u64 = 0u64
+                let chunk = [0i16; 32]
+                while sent < total_samples {
+                    let rem = total_samples - sent
+                    let n = if rem < 32u64 { rem } else { 32u64 }
+                    for i in 0..n {
+                        chunk[i] = ((sent + i) % 30000u64).to_i16()
+                    }
+                    let wrote = producer.push(chunk[0..n])
+                    if wrote > 0u64 {
+                        sent += wrote
+                    }
+                }
+                producer.release()
+                sent
+            }
+            let c_task = fork {
+                let consumer = ring.share()
+                let got: u64 = 0u64
+                let out = [0i16; 32]
+                while got < total_samples {
+                    let n = consumer.pop(mut out)
+                    for i in 0..n {
+                        let want = ((got + i) % 30000u64).to_i16()
+                        assert out[i] == want
+                    }
+                    got += n
+                }
+                consumer.release()
+                got
+            }
+            let sent = std.tasks.Task.join_ok(move p_task)
+            received = std.tasks.Task.join_ok(move c_task)
+            assert sent == total_samples
+        }
+
+        assert received == total_samples
+        assert ring.len() == 0u64
+        ring.release()
+    }
+}

@@ -1,0 +1,593 @@
+/// Linux PulseAudio / PipeWire (`pipewire-pulse`) audio backend matching
+/// `pulse_linux.go`, `capture_linux.go`, `mic_linux.go`, `devices_linux.go`,
+/// `output.go`, and `vmic_linux.go`.
+namespace planck.audio
+
+/// Monotonic clock timestamp in nanoseconds (`CLOCK_MONOTONIC`), matching Linux video capture.
+pub fn mono_nanos() -> i64 needs { Native } {
+    Native.pulse_mono_ns()
+}
+
+/// Probes the local PulseAudio / `pipewire-pulse` sound server with `PULSE_TIMEOUT_MS`.
+pub fn probe_pulse() needs { Native } fails { Error } {
+    let rc = Native.pulse_probe(PULSE_TIMEOUT_MS)
+    if rc != PULSE_OK {
+        fail pulse_error_of(rc, "sound server")
+    }
+}
+
+priv fn decode_device_records(buf: [u8]) -> Vec<Device> {
+    let devs: Vec<Device> = []
+    let pos: u64 = 0u64
+    let n = buf.len()
+    while pos + 5u64 <= n {
+        let is_default = buf[pos] != 0u8
+        let id_len = std.bytes.load_u16_le(buf, pos + 1u64).to_u64()
+        let id_start = pos + 3u64
+        let id_end = id_start + id_len
+        if id_end + 2u64 > n {
+            break
+        }
+        let name_len = std.bytes.load_u16_le(buf, id_end).to_u64()
+        let name_start = id_end + 2u64
+        let name_end = name_start + name_len
+        if name_end > n {
+            break
+        }
+        let id = std.bytes.to_str(buf[id_start..id_end]) ?? ""
+        let name = std.bytes.to_str(buf[name_start..name_end]) ?? ""
+        devs.push(Device { id, name, is_default })
+        pos = name_end
+    }
+    devs
+}
+
+/// Lists all PulseAudio sinks (including Planck's virtual mic sink if loaded).
+pub fn sink_devices() -> Vec<Device> needs { Native } fails { Error } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let needed: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.pulse_list_sinks(PULSE_TIMEOUT_MS, mut buf.items.slice_mut(0u64, 4096u64), mut needed)
+    if rc == PULSE_ERR_BUF_TOO_SMALL {
+        let cap = needed.to_u64()
+        buf = Vec.filled(cap, 0u8)
+        rc = Native.pulse_list_sinks(PULSE_TIMEOUT_MS, mut buf.items.slice_mut(0u64, cap), mut needed)
+    }
+    if rc != PULSE_OK {
+        fail pulse_error_of(rc, "list output devices")
+    }
+    let used = needed.to_u64()
+    decode_device_records(buf.view_of()[0..used])
+}
+
+/// Lists user-selectable output devices (PulseAudio sinks excluding Planck's virtual mic sink).
+pub fn output_devices() -> Vec<Device> needs { Native } fails { Error } {
+    let sinks = sink_devices()?
+    outputs_without_virtual_mic(sinks.view_of())
+}
+
+/// Lists input devices (microphones), excluding sink monitors (`<sink>.monitor`).
+pub fn input_devices() -> Vec<Device> needs { Native } fails { Error } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let needed: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.pulse_list_sources(PULSE_TIMEOUT_MS, mut buf.items.slice_mut(0u64, 4096u64), mut needed)
+    if rc == PULSE_ERR_BUF_TOO_SMALL {
+        let cap = needed.to_u64()
+        buf = Vec.filled(cap, 0u8)
+        rc = Native.pulse_list_sources(PULSE_TIMEOUT_MS, mut buf.items.slice_mut(0u64, cap), mut needed)
+    }
+    if rc != PULSE_OK {
+        fail pulse_error_of(rc, "list input devices")
+    }
+    let used = needed.to_u64()
+    let raw = decode_device_records(buf.view_of()[0..used])
+    let ids: Vec<str> = Vec.with_capacity(raw.len())
+    let names: Vec<str> = Vec.with_capacity(raw.len())
+    let def_id = ""
+    for d in raw {
+        if d.is_default && def_id.is_empty() {
+            def_id = d.id.clone()
+        }
+        ids.push(d.id.clone())
+        names.push(d.name.clone())
+    }
+    inputs_without_monitors(ids.view_of(), names.view_of(), def_id)
+}
+
+/// Linear guard returned by `mute_output()`. Calling `restore(move g)` restores
+/// the default output sink's original mute state.
+pub linear struct OutputMuteGuard {
+    priv sink_name: str,
+    priv was_muted: bool,
+}
+
+/// Mutes the default output sink and returns a linear `OutputMuteGuard` to restore it.
+pub fn mute_output() -> OutputMuteGuard needs { Native } fails { Error } {
+    let buf = [0u8; 512]
+    let slen = std.ffi.CSize.from_u64(0u64)
+    let was_muted: u32 = 0u32
+    let rc = Native.pulse_mute_default_sink(PULSE_TIMEOUT_MS, mut buf, mut slen, mut was_muted)
+    if rc != PULSE_OK {
+        fail pulse_error_of(rc, "mute output")
+    }
+    let n = slen.to_u64()
+    let sink_name = if n <= 512u64 {
+        std.bytes.to_str(buf[0..n]) ?? ""
+    } else {
+        ""
+    }
+    OutputMuteGuard {
+        sink_name,
+        was_muted: was_muted != 0u32,
+    }
+}
+
+/// Restores the default output sink's mute state to what it was before `mute_output()`.
+pub fn OutputMuteGuard.restore(move g: OutputMuteGuard) needs { Native } fails { Error } {
+    let OutputMuteGuard { sink_name, was_muted } = move g
+    if was_muted || sink_name.is_empty() {
+        return
+    }
+    let name_bytes: [u8] = sink_name
+    let rc = Native.pulse_set_sink_mute(name_bytes, 0u32, PULSE_TIMEOUT_MS)
+    if rc != PULSE_OK {
+        fail pulse_error_of(rc, "restore output mute")
+    }
+}
+
+/// Returns `id` if `devs` contains a device with that ID, otherwise `""` (default device).
+priv fn present_device(devs: [Device], id: str) -> str {
+    if id.is_empty() {
+        return ""
+    }
+    let picked = pick_device(devs, id)
+    if picked.gone { "" } else { id.clone() }
+}
+
+/// Linear handle to a PulseAudio/PipeWire playback stream (`48 kHz`, `i16`, mono or stereo).
+pub linear struct PulsePlayer {
+    priv ptr: std.ffi.MutPtr<u8>,
+    priv channels: u64,
+    priv closed: bool,
+}
+
+/// Opens a PulseAudio playback stream on `sink_id` (`""` selects the default sink).
+pub fn PulsePlayer.open(sink_id: str, channels: u64, cfg: PlayerConfig) -> PulsePlayer needs { Native } fails { Error } {
+    if channels != 1u64 && channels != 2u64 {
+        fail Error.InvalidChannels { channels }
+    }
+    let dev_buf_ns = if cfg.device_buffer_ns == 0u64 { DEFAULT_DEVICE_BUFFER_NS } else { cfg.device_buffer_ns }
+    let max_q_ns = if cfg.max_queue_ns == 0u64 { DEFAULT_MAX_QUEUE_NS } else { cfg.max_queue_ns }
+    let dev_buf_ms = (dev_buf_ns / NS_PER_MS).to_u32()
+    let max_q_ms = (max_q_ns / NS_PER_MS).to_u32()
+
+    let sink_bytes: [u8] = sink_id
+    let err_code: i32 = 0i32
+    let .Some(ptr) = Native.pulse_player_open(
+        sink_bytes,
+        channels.to_u32(),
+        dev_buf_ms,
+        max_q_ms,
+        PULSE_TIMEOUT_MS,
+        mut err_code,
+    ) else {
+        if err_code == PULSE_ERR_NOT_FOUND {
+            fail Error.DeviceNotFound { id: sink_id.clone() }
+        }
+        fail pulse_error_of(err_code, "open playback stream")
+    }
+    PulsePlayer {
+        ptr,
+        channels,
+        closed: false,
+    }
+}
+
+/// Opens a stereo player on the default output device (`pkg/audio.NewPlayer`).
+pub fn open_player(cfg: PlayerConfig) -> PulsePlayer needs { Native } fails { Error } {
+    PulsePlayer.open("", CHANNELS, cfg)?
+}
+
+/// Opens a stereo player on `device_id`, falling back to the default output device
+/// when `device_id` is empty, names the default, or names a missing device (`pkg/audio.NewOutputPlayer`).
+pub fn open_output_player(device_id: str) -> PulsePlayer needs { Native } fails { Error } {
+    if !device_id.is_empty() {
+        let maybe_devs: Option<Vec<Device>> = try {
+            .Some(output_devices()?)
+        } catch {
+            Error.Closed
+            | Error.AlreadyStarted
+            | Error.Unsupported
+            | Error.NoVirtualMic { .. }
+            | Error.VirtualMicSetup { .. }
+            | Error.InvalidFrameDuration { .. }
+            | Error.InvalidChannels { .. }
+            | Error.InvalidBitrate { .. }
+            | Error.InvalidSampleCount { .. }
+            | Error.InvalidPacketLen { .. }
+            | Error.EmptyPacket
+            | Error.BufferTooSmall { .. }
+            | Error.Opus { .. }
+            | Error.Pulse { .. }
+            | Error.DeviceNotFound { .. }
+            | Error.Io { .. } => .None
+        }
+        if maybe_devs is .Some(devs) {
+            let picked = pick_device(devs.view_of(), device_id)
+            if !picked.gone && !picked.device.is_default {
+                return PulsePlayer.open(picked.device.id, CHANNELS, PlayerConfig {})?
+            }
+        }
+    }
+    open_player(PlayerConfig {})?
+}
+
+/// Writes interleaved `i16` PCM samples to the playback ring buffer.
+pub fn PulsePlayer.write(p: PulsePlayer, pcm: [i16]) needs { Native } fails { Error } {
+    if p.closed {
+        fail Error.Closed
+    }
+    let rc = Native.pulse_player_write(p.ptr, pcm)
+    if rc != PULSE_OK {
+        fail pulse_error_of(rc, "playback write")
+    }
+}
+
+/// Returns queued playback duration and dropped sample count.
+pub fn PulsePlayer.stats(p: PulsePlayer) -> PlayerStats needs { Native } {
+    if p.closed {
+        return PlayerStats {}
+    }
+    let queued_samples: u64 = 0u64
+    let dropped: u64 = 0u64
+    let rc = Native.pulse_player_stats(p.ptr, mut queued_samples, mut dropped)
+    if rc != PULSE_OK {
+        return PlayerStats {}
+    }
+    let frames = queued_samples / p.channels
+    let queued_ns = (frames * NS_PER_SEC) / SAMPLE_RATE
+    PlayerStats { queued_ns, dropped }
+}
+
+/// Stops and destroys the playback stream.
+pub fn PulsePlayer.close(move p: PulsePlayer) needs { Native } {
+    let PulsePlayer { ptr, channels: _, closed } = move p
+    if !closed {
+        Native.pulse_player_close(ptr)
+    }
+}
+
+/// Metadata for a captured audio chunk returned by `PulseCapturer.read_chunk`.
+@derive(Copy, Eq, Show)
+pub struct CapturedChunk {
+    /// Number of interleaved `i16` samples written into the caller's PCM buffer.
+    pub samples: u64,
+    /// `CLOCK_MONOTONIC` timestamp (nanoseconds) of the first sample in this chunk.
+    pub pts_ns: i64,
+}
+
+/// Linear handle to a PulseAudio/PipeWire capture stream (desktop sink monitor or microphone).
+pub linear struct PulseCapturer {
+    priv mic: bool,
+    priv device_id: str,
+    priv ptr: Option<std.ffi.MutPtr<u8>>,
+    priv closed: bool,
+}
+
+/// Creates a desktop audio capturer recording the monitor of `opts.device_id` (or the default sink).
+/// Probes the sound server immediately (`pkg/audio.NewCapturer`).
+pub fn PulseCapturer.open_desktop(opts: CaptureOptions) -> PulseCapturer needs { Native } fails { Error } {
+    probe_pulse()?
+    let resolved = if opts.device_id.is_empty() {
+        ""
+    } else {
+        let devs: Vec<Device> = try {
+            output_devices()?
+        } catch {
+            Error.Closed
+            | Error.AlreadyStarted
+            | Error.Unsupported
+            | Error.NoVirtualMic { .. }
+            | Error.VirtualMicSetup { .. }
+            | Error.InvalidFrameDuration { .. }
+            | Error.InvalidChannels { .. }
+            | Error.InvalidBitrate { .. }
+            | Error.InvalidSampleCount { .. }
+            | Error.InvalidPacketLen { .. }
+            | Error.EmptyPacket
+            | Error.BufferTooSmall { .. }
+            | Error.Opus { .. }
+            | Error.Pulse { .. }
+            | Error.DeviceNotFound { .. }
+            | Error.Io { .. } => []
+        }
+        present_device(devs.view_of(), opts.device_id)
+    }
+    PulseCapturer {
+        mic: false,
+        device_id: resolved,
+        ptr: .None,
+        closed: false,
+    }
+}
+
+/// Creates a microphone capturer recording `device_id` (or the default input device).
+/// Probes the sound server immediately (`pkg/audio.NewMicCapturerOn`).
+pub fn PulseCapturer.open_mic(device_id: str) -> PulseCapturer needs { Native } fails { Error } {
+    probe_pulse()?
+    let resolved = if device_id.is_empty() {
+        ""
+    } else {
+        let devs: Vec<Device> = try {
+            input_devices()?
+        } catch {
+            Error.Closed
+            | Error.AlreadyStarted
+            | Error.Unsupported
+            | Error.NoVirtualMic { .. }
+            | Error.VirtualMicSetup { .. }
+            | Error.InvalidFrameDuration { .. }
+            | Error.InvalidChannels { .. }
+            | Error.InvalidBitrate { .. }
+            | Error.InvalidSampleCount { .. }
+            | Error.InvalidPacketLen { .. }
+            | Error.EmptyPacket
+            | Error.BufferTooSmall { .. }
+            | Error.Opus { .. }
+            | Error.Pulse { .. }
+            | Error.DeviceNotFound { .. }
+            | Error.Io { .. } => []
+        }
+        present_device(devs.view_of(), device_id)
+    }
+    PulseCapturer {
+        mic: true,
+        device_id: resolved,
+        ptr: .None,
+        closed: false,
+    }
+}
+
+/// Opens a microphone capturer targeting an exact PulseAudio source ID without filtering
+/// out monitors (e.g. recording `planck_virtual_mic_source` or `<sink>.monitor`).
+pub fn PulseCapturer.open_mic_exact(source_id: str) -> PulseCapturer needs { Native } fails { Error } {
+    probe_pulse()?
+    PulseCapturer {
+        mic: true,
+        device_id: source_id.clone(),
+        ptr: .None,
+        closed: false,
+    }
+}
+
+/// Returns `"microphone"` for mic capture or `"pulse-monitor"` for desktop capture.
+pub fn PulseCapturer.mode(c: PulseCapturer) -> str {
+    if c.mic { MODE_MICROPHONE } else { MODE_PULSE_MONITOR }
+}
+
+/// Channel count of captured PCM (`1` for microphone, `2` for desktop monitor).
+@inline
+pub fn PulseCapturer.channels(c: PulseCapturer) -> u64 {
+    if c.mic { MIC_CHANNELS } else { CHANNELS }
+}
+
+/// Starts capturing audio from PulseAudio/PipeWire (~10 ms chunks).
+pub fn PulseCapturer.start(mut c: PulseCapturer) needs { Native } fails { Error } {
+    if c.closed {
+        fail Error.Closed
+    }
+    if c.ptr is .Some(_) {
+        fail Error.AlreadyStarted
+    }
+    let dev_bytes: [u8] = c.device_id
+    let err_code: i32 = 0i32
+    let .Some(ptr) = Native.pulse_recorder_open(
+        if c.mic { 1u32 } else { 0u32 },
+        dev_bytes,
+        PULSE_TIMEOUT_MS,
+        mut err_code,
+    ) else {
+        if err_code == PULSE_ERR_NOT_FOUND {
+            fail Error.DeviceNotFound { id: c.device_id.clone() }
+        }
+        fail pulse_error_of(err_code, "start capture")
+    }
+    c.ptr = .Some(ptr)
+}
+
+/// Reads the next captured PCM chunk into `pcm_out`, waiting up to `timeout_ms`.
+/// Returns `.None` on timeout, `.Some(CapturedChunk)` on data, or fails on stop/error.
+pub fn PulseCapturer.read_chunk(
+    c: PulseCapturer,
+    mut pcm_out: [i16],
+    timeout_ms: u32,
+) -> Option<CapturedChunk> needs { Native } fails { Error } {
+    if c.closed {
+        fail Error.Closed
+    }
+    let .Some(ptr) = c.ptr else {
+        fail Error.Closed
+    }
+    let pts_ns: i64 = 0i64
+    let rc = Native.pulse_recorder_read(ptr, mut pcm_out, mut pts_ns, timeout_ms)
+    if rc == 0i32 {
+        return .None
+    }
+    if rc < 0i32 {
+        fail pulse_error_of(rc, "read capture")
+    }
+    .Some(CapturedChunk { samples: rc.to_u64(), pts_ns })
+}
+
+/// Signals the capture queue to stop so any blocked `read_chunk` returns immediately.
+pub fn PulseCapturer.stop(c: PulseCapturer) needs { Native } {
+    if c.ptr is .Some(ptr) {
+        Native.pulse_recorder_stop(ptr)
+    }
+}
+
+/// Stops and destroys the capture stream.
+pub fn PulseCapturer.close(move c: PulseCapturer) needs { Native } {
+    let PulseCapturer { mic: _, device_id: _, ptr, closed: _ } = move c
+    if ptr is .Some(raw) {
+        Native.pulse_recorder_close(raw)
+    }
+}
+
+/// Virtual microphone candidates: all PulseAudio sinks plus Planck's null sink if not loaded.
+pub fn virtual_mic_candidates() -> Vec<VirtualMic> needs { Native } fails { Error } {
+    let sinks = sink_devices()?
+    mic_devices(sinks.view_of())
+}
+
+/// Looks for a virtual input device among candidate sinks: exact ID match for `want`,
+/// case-insensitive name substring match for `want`, or the best known virtual mic when
+/// `want` is empty (`pkg/audio.FindVirtualMic`).
+pub fn find_virtual_mic(want: str) -> VirtualMic needs { Native } fails { Error } {
+    let devs = virtual_mic_candidates()?
+    let names: Vec<str> = Vec.with_capacity(devs.len())
+    let idx: Option<u64> = .None
+    for i in 0..devs.len() {
+        names.push(devs[i].name.clone())
+        if !want.is_empty() && devs[i].id == want && idx is .None {
+            idx = .Some(i)
+        }
+    }
+    if idx is .None {
+        idx = pick_virtual_mic(names.view_of(), want)
+    }
+    let .Some(picked) = idx else {
+        if !want.is_empty() {
+            fail Error.NoVirtualMic { detail: "$VIRTUAL_MIC_HINT (no output device matches \"$want\")" }
+        }
+        fail Error.NoVirtualMic { detail: VIRTUAL_MIC_HINT }
+    }
+    let dev = devs[picked].clone()
+    VirtualMic {
+        id: dev.id,
+        name: dev.name.clone(),
+        input: dev.name,
+        input_gain_db: dev.input_gain_db,
+    }
+}
+
+/// Linear handle to a Linux virtual microphone playback sink (`pkg/audio.OpenMicSink`).
+/// Unloads any PulseAudio modules it created on `close(move s)`.
+pub linear struct PulseMicSink {
+    priv player: PulsePlayer,
+    priv device_name: str,
+    priv modules: Vec<u32>,
+}
+
+priv fn unload_pulse_modules(modules: [u32]) needs { Native } {
+    let n = modules.len()
+    for rev in 0..n {
+        let idx = modules[n - 1u64 - rev]
+        let _ = Native.pulse_unload_module(idx, PULSE_TIMEOUT_MS)
+    }
+}
+
+/// Plays 48 kHz mono PCM into `dev`'s sink. For `VIRTUAL_MIC_SINK` (`planck_virtual_mic`),
+/// loads `module-null-sink` and `module-virtual-source` if not already present and unloads
+/// whatever it loaded when closed.
+pub fn PulseMicSink.open(dev: VirtualMic) -> PulseMicSink needs { Native } fails { Error } {
+    probe_pulse()?
+    let modules: Vec<u32> = []
+    let device_name = "${dev.id}.monitor"
+
+    if dev.id == VIRTUAL_MIC_SINK {
+        let sink_bytes: [u8] = VIRTUAL_MIC_SINK
+        let exists_sink = Native.pulse_sink_exists(sink_bytes, PULSE_TIMEOUT_MS)
+        if exists_sink < 0i32 {
+            fail pulse_error_of(exists_sink, "query virtual mic sink")
+        }
+        if exists_sink == 0i32 {
+            let mod_name: [u8] = "module-null-sink"
+            let args_str = null_sink_args()
+            let args_bytes: [u8] = args_str
+            let mod_idx: u32 = 0u32
+            let rc = Native.pulse_load_module(mod_name, args_bytes, PULSE_TIMEOUT_MS, mut mod_idx)
+            if rc != PULSE_OK {
+                fail pulse_error_of(rc, "load module-null-sink")
+            }
+            modules.push(mod_idx)
+        }
+
+        let pw_src_name = "output.$VIRTUAL_MIC_SOURCE"
+        let src_bytes: [u8] = VIRTUAL_MIC_SOURCE
+        let pw_src_bytes: [u8] = pw_src_name
+        let exists_src = Native.pulse_source_exists(src_bytes, PULSE_TIMEOUT_MS)
+        if exists_src < 0i32 {
+            unload_pulse_modules(modules.view_of())
+            fail pulse_error_of(exists_src, "query virtual mic source")
+        }
+        let exists_pw_src = if exists_src == 0i32 {
+            Native.pulse_source_exists(pw_src_bytes, PULSE_TIMEOUT_MS)
+        } else {
+            0i32
+        }
+        if exists_pw_src < 0i32 {
+            unload_pulse_modules(modules.view_of())
+            fail pulse_error_of(exists_pw_src, "query virtual mic source")
+        }
+        if exists_src == 0i32 && exists_pw_src == 0i32 {
+            let mod_name: [u8] = "module-virtual-source"
+            let args_str = virtual_source_args()
+            let args_bytes: [u8] = args_str
+            let mod_idx: u32 = 0u32
+            let rc = Native.pulse_load_module(mod_name, args_bytes, PULSE_TIMEOUT_MS, mut mod_idx)
+            if rc != PULSE_OK {
+                unload_pulse_modules(modules.view_of())
+                fail pulse_error_of(rc, "load module-virtual-source")
+            }
+            modules.push(mod_idx)
+            exists_src = Native.pulse_source_exists(src_bytes, PULSE_TIMEOUT_MS)
+            if exists_src <= 0i32 {
+                exists_pw_src = Native.pulse_source_exists(pw_src_bytes, PULSE_TIMEOUT_MS)
+            }
+        }
+        device_name = if exists_src > 0i32 {
+            VIRTUAL_MIC_SOURCE
+        } else if exists_pw_src > 0i32 {
+            pw_src_name
+        } else {
+            VIRTUAL_MIC_SOURCE
+        }
+    }
+
+    let player_res = try {
+        PulsePlayer.open(dev.id, MIC_CHANNELS, PlayerConfig {})?
+    }
+    match move player_res {
+        .Ok(player) => PulseMicSink {
+            player,
+            device_name,
+            modules,
+        }
+        .Err(err) => {
+            unload_pulse_modules(modules.view_of())
+            fail err
+        }
+    }
+}
+
+/// Source name that applications record from (e.g. `"planck_virtual_mic_source"`).
+pub fn PulseMicSink.device(s: PulseMicSink) -> str {
+    s.device_name.clone()
+}
+
+/// Writes 48 kHz mono `i16` microphone samples into the virtual mic sink.
+pub fn PulseMicSink.write(s: PulseMicSink, pcm: [i16]) needs { Native } fails { Error } {
+    s.player.write(pcm)?
+}
+
+/// Returns playback queue statistics for the virtual mic sink.
+pub fn PulseMicSink.stats(s: PulseMicSink) -> PlayerStats needs { Native } {
+    s.player.stats()
+}
+
+/// Closes the playback stream and unloads any PulseAudio modules loaded by `open`.
+pub fn PulseMicSink.close(move s: PulseMicSink) needs { Native } {
+    let PulseMicSink { player, device_name: _, modules } = move s
+    player.close()
+    unload_pulse_modules(modules.view_of())
+}

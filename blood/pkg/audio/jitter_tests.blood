@@ -1,0 +1,382 @@
+/// Unit tests for `JitterBuffer`, `SyncJitterBuffer`, and `Playout`
+/// mirroring every test case in `pkg/audio/jitter_test.go`.
+namespace planck.audio
+
+priv fn seq_pkt(seq: u16) -> [u8; 2] {
+    let b = [0u8; 2]
+    b[0] = (seq >> 8u16).to_u8()
+    b[1] = (seq & 0xffu16).to_u8()
+    b
+}
+
+@derive(Copy, Eq, Show)
+priv struct PopExpect {
+    status: PopStatus,
+    seq: i64,
+}
+
+priv fn expect_pkt(seq: i64) -> PopExpect { PopExpect { status: .Packet, seq } }
+priv fn expect_buf() -> PopExpect { PopExpect { status: .Buffering, seq: -1i64 } }
+priv fn expect_miss() -> PopExpect { PopExpect { status: .Missing, seq: -1i64 } }
+
+priv fn pop_one(mut j: JitterBuffer) -> PopExpect {
+    let buf = [0u8; 1275]
+    let (n, st) = j.pop(mut buf)
+    if st != .Packet {
+        assert n == 0u64
+        return PopExpect { status: st, seq: -1i64 }
+    }
+    assert n == 2u64
+    let seq = ((buf[0].to_u64() << 8u64) | buf[1].to_u64()).to_i64()
+    PopExpect { status: st, seq }
+}
+
+test "jitter buffers to target then plays in order" {
+    let j = JitterBuffer.new(JitterConfig { target_depth_ns: 20u64 * NS_PER_MS })
+    assert pop_one(mut j) == expect_buf()
+    let p100 = seq_pkt(100u16)
+    j.push(100u16, p100)
+    assert pop_one(mut j) == expect_buf()
+    let p101 = seq_pkt(101u16)
+    j.push(101u16, p101)
+    assert pop_one(mut j) == expect_pkt(100i64)
+    let p102 = seq_pkt(102u16)
+    j.push(102u16, p102)
+    assert pop_one(mut j) == expect_pkt(101i64)
+    assert pop_one(mut j) == expect_pkt(102i64)
+    let st = j.stats()
+    assert st.received == 3u64
+    assert st.concealment == 0u64
+    assert st.target_ns == 20u64 * NS_PER_MS
+}
+
+test "jitter reorders out-of-order packets" {
+    let j = JitterBuffer.new(JitterConfig { target_depth_ns: 40u64 * NS_PER_MS })
+    let seqs: Vec<u16> = [0u16, 2u16, 1u16, 3u16]
+    for s in seqs {
+        let p = seq_pkt(s)
+        j.push(s, p)
+    }
+    assert pop_one(mut j) == expect_pkt(0i64)
+    assert pop_one(mut j) == expect_pkt(1i64)
+    assert pop_one(mut j) == expect_pkt(2i64)
+    assert pop_one(mut j) == expect_pkt(3i64)
+}
+
+test "jitter conceals lost packet and counts late arrival" {
+    let j = JitterBuffer.new(JitterConfig {
+        target_depth_ns: 20u64 * NS_PER_MS,
+        max_depth_ns: 80u64 * NS_PER_MS,
+    })
+    let seqs: Vec<u16> = [0u16, 1u16, 3u16, 4u16]
+    for s in seqs {
+        let p = seq_pkt(s)
+        j.push(s, p)
+    }
+    assert pop_one(mut j) == expect_pkt(0i64)
+    assert pop_one(mut j) == expect_pkt(1i64)
+    assert pop_one(mut j) == expect_miss()
+    let p2 = seq_pkt(2u16)
+    j.push(2u16, p2)
+    assert pop_one(mut j) == expect_pkt(3i64)
+    assert pop_one(mut j) == expect_pkt(4i64)
+    let st = j.stats()
+    assert st.lost == 1u64
+    assert st.late == 1u64
+    assert st.underruns == 0u64
+}
+
+test "jitter drops duplicates" {
+    let j = JitterBuffer.new(JitterConfig { target_depth_ns: 10u64 * NS_PER_MS })
+    let p7 = seq_pkt(7u16)
+    j.push(7u16, p7)
+    j.push(7u16, p7)
+    assert pop_one(mut j) == expect_pkt(7i64)
+    j.push(7u16, p7)
+    let st = j.stats()
+    assert st.duplicate == 1u64
+    assert st.late == 1u64
+}
+
+test "jitter underrun holds sequence and raises target" {
+    let j = JitterBuffer.new(JitterConfig { target_depth_ns: 10u64 * NS_PER_MS })
+    let p0 = seq_pkt(0u16)
+    j.push(0u16, p0)
+    assert pop_one(mut j) == expect_pkt(0i64)
+    assert pop_one(mut j) == expect_miss()
+    let p1 = seq_pkt(1u16)
+    j.push(1u16, p1)
+    assert pop_one(mut j) == expect_pkt(1i64)
+    let st = j.stats()
+    assert st.underruns == 1u64
+    assert st.lost == 0u64
+    assert st.late == 0u64
+    assert st.target_ns == 20u64 * NS_PER_MS
+}
+
+test "jitter target stays within bounds" {
+    let j = JitterBuffer.new(JitterConfig {
+        min_depth_ns: 10u64 * NS_PER_MS,
+        target_depth_ns: 20u64 * NS_PER_MS,
+        max_depth_ns: 40u64 * NS_PER_MS,
+    })
+    let seq: u16 = 0u16
+    for _ in 0..10u64 {
+        for _ in 0..5u64 {
+            let p = seq_pkt(seq)
+            j.push(seq, p)
+            seq = seq.wrapping_add(1u16)
+        }
+        for _ in 0..5u64 {
+            let _ = pop_one(mut j)
+        }
+        let _ = pop_one(mut j)
+    }
+    assert j.stats().target_ns == 40u64 * NS_PER_MS
+
+    for _ in 0..(3u64 * JITTER_DECAY_SLOTS) {
+        let p = seq_pkt(seq)
+        j.push(seq, p)
+        seq = seq.wrapping_add(1u16)
+        let _ = pop_one(mut j)
+    }
+    assert j.stats().target_ns == 10u64 * NS_PER_MS
+}
+
+test "jitter long stall rebuffers" {
+    let j = JitterBuffer.new(JitterConfig {
+        target_depth_ns: 20u64 * NS_PER_MS,
+        max_depth_ns: 40u64 * NS_PER_MS,
+    })
+    let p0 = seq_pkt(0u16)
+    let p1 = seq_pkt(1u16)
+    j.push(0u16, p0)
+    j.push(1u16, p1)
+    assert pop_one(mut j) == expect_pkt(0i64)
+    assert pop_one(mut j) == expect_pkt(1i64)
+    assert pop_one(mut j) == expect_miss()
+    assert pop_one(mut j) == expect_miss()
+    assert pop_one(mut j) == expect_miss()
+    assert pop_one(mut j) == expect_miss()
+    assert pop_one(mut j) == expect_miss()
+    assert pop_one(mut j) == expect_buf()
+    let p2 = seq_pkt(2u16)
+    j.push(2u16, p2)
+    assert pop_one(mut j) == expect_buf()
+}
+
+test "jitter overrun cuts back to target" {
+    let j = JitterBuffer.new(JitterConfig {
+        target_depth_ns: 20u64 * NS_PER_MS,
+        max_depth_ns: 40u64 * NS_PER_MS,
+    })
+    for s in 0..5u64 {
+        let su = s.to_u16()
+        let p = seq_pkt(su)
+        j.push(su, p)
+    }
+    let st = j.stats()
+    assert st.overruns == 1u64
+    assert st.dropped == 3u64
+    assert st.depth_ns == 20u64 * NS_PER_MS
+    assert pop_one(mut j) == expect_pkt(3i64)
+    assert pop_one(mut j) == expect_pkt(4i64)
+}
+
+test "jitter trims standing queue" {
+    let j = JitterBuffer.new(JitterConfig {
+        target_depth_ns: 10u64 * NS_PER_MS,
+        max_depth_ns: 40u64 * NS_PER_MS,
+    })
+    let seq: u16 = 0u16
+    for _ in 0..3u64 {
+        let p = seq_pkt(seq)
+        j.push(seq, p)
+        seq = seq.wrapping_add(1u16)
+    }
+    for _ in 0..(JITTER_TRIM_SLOTS + 1u64) {
+        let p = seq_pkt(seq)
+        j.push(seq, p)
+        seq = seq.wrapping_add(1u16)
+        let got = pop_one(mut j)
+        assert got.status == .Packet
+    }
+    let st = j.stats()
+    assert st.dropped == 1u64
+    assert st.depth_ns == 20u64 * NS_PER_MS
+}
+
+test "jitter sequence wraps" {
+    let j = JitterBuffer.new(JitterConfig { target_depth_ns: 20u64 * NS_PER_MS })
+    let seqs: Vec<u16> = [65534u16, 0u16, 65535u16, 1u16]
+    for s in seqs {
+        let p = seq_pkt(s)
+        j.push(s, p)
+    }
+    assert pop_one(mut j) == expect_pkt(65534i64)
+    assert pop_one(mut j) == expect_pkt(65535i64)
+    assert pop_one(mut j) == expect_pkt(0i64)
+    assert pop_one(mut j) == expect_pkt(1i64)
+}
+
+test "jitter resets on large jump either way" {
+    let j = JitterBuffer.new(JitterConfig { target_depth_ns: 10u64 * NS_PER_MS })
+    let p10 = seq_pkt(10u16)
+    j.push(10u16, p10)
+    assert pop_one(mut j) == expect_pkt(10i64)
+    let p5000 = seq_pkt(5000u16)
+    j.push(5000u16, p5000)
+    assert pop_one(mut j) == expect_pkt(5000i64)
+    let p3 = seq_pkt(3u16)
+    j.push(3u16, p3)
+    assert pop_one(mut j) == expect_pkt(3i64)
+    let st = j.stats()
+    assert st.resets == 2u64
+    assert st.late == 0u64
+}
+
+test "jitter ignores bad payloads and supports restart" {
+    let j = JitterBuffer.new(JitterConfig { target_depth_ns: 10u64 * NS_PER_MS })
+    let empty: Vec<u8> = []
+    j.push(0u16, empty.view_of())
+    let oversized: Vec<u8> = Vec.filled(MAX_PACKET_SIZE + 1u64, 1u8)
+    j.push(0u16, oversized.view_of())
+    let st = j.stats()
+    assert st.received == 0u64
+    assert st.depth_ns == 0u64
+
+    let p5 = seq_pkt(5u16)
+    j.push(5u16, p5)
+    assert j.stats().depth_ns == 10u64 * NS_PER_MS
+    j.restart()
+    assert j.stats().depth_ns == 0u64
+    let p0 = seq_pkt(0u16)
+    j.push(0u16, p0)
+    assert pop_one(mut j) == expect_pkt(0i64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jitter_hot_loop(mut j: JitterBuffer, pkt: [u8], mut dst: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    let seq: u16 = 2u16
+    for _ in 0..200u64 {
+        j.push(seq, pkt)
+        let (n, st) = j.pop(mut dst)
+        if st == .Packet {
+            acc += n
+        }
+        seq = seq.wrapping_add(1u16)
+    }
+    acc
+}
+
+test "jitter push and pop are zero-alloc" {
+    let j = JitterBuffer.new(JitterConfig { target_depth_ns: 20u64 * NS_PER_MS })
+    let pkt = [0x5au8; 160]
+    let dst = [0u8; 1275]
+    j.push(0u16, pkt)
+    j.push(1u16, pkt)
+    let acc = jitter_hot_loop(mut j, pkt, mut dst)
+    assert acc == 200u64 * 160u64
+}
+
+test "jitter concurrent push and pop" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let jb = SyncJitterBuffer.new(JitterConfig {})
+
+        scope {
+            let p_task = fork {
+                let producer = jb.share()
+                for s in 0..2000u64 {
+                    let su = s.to_u16()
+                    let p = seq_pkt(su)
+                    producer.push(su, p)
+                }
+                producer.release()
+            }
+            let c_task = fork {
+                let consumer = jb.share()
+                let buf = [0u8; 1275]
+                for _ in 0..2000u64 {
+                    let _ = consumer.pop(mut buf)
+                }
+                consumer.release()
+            }
+            std.tasks.Task.join_ok(move p_task)
+            std.tasks.Task.join_ok(move c_task)
+        }
+
+        assert jb.stats().received == 2000u64
+        jb.release()
+    }
+}
+
+priv fn pcm_energy(pcm: [i16]) -> f64 {
+    let e: f64 = 0.0
+    for i in 0..pcm.len() {
+        let v = pcm[i].to_f64()
+        e += v * v
+    }
+    e
+}
+
+priv fn fill_sine_stereo(mut dst: [i16], start_frame: u64, hz_l: f64, hz_r: f64) {
+    let frames = dst.len() / CHANNELS
+    let sr = SAMPLE_RATE.to_f64()
+    for i in 0..frames {
+        let t = (start_frame + i).to_f64() / sr
+        dst[2u64 * i] = (12000.0 * std.f64.sin(std.f64.TAU * hz_l * t)).to_i16()
+        dst[2u64 * i + 1u64] = (12000.0 * std.f64.sin(std.f64.TAU * hz_r * t)).to_i16()
+    }
+}
+
+test "playout conceals then fades to silence" {
+    provide { Native } {
+        let enc = OpusEncoder.open(EncoderConfig {})?
+        defer enc.close()
+        let dec = OpusDecoder.open(0u64)?
+        defer dec.close()
+        let jb = JitterBuffer.new(JitterConfig {
+            target_depth_ns: 10u64 * NS_PER_MS,
+            max_depth_ns: 80u64 * NS_PER_MS,
+        })
+        let po = Playout.new()
+        let n = enc.frame_samples()
+        let inp: Vec<i16> = Vec.filled(n * CHANNELS, 0i16)
+        let out: Vec<i16> = Vec.filled(n * CHANNELS, 0i16)
+        let pkt = [0u8; 1275]
+
+        let st0 = po.next_opus(mut jb, mut dec, mut out.items.slice_mut(0u64, n * CHANNELS))?
+        assert st0 == .Buffering
+        assert pcm_energy(out.view_of()) == 0.0
+
+        for f in 0..10u64 {
+            fill_sine_stereo(mut inp.items.slice_mut(0u64, n * CHANNELS), f * n, 1000.0, 1000.0)
+            let sz = enc.encode(inp.view_of(), mut pkt)?
+            jb.push(f.to_u16(), pkt[0..sz])
+            let st = po.next_opus(mut jb, mut dec, mut out.items.slice_mut(0u64, n * CHANNELS))?
+            assert st == .Packet
+        }
+
+        let energies: Vec<f64> = []
+        let head: f64 = 0.0
+        let tail: f64 = 0.0
+        for i in 0..(CONCEAL_FRAMES + 2u64) {
+            let st = po.next_opus(mut jb, mut dec, mut out.items.slice_mut(0u64, n * CHANNELS))?
+            assert st == .Missing
+            energies.push(pcm_energy(out.view_of()))
+            if i == CONCEAL_FRAMES {
+                for k in 0..(n / 4u64) {
+                    let h = out[k * CHANNELS].to_f64()
+                    let t = out[(n - 1u64 - k) * CHANNELS].to_f64()
+                    head += h * h
+                    tail += t * t
+                }
+            }
+        }
+        assert energies[0] > 0.0
+        assert energies[energies.len() - 1u64] == 0.0
+        assert head > 0.0
+        assert tail <= head * 0.1
+    }
+}

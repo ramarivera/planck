@@ -1,0 +1,278 @@
+/// Opus 48 kHz encoder and decoder backed by system `libopus` via `planck.audio.Native`.
+///
+/// Mirrors `pkg/audio/opus.go` (48 kHz stereo/mono, 10 ms / 20 ms frames, low-delay CELT
+/// or VoIP application, 128 kbps default bitrate, PLC concealment) and additionally exposes
+/// Opus in-band FEC (LBRR), expected packet loss percentage, DTX, float32 PCM helpers, and
+/// encoder lookahead query.
+namespace planck.audio
+
+/// Opus encoder configuration. Zero values select Planck defaults.
+@derive(Copy, Eq, Show)
+pub struct EncoderConfig {
+    /// 10 ms or 20 ms; 0 selects `DEFAULT_FRAME_DURATION_NS` (10 ms).
+    pub frame_duration_ns: u64 = 0u64,
+    /// Bits per second; 0 selects `DEFAULT_BITRATE` (128_000).
+    pub bitrate: u32 = 0u32,
+    /// 1 (mono) or 2 (stereo); 0 selects `CHANNELS` (2).
+    pub channels: u64 = 0u64,
+    /// Selects `OPUS_APPLICATION_VOIP` (speech) instead of `OPUS_APPLICATION_RESTRICTED_LOWDELAY`.
+    pub voice: bool = false,
+    /// Enables Opus in-band forward error correction (LBRR).
+    pub inband_fec: bool = false,
+    /// Expected packet loss percentage (`0..=100`) used to tune in-band FEC.
+    pub packet_loss_perc: u8 = 0u8,
+    /// Enables Opus discontinuous transmission (DTX) for silence suppression.
+    pub dtx: bool = false,
+}
+
+/// Linear handle to a `libopus` encoder state. Must be destroyed with `OpusEncoder.close`.
+/// Not safe for concurrent use without external synchronization.
+pub linear struct OpusEncoder {
+    priv ptr: std.ffi.MutPtr<u8>,
+    priv samples: u64,
+    priv channels: u64,
+}
+
+/// Creates a 48 kHz Opus encoder configured per `cfg`.
+pub fn OpusEncoder.open(cfg: EncoderConfig) -> OpusEncoder needs { Native } fails { Error } {
+    let fd = if cfg.frame_duration_ns == 0u64 { DEFAULT_FRAME_DURATION_NS } else { cfg.frame_duration_ns }
+    let bitrate = if cfg.bitrate == 0u32 { DEFAULT_BITRATE } else { cfg.bitrate }
+    let channels = if cfg.channels == 0u64 { CHANNELS } else { cfg.channels }
+
+    check_frame_duration(fd)?
+    if channels != 1u64 && channels != 2u64 {
+        fail Error.InvalidChannels { channels }
+    }
+    if bitrate < 6_000u32 || bitrate > 510_000u32 {
+        fail Error.InvalidBitrate { bitrate }
+    }
+
+    let app = if cfg.voice { OPUS_APP_VOIP } else { OPUS_APP_LOWDELAY }
+    let fec_flag = if cfg.inband_fec { 1i32 } else { 0i32 }
+    let loss_perc = if cfg.packet_loss_perc > 100u8 { 100i32 } else { cfg.packet_loss_perc.to_i32() }
+    let dtx_flag = if cfg.dtx { 1i32 } else { 0i32 }
+
+    let err_code: i32 = 0i32
+    let .Some(ptr) = Native.opus_encoder_create(
+        SAMPLE_RATE.to_i32(),
+        channels.to_i32(),
+        app,
+        bitrate.to_i32(),
+        fec_flag,
+        loss_perc,
+        dtx_flag,
+        mut err_code,
+    ) else {
+        fail opus_error_of(err_code)
+    }
+
+    OpusEncoder {
+        ptr,
+        samples: frame_samples(fd),
+        channels,
+    }
+}
+
+/// Samples per channel expected by `encode`.
+@inline
+pub fn OpusEncoder.frame_samples(e: OpusEncoder) -> u64 { e.samples }
+
+/// Channel count of this encoder (1 or 2).
+@inline
+pub fn OpusEncoder.channels(e: OpusEncoder) -> u64 { e.channels }
+
+/// Updates encoder target bitrate in bits per second.
+pub fn OpusEncoder.set_bitrate(mut e: OpusEncoder, bitrate: u32) needs { Native } fails { Error } {
+    if bitrate < 6_000u32 || bitrate > 510_000u32 {
+        fail Error.InvalidBitrate { bitrate }
+    }
+    let rc = Native.opus_encoder_set_bitrate(e.ptr, bitrate.to_i32())
+    if rc < 0i32 {
+        fail opus_error_of(rc)
+    }
+}
+
+/// Enables or disables Opus in-band FEC (LBRR).
+pub fn OpusEncoder.set_inband_fec(mut e: OpusEncoder, enable: bool) needs { Native } fails { Error } {
+    let rc = Native.opus_encoder_set_inband_fec(e.ptr, if enable { 1i32 } else { 0i32 })
+    if rc < 0i32 {
+        fail opus_error_of(rc)
+    }
+}
+
+/// Sets expected packet loss percentage (`0..=100`) to guide in-band FEC allocation.
+pub fn OpusEncoder.set_packet_loss_perc(mut e: OpusEncoder, perc: u8) needs { Native } fails { Error } {
+    let clamped = if perc > 100u8 { 100i32 } else { perc.to_i32() }
+    let rc = Native.opus_encoder_set_packet_loss_perc(e.ptr, clamped)
+    if rc < 0i32 {
+        fail opus_error_of(rc)
+    }
+}
+
+/// Enables or disables Opus discontinuous transmission (DTX).
+pub fn OpusEncoder.set_dtx(mut e: OpusEncoder, enable: bool) needs { Native } fails { Error } {
+    let rc = Native.opus_encoder_set_dtx(e.ptr, if enable { 1i32 } else { 0i32 })
+    if rc < 0i32 {
+        fail opus_error_of(rc)
+    }
+}
+
+/// Returns the encoder's algorithmic lookahead in samples per channel at 48 kHz.
+pub fn OpusEncoder.lookahead(e: OpusEncoder) -> u64 needs { Native } fails { Error } {
+    let out: i32 = 0i32
+    let rc = Native.opus_encoder_get_lookahead(e.ptr, mut out)
+    if rc < 0i32 {
+        fail opus_error_of(rc)
+    }
+    if out < 0i32 { 0u64 } else { out.to_u64() }
+}
+
+/// Compresses exactly one PCM16 frame (`frame_samples() * channels()` samples) into `packet`
+/// and returns the encoded byte length. Zero heap allocations.
+pub fn OpusEncoder.encode(mut e: OpusEncoder, pcm: [i16], mut packet: [u8]) -> u64 needs { Native } fails { Error } {
+    let want = e.samples * e.channels
+    if pcm.len() != want {
+        fail Error.InvalidSampleCount { got: pcm.len(), want }
+    }
+    if packet.is_empty() {
+        fail Error.BufferTooSmall { got: 0u64, want: 1u64 }
+    }
+    let rc = Native.opus_encode(e.ptr, pcm, e.samples.to_i32(), e.channels.to_i32(), mut packet)
+    if rc < 0i32 {
+        fail opus_error_of(rc)
+    }
+    rc.to_u64()
+}
+
+/// Compresses one float32 PCM frame (`frame_samples() * channels()` samples) into `packet`
+/// and returns the encoded byte length.
+pub fn OpusEncoder.encode_float(mut e: OpusEncoder, pcm: [f32], mut packet: [u8]) -> u64 needs { Native } fails { Error } {
+    let want = e.samples * e.channels
+    if pcm.len() != want {
+        fail Error.InvalidSampleCount { got: pcm.len(), want }
+    }
+    if packet.is_empty() {
+        fail Error.BufferTooSmall { got: 0u64, want: 1u64 }
+    }
+    let rc = Native.opus_encode_float(e.ptr, pcm, e.samples.to_i32(), e.channels.to_i32(), mut packet)
+    if rc < 0i32 {
+        fail opus_error_of(rc)
+    }
+    rc.to_u64()
+}
+
+/// Frees the underlying `libopus` encoder state.
+pub fn OpusEncoder.close(move e: OpusEncoder) needs { Native } {
+    let OpusEncoder { ptr, samples: _, channels: _ } = move e
+    Native.opus_encoder_destroy(ptr)
+}
+
+/// Linear handle to a `libopus` decoder state. Must be destroyed with `OpusDecoder.close`.
+/// Not safe for concurrent use without external synchronization.
+pub linear struct OpusDecoder {
+    priv ptr: std.ffi.MutPtr<u8>,
+    priv samples: u64,
+    priv channels: u64,
+}
+
+/// Creates a stereo 48 kHz Opus decoder for frames of `frame_duration_ns`
+/// (10 ms or 20 ms; 0 selects `DEFAULT_FRAME_DURATION_NS`).
+pub fn OpusDecoder.open(frame_duration_ns: u64) -> OpusDecoder needs { Native } fails { Error } {
+    OpusDecoder.open_channels(frame_duration_ns, CHANNELS)?
+}
+
+/// Creates a 48 kHz Opus decoder for `channels` channels (1 or 2).
+pub fn OpusDecoder.open_channels(frame_duration_ns: u64, channels: u64) -> OpusDecoder needs { Native } fails { Error } {
+    let fd = if frame_duration_ns == 0u64 { DEFAULT_FRAME_DURATION_NS } else { frame_duration_ns }
+    check_frame_duration(fd)?
+    if channels != 1u64 && channels != 2u64 {
+        fail Error.InvalidChannels { channels }
+    }
+    let err_code: i32 = 0i32
+    let .Some(ptr) = Native.opus_decoder_create(
+        SAMPLE_RATE.to_i32(),
+        channels.to_i32(),
+        mut err_code,
+    ) else {
+        fail opus_error_of(err_code)
+    }
+    OpusDecoder {
+        ptr,
+        samples: frame_samples(fd),
+        channels,
+    }
+}
+
+@inline
+pub fn OpusDecoder.frame_samples(d: OpusDecoder) -> u64 { d.samples }
+
+@inline
+pub fn OpusDecoder.channels(d: OpusDecoder) -> u64 { d.channels }
+
+/// Decodes one Opus `packet` into `pcm` (must hold at least `frame_samples() * channels()`
+/// samples) and returns the number of samples per channel decoded. Zero heap allocations.
+pub fn OpusDecoder.decode(mut d: OpusDecoder, packet: [u8], mut pcm: [i16]) -> u64 needs { Native } fails { Error } {
+    if packet.is_empty() {
+        fail Error.EmptyPacket
+    }
+    let want = d.samples * d.channels
+    if pcm.len() < want {
+        fail Error.BufferTooSmall { got: pcm.len(), want }
+    }
+    let rc = Native.opus_decode(d.ptr, packet, mut pcm, d.samples.to_i32(), d.channels.to_i32(), 0i32)
+    if rc < 0i32 {
+        fail opus_error_of(rc)
+    }
+    rc.to_u64()
+}
+
+/// Recovers a lost previous frame using Opus in-band LBRR FEC carried in the subsequent `packet`.
+pub fn OpusDecoder.decode_fec(mut d: OpusDecoder, packet: [u8], mut pcm: [i16]) -> u64 needs { Native } fails { Error } {
+    if packet.is_empty() {
+        fail Error.EmptyPacket
+    }
+    let want = d.samples * d.channels
+    if pcm.len() < want {
+        fail Error.BufferTooSmall { got: pcm.len(), want }
+    }
+    let rc = Native.opus_decode(d.ptr, packet, mut pcm, d.samples.to_i32(), d.channels.to_i32(), 1i32)
+    if rc < 0i32 {
+        fail opus_error_of(rc)
+    }
+    rc.to_u64()
+}
+
+/// Decodes one Opus `packet` into float32 `pcm`.
+pub fn OpusDecoder.decode_float(mut d: OpusDecoder, packet: [u8], mut pcm: [f32]) -> u64 needs { Native } fails { Error } {
+    if packet.is_empty() {
+        fail Error.EmptyPacket
+    }
+    let want = d.samples * d.channels
+    if pcm.len() < want {
+        fail Error.BufferTooSmall { got: pcm.len(), want }
+    }
+    let rc = Native.opus_decode_float(d.ptr, packet, mut pcm, d.samples.to_i32(), d.channels.to_i32(), 0i32)
+    if rc < 0i32 {
+        fail opus_error_of(rc)
+    }
+    rc.to_u64()
+}
+
+/// Generates one frame of Opus packet-loss concealment (PLC) into `pcm`. Zero heap allocations.
+pub fn OpusDecoder.conceal(mut d: OpusDecoder, mut pcm: [i16]) -> u64 needs { Native } fails { Error } {
+    let want = d.samples * d.channels
+    if pcm.len() < want {
+        fail Error.BufferTooSmall { got: pcm.len(), want }
+    }
+    let rc = Native.opus_conceal(d.ptr, mut pcm, d.samples.to_i32(), d.channels.to_i32())
+    if rc < 0i32 {
+        fail opus_error_of(rc)
+    }
+    rc.to_u64()
+}
+
+/// Frees the underlying `libopus` decoder state.
+pub fn OpusDecoder.close(move d: OpusDecoder) needs { Native } {
+    let OpusDecoder { ptr, samples: _, channels: _ } = move d
+    Native.opus_decoder_destroy(ptr)
+}

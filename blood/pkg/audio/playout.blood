@@ -1,0 +1,217 @@
+/// Playout controller turning a `JitterBuffer` + frame decoder (`OpusDecoder` or `PcmDecoder`)
+/// into a steady PCM stream: decoded, concealed (up to `CONCEAL_FRAMES`), linear fade-out,
+/// or silence. Mirrors `pkg/audio/playout.go`.
+namespace planck.audio
+
+/// Maximum consecutive missing frames covered by PLC before fading out to silence.
+pub const CONCEAL_FRAMES: u64 = 4u64
+
+/// Linearly ramps the first `frames` interleaved frames of `pcm` down to zero.
+pub fn fade_out_frames(mut pcm: [i16], frames: u64, channels: u64)
+    requires channels >= 1u64 && pcm.len >= frames * channels
+{
+    if frames == 0u64 {
+        return
+    }
+    let frames_i64 = frames.to_i64()
+    for i in 0..frames {
+        let gain = (frames - i).to_i64()
+        let base = i * channels
+        for c in 0..channels {
+            let scaled = (pcm[base + c].to_i64() * gain) / frames_i64
+            pcm[base + c] = scaled.to_i16()
+        }
+    }
+}
+
+/// Linearly ramps an interleaved PCM frame down to zero across its duration.
+pub fn fade_out(mut pcm: [i16], channels: u64) requires channels >= 1u64 {
+    let frames = pcm.len() / channels
+    fade_out_frames(mut pcm, frames, channels)
+}
+
+/// Zero-allocation playout state machine holding the reusable packet scratch buffer
+/// and consecutive concealment counter.
+pub struct Playout {
+    priv packet: Vec<u8>,
+    priv concealed: u64,
+}
+
+/// Allocates a `Playout` with a reusable `MAX_PACKET_SIZE` packet buffer.
+pub fn Playout.new() -> Playout {
+    Playout {
+        packet: Vec.filled(MAX_PACKET_SIZE, 0u8),
+        concealed: 0u64,
+    }
+}
+
+/// Resets consecutive concealment state (e.g. after a stream restart).
+pub fn Playout.reset(mut p: Playout) {
+    p.concealed = 0u64
+}
+
+/// Returns how many consecutive missing frames have been concealed since the last packet.
+@inline
+pub fn Playout.concealed_frames(p: Playout) -> u64 { p.concealed }
+
+priv fn clear_i16(mut dst: [i16], n: u64) {
+    for i in 0..n {
+        dst[i] = 0i16
+    }
+}
+
+/// Produces the next frame using a single-owner `JitterBuffer` and `OpusDecoder`.
+pub fn Playout.next_opus(
+    mut p: Playout,
+    mut jb: JitterBuffer,
+    mut dec: OpusDecoder,
+    mut pcm: [i16],
+) -> PopStatus needs { Native } fails { Error } {
+    let channels = dec.channels()
+    let frames = dec.frame_samples()
+    let total = frames * channels
+    if pcm.len() < total {
+        fail Error.BufferTooSmall { got: pcm.len(), want: total }
+    }
+    let (n, st) = jb.pop(mut p.packet.items.slice_mut(0u64, MAX_PACKET_SIZE))
+    match st {
+        .Packet => {
+            p.concealed = 0u64
+            let _ = dec.decode(p.packet.view_of()[0..n], mut pcm)?
+            PopStatus.Packet
+        }
+        .Missing => {
+            p.concealed += 1u64
+            if p.concealed > CONCEAL_FRAMES + 1u64 {
+                clear_i16(mut pcm, total)
+                return PopStatus.Missing
+            }
+            let _ = dec.conceal(mut pcm)?
+            if p.concealed == CONCEAL_FRAMES + 1u64 {
+                fade_out_frames(mut pcm, frames, channels)
+            }
+            PopStatus.Missing
+        }
+        .Buffering => {
+            clear_i16(mut pcm, total)
+            PopStatus.Buffering
+        }
+    }
+}
+
+/// Produces the next frame using a thread-safe `SyncJitterBuffer` and `OpusDecoder`.
+pub fn Playout.next_opus_sync(
+    mut p: Playout,
+    jb: SyncJitterBuffer,
+    mut dec: OpusDecoder,
+    mut pcm: [i16],
+) -> PopStatus needs { Native } fails { Error } {
+    let channels = dec.channels()
+    let frames = dec.frame_samples()
+    let total = frames * channels
+    if pcm.len() < total {
+        fail Error.BufferTooSmall { got: pcm.len(), want: total }
+    }
+    let (n, st) = jb.pop(mut p.packet.items.slice_mut(0u64, MAX_PACKET_SIZE))
+    match st {
+        .Packet => {
+            p.concealed = 0u64
+            let _ = dec.decode(p.packet.view_of()[0..n], mut pcm)?
+            PopStatus.Packet
+        }
+        .Missing => {
+            p.concealed += 1u64
+            if p.concealed > CONCEAL_FRAMES + 1u64 {
+                clear_i16(mut pcm, total)
+                return PopStatus.Missing
+            }
+            let _ = dec.conceal(mut pcm)?
+            if p.concealed == CONCEAL_FRAMES + 1u64 {
+                fade_out_frames(mut pcm, frames, channels)
+            }
+            PopStatus.Missing
+        }
+        .Buffering => {
+            clear_i16(mut pcm, total)
+            PopStatus.Buffering
+        }
+    }
+}
+
+/// Produces the next frame using a single-owner `JitterBuffer` and raw `PcmDecoder`.
+pub fn Playout.next_pcm(
+    mut p: Playout,
+    mut jb: JitterBuffer,
+    mut dec: PcmDecoder,
+    mut pcm: [i16],
+) -> PopStatus fails { Error } {
+    let channels = dec.channels()
+    let frames = dec.frame_samples()
+    let total = frames * channels
+    if pcm.len() < total {
+        fail Error.BufferTooSmall { got: pcm.len(), want: total }
+    }
+    let (n, st) = jb.pop(mut p.packet.items.slice_mut(0u64, MAX_PACKET_SIZE))
+    match st {
+        .Packet => {
+            p.concealed = 0u64
+            let _ = dec.decode(p.packet.view_of()[0..n], mut pcm)?
+            PopStatus.Packet
+        }
+        .Missing => {
+            p.concealed += 1u64
+            if p.concealed > CONCEAL_FRAMES + 1u64 {
+                clear_i16(mut pcm, total)
+                return PopStatus.Missing
+            }
+            let _ = dec.conceal(mut pcm)?
+            if p.concealed == CONCEAL_FRAMES + 1u64 {
+                fade_out_frames(mut pcm, frames, channels)
+            }
+            PopStatus.Missing
+        }
+        .Buffering => {
+            clear_i16(mut pcm, total)
+            PopStatus.Buffering
+        }
+    }
+}
+
+/// Produces the next frame using a thread-safe `SyncJitterBuffer` and raw `PcmDecoder`.
+pub fn Playout.next_pcm_sync(
+    mut p: Playout,
+    jb: SyncJitterBuffer,
+    mut dec: PcmDecoder,
+    mut pcm: [i16],
+) -> PopStatus fails { Error } {
+    let channels = dec.channels()
+    let frames = dec.frame_samples()
+    let total = frames * channels
+    if pcm.len() < total {
+        fail Error.BufferTooSmall { got: pcm.len(), want: total }
+    }
+    let (n, st) = jb.pop(mut p.packet.items.slice_mut(0u64, MAX_PACKET_SIZE))
+    match st {
+        .Packet => {
+            p.concealed = 0u64
+            let _ = dec.decode(p.packet.view_of()[0..n], mut pcm)?
+            PopStatus.Packet
+        }
+        .Missing => {
+            p.concealed += 1u64
+            if p.concealed > CONCEAL_FRAMES + 1u64 {
+                clear_i16(mut pcm, total)
+                return PopStatus.Missing
+            }
+            let _ = dec.conceal(mut pcm)?
+            if p.concealed == CONCEAL_FRAMES + 1u64 {
+                fade_out_frames(mut pcm, frames, channels)
+            }
+            PopStatus.Missing
+        }
+        .Buffering => {
+            clear_i16(mut pcm, total)
+            PopStatus.Buffering
+        }
+    }
+}

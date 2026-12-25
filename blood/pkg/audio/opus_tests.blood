@@ -1,0 +1,493 @@
+/// Unit tests for `OpusEncoder` and `OpusDecoder` mirroring `pkg/audio/opus_test.go`,
+/// plus in-band FEC, DTX, float32 PCM, zero-allocation steady state, and Go `gopus`
+/// wire-compatibility tests.
+namespace planck.audio
+
+priv fn opus_fill_stereo_sine(mut dst: [i16], start_frame: u64, hz_l: f64, hz_r: f64) {
+    let frames = dst.len() / CHANNELS
+    let sr = SAMPLE_RATE.to_f64()
+    for i in 0..frames {
+        let t = (start_frame + i).to_f64() / sr
+        dst[2u64 * i] = (12000.0 * std.f64.sin(std.f64.TAU * hz_l * t)).to_i16()
+        dst[2u64 * i + 1u64] = (12000.0 * std.f64.sin(std.f64.TAU * hz_r * t)).to_i16()
+    }
+}
+
+priv fn opus_fill_mono_sine(mut dst: [i16], start_frame: u64, hz: f64, amp: f64) {
+    let sr = SAMPLE_RATE.to_f64()
+    for i in 0..dst.len() {
+        let t = (start_frame + i).to_f64() / sr
+        dst[i] = (amp * std.f64.sin(std.f64.TAU * hz * t)).to_i16()
+    }
+}
+
+/// Aligns `got` against `want` across codec delay (`0..max_delay` frames) and returns
+/// the best signal-to-noise ratio in dB for channel `ch`.
+priv fn opus_best_snr(
+    want: [i16],
+    got: [i16],
+    channels: u64,
+    ch: u64,
+    skip_frames: u64,
+    max_delay: u64,
+) -> f64 {
+    let best = std.f64.NEG_INFINITY
+    let skip = skip_frames * channels
+    let n = got.len()
+    for delay in 0..max_delay {
+        let off = delay * channels
+        let sig: f64 = 0.0
+        let noise: f64 = 0.0
+        let i = skip + ch
+        while i + off < n && i < want.len() {
+            let w = want[i].to_f64()
+            let d = w - got[i + off].to_f64()
+            sig += w * w
+            noise += d * d
+            i += channels
+        }
+        if sig > 0.0 && noise > 0.0 {
+            let snr = 10.0 * std.f64.log10(sig / noise)
+            if snr > best {
+                best = snr
+            }
+        }
+    }
+    best
+}
+
+priv fn opus_hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 97u8 + 10u8
+    } else {
+        b - 65u8 + 10u8
+    }
+}
+
+priv fn opus_decode_hex(hex: str) -> Vec<u8> {
+    let raw: [u8] = hex
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() {
+        let hi = opus_hex_nibble(raw[i])
+        let lo = opus_hex_nibble(raw[i + 1u64])
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn opus_roundtrip_check(fd: u64) needs { Native } fails { Error } {
+    let enc = OpusEncoder.open(EncoderConfig { frame_duration_ns: fd })?
+    defer enc.close()
+    let dec = OpusDecoder.open(fd)?
+    defer dec.close()
+    let n = enc.frame_samples()
+    assert n == frame_samples(fd)
+
+    let pcm: Vec<i16> = Vec.filled(n * CHANNELS, 0i16)
+    let out: Vec<i16> = Vec.filled(n * CHANNELS, 0i16)
+    let pkt = [0u8; 1275]
+    let frames = NS_PER_SEC / fd
+    let want: Vec<i16> = Vec.with_capacity(frames * n * CHANNELS)
+    let got: Vec<i16> = Vec.with_capacity(frames * n * CHANNELS)
+    let total_bytes: u64 = 0u64
+
+    for f in 0..frames {
+        opus_fill_stereo_sine(mut pcm.items.slice_mut(0u64, n * CHANNELS), f * n, 1000.0, 440.0)
+        let sz = enc.encode(pcm.view_of(), mut pkt)?
+        total_bytes += sz
+        let k = dec.decode(pkt[0..sz], mut out.items.slice_mut(0u64, n * CHANNELS))?
+        assert k == n
+        for i in 0..(n * CHANNELS) {
+            want.push(pcm[i])
+            got.push(out[i])
+        }
+    }
+
+    for ch in 0..CHANNELS {
+        let snr = opus_best_snr(want.view_of(), got.view_of(), CHANNELS, ch, 4800u64, 1000u64)
+        assert snr >= 25.0
+    }
+    let kbps = (total_bytes * 8u64).to_f64() / 1000.0
+    assert kbps >= 64.0 && kbps <= 192.0
+}
+
+test "opus roundtrip 10ms and 20ms stereo sine" {
+    provide { Native } {
+        opus_roundtrip_check(DEFAULT_FRAME_DURATION_NS)?
+        opus_roundtrip_check(FRAME_DURATION_20MS_NS)?
+    }
+}
+
+test "opus conceal fills non-zero frame after tone" {
+    provide { Native } {
+        let enc = OpusEncoder.open(EncoderConfig {})?
+        defer enc.close()
+        let dec = OpusDecoder.open(0u64)?
+        defer dec.close()
+        let n = enc.frame_samples()
+        let pcm: Vec<i16> = Vec.filled(n * CHANNELS, 0i16)
+        let out: Vec<i16> = Vec.filled(n * CHANNELS, 0i16)
+        let pkt = [0u8; 1275]
+
+        for f in 0..20u64 {
+            opus_fill_stereo_sine(mut pcm.items.slice_mut(0u64, n * CHANNELS), f * n, 1000.0, 1000.0)
+            let sz = enc.encode(pcm.view_of(), mut pkt)?
+            let _ = dec.decode(pkt[0..sz], mut out.items.slice_mut(0u64, n * CHANNELS))?
+        }
+
+        let k = dec.conceal(mut out.items.slice_mut(0u64, n * CHANNELS))?
+        assert k == n
+        let energy: f64 = 0.0
+        for i in 0..(n * CHANNELS) {
+            let v = out[i].to_f64()
+            energy += v * v
+        }
+        assert energy > 0.0
+    }
+}
+
+test "opus rejects bad input" {
+    provide { Native } {
+        let bad_fd = try {
+            let e = OpusEncoder.open(EncoderConfig { frame_duration_ns: 5u64 * NS_PER_MS })?
+            e.close()
+            false
+        } catch {
+            Error.InvalidFrameDuration { .. } => true
+            Error.Closed
+            | Error.AlreadyStarted
+            | Error.Unsupported
+            | Error.NoVirtualMic { .. }
+            | Error.VirtualMicSetup { .. }
+            | Error.InvalidChannels { .. }
+            | Error.InvalidBitrate { .. }
+            | Error.InvalidSampleCount { .. }
+            | Error.InvalidPacketLen { .. }
+            | Error.EmptyPacket
+            | Error.BufferTooSmall { .. }
+            | Error.Opus { .. }
+            | Error.Pulse { .. }
+            | Error.DeviceNotFound { .. }
+            | Error.Io { .. } => false
+        }
+        assert bad_fd
+
+        let bad_ch = try {
+            let e = OpusEncoder.open(EncoderConfig { channels: 3u64 })?
+            e.close()
+            false
+        } catch {
+            Error.InvalidChannels { .. } => true
+            Error.Closed
+            | Error.AlreadyStarted
+            | Error.Unsupported
+            | Error.NoVirtualMic { .. }
+            | Error.VirtualMicSetup { .. }
+            | Error.InvalidFrameDuration { .. }
+            | Error.InvalidBitrate { .. }
+            | Error.InvalidSampleCount { .. }
+            | Error.InvalidPacketLen { .. }
+            | Error.EmptyPacket
+            | Error.BufferTooSmall { .. }
+            | Error.Opus { .. }
+            | Error.Pulse { .. }
+            | Error.DeviceNotFound { .. }
+            | Error.Io { .. } => false
+        }
+        assert bad_ch
+
+        let bad_br = try {
+            let e = OpusEncoder.open(EncoderConfig { bitrate: 1000u32 })?
+            e.close()
+            false
+        } catch {
+            Error.InvalidBitrate { .. } => true
+            Error.Closed
+            | Error.AlreadyStarted
+            | Error.Unsupported
+            | Error.NoVirtualMic { .. }
+            | Error.VirtualMicSetup { .. }
+            | Error.InvalidFrameDuration { .. }
+            | Error.InvalidChannels { .. }
+            | Error.InvalidSampleCount { .. }
+            | Error.InvalidPacketLen { .. }
+            | Error.EmptyPacket
+            | Error.BufferTooSmall { .. }
+            | Error.Opus { .. }
+            | Error.Pulse { .. }
+            | Error.DeviceNotFound { .. }
+            | Error.Io { .. } => false
+        }
+        assert bad_br
+
+        let enc = OpusEncoder.open(EncoderConfig {})?
+        defer enc.close()
+        let short_pcm = [0i16; 10]
+        let pkt = [0u8; 1275]
+        let bad_samples = try {
+            let _ = enc.encode(short_pcm, mut pkt)?
+            false
+        } catch {
+            Error.InvalidSampleCount { .. } => true
+            Error.Closed
+            | Error.AlreadyStarted
+            | Error.Unsupported
+            | Error.NoVirtualMic { .. }
+            | Error.VirtualMicSetup { .. }
+            | Error.InvalidFrameDuration { .. }
+            | Error.InvalidChannels { .. }
+            | Error.InvalidBitrate { .. }
+            | Error.InvalidPacketLen { .. }
+            | Error.EmptyPacket
+            | Error.BufferTooSmall { .. }
+            | Error.Opus { .. }
+            | Error.Pulse { .. }
+            | Error.DeviceNotFound { .. }
+            | Error.Io { .. } => false
+        }
+        assert bad_samples
+
+        let dec = OpusDecoder.open(0u64)?
+        defer dec.close()
+        let empty: Vec<u8> = []
+        let out = [0i16; 960]
+        let bad_empty = try {
+            let _ = dec.decode(empty.view_of(), mut out)?
+            false
+        } catch {
+            Error.EmptyPacket => true
+            Error.Closed
+            | Error.AlreadyStarted
+            | Error.Unsupported
+            | Error.NoVirtualMic { .. }
+            | Error.VirtualMicSetup { .. }
+            | Error.InvalidFrameDuration { .. }
+            | Error.InvalidChannels { .. }
+            | Error.InvalidBitrate { .. }
+            | Error.InvalidSampleCount { .. }
+            | Error.InvalidPacketLen { .. }
+            | Error.BufferTooSmall { .. }
+            | Error.Opus { .. }
+            | Error.Pulse { .. }
+            | Error.DeviceNotFound { .. }
+            | Error.Io { .. } => false
+        }
+        assert bad_empty
+    }
+}
+
+test "opus steady-state encode and decode have zero heap allocs" {
+    provide { Native } {
+        let enc = OpusEncoder.open(EncoderConfig {})?
+        defer enc.close()
+        let dec = OpusDecoder.open(0u64)?
+        defer dec.close()
+        let n = enc.frame_samples()
+        let pcm = [0i16; 960]
+        let out = [0i16; 960]
+        let pkt = [0u8; 1275]
+
+        for f in 0..50u64 {
+            opus_fill_stereo_sine(mut pcm, f * n, 1000.0, 440.0)
+            let sz = enc.encode(pcm, mut pkt)?
+            let _ = dec.decode(pkt[0..sz], mut out)?
+        }
+
+        let allocs_before = std.perf.heap_allocs()
+        for f in 50..250u64 {
+            opus_fill_stereo_sine(mut pcm, f * n, 1000.0, 440.0)
+            let sz = enc.encode(pcm, mut pkt)?
+            let k = dec.decode(pkt[0..sz], mut out)?
+            assert k == n
+        }
+        let allocs_after = std.perf.heap_allocs()
+        assert allocs_after == allocs_before
+    }
+}
+
+test "opus in-band FEC, DTX, float32, and runtime controls" {
+    provide { Native } {
+        let enc = OpusEncoder.open(EncoderConfig {
+            channels: MIC_CHANNELS,
+            voice: true,
+            bitrate: 32_000u32,
+            inband_fec: true,
+            packet_loss_perc: 15u8,
+            dtx: false,
+        })?
+        defer enc.close()
+        let dec = OpusDecoder.open_channels(DEFAULT_FRAME_DURATION_NS, MIC_CHANNELS)?
+        defer dec.close()
+
+        assert enc.lookahead()? > 0u64
+        enc.set_bitrate(48_000u32)?
+        enc.set_inband_fec(true)?
+        enc.set_packet_loss_perc(20u8)?
+
+        let n = enc.frame_samples()
+        let pcm = [0i16; 480]
+        let out = [0i16; 480]
+        let pkt = [0u8; 1275]
+
+        for f in 0..25u64 {
+            opus_fill_mono_sine(mut pcm, f * n, 440.0, 10000.0)
+            let sz = enc.encode(pcm, mut pkt)?
+            if f == 20u64 {
+                // Drop packet 20; packet 21 will recover it via decode_fec.
+                continue
+            }
+            if f == 21u64 {
+                let k_fec = dec.decode_fec(pkt[0..sz], mut out)?
+                assert k_fec == n
+                let e_fec: f64 = 0.0
+                for i in 0..n {
+                    let v = out[i].to_f64()
+                    e_fec += v * v
+                }
+                assert e_fec > 0.0
+            }
+            let k = dec.decode(pkt[0..sz], mut out)?
+            assert k == n
+        }
+
+        // Enable DTX and feed silence; libopus emits <=2-byte TOC-only packets during silence.
+        enc.set_dtx(true)?
+        let silence = [0i16; 480]
+        let min_pkt_len: u64 = MAX_PACKET_SIZE
+        for _ in 0..60u64 {
+            let sz = enc.encode(silence, mut pkt)?
+            if sz < min_pkt_len {
+                min_pkt_len = sz
+            }
+        }
+        assert min_pkt_len <= 2u64
+
+        // Float32 encode/decode round-trip.
+        let enc_f = OpusEncoder.open(EncoderConfig {})?
+        defer enc_f.close()
+        let dec_f = OpusDecoder.open(DEFAULT_FRAME_DURATION_NS)?
+        defer dec_f.close()
+        let f_in = [0.0f32; 960]
+        let f_out = [0.0f32; 960]
+        let sr = SAMPLE_RATE.to_f64()
+        let f_energy: f64 = 0.0
+        for f in 0..15u64 {
+            for i in 0..480u64 {
+                let t = (f * 480u64 + i).to_f64() / sr
+                f_in[2u64 * i] = (0.4 * std.f64.sin(std.f64.TAU * 1000.0 * t)).to_f32()
+                f_in[2u64 * i + 1u64] = (0.4 * std.f64.sin(std.f64.TAU * 440.0 * t)).to_f32()
+            }
+            let sz = enc_f.encode_float(f_in, mut pkt)?
+            let k = dec_f.decode_float(pkt[0..sz], mut f_out)?
+            assert k == 480u64
+            if f == 14u64 {
+                for i in 0..960u64 {
+                    let v = f_out[i].to_f64()
+                    f_energy += v * v
+                }
+            }
+        }
+        assert f_energy > 10.0
+    }
+}
+
+/// Real 10 ms stereo 128 kbps low-delay Opus packets produced by Go `pkg/audio.NewEncoder`
+/// (`gopus`) on 1000 Hz L / 440 Hz R (amp 12000) sine frames.
+test "opus decodes Go gopus 10ms stereo packets with >= 25 dB SNR" {
+    provide { Native } {
+        let hex_packets: Vec<str> = [
+            "f47e9693222607de3bf0add586d80a5f241cd749dee612c60265f907382f95a22696caba50f4f7bbc8332d24d68c74fc3951572f8ef728ff26597459a432d6f8167d8d71d57fd5f79218b9e34545bac1ecdd339300af2cb26cc5298b0120543646e57ba6b23215e3a9881a9dc4294a0d25659888817f75d53bf421680858ddf24cd3ad8f89f1bd01af0000000000000000000000000000000b8e8ba50f3d8042970623845d64ae513883aedae6a4aa60a70a4ca1b41678e2d05a217c3d2795e1cf80072f011e2d84b4ac562decbdd57cf16e8b3101f0c24f70f4cd642dc70c44d1727267f271cfefa37b8b1424f0a0f26450d49a209fa008a4a62b3ffc09e0cc7e0a69c88e42c7ec1a2f8fb639",
+            "f4de4f3b6caf52afd45f93be7de522bd7df94875c47e994680113d9e0f85646df0e9509d31dfce620aff37221adaee0c2ef04a71b4b319236216699ab3984fa1a9ba8aeb3faadcfb4237b071d3cf3347ecd60d0ab8b378925ca5f4f0d44a5f5095b3d239cf85f34c5a1239c3206911ac1f4db6114ef0b48cf87380590549283e5877a46c31f406ed099738232f63f76d26a5244110f77732623c11bceeb1",
+            "f4dcbebcffcdb92e7e0840d3fd8a493076b1e7d9559d23624c9c7d710e59134b2cdb6b13eb9fa33d56883002038b36f9d50357274767aa0628753020df75f6bd5530678103819d34f60a35d0c06e646e8398bef973f0a247edcf9c7b17ef6e844b393bbd04ce653493c1845850cfecb223697b4810b1cbf2097db628b4c2d2bad609bdc644d38884c2b42a8437e4347cb2bf5db0ce5eb1",
+            "f4db5a3548fcc2d1e0a1c7be8f4b5ef491e3c78f3e4e2dde939be3602a17d4b6fd2e5a278bc4d16690a3cf2e6a6eb0ad5e6d1cce206132a53ee267cf6a765953054be3e7f905378d66682bddea4e964e2f8b1c6f6bd5ea013930c372370eba99fe9ac3682c2f2818ea6596d426688e3ded90267c4bb74cfe4b73b305fe78d2b5dd1725d32cf65cb351d1e100a0310286694dabc99c04c58c0e7333f4c88a4c93a195396502a5fd7740fbff65537d3eb189260e5d50f841742aba86b0",
+            "f4f0db016e5c774f2066ae63e9183451db366cda0a73ead6f4ba01e4f8505b033e7c6981bfa8799f11bda2ddeedcf2a375563cc465bad690a29c11855efa407513f11a0a634ab7fc7ae6691fc3d4905339bf5a3818ecc6373104dbccddbb39af6071f3d5c334da5e821afa74d2f26d072b2d111aa49853f6f212c1eb316df3aef0017a23523bf316842eb85f77f3b9784e83881ba52478b45e86fb9e02bc5eb1068f0ccf29394841fee0d22cd26b6aafb52839a3ca8b82caaf545c93d13c95042b75a948dacd00",
+            "f4f0af5ff31468eb664359bd0440591b058b162df3b274d143db6cf08834e15afa9eede1a4a7b1ff4368261b5102d4b027bfd6e4fe300bc87f3aee1b1e748aa18a3d2f740a8beb0bc9884ad0df63f150cbd5d79cd9c8e18d7130a93b8202cab4619abb02301ef8169c353e56de588c9108a6a677358b2f07b4a1761686530e2b84f327554d1568156b8a4135b3ca724d60f37b5a2fb42197d72c085b4a95213d01",
+            "f4db85d6da975674c3c3398820131d29e000000079bf79cdf343c441fe2353a08a5870e07ac05c3317823f8c7336bc118932aabbb5b76a0d300c4881603b4bf1520894ff027260daa8978f0e0e1ecbfa69eb6bf0511b4c4f2c288d3bf51a8068f3b86029245d322395ea3987d1f248b38980acd691fde4a8bcd22153e6dfab82bf2475a3939d20efcb76eb8ebd9d8e1d776f2710f1700d2a4b310a7753baca6eb1",
+            "f4db5a354a60c0a0db210522a02758cc7dbb76edfbcb9f0208433144837a3ec72dcefedd56b2972d60437fc5e0b6b6565d30a3202ea1a285c341ab385482ce54d542e432add107ac1c1361f452448755f68b99385a9ad4777e2ad88095dfcef6c487f545561b4a38d66a3911a4082a39c49e78cdcfcae03f74ff3a1b2f8659300961446946df3df69899739729d407af279fdded8fa30b0cccc67459207c6b7eb1",
+            "f4db5a3548fcc04d06b9096b46809747ae5cb9833e33d672472b481be3f9accaf33e2233a59028943fee297339766c55badcf96e7df114e2b06e3d8407144199246dbae5a1223ff4929237ca4485a4d6161e7fae4e47b9ae594aea37bea712313465915a7530fb293c4ccf597c6537b839892c6c4b3a49c220c452649dfbe37de5ab9be13ca9cb28152feb17a6314f0e1fff517da1652cb4fb5635d264e93ca6b0",
+            "f4f0db016e5c774f2066ad993b254cb322c58b17561bcae498fc5a8ea867fbbf5eb4ddc6999c3569fce7b64d281debf07189063905075f2f8ff06fada3e7e5c0e91c9b48321859c31dbd08b954891d2c5ca317117677a5eb7a2bdbc91d0d413df1e64f0e944bc7144cd83b60309a2c548b0990bb3ceef67bab652107fb70c0905773cd65b69166935d260c673234670d8f68a2ca7a8594e9395410db5514d6dd00",
+            "f4f0af5ff31468eb66451e579de0aca0ed776eddc26dd400d209acc88f7732a9ee6e05f2cec4530a8716c2ae0d42a9054b6ec0c2f248cc88ef4e6d0c8e8877b640cde15bf447a10ee38bfa4fd6f1a62d903b6d45dd7b4c691cfaa4ee080b0ac83c47b80f76c3e0c4e8fe27db7991b24c18c26a675690a5e0f6942ec2d0ca61c5709e64eaa9a2ad02ad7b8608b6d6e331207b776a2fb42197d72c085b4895214d01",
+            "f4db85d6da975674c09393fd4d8a870b972e5cc3aacf27a14f9fac70aa65e932d2289435e9a901cbd3484fd1e5bcdcf23308e2c45dad1be3e366ae00d9ef8a699394717c4cc8398f0c23c3218c9894328a17bc14460b4e92e51fe37d0cbbd334c65d50ced9802a8e57a8f6f7441122ce2602b35a47f792a2f348854f9b7eae0afc91d68e4e7483bafb6b5bd415a38c58b2a92712f1700d2a4b310a7773bacc76b1",
+            "f4db5a354a60c103c8ccb3a84e212a8501020408209c952f6a70efb483887fee1bc3805d91750981e9c76527c870816ee367ae8eac9273f2273b3ec362148a7323a41d75ef734957415248cd1784b559595c5c55030f3723bfbe40a594503c9e8c0d10c368c6439fde5b7cd3e04151827bcf19b9f95c17ee9fe7422de1964c0258511a51b7cf7db5465ce4c8cc5a82cc2fbddb4d8f3b0d0cccd67459207c6b76b1",
+            "f4db5a3548fcc04d085b6a84d917254436eddbb78b1540569af3e45483bf327f9415ab78f6c321e1d6d7203db7d1db34cc3a80e9ab978681dbde8a267b84d97f14a489811cc2429eee6da46f8318ed49ac2db2f3dc6eaf735cb295d77e0a925bcdccb228667b6dc0272bd4eb2f8dedf70731258d8966f700656229324efdf1bef2d5cdf09e54e594052feb17a5c0df059fb9317da16524b4eb54361265093cb6b0",
+            "f4f86c80c9baabfe8a709c9e45caac954e9d3a75568c1a4d60af08baa56ff1d21b32dd8ee4c35376a6ed61a26ed9c33c868314790e042f3f1f3b78212d800b97c9d4e0ecac77d16876c9943b09fe12e7bf30ba77ff58594ef457b2e616ba827d120aa2a5d1c071c8544d8ec0613750a916130ecb2be6f67b7f652107fbe8c4905773cd4b70a5b2eedd260c67317627828fb8a2ca7e8584ed3854005b54d4d6bd00",
+            "f4f856b04a1641624682e45e03d7a955b7af5ebd8cf3e5f7510d81a01ecc5a8a727b67b3b7e7c3051ae8d919bd28313c344b91213efd6d00a0e431ea1300543ce752cf053b516fb3bf897b350c64a19731acd71cbe08406832b6ecca3e82cafdcddab48a301ef8313a3f89f6de588c9108a6a675690a5e0f6842ec2d0ca61c5709e64eaa9a2ad02ad7b8626b644fd32f66d40b1a2b97e19bd72c081b0895214d01",
+            "f4e317562ad6a2494b93f40916c2ade19330a142862fef95a22297157b682c87da0b911ba2e9bf036c59e1f63779c57fbe8609cdd0cedb3576b4a1ab67b51bc6cf484d5c0313e91e4a1dd01ff95463d782e357c2141d0b4ecb0a23e37d0ea02df4ee18689b974c88e57a8e6f7441176ff5d0acd691fde4a8bcd22153e6dfab82bf2475a3939d20efcb7c1be85ac703e5eeef2783f673ed2249390a7773424c76b1",
+            "f4e30185a0bbed7b33f02ef7267609a1be7cf9f5619eb125df31874066d88f8b91c13a6ed77c6aac85fe00c271afa66c86b4474fd63b314426832030ac958543d2896ed0ed2a23a90e5a9adebe8ce24cd01b14b7f86471f0838d152ca3d32ede722cd8af9cb17506b3512cd8ff5ea8e71279f7db9f95c07ee9fe74365f0cb26012c288d28dbe7bed3132e72e523ca4e730ea5fad9e430b0cccc6745920746a76b1",
+            "f4e30185a00a74ff948d5297c3f31782c40810215a772ce10944d8749932bf1845387c677cada6041d61f0de746a429acf65c903f25176542324d38facd169138f3ee5b33b3b94b0d1a2cabf0de9a8757a4de6099391d7911652ba60bbb9c48d2b795bea1bac3eca4f1333d65f194dee0e624b1b0966f70052e22932b2fdf1bef2d5cdf09be4035c452feb17a4ab3d87bfbf315ba1652cb2fb5435d05d093eb6b0",
+            "f4f86c80c9baabfe8a70962bc9ca6b1df6eddbb80424ca3d3123f6d0937e1d9403125034cfcd82cd3263f271a834a9ebeede1920797a3227d87e54ee4b21aca0ad35eaec0477d1692877522878a95a2512901390a689660e36edf5d0381a826eef0d74856ab78e2899b076c06134a8a91613118c3ced02bbab6521089b70c0905773cd65b0a5b2eedd260c673639e60d0fbca2ca7e8594ed595400db54d4d6ad00",
+        ]
+        let dec = OpusDecoder.open(DEFAULT_FRAME_DURATION_NS)?
+        defer dec.close()
+        let n = dec.frame_samples()
+        let want: Vec<i16> = Vec.with_capacity(hex_packets.len() * n * CHANNELS)
+        let got: Vec<i16> = Vec.with_capacity(hex_packets.len() * n * CHANNELS)
+        let ref_pcm = [0i16; 960]
+        let dec_pcm = [0i16; 960]
+
+        for f in 0..hex_packets.len() {
+            opus_fill_stereo_sine(mut ref_pcm, f * n, 1000.0, 440.0)
+            let pkt = opus_decode_hex(hex_packets[f])
+            let k = dec.decode(pkt.view_of(), mut dec_pcm)?
+            assert k == n
+            for i in 0..(n * CHANNELS) {
+                want.push(ref_pcm[i])
+                got.push(dec_pcm[i])
+            }
+        }
+
+        for ch in 0..CHANNELS {
+            let snr = opus_best_snr(want.view_of(), got.view_of(), CHANNELS, ch, 1440u64, 400u64)
+            assert snr >= 25.0
+        }
+    }
+}
+
+/// Real 10 ms mono 32 kbps VoIP Opus packets produced by Go `pkg/audio.NewEncoder`
+/// (`gopus`) on 440 Hz (amp 8000) sine frames.
+test "opus decodes Go gopus 10ms mono VoIP packets" {
+    provide { Native } {
+        let hex_packets: Vec<str> = [
+            "70825b685173f7ebe39d84f3e99a3955a5d15092eb86ef0e52d04aaf185df75a0d40316d60d1eed4697aab9804",
+            "70a48ccfe4071470b8c8fe7f271c15828b345d5849cd3e6ac4f341533a2d516b0548d3",
+            "709c23262c1dea2faf8166b0affa8eb0205d66130a6ae7461a227d6377e9fc2b0db2603c5d4854db96563f",
+            "709c23262c1dea1936c8f1dbe675688eea3096962ab109b288ae51ca57108aa837f6a848c52f5462043f",
+            "709c23263545d03fa42a515dc8a60e612d3da5748df21c24f4f67eebc779182792fcc89fb0cfe1d07151ddbb",
+            "709c23263545d026b4a4ee86430d1d18c1b4a2975e735cac9c6e72340167669f12b0ea43be412757df",
+            "709c23263545ce54a6b64dc9acd0aa121053fa6cd5888a5df50c539519e0155e6bd25ac751918abf",
+            "709c23263545ce53bdbeef796b2c57e644caf9a49aa908ec6f9afc0c23fbf934485abfc2979e30da4267eb0b3f",
+            "709c23262c1dea19b2604f220d02866542f77a824fb314bdd5286cf32bd047b634b9b40701d9fb3ebf",
+            "709c23262c1dec01b1941ed6d44da8c29686f275854526925b6dc3d7df4563b95db7e1d071dad1bb",
+            "709c23263545d02633bd4277e2ff1c3e10ed34f5b06ffbb58ba9c415d548140472ab2b1ecc5d3bedcce757df",
+            "709c23263545cb0d90e502233b423ecadf8dd84cc894dc9368813a2d13a33bebc0d133496b118a9b",
+            "709c23263545ce3d26b2f640bdbf4fc827bef8790732e2f668dcde61c3a943485985965c03",
+            "709c23262c1de9f783ae534495ede3c95087cbbe680d76cb0e1b1fc42419e690b0c07670fd632cbb",
+            "709c23262c1dec02a3f83059cb70fb8eeca5cb9b5b9c921e171d6381f9ec50264e47d7e8eedf",
+        ]
+        let dec = OpusDecoder.open_channels(DEFAULT_FRAME_DURATION_NS, MIC_CHANNELS)?
+        defer dec.close()
+        let n = dec.frame_samples()
+        let want: Vec<i16> = Vec.with_capacity(hex_packets.len() * n)
+        let got: Vec<i16> = Vec.with_capacity(hex_packets.len() * n)
+        let ref_pcm = [0i16; 480]
+        let dec_pcm = [0i16; 480]
+
+        for f in 0..hex_packets.len() {
+            opus_fill_mono_sine(mut ref_pcm, f * n, 440.0, 8000.0)
+            let pkt = opus_decode_hex(hex_packets[f])
+            let k = dec.decode(pkt.view_of(), mut dec_pcm)?
+            assert k == n
+            for i in 0..n {
+                want.push(ref_pcm[i])
+                got.push(dec_pcm[i])
+            }
+        }
+
+        let snr = opus_best_snr(want.view_of(), got.view_of(), MIC_CHANNELS, 0u64, 1440u64, 600u64)
+        assert snr >= 15.0
+    }
+}
