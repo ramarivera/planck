@@ -1,0 +1,430 @@
+namespace planck.pyrowave
+
+// Color space conversion (RGB/BGRA8 <-> YCbCr 4:4:4 and 4:2:0) and PSNR helpers.
+
+/// Neutral chroma sample value (`128 / 255`) matching upstream PyroWave.
+pub const CHROMA_ZERO: f32 = 128.0f32 / 255.0f32
+
+/// Luma weights of a YCbCr color matrix.
+@derive(Copy, Eq)
+pub struct Matrix {
+    pub kr: f32,
+    pub kb: f32,
+}
+
+pub const BT709: Matrix = Matrix { kr: 0.2126f32, kb: 0.0722f32 }
+pub const BT2020: Matrix = Matrix { kr: 0.2627f32, kb: 0.0593f32 }
+
+@inline
+pub fn matrix_of(code: u8) -> Matrix {
+    if code == MATRIX_BT2020 {
+        BT2020
+    } else {
+        BT709
+    }
+}
+
+/// Converts full-range RGB in `[0, 1]` to `(Y, Cb, Cr)` in `[0, 1]`.
+@inline
+pub fn Matrix.to_ycbcr(m: Matrix, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let y = m.kr * r + (1.0f32 - m.kr - m.kb) * g + m.kb * b
+    let cb = (b - y) / (2.0f32 - 2.0f32 * m.kb) + CHROMA_ZERO
+    let cr = (r - y) / (2.0f32 - 2.0f32 * m.kr) + CHROMA_ZERO
+    (y, cb, cr)
+}
+
+/// Inverse of `Matrix.to_ycbcr`.
+@inline
+pub fn Matrix.to_rgb(m: Matrix, y: f32, cb_in: f32, cr_in: f32) -> (f32, f32, f32) {
+    let cb = cb_in - CHROMA_ZERO
+    let cr = cr_in - CHROMA_ZERO
+    let kg = 1.0f32 - m.kr - m.kb
+    let r = y + (2.0f32 - 2.0f32 * m.kr) * cr
+    let b = y + (2.0f32 - 2.0f32 * m.kb) * cb
+    let g = y - (m.kb * (2.0f32 - 2.0f32 * m.kb) / kg) * cb - (m.kr * (2.0f32 - 2.0f32 * m.kr) / kg) * cr
+    (r, g, b)
+}
+
+@inline
+pub fn clamp01(v: f32) -> f32 {
+    std.f32.min(std.f32.max(v, 0.0f32), 1.0f32)
+}
+
+/// Visible-dimension planar YCbCr image with samples in `[0, 1]`.
+pub struct Image {
+    pub width: u64,
+    pub height: u64,
+    pub chroma_420: bool,
+    pub y: Vec<f32>,
+    pub cb: Vec<f32>,
+    pub cr: Vec<f32>,
+}
+
+@inline
+pub fn Image.plane_size(img: Image, c: u64) -> (u64, u64) {
+    if c != 0u64 && img.chroma_420 {
+        (img.width / 2u64, img.height / 2u64)
+    } else {
+        (img.width, img.height)
+    }
+}
+
+@inline
+pub fn Image.plane_view(img: Image, c: u64) -> [f32] {
+    if c == 0u64 {
+        img.y.view_of()
+    } else if c == 1u64 {
+        img.cb.view_of()
+    } else {
+        img.cr.view_of()
+    }
+}
+
+/// Converts a tightly packed BGRA8 buffer to planar YCbCr (`4:4:4` or `4:2:0` center siting).
+/// Uses `std.simd.f32x8` for 8-pixel vectorized conversion.
+pub fn Image.from_bgra8(px: [u8], w: u64, h: u64, chroma_420: bool, m: Matrix) -> Image {
+    let cw = if chroma_420 { w / 2u64 } else { w }
+    let ch = if chroma_420 { h / 2u64 } else { h }
+    let y_plane: Vec<f32> = Vec.filled<f32>(w * h, 0.0f32)
+    let cb_plane: Vec<f32> = Vec.filled<f32>(cw * ch, 0.0f32)
+    let cr_plane: Vec<f32> = Vec.filled<f32>(cw * ch, 0.0f32)
+
+    let kg = 1.0f32 - m.kr - m.kb
+    let cb_div = 2.0f32 - 2.0f32 * m.kb
+    let cr_div = 2.0f32 - 2.0f32 * m.kr
+    let kr_v = std.simd.f32x8.splat(m.kr)
+    let kg_v = std.simd.f32x8.splat(kg)
+    let kb_v = std.simd.f32x8.splat(m.kb)
+    let div255_v = std.simd.f32x8.splat(255.0f32)
+    let cb_div_v = std.simd.f32x8.splat(cb_div)
+    let cr_div_v = std.simd.f32x8.splat(cr_div)
+    let cz_v = std.simd.f32x8.splat(CHROMA_ZERO)
+
+    let total_px = w * h
+    let y_mut = y_plane.view_of_mut()
+    if !chroma_420 {
+        let cb_mut = cb_plane.view_of_mut()
+        let cr_mut = cr_plane.view_of_mut()
+        let i: u64 = 0u64
+        while i + 8u64 <= total_px {
+            let p = i * 4u64
+            let r_arr: [f32; 8] = [
+                px[p + 2u64].to_f32(),
+                px[p + 6u64].to_f32(),
+                px[p + 10u64].to_f32(),
+                px[p + 14u64].to_f32(),
+                px[p + 18u64].to_f32(),
+                px[p + 22u64].to_f32(),
+                px[p + 26u64].to_f32(),
+                px[p + 30u64].to_f32(),
+            ]
+            let g_arr: [f32; 8] = [
+                px[p + 1u64].to_f32(),
+                px[p + 5u64].to_f32(),
+                px[p + 9u64].to_f32(),
+                px[p + 13u64].to_f32(),
+                px[p + 17u64].to_f32(),
+                px[p + 21u64].to_f32(),
+                px[p + 25u64].to_f32(),
+                px[p + 29u64].to_f32(),
+            ]
+            let b_arr: [f32; 8] = [
+                px[p + 0u64].to_f32(),
+                px[p + 4u64].to_f32(),
+                px[p + 8u64].to_f32(),
+                px[p + 12u64].to_f32(),
+                px[p + 16u64].to_f32(),
+                px[p + 20u64].to_f32(),
+                px[p + 24u64].to_f32(),
+                px[p + 28u64].to_f32(),
+            ]
+            let rv = std.simd.f32x8.div(std.simd.f32x8.from_array(r_arr), div255_v)
+            let gv = std.simd.f32x8.div(std.simd.f32x8.from_array(g_arr), div255_v)
+            let bv = std.simd.f32x8.div(std.simd.f32x8.from_array(b_arr), div255_v)
+            let yv = std.simd.f32x8.add(
+                std.simd.f32x8.add(std.simd.f32x8.mul(kr_v, rv), std.simd.f32x8.mul(kg_v, gv)),
+                std.simd.f32x8.mul(kb_v, bv),
+            )
+            let cbv = std.simd.f32x8.add(std.simd.f32x8.div(std.simd.f32x8.sub(bv, yv), cb_div_v), cz_v)
+            let crv = std.simd.f32x8.add(std.simd.f32x8.div(std.simd.f32x8.sub(rv, yv), cr_div_v), cz_v)
+            std.simd.f32x8.store_slice(yv, mut y_mut, i)
+            std.simd.f32x8.store_slice(cbv, mut cb_mut, i)
+            std.simd.f32x8.store_slice(crv, mut cr_mut, i)
+            i += 8u64
+        }
+        while i < total_px {
+            let p = i * 4u64
+            let r = px[p + 2u64].to_f32() / 255.0f32
+            let g = px[p + 1u64].to_f32() / 255.0f32
+            let b = px[p + 0u64].to_f32() / 255.0f32
+            let ycc = m.to_ycbcr(r, g, b)
+            y_mut[i] = ycc.0
+            cb_mut[i] = ycc.1
+            cr_mut[i] = ycc.2
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i + 8u64 <= total_px {
+            let p = i * 4u64
+            let r_arr: [f32; 8] = [
+                px[p + 2u64].to_f32(),
+                px[p + 6u64].to_f32(),
+                px[p + 10u64].to_f32(),
+                px[p + 14u64].to_f32(),
+                px[p + 18u64].to_f32(),
+                px[p + 22u64].to_f32(),
+                px[p + 26u64].to_f32(),
+                px[p + 30u64].to_f32(),
+            ]
+            let g_arr: [f32; 8] = [
+                px[p + 1u64].to_f32(),
+                px[p + 5u64].to_f32(),
+                px[p + 9u64].to_f32(),
+                px[p + 13u64].to_f32(),
+                px[p + 17u64].to_f32(),
+                px[p + 21u64].to_f32(),
+                px[p + 25u64].to_f32(),
+                px[p + 29u64].to_f32(),
+            ]
+            let b_arr: [f32; 8] = [
+                px[p + 0u64].to_f32(),
+                px[p + 4u64].to_f32(),
+                px[p + 8u64].to_f32(),
+                px[p + 12u64].to_f32(),
+                px[p + 16u64].to_f32(),
+                px[p + 20u64].to_f32(),
+                px[p + 24u64].to_f32(),
+                px[p + 28u64].to_f32(),
+            ]
+            let rv = std.simd.f32x8.div(std.simd.f32x8.from_array(r_arr), div255_v)
+            let gv = std.simd.f32x8.div(std.simd.f32x8.from_array(g_arr), div255_v)
+            let bv = std.simd.f32x8.div(std.simd.f32x8.from_array(b_arr), div255_v)
+            let yv = std.simd.f32x8.add(
+                std.simd.f32x8.add(std.simd.f32x8.mul(kr_v, rv), std.simd.f32x8.mul(kg_v, gv)),
+                std.simd.f32x8.mul(kb_v, bv),
+            )
+            std.simd.f32x8.store_slice(yv, mut y_mut, i)
+            i += 8u64
+        }
+        while i < total_px {
+            let p = i * 4u64
+            let r = px[p + 2u64].to_f32() / 255.0f32
+            let g = px[p + 1u64].to_f32() / 255.0f32
+            let b = px[p + 0u64].to_f32() / 255.0f32
+            y_mut[i] = m.kr * r + kg * g + m.kb * b
+            i += 1u64
+        }
+        // 2x2 center-sited box filter for chroma planes matching Go FromRGB exactly.
+        let cb_mut = cb_plane.view_of_mut()
+        let cr_mut = cr_plane.view_of_mut()
+        for cy in 0u64..ch {
+            let row0 = (2u64 * cy) * w * 4u64
+            let row1 = (2u64 * cy + 1u64) * w * 4u64
+            let c_row = cy * cw
+            for cx in 0u64..cw {
+                let p00 = row0 + (2u64 * cx) * 4u64
+                let p10 = p00 + 4u64
+                let p01 = row1 + (2u64 * cx) * 4u64
+                let p11 = p01 + 4u64
+                let r = px[p00 + 2u64].to_f32() / 255.0f32
+                    + px[p10 + 2u64].to_f32() / 255.0f32
+                    + px[p01 + 2u64].to_f32() / 255.0f32
+                    + px[p11 + 2u64].to_f32() / 255.0f32
+                let g = px[p00 + 1u64].to_f32() / 255.0f32
+                    + px[p10 + 1u64].to_f32() / 255.0f32
+                    + px[p01 + 1u64].to_f32() / 255.0f32
+                    + px[p11 + 1u64].to_f32() / 255.0f32
+                let b = px[p00 + 0u64].to_f32() / 255.0f32
+                    + px[p10 + 0u64].to_f32() / 255.0f32
+                    + px[p01 + 0u64].to_f32() / 255.0f32
+                    + px[p11 + 0u64].to_f32() / 255.0f32
+                let ycc = m.to_ycbcr(r / 4.0f32, g / 4.0f32, b / 4.0f32)
+                cb_mut[c_row + cx] = ycc.1
+                cr_mut[c_row + cx] = ycc.2
+            }
+        }
+    }
+    Image {
+        width: w,
+        height: h,
+        chroma_420,
+        y: y_plane,
+        cb: cb_plane,
+        cr: cr_plane,
+    }
+}
+
+@inline
+priv fn bilinear_sample(p: [f32], w: u64, h: u64, fx: f32, fy: f32) -> f32 {
+    let x0_f = std.f32.floor(fx)
+    let y0_f = std.f32.floor(fy)
+    let x0 = x0_f.to_i64()
+    let y0 = y0_f.to_i64()
+    let tx = fx - x0_f
+    let ty = fy - y0_f
+    let wi = w.to_i64() - 1i64
+    let hi = h.to_i64() - 1i64
+    let rx0 = std.num.clamp(x0, 0i64, wi).to_u64()
+    let rx1 = std.num.clamp(x0 + 1i64, 0i64, wi).to_u64()
+    let ry0 = std.num.clamp(y0, 0i64, hi).to_u64()
+    let ry1 = std.num.clamp(y0 + 1i64, 0i64, hi).to_u64()
+    let top = p[ry0 * w + rx0] * (1.0f32 - tx) + p[ry0 * w + rx1] * tx
+    let bot = p[ry1 * w + rx0] * (1.0f32 - tx) + p[ry1 * w + rx1] * tx
+    top * (1.0f32 - ty) + bot * ty
+}
+
+/// Returns full-range RGB for pixel `(x, y)` with bilinear 4:2:0 chroma upsampling.
+pub fn Image.rgb(img: Image, x: u64, y: u64, m: Matrix) -> (f32, f32, f32) {
+    let y_val = img.y[y * img.width + x]
+    let cb_val: f32 = 0.0f32
+    let cr_val: f32 = 0.0f32
+    if img.chroma_420 {
+        let cw = img.width / 2u64
+        let ch = img.height / 2u64
+        let fx = x.to_f32() * 0.5f32 - 0.25f32
+        let fy = y.to_f32() * 0.5f32 - 0.25f32
+        cb_val = bilinear_sample(img.cb.view_of(), cw, ch, fx, fy)
+        cr_val = bilinear_sample(img.cr.view_of(), cw, ch, fx, fy)
+    } else {
+        let idx = y * img.width + x
+        cb_val = img.cb[idx]
+        cr_val = img.cr[idx]
+    }
+    m.to_rgb(y_val, cb_val, cr_val)
+}
+
+/// Renders `img` to tightly packed BGRA8 (`4 * width * height` bytes).
+pub fn Image.to_bgra8(img: Image, m: Matrix) -> Vec<u8> {
+    let total_px = img.width * img.height
+    let out: Vec<u8> = Vec.zeroed_u8(total_px * 4u64)
+    let out_s = out.view_of_mut()
+    let kg = 1.0f32 - m.kr - m.kb
+    let r_cr = 2.0f32 - 2.0f32 * m.kr
+    let b_cb = 2.0f32 - 2.0f32 * m.kb
+    let g_cb = m.kb * b_cb / kg
+    let g_cr = m.kr * r_cr / kg
+
+    if !img.chroma_420 {
+        let y_v = img.y.view_of()
+        let cb_v = img.cb.view_of()
+        let cr_v = img.cr.view_of()
+        let cz_s = std.simd.f32x8.splat(CHROMA_ZERO)
+        let r_cr_s = std.simd.f32x8.splat(r_cr)
+        let b_cb_s = std.simd.f32x8.splat(b_cb)
+        let g_cb_s = std.simd.f32x8.splat(g_cb)
+        let g_cr_s = std.simd.f32x8.splat(g_cr)
+        let scale255 = std.simd.f32x8.splat(255.0f32)
+        let half = std.simd.f32x8.splat(0.5f32)
+        let i: u64 = 0u64
+        while i + 8u64 <= total_px {
+            let y8 = std.simd.f32x8.load_slice(y_v, i)
+            let cb8 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(cb_v, i), cz_s)
+            let cr8 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(cr_v, i), cz_s)
+            let r8 = std.simd.f32x8.add(y8, std.simd.f32x8.mul(r_cr_s, cr8))
+            let b8 = std.simd.f32x8.add(y8, std.simd.f32x8.mul(b_cb_s, cb8))
+            let g8 = std.simd.f32x8.sub(
+                std.simd.f32x8.sub(y8, std.simd.f32x8.mul(g_cb_s, cb8)),
+                std.simd.f32x8.mul(g_cr_s, cr8),
+            )
+            let ru = std.simd.f32x8.to_u32(std.simd.f32x8.add(
+                std.simd.f32x8.mul(std.simd.f32x8.clamp(r8, 0.0f32, 1.0f32), scale255),
+                half,
+            ))
+            let gu = std.simd.f32x8.to_u32(std.simd.f32x8.add(
+                std.simd.f32x8.mul(std.simd.f32x8.clamp(g8, 0.0f32, 1.0f32), scale255),
+                half,
+            ))
+            let bu = std.simd.f32x8.to_u32(std.simd.f32x8.add(
+                std.simd.f32x8.mul(std.simd.f32x8.clamp(b8, 0.0f32, 1.0f32), scale255),
+                half,
+            ))
+            let ra = std.simd.u32x8.to_array(ru)
+            let ga = std.simd.u32x8.to_array(gu)
+            let ba = std.simd.u32x8.to_array(bu)
+            let base = i * 4u64
+            for lane in 0u64..8u64 {
+                let o = base + lane * 4u64
+                out_s[o + 0u64] = ba[lane].to_u8()
+                out_s[o + 1u64] = ga[lane].to_u8()
+                out_s[o + 2u64] = ra[lane].to_u8()
+                out_s[o + 3u64] = 255u8
+            }
+            i += 8u64
+        }
+        while i < total_px {
+            let rgb = m.to_rgb(y_v[i], cb_v[i], cr_v[i])
+            let o = i * 4u64
+            out_s[o + 0u64] = (clamp01(rgb.2) * 255.0f32 + 0.5f32).to_u8()
+            out_s[o + 1u64] = (clamp01(rgb.1) * 255.0f32 + 0.5f32).to_u8()
+            out_s[o + 2u64] = (clamp01(rgb.0) * 255.0f32 + 0.5f32).to_u8()
+            out_s[o + 3u64] = 255u8
+            i += 1u64
+        }
+    } else {
+        let w = img.width
+        let h = img.height
+        let cw = w / 2u64
+        let ch = h / 2u64
+        let hi = ch.to_i64() - 1i64
+        let wi = cw.to_i64() - 1i64
+        let y_v = img.y.view_of()
+        let cb_v = img.cb.view_of()
+        let cr_v = img.cr.view_of()
+        for y in 0u64..h {
+            let fy = y.to_f32() * 0.5f32 - 0.25f32
+            let y0_f = std.f32.floor(fy)
+            let y0 = y0_f.to_i64()
+            let ty = fy - y0_f
+            let omt_y = 1.0f32 - ty
+            let ry0 = std.num.clamp(y0, 0i64, hi).to_u64() * cw
+            let ry1 = std.num.clamp(y0 + 1i64, 0i64, hi).to_u64() * cw
+            let y_row = y * w
+            for x in 0u64..w {
+                let fx = x.to_f32() * 0.5f32 - 0.25f32
+                let x0_f = std.f32.floor(fx)
+                let x0 = x0_f.to_i64()
+                let tx = fx - x0_f
+                let omt_x = 1.0f32 - tx
+                let rx0 = std.num.clamp(x0, 0i64, wi).to_u64()
+                let rx1 = std.num.clamp(x0 + 1i64, 0i64, wi).to_u64()
+                let cb_top = cb_v[ry0 + rx0] * omt_x + cb_v[ry0 + rx1] * tx
+                let cb_bot = cb_v[ry1 + rx0] * omt_x + cb_v[ry1 + rx1] * tx
+                let cb = cb_top * omt_y + cb_bot * ty - CHROMA_ZERO
+                let cr_top = cr_v[ry0 + rx0] * omt_x + cr_v[ry0 + rx1] * tx
+                let cr_bot = cr_v[ry1 + rx0] * omt_x + cr_v[ry1 + rx1] * tx
+                let cr = cr_top * omt_y + cr_bot * ty - CHROMA_ZERO
+                let yv = y_v[y_row + x]
+                let r = yv + r_cr * cr
+                let b = yv + b_cb * cb
+                let g = yv - g_cb * cb - g_cr * cr
+                let o = (y_row + x) * 4u64
+                out_s[o + 0u64] = (clamp01(b) * 255.0f32 + 0.5f32).to_u8()
+                out_s[o + 1u64] = (clamp01(g) * 255.0f32 + 0.5f32).to_u8()
+                out_s[o + 2u64] = (clamp01(r) * 255.0f32 + 0.5f32).to_u8()
+                out_s[o + 3u64] = 255u8
+            }
+        }
+    }
+    out
+}
+
+/// Computes PSNR (in dB) over the BGR color channels of two BGRA8 pictures.
+pub fn psnr_bgra8(a: [u8], b: [u8]) -> f64 {
+    let limit = std.num.min(a.len(), b.len())
+    let sum: f64 = 0.0f64
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 3u64 < limit {
+        let d0 = a[i].to_f64() - b[i].to_f64()
+        let d1 = a[i + 1u64].to_f64() - b[i + 1u64].to_f64()
+        let d2 = a[i + 2u64].to_f64() - b[i + 2u64].to_f64()
+        sum += d0 * d0 + d1 * d1 + d2 * d2
+        n += 3u64
+        i += 4u64
+    }
+    if sum == 0.0f64 {
+        return std.f64.INFINITY
+    }
+    10.0f64 * std.f64.log10(255.0f64 * 255.0f64 * n.to_f64() / sum)
+}

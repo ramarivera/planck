@@ -1,0 +1,618 @@
+namespace planck.pyrowave
+
+// Pure-Blood PyroWave CPU encoder with single-pass RDO rate control and
+// SIMD-accelerated quantization cost evaluation.
+
+/// Maximum bit-planes dropped from a 32x32 block; dropping `MAX_DROP` removes it.
+pub const MAX_DROP: u64 = 16u64
+pub const NUM_BUCKETS: u64 = 128u64
+priv const MAX_MAG: u32 = 262143u32
+priv const RC_STRIDE: u64 = 17u64
+
+@inline
+priv fn bit_len_u32(v: u32) -> u64 {
+    if v == 0u32 {
+        0u64
+    } else {
+        (32u32 - v.leading_zeros()).to_u64()
+    }
+}
+
+/// Maps added distortion per saved word to a log-scale RDO bucket (~1.5 dB apart).
+@inline
+pub fn rdo_bucket(dd: f32, saving: u64) -> u64 {
+    let ratio = (std.f32.max(dd, 0.0f32) / saving.to_f32()).to_f64()
+    let v: f32 = 60.0f32 + 2.0f32 * std.f64.log2(ratio).to_f32() + 0.5f32
+    if !(v > 0.0f32) {
+        return 0u64
+    }
+    std.f32.min(v, 1000000.0f32).to_u64()
+}
+
+/// Finds the first bucket whose cumulative word savings meet `required`, and the
+/// remaining words needed from that bucket (`-1` when nothing must be dropped).
+pub fn rdo_threshold(hist: [u64], required: i64) -> (i64, u64) {
+    if required <= 0i64 {
+        return (-1i64, 0u64)
+    }
+    let req = required.to_u64()
+    let sum: u64 = 0u64
+    for b in 0u64..hist.len() {
+        let s = hist[b]
+        if sum + s >= req {
+            return (b.to_i64(), req - sum)
+        }
+        sum += s
+    }
+    (hist.len().to_i64(), 0u64)
+}
+
+/// Pure-Blood PyroWave reference encoder with reusable scratch buffers.
+pub struct Encoder {
+    pub layout: Layout,
+    pub matrix: Matrix,
+    pub header: SequenceHeader,
+    pub y_bands: CompBands,
+    pub cb_bands: CompBands,
+    pub cr_bands: CompBands,
+    priv seq: u8,
+    pub drops: Vec<u64>,
+    priv plane_buf: Vec<f32>,
+    // Flat SoA quantization state across all `total_blocks` 32x32 blocks.
+    priv q_abs: Vec<f32>,
+    priv q_neg: Vec<u8>,
+    priv q_v: Vec<u32>,
+    priv q_sub_max: Vec<u32>,
+    priv q_max8: Vec<u32>,
+    priv q_zero_dist: Vec<f32>,
+    priv q_code: Vec<u8>,
+    priv q_scale: Vec<f32>,
+    priv q_rdo: Vec<f32>,
+    priv q_qcode: Vec<u8>,
+    priv rc_saving: Vec<u64>,
+    priv rc_bucket: Vec<u64>,
+}
+
+/// Creates a new `Encoder` for a `width x height` picture.
+pub fn Encoder.new(width: u64, height: u64, chroma_420: bool) -> Encoder fails { Error } {
+    let layout = Layout.new(width, height, chroma_420)?
+    let chroma = if chroma_420 { CHROMA_RES_420 } else { CHROMA_RES_444 }
+    let header = SequenceHeader { width, height, chroma }
+    let y_bands = CompBands.for_component(layout, 0u64)
+    let cb_bands = CompBands.for_component(layout, 1u64)
+    let cr_bands = CompBands.for_component(layout, 2u64)
+    let nb = layout.total_blocks
+    let plane_len = layout.aligned_width * layout.aligned_height
+    Encoder {
+        layout,
+        matrix: BT709,
+        header,
+        y_bands,
+        cb_bands,
+        cr_bands,
+        seq: 0u8,
+        drops: Vec.filled<u64>(nb, 0u64),
+        plane_buf: Vec.filled<f32>(plane_len, 0.0f32),
+        q_abs: Vec.filled<f32>(nb * 1024u64, 0.0f32),
+        q_neg: Vec.zeroed_u8(nb * 1024u64),
+        q_v: Vec.filled<u32>(nb * 1024u64, 0u32),
+        q_sub_max: Vec.filled<u32>(nb * 128u64, 0u32),
+        q_max8: Vec.filled<u32>(nb * 16u64, 0u32),
+        q_zero_dist: Vec.filled<f32>(nb * 16u64, 0.0f32),
+        q_code: Vec.zeroed_u8(nb * 16u64),
+        q_scale: Vec.filled<f32>(nb * 16u64, 0.0f32),
+        q_rdo: Vec.filled<f32>(nb, 0.0f32),
+        q_qcode: Vec.zeroed_u8(nb),
+        rc_saving: Vec.filled<u64>(nb * RC_STRIDE, 0u64),
+        rc_bucket: Vec.filled<u64>(nb * RC_STRIDE, 0u64),
+    }
+}
+
+priv fn pad_and_shift_plane(
+    src: [f32], iw: u64, ih: u64,
+    mut dst: [f32], pw: u64, ph: u64,
+) requires iw >= 1u64 && ih >= 1u64 && iw * ih <= src.len && pw * ph <= dst.len {
+    let half = std.simd.f32x8.splat(0.5f32)
+    for y in 0u64..ph {
+        let sy = std.num.min(y, ih - 1u64) * iw
+        let dy = y * pw
+        let x: u64 = 0u64
+        while x + 8u64 <= iw {
+            let v = std.simd.f32x8.sub(std.simd.f32x8.load_slice(src, sy + x), half)
+            std.simd.f32x8.store_slice(v, mut dst, dy + x)
+            x += 8u64
+        }
+        while x < iw {
+            dst[dy + x] = src[sy + x] - 0.5f32
+            x += 1u64
+        }
+        let edge = src[sy + iw - 1u64] - 0.5f32
+        while x < pw {
+            dst[dy + x] = edge
+            x += 1u64
+        }
+    }
+}
+
+priv fn transform_component(
+    src: [f32], iw: u64, ih: u64,
+    pw: u64, ph: u64, first: u64,
+    mut plane_buf: [f32],
+    mut comp: CompBands,
+) {
+    pad_and_shift_plane(src, iw, ih, mut plane_buf, pw, ph)
+    let w = pw
+    let h = ph
+    if first == 0u64 {
+        forward_2d_level(plane_buf, w, h, mut comp.l0)
+        w = w / 2u64
+        h = h / 2u64
+        forward_2d_level(comp.l0.ll.view_of(), w, h, mut comp.l1)
+    } else {
+        forward_2d_level(plane_buf, w, h, mut comp.l1)
+    }
+    w = w / 2u64
+    h = h / 2u64
+    forward_2d_level(comp.l1.ll.view_of(), w, h, mut comp.l2)
+    w = w / 2u64
+    h = h / 2u64
+    forward_2d_level(comp.l2.ll.view_of(), w, h, mut comp.l3)
+    w = w / 2u64
+    h = h / 2u64
+    forward_2d_level(comp.l3.ll.view_of(), w, h, mut comp.l4)
+}
+
+/// Runs clamp-to-edge padding, `-0.5` DC shift, and 5-level forward CDF 9/7 DWT
+/// on all three components of `img`.
+pub fn Encoder.transform(mut e: Encoder, img: Image) {
+    let y_ps = e.layout.plane_size(0u64)
+    let y_is = img.plane_size(0u64)
+    let y_first = e.layout.first_level(0u64)
+    let pbuf0 = e.plane_buf.view_of_mut()
+    transform_component(img.y.view_of(), y_is.0, y_is.1, y_ps.0, y_ps.1, y_first, mut pbuf0, mut e.y_bands)
+
+    let cb_ps = e.layout.plane_size(1u64)
+    let cb_is = img.plane_size(1u64)
+    let cb_first = e.layout.first_level(1u64)
+    let pbuf1 = e.plane_buf.view_of_mut()
+    transform_component(img.cb.view_of(), cb_is.0, cb_is.1, cb_ps.0, cb_ps.1, cb_first, mut pbuf1, mut e.cb_bands)
+
+    let cr_ps = e.layout.plane_size(2u64)
+    let cr_is = img.plane_size(2u64)
+    let cr_first = e.layout.first_level(2u64)
+    let pbuf2 = e.plane_buf.view_of_mut()
+    transform_component(img.cr.view_of(), cr_is.0, cr_is.1, cr_ps.0, cr_ps.1, cr_first, mut pbuf2, mut e.cr_bands)
+}
+
+@inline
+priv fn comp_band_view(comp: CompBands, level: u64, kind: u64) -> [f32] {
+    if level == 0u64 {
+        if kind == 0u64 { comp.l0.ll.view_of() }
+        else if kind == 1u64 { comp.l0.hl.view_of() }
+        else if kind == 2u64 { comp.l0.lh.view_of() }
+        else { comp.l0.hh.view_of() }
+    } else if level == 1u64 {
+        if kind == 0u64 { comp.l1.ll.view_of() }
+        else if kind == 1u64 { comp.l1.hl.view_of() }
+        else if kind == 2u64 { comp.l1.lh.view_of() }
+        else { comp.l1.hh.view_of() }
+    } else if level == 2u64 {
+        if kind == 0u64 { comp.l2.ll.view_of() }
+        else if kind == 1u64 { comp.l2.hl.view_of() }
+        else if kind == 2u64 { comp.l2.lh.view_of() }
+        else { comp.l2.hh.view_of() }
+    } else if level == 3u64 {
+        if kind == 0u64 { comp.l3.ll.view_of() }
+        else if kind == 1u64 { comp.l3.hl.view_of() }
+        else if kind == 2u64 { comp.l3.lh.view_of() }
+        else { comp.l3.hh.view_of() }
+    } else {
+        if kind == 0u64 { comp.l4.ll.view_of() }
+        else if kind == 1u64 { comp.l4.hl.view_of() }
+        else if kind == 2u64 { comp.l4.lh.view_of() }
+        else { comp.l4.hh.view_of() }
+    }
+}
+
+priv fn Encoder.quantize_block(mut e: Encoder, bi: u64, band: Band) {
+    let local = bi - band.first_block
+    let bx = local % band.blocks_x
+    let by = local / band.blocks_x
+    let coefs = if band.component == 0u64 {
+        comp_band_view(e.y_bands, band.level, band.kind)
+    } else if band.component == 1u64 {
+        comp_band_view(e.cb_bands, band.level, band.kind)
+    } else {
+        comp_band_view(e.cr_bands, band.level, band.kind)
+    }
+    let qres = quant_resolution(band.level, band.component, band.kind)
+    let rdo = rdo_scale(band.level, band.component, band.kind, e.layout.chroma_420)
+    let qcode = encode_quant(1.0f32 / qres)
+    e.q_rdo[bi] = rdo
+    e.q_qcode[bi] = qcode
+
+    let abs_s = e.q_abs.view_of_mut()
+    let neg_s = e.q_neg.view_of_mut()
+    let v_s = e.q_v.view_of_mut()
+    let sub_s = e.q_sub_max.view_of_mut()
+    let max8_s = e.q_max8.view_of_mut()
+    let zd_s = e.q_zero_dist.view_of_mut()
+    let code_s = e.q_code.view_of_mut()
+    let scale_s = e.q_scale.view_of_mut()
+
+    let base_coef = bi * 1024u64
+    let base_sub = bi * 128u64
+    let base_blk = bi * 16u64
+    let bw = band.width
+    let bh = band.height
+
+    for j in 0u64..16u64 {
+        let j_coef = base_coef + j * 64u64
+        let ox = bx * 32u64 + (j & 3u64) * 8u64
+        let oy = by * 32u64 + (j >> 2u64) * 8u64
+        let m: f32 = 0.0f32
+        let zd: f32 = 0.0f32
+        let full_inside = ox + 8u64 <= bw && oy + 8u64 <= bh
+        if full_inside {
+            for i in 0u64..64u64 {
+                let gx = ox + UNSWIZZLE_X[i].to_u64()
+                let gy = oy + UNSWIZZLE_Y[i].to_u64()
+                let c = coefs[gy * bw + gx]
+                let ac = std.f32.abs(c)
+                abs_s[j_coef + i] = ac
+                neg_s[j_coef + i] = if c < 0.0f32 { 1u8 } else { 0u8 }
+                let scaled = ac * qres
+                if scaled > m {
+                    m = scaled
+                }
+                zd += ac * ac * rdo
+            }
+        } else {
+            for i in 0u64..64u64 {
+                let gx = ox + UNSWIZZLE_X[i].to_u64()
+                let gy = oy + UNSWIZZLE_Y[i].to_u64()
+                let c: f32 = if gx < bw && gy < bh { coefs[gy * bw + gx] } else { 0.0f32 }
+                let ac = std.f32.abs(c)
+                abs_s[j_coef + i] = ac
+                neg_s[j_coef + i] = if c < 0.0f32 { 1u8 } else { 0u8 }
+                let scaled = ac * qres
+                if scaled > m {
+                    m = scaled
+                }
+                zd += ac * ac * rdo
+            }
+        }
+        let qc = quant_code_8x8(m)
+        let code = qc.0
+        let qs = qc.1
+        code_s[base_blk + j] = code
+        scale_s[base_blk + j] = qres * qs
+        zd_s[base_blk + j] = zd
+
+        let qres_v = std.simd.f32x8.splat(qres)
+        let qs_v = std.simd.f32x8.splat(qs)
+        let max_mag_v = std.simd.u32x8.splat(MAX_MAG)
+        let m8: u32 = 0u32
+        for s in 0u64..8u64 {
+            let s_off = j_coef + s * 8u64
+            let a8 = std.simd.f32x8.load_slice(abs_s, s_off)
+            // Exact evaluation order matching Go: (absCoef * qres) * qs
+            let prod = std.simd.f32x8.mul(std.simd.f32x8.mul(a8, qres_v), qs_v)
+            let q8 = std.simd.u32x8.min(std.simd.f32x8.to_u32(prod), max_mag_v)
+            std.simd.u32x8.store_slice(q8, mut v_s, s_off)
+            let sm = std.simd.u32x8.reduce_max(q8)
+            sub_s[base_sub + j * 8u64 + s] = sm
+            if sm > m8 {
+                m8 = sm
+            }
+        }
+        max8_s[base_blk + j] = m8
+    }
+}
+
+priv fn Encoder.block_cost(e: Encoder, bi: u64, drop_in: u64) -> (u64, f32) {
+    let qcode = e.q_qcode[bi]
+    let max_valid_drop = (qcode >> 3u8).to_u64()
+    let drop = if drop_in > max_valid_drop { MAX_DROP } else { drop_in }
+    let drop_u32 = drop.to_u32()
+    let step_f = (1u32 << drop_u32).to_f32()
+    let step_v = std.simd.f32x8.splat(step_f)
+    let half_v = std.simd.f32x8.splat(0.5f32)
+    let zero_f = std.simd.f32x8.splat(0.0f32)
+    let zero_u = std.simd.u32x8.splat(0u32)
+    let shift_v = std.simd.u32x8.splat(drop_u32)
+    let rdo = e.q_rdo[bi]
+    let rdo_v = std.simd.f32x8.splat(rdo)
+
+    let base_coef = bi * 1024u64
+    let base_sub = bi * 128u64
+    let base_blk = bi * 16u64
+    let abs_v = e.q_abs.view_of()
+    let qv_v = e.q_v.view_of()
+    let sub_v = e.q_sub_max.view_of()
+    let max8_v = e.q_max8.view_of()
+    let zd_v = e.q_zero_dist.view_of()
+    let scale_v = e.q_scale.view_of()
+
+    let n: u64 = 0u64
+    let planes: u64 = 0u64
+    let signs: u64 = 0u64
+    let dist: f32 = 0.0f32
+
+    for j in 0u64..16u64 {
+        let m = max8_v[base_blk + j] >> drop_u32
+        if m == 0u32 {
+            dist += zd_v[base_blk + j]
+            continue
+        }
+        let bl = bit_len_u32(m)
+        let qbits: u64 = if bl > 3u64 { bl - 3u64 } else { 0u64 }
+        let qbits_u32 = qbits.to_u32()
+        n += 1u64
+        let j_sub = base_sub + j * 8u64
+        for s in 0u64..8u64 {
+            planes += qbits + bit_len_u32((sub_v[j_sub + s] >> drop_u32) >> qbits_u32)
+        }
+        let inv_v = std.simd.f32x8.splat(1.0f32 / scale_v[base_blk + j])
+        let d_acc = zero_f
+        let j_coef = base_coef + j * 64u64
+        for s in 0u64..8u64 {
+            let off = j_coef + s * 8u64
+            let vv = std.simd.u32x8.load_slice(qv_v, off)
+            let vq = vv >> shift_v
+            let nz = vq != zero_u
+            signs += std.simd.boolx8.bitmask(nz).popcount().to_u64()
+            let vq_f = std.simd.u32x8.to_f32(vq)
+            let rec_nz = std.simd.f32x8.mul(
+                std.simd.f32x8.mul(std.simd.f32x8.add(vq_f, half_v), step_v),
+                inv_v,
+            )
+            let rec = std.simd.f32x8.select(nz, rec_nz, zero_f)
+            let ac = std.simd.f32x8.load_slice(abs_v, off)
+            let diff = std.simd.f32x8.sub(ac, rec)
+            let d2 = std.simd.f32x8.mul(std.simd.f32x8.mul(diff, diff), rdo_v)
+            d_acc = std.simd.f32x8.add(d_acc, d2)
+        }
+        dist += std.simd.f32x8.reduce_add(d_acc)
+    }
+    if n == 0u64 {
+        return (0u64, dist)
+    }
+    let words = 2u64 + (3u64 * n + planes + (signs + 7u64) / 8u64 + 3u64) / 4u64
+    (words, dist)
+}
+
+priv fn compute_rc_steps(
+    words: [u64; 17],
+    dist: [f32; 17],
+    mut saving_out: [u64],
+    mut bucket_out: [u64],
+    base: u64,
+) {
+    saving_out[base] = 0u64
+    bucket_out[base] = 0u64
+    let last: u64 = 0u64
+    for i in 1u64..=MAX_DROP {
+        let sav: u64 = 0u64
+        let b: u64 = 0u64
+        if words[last] > words[i] {
+            let s = words[last] - words[i]
+            sav = words[i - 1u64] - words[i]
+            b = rdo_bucket(dist[i] - dist[last], s)
+        }
+        let max_b = NUM_BUCKETS - 1u64 - MAX_DROP + i
+        if b > max_b {
+            b = max_b
+        }
+        let min_b = bucket_out[base + i - 1u64] + 1u64
+        if b < min_b {
+            b = min_b
+        }
+        saving_out[base + i] = sav
+        bucket_out[base + i] = b
+        if sav > 0u64 {
+            last = i
+        }
+    }
+}
+
+priv fn Encoder.pack_block(e: Encoder, mut out: std.bytes.Bytes, bi: u64, drop: u64) {
+    let qcode = e.q_qcode[bi]
+    if drop > (qcode >> 3u8).to_u64() || drop >= MAX_DROP {
+        return
+    }
+    let drop_u32 = drop.to_u32()
+    let base_coef = bi * 1024u64
+    let base_sub = bi * 128u64
+    let base_blk = bi * 16u64
+    let max8_v = e.q_max8.view_of()
+    let sub_v = e.q_sub_max.view_of()
+    let qv_v = e.q_v.view_of()
+    let neg_v = e.q_neg.view_of()
+    let code_v = e.q_code.view_of()
+
+    // Compute exact ballot, active 8x8 count, plane count, and sign count directly.
+    let ballot: u16 = 0u16
+    let n: u64 = 0u64
+    let total_planes: u64 = 0u64
+    let sign_buf: [u8; 128] = [0u8; 128]
+    let sign_count: u64 = 0u64
+    let cws: [u16; 16] = [0u16; 16]
+    let qss: [u8; 16] = [0u8; 16]
+    let active_j: [u64; 16] = [0u64; 16]
+    let active_qbits: [u64; 16] = [0u64; 16]
+    let active_codes: [u8; 128] = [0u8; 128]
+
+    for j in 0u64..16u64 {
+        let m = max8_v[base_blk + j] >> drop_u32
+        if m == 0u32 {
+            continue
+        }
+        ballot = ballot | (1u16 << j.to_u16())
+        let bl = bit_len_u32(m)
+        let qbits: u64 = if bl > 3u64 { bl - 3u64 } else { 0u64 }
+        let qbits_u32 = qbits.to_u32()
+        let cw: u16 = 0u16
+        let j_sub = base_sub + j * 8u64
+        for s in 0u64..8u64 {
+            let cs = bit_len_u32((sub_v[j_sub + s] >> drop_u32) >> qbits_u32)
+            active_codes[n * 8u64 + s] = cs.to_u8()
+            cw = cw | (cs.to_u16() << (2u64 * s).to_u16())
+            total_planes += qbits + cs
+        }
+        cws[n] = cw
+        qss[n] = qbits.to_u8() | (code_v[base_blk + j] << 4u8)
+        active_j[n] = j
+        active_qbits[n] = qbits
+        let j_coef = base_coef + j * 64u64
+        for i in 0u64..64u64 {
+            if (qv_v[j_coef + i] >> drop_u32) != 0u32 {
+                if neg_v[j_coef + i] != 0u8 {
+                    let byte_i = sign_count >> 3u64
+                    let bit_i = (sign_count & 7u64).to_u8()
+                    sign_buf[byte_i] = sign_buf[byte_i] | (1u8 << bit_i)
+                }
+                sign_count += 1u64
+            }
+        }
+        n += 1u64
+    }
+    if n == 0u64 {
+        return
+    }
+    let words = 2u64 + (3u64 * n + total_planes + (sign_count + 7u64) / 8u64 + 3u64) / 4u64
+    let byte_len = 4u64 * words
+    let start = out.len()
+    out.resize(start + byte_len, 0u8)
+    let rec = out.slice_mut(start, start + byte_len)
+    let hdr = BlockHeader {
+        ballot,
+        payload_words: words,
+        sequence: e.seq,
+        quant_code: qcode - (drop << 3u64).to_u8(),
+        block_index: bi,
+    }
+    hdr.put(mut rec, 0u64)
+    for k in 0u64..n {
+        std.bytes.store_u16_le_slice(mut rec, 8u64 + 2u64 * k, cws[k])
+        rec[8u64 + 2u64 * n + k] = qss[k]
+    }
+    let plane_off = 8u64 + 3u64 * n
+    for k in 0u64..n {
+        let j = active_j[k]
+        let qbits = active_qbits[k]
+        let j_coef = base_coef + j * 64u64
+        for s in 0u64..8u64 {
+            let np = qbits + active_codes[k * 8u64 + s].to_u64()
+            let s_off = j_coef + s * 8u64
+            let v0 = qv_v[s_off + 0u64] >> drop_u32
+            let v1 = qv_v[s_off + 1u64] >> drop_u32
+            let v2 = qv_v[s_off + 2u64] >> drop_u32
+            let v3 = qv_v[s_off + 3u64] >> drop_u32
+            let v4 = qv_v[s_off + 4u64] >> drop_u32
+            let v5 = qv_v[s_off + 5u64] >> drop_u32
+            let v6 = qv_v[s_off + 6u64] >> drop_u32
+            let v7 = qv_v[s_off + 7u64] >> drop_u32
+            for step in 0u64..np {
+                let pl = (np - 1u64 - step).to_u32()
+                let b: u8 = ((v0 >> pl) & 1u32).to_u8()
+                    | (((v1 >> pl) & 1u32).to_u8() << 1u8)
+                    | (((v2 >> pl) & 1u32).to_u8() << 2u8)
+                    | (((v3 >> pl) & 1u32).to_u8() << 3u8)
+                    | (((v4 >> pl) & 1u32).to_u8() << 4u8)
+                    | (((v5 >> pl) & 1u32).to_u8() << 5u8)
+                    | (((v6 >> pl) & 1u32).to_u8() << 6u8)
+                    | (((v7 >> pl) & 1u32).to_u8() << 7u8)
+                rec[plane_off] = b
+                plane_off += 1u64
+            }
+        }
+    }
+    let sign_bytes = (sign_count + 7u64) / 8u64
+    for i in 0u64..sign_bytes {
+        rec[plane_off + i] = sign_buf[i]
+    }
+}
+
+/// Encodes `img` within approximately `budget` bytes of block records, writing into `out`.
+pub fn Encoder.encode_into(mut e: Encoder, img: Image, budget: u64, mut out: std.bytes.Bytes) {
+    e.transform(img)
+    let nb = e.layout.total_blocks
+    let hist: [u64; 128] = [0u64; 128]
+    let consumed: u64 = 0u64
+
+    for band_idx in 0u64..e.layout.bands.len() {
+        let band = e.layout.bands[band_idx]
+        let b_end = band.first_block + band.blocks()
+        for bi in band.first_block..b_end {
+            e.quantize_block(bi, band)
+            let words: [u64; 17] = [0u64; 17]
+            let dist: [f32; 17] = [0.0f32; 17]
+            let max_valid = (e.q_qcode[bi] >> 3u8).to_u64()
+            let limit = std.num.min(max_valid, MAX_DROP)
+            for d in 0u64..=limit {
+                let c = e.block_cost(bi, d)
+                words[d] = c.0
+                dist[d] = c.1
+            }
+            if limit < MAX_DROP {
+                let c_drop = e.block_cost(bi, MAX_DROP)
+                for d in (limit + 1u64)..=MAX_DROP {
+                    words[d] = c_drop.0
+                    dist[d] = c_drop.1
+                }
+            }
+            let base = bi * RC_STRIDE
+            {
+                let sav_s = e.rc_saving.view_of_mut()
+                let bkt_s = e.rc_bucket.view_of_mut()
+                compute_rc_steps(words, dist, mut sav_s, mut bkt_s, base)
+            }
+            consumed += words[0u64]
+            for i in 1u64..=MAX_DROP {
+                let bkt = e.rc_bucket[base + i]
+                hist[bkt] += e.rc_saving[base + i]
+            }
+        }
+    }
+
+    let required = consumed.to_i64() - (budget / 4u64).to_i64()
+    let thr = rdo_threshold(hist, required)
+    let threshold = thr.0
+    let remaining = thr.1
+    let counter: u64 = 0u64
+    for bi in 0u64..nb {
+        let drop: u64 = 0u64
+        let base = bi * RC_STRIDE
+        for i in 1u64..=MAX_DROP {
+            let sav = e.rc_saving[base + i]
+            if sav == 0u64 {
+                continue
+            }
+            let bkt = e.rc_bucket[base + i].to_i64()
+            if bkt < threshold {
+                drop = i
+            } else if bkt == threshold {
+                if counter < remaining {
+                    drop = i
+                }
+                counter += sav
+            }
+        }
+        e.drops[bi] = drop
+    }
+
+    e.header = SequenceHeader { sequence: e.seq, ..e.header }
+    out.clear()
+    for bi in 0u64..nb {
+        e.pack_block(mut out, bi, e.drops[bi])
+    }
+    e.seq = (e.seq + 1u8) & 7u8
+}
+
+/// Encodes `img` within `budget` bytes and returns an owned buffer of block records.
+pub fn Encoder.encode(mut e: Encoder, img: Image, budget: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(budget + 4096u64)
+    e.encode_into(img, budget, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}

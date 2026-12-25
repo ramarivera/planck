@@ -1,0 +1,586 @@
+namespace planck.pyrowave
+
+// Transport chunk packetizer and validated record parser.
+// Every chunk begins with the frame's SequenceHeader and holds whole 32-bit
+// aligned records within its first `(chunk_len & ~3)` bytes; a zero word ends it.
+
+/// Minimum chunk size leaving room for the sequence header and the largest 8x8 block.
+pub const MIN_CHUNK_LEN: u64 = 256u64
+
+/// Target data shards per slice, leaving parity headroom under the 255-shard RS cap.
+pub const MAX_SLICE_CHUNKS: u64 = 192u64
+
+pub const MAX_SLICES: u64 = 16u64
+pub const MAX_SHARDS: u64 = 255u64
+priv const SPLIT_MIN: u64 = 64u64
+
+/// Zero-allocation metadata returned by `Packer.pack_into`.
+@derive(Eq)
+pub struct PackInfo {
+    pub data_len: u64,
+    pub slice_ends: [u64; 16],
+    pub slice_count: u64,
+    /// Number of leading slices holding levels 4 and 3.
+    pub critical: u64,
+    pub chunks: u64,
+}
+
+/// Owned packed frame returned by `Packer.pack`.
+pub struct Packed {
+    pub data: Vec<u8>,
+    pub slice_ends: Vec<u64>,
+    pub critical: u64,
+    pub chunks: u64,
+}
+
+/// Arranges encoder block records into fixed-size transport chunks and slices.
+/// Allocates only in `Packer.new`; `pack_into` performs zero heap allocations
+/// when `dst` has sufficient capacity.
+pub struct Packer {
+    pub layout: Layout,
+    pub chunk_len: u64,
+    priv cap: u64,
+    priv offsets: Vec<i32>,
+}
+
+/// Creates a chunk packer for `layout` and `chunk_len`.
+pub fn Packer.new(move layout: Layout, chunk_len: u64) -> Packer fails { Error } {
+    if chunk_len < MIN_CHUNK_LEN {
+        fail .ChunkTooSmall { chunk_len }
+    }
+    let total = layout.total_blocks
+    Packer {
+        layout,
+        chunk_len,
+        cap: (chunk_len >> 2u64) << 2u64,
+        offsets: Vec.filled<i32>(total, -1i32),
+    }
+}
+
+/// Largest possible packed frame in bytes.
+@inline
+pub fn Packer.max_frame_len(p: Packer) -> u64 {
+    MAX_SLICES * MAX_SHARDS * p.chunk_len
+}
+
+/// Estimated non-payload overhead share of chunk bytes (headers, tail, split records).
+@inline
+pub fn Packer.overhead(p: Packer) -> f64 {
+    (p.chunk_len - p.cap + 8u64).to_f64() / p.chunk_len.to_f64() + 0.025f64
+}
+
+priv struct ChunkWriter {
+    priv chunk_len: u64,
+    priv cap: u64,
+    priv seq: SequenceHeader,
+    priv start: u64,
+    priv used: u64,
+    priv chunks: u64,
+}
+
+@inline
+priv fn ChunkWriter.open(mut w: ChunkWriter, mut dst: std.bytes.Bytes) {
+    let start = dst.len()
+    let new_len = start + w.chunk_len
+    dst.resize(new_len, 0u8)
+    let hdr_slice = dst.slice_mut(start, start + 8u64)
+    w.seq.put(mut hdr_slice, 0u64)
+    w.start = start
+    w.used = 8u64
+    w.chunks += 1u64
+}
+
+@inline
+priv fn ChunkWriter.close(mut w: ChunkWriter) {
+    w.used = 0u64
+}
+
+@inline
+priv fn ChunkWriter.free(w: ChunkWriter) -> u64 {
+    if w.used == 0u64 {
+        0u64
+    } else {
+        w.cap - w.used
+    }
+}
+
+/// Reserves `n` bytes in the open chunk (opening a new chunk if needed) and returns its offset in `dst`.
+@inline
+priv fn ChunkWriter.room_offset(mut w: ChunkWriter, mut dst: std.bytes.Bytes, n: u64) -> u64 {
+    if w.used == 0u64 || w.used + n > w.cap {
+        w.close()
+        w.open(mut dst)
+    }
+    let off = w.start + w.used
+    w.used += n
+    off
+}
+
+/// Counts nonzero coefficients (sign bits) of one 8x8 block whose planes start at `rec[off..]`.
+priv fn sign_count(rec: [u8], off: u64, cw: u16, qs: u8) -> Option<u64> {
+    let n: u64 = 0u64
+    let cur = off
+    for sb in 0u64..8u64 {
+        let np = subblock_planes(cw, qs, sb)
+        if cur + np > rec.len() {
+            return .None
+        }
+        let acc: u8 = 0u8
+        for i in 0u64..np {
+            acc = acc | rec[cur + i]
+        }
+        n += acc.popcount().to_u64()
+        cur += np
+    }
+    .Some(n)
+}
+
+@inline
+priv fn record_len(n: u64, planes: u64, signs: u64) -> u64 {
+    let raw = 8u64 + 3u64 * n + planes + (signs + 7u64) / 8u64
+    ((raw + 3u64) >> 2u64) << 2u64
+}
+
+/// Copies `n` LSB-first bits starting at bit `src_bit` of `src[src_base..]` into `dst[dst_off..]`.
+priv fn copy_bits(
+    mut dst: [u8],
+    dst_off: u64,
+    src: [u8],
+    src_base: u64,
+    src_bit: u64,
+    n: u64,
+) {
+    if n == 0u64 {
+        return
+    }
+    let sb = src_base + (src_bit >> 3u64)
+    let sh = (src_bit & 7u64).to_u8()
+    let nbytes = (n + 7u64) / 8u64
+    if sh == 0u8 {
+        for i in 0u64..nbytes {
+            dst[dst_off + i] = src[sb + i]
+        }
+    } else {
+        let rsh = 8u8 - sh
+        for i in 0u64..nbytes {
+            let v: u8 = src[sb + i] >> sh
+            if sb + i + 1u64 < src.len() {
+                v = v | (src[sb + i + 1u64] << rsh)
+            }
+            dst[dst_off + i] = v
+        }
+    }
+    let rem = (n & 7u64).to_u8()
+    if rem != 0u8 {
+        let mask: u8 = (1u8 << rem) - 1u8
+        dst[dst_off + nbytes - 1u64] = dst[dst_off + nbytes - 1u64] & mask
+    }
+}
+
+priv fn ChunkWriter.split_record(
+    mut w: ChunkWriter,
+    mut dst: std.bytes.Bytes,
+    rec: [u8],
+    h: BlockHeader,
+) fails { Error } {
+    let nb = h.ballot.popcount().to_u64()
+    let idx: [u64; 16] = [0u64; 16]
+    let planes: [u64; 16] = [0u64; 16]
+    let cws: [u16; 16] = [0u16; 16]
+    let qss: [u8; 16] = [0u8; 16]
+    let pt: u64 = 0u64
+    let k: u64 = 0u64
+    for b in 0u64..16u64 {
+        if (h.ballot & (1u16 << b.to_u16())) == 0u16 {
+            continue
+        }
+        idx[k] = b
+        let cw = std.bytes.load_u16_le(rec, 8u64 + 2u64 * k)
+        let qs = rec[8u64 + 2u64 * nb + k]
+        cws[k] = cw
+        qss[k] = qs
+        let p_sum: u64 = 0u64
+        for sb in 0u64..8u64 {
+            p_sum += subblock_planes(cw, qs, sb)
+        }
+        planes[k] = p_sum
+        pt += p_sum
+        k += 1u64
+    }
+    let plane_base = 8u64 + 3u64 * nb
+    let sign_base = plane_base + pt
+    if sign_base > rec.len() {
+        fail .MalformedBlock { block_index: h.block_index }
+    }
+    let sign_avail = (rec.len() - sign_base) * 8u64
+    let plane_off: u64 = 0u64
+    let sign_off: u64 = 0u64
+    let first: u64 = 0u64
+    while first < nb {
+        let room = w.free()
+        if room < SPLIT_MIN {
+            w.close()
+            room = w.cap - 8u64
+        }
+        let last = nb
+        let p_len = pt - plane_off
+        let s_len = sign_avail - sign_off
+        if record_len(nb - first, p_len, s_len) > room {
+            last = first
+            p_len = 0u64
+            s_len = 0u64
+            while last < nb {
+                let sc_opt = sign_count(rec, plane_base + plane_off + p_len, cws[last], qss[last])
+                let .Some(sc) = sc_opt else {
+                    fail .MalformedBlock { block_index: h.block_index }
+                }
+                if record_len(last - first + 1u64, p_len + planes[last], s_len + sc) > room {
+                    break
+                }
+                p_len += planes[last]
+                s_len += sc
+                last += 1u64
+            }
+        }
+        if last == first {
+            if w.free() == w.cap - 8u64 || room == w.cap - 8u64 {
+                fail .BlockTooLargeForChunk {
+                    block_index: h.block_index,
+                    chunk_len: w.chunk_len,
+                }
+            }
+            w.close()
+            continue
+        }
+        let n = last - first
+        let size = record_len(n, p_len, s_len)
+        let out_off = w.room_offset(mut dst, size)
+        let ballot: u16 = 0u16
+        for i in first..last {
+            ballot = ballot | (1u16 << idx[i].to_u16())
+        }
+        let out_hdr = BlockHeader {
+            ballot,
+            payload_words: size / 4u64,
+            sequence: h.sequence,
+            quant_code: h.quant_code,
+            block_index: h.block_index,
+        }
+        {
+            let out_s = dst.slice_mut(out_off, out_off + size)
+            for z in 0u64..size {
+                out_s[z] = 0u8
+            }
+            out_hdr.put(mut out_s, 0u64)
+            let cw_src = 8u64 + 2u64 * first
+            for i in 0u64..(2u64 * n) {
+                out_s[8u64 + i] = rec[cw_src + i]
+            }
+            let qs_src = 8u64 + 2u64 * nb + first
+            for i in 0u64..n {
+                out_s[8u64 + 2u64 * n + i] = rec[qs_src + i]
+            }
+            let pl_src = plane_base + plane_off
+            for i in 0u64..p_len {
+                out_s[8u64 + 3u64 * n + i] = rec[pl_src + i]
+            }
+            if s_len > 0u64 {
+                copy_bits(mut out_s, 8u64 + 3u64 * n + p_len, rec, sign_base, sign_off, s_len)
+            }
+        }
+        plane_off += p_len
+        sign_off += s_len
+        first = last
+    }
+}
+
+priv fn ChunkWriter.write_record(
+    mut w: ChunkWriter,
+    mut dst: std.bytes.Bytes,
+    payload: [u8],
+    off: u64,
+) fails { Error } {
+    let h = BlockHeader.parse(payload, off)
+    let n = 4u64 * h.payload_words
+    if n <= w.free() || (n <= w.cap - 8u64 && w.free() < SPLIT_MIN) {
+        let out_off = w.room_offset(mut dst, n)
+        dst.copy_from_slice(out_off, payload, off, n)
+        return
+    }
+    w.split_record(mut dst, payload[off..(off + n)], h)?
+}
+
+priv fn Packer.build_slices(p: Packer, data_len: u64, chunks: u64, critical: u64) -> PackInfo fails { Error } {
+    let rest = chunks - critical
+    let cs = (critical + MAX_SLICE_CHUNKS - 1u64) / MAX_SLICE_CHUNKS
+    let rs = (rest + MAX_SLICE_CHUNKS - 1u64) / MAX_SLICE_CHUNKS
+    if cs + rs > MAX_SLICES {
+        if cs >= MAX_SLICES {
+            fail .TooLarge
+        }
+        rs = MAX_SLICES - cs
+        if rs < 1u64 || (rest + rs - 1u64) / rs > MAX_SHARDS - 1u64 {
+            fail .TooLarge
+        }
+    }
+    let slice_ends: [u64; 16] = [0u64; 16]
+    let sc: u64 = 0u64
+    for i in 0u64..cs {
+        slice_ends[sc] = (critical * (i + 1u64) / cs) * p.chunk_len
+        sc += 1u64
+    }
+    for i in 0u64..rs {
+        slice_ends[sc] = (critical + rest * (i + 1u64) / rs) * p.chunk_len
+        sc += 1u64
+    }
+    PackInfo {
+        data_len,
+        slice_ends,
+        slice_count: sc,
+        critical: cs,
+        chunks,
+    }
+}
+
+/// Packs block records into `dst` (cleared first, reused without heap allocations
+/// when capacity suffices). `payload` may contain records in any order.
+pub fn Packer.pack_into(
+    mut p: Packer,
+    mut dst: std.bytes.Bytes,
+    seq: SequenceHeader,
+    payload: [u8],
+) -> PackInfo fails { Error } {
+    let total = p.offsets.len()
+    for i in 0u64..total {
+        p.offsets[i] = -1i32
+    }
+    let off: u64 = 0u64
+    while off < payload.len() {
+        let span = next_record(payload[off..payload.len()])?
+        if span.kind is .End {
+            break
+        }
+        if span.kind is .Block {
+            let h = BlockHeader.parse(payload, off)
+            if h.block_index >= total {
+                fail .BlockOutOfRange { block_index: h.block_index }
+            }
+            p.offsets[h.block_index] = off.to_i32()
+        }
+        off += span.len
+    }
+    let present: u64 = 0u64
+    for i in 0u64..total {
+        if p.offsets[i] >= 0i32 {
+            present += 1u64
+        }
+    }
+    let frame_seq = SequenceHeader { total_blocks: present, ..seq }
+    dst.clear()
+    let w = ChunkWriter {
+        chunk_len: p.chunk_len,
+        cap: p.cap,
+        seq: frame_seq,
+        start: 0u64,
+        used: 0u64,
+        chunks: 0u64,
+    }
+    let has_critical = false
+    let critical: u64 = 0u64
+    for b in 0u64..total {
+        if b == p.layout.critical_blocks {
+            critical = w.chunks
+            has_critical = true
+            w.close()
+        }
+        let rec_off = p.offsets[b]
+        if rec_off < 0i32 {
+            continue
+        }
+        w.write_record(mut dst, payload, rec_off.to_u64())?
+    }
+    if !has_critical {
+        critical = w.chunks
+    }
+    if w.chunks == 0u64 {
+        w.open(mut dst)
+    }
+    p.build_slices(dst.len(), w.chunks, critical)?
+}
+
+/// Convenience wrapper that allocates and returns an owned `Packed` frame.
+pub fn Packer.pack(
+    mut p: Packer,
+    seq: SequenceHeader,
+    payload: [u8],
+) -> Packed fails { Error } {
+    let est = payload.len() + p.chunk_len * 4u64
+    let dst = std.bytes.Bytes.with_capacity(est)
+    let info = p.pack_into(mut dst, seq, payload)?
+    let ends: Vec<u64> = Vec.with_capacity<u64>(info.slice_count)
+    for i in 0u64..info.slice_count {
+        ends.push(info.slice_ends[i])
+    }
+    Packed {
+        data: std.bytes.Bytes.into_vec(move dst),
+        slice_ends: ends,
+        critical: info.critical,
+        chunks: info.chunks,
+    }
+}
+
+/// One validated block record gathered into the decoder's upload buffer.
+@derive(Copy, Eq)
+pub struct Rec {
+    /// Offset in the upload buffer in 32-bit words.
+    pub word: u32,
+    pub words: u32,
+    pub block: u32,
+    /// Index into `Layout.bands`.
+    pub band: u32,
+}
+
+/// Result of parsing a chunked access unit.
+@derive(Copy, Eq)
+pub struct ParseResult {
+    pub header: SequenceHeader,
+    pub used: u64,
+}
+
+/// Validates received chunked records and gathers them word-aligned into an upload buffer.
+/// Performs zero heap allocations in `parse` after construction.
+pub struct Parser {
+    pub layout: Layout,
+    pub chunk_len: u64,
+    priv ballots: Vec<u16>,
+    pub recs: Vec<Rec>,
+    pub rejected: u64,
+}
+
+pub fn Parser.new(move layout: Layout, chunk_len: u64) -> Parser {
+    let total = layout.total_blocks
+    Parser {
+        layout,
+        chunk_len,
+        ballots: Vec.filled<u16>(total, 0u16),
+        recs: Vec.with_capacity<Rec>(16u64 * total),
+        rejected: 0u64,
+    }
+}
+
+priv fn Parser.accept(p: Parser, rec: [u8], h: BlockHeader, have: bool, sequence: u8) -> bool {
+    if h.block_index >= p.ballots.len() {
+        return false
+    }
+    if (p.ballots[h.block_index] & h.ballot) != 0u16 {
+        return false
+    }
+    if have && h.sequence != sequence {
+        return false
+    }
+    let nb = h.ballot.popcount().to_u64()
+    let need = 8u64 + 3u64 * nb
+    if need > rec.len() {
+        return false
+    }
+    for i in 0u64..nb {
+        let cw = std.bytes.load_u16_le(rec, 8u64 + 2u64 * i)
+        let qs = rec[8u64 + 2u64 * nb + i]
+        for sb in 0u64..8u64 {
+            need += subblock_planes(cw, qs, sb)
+        }
+    }
+    need <= rec.len()
+}
+
+/// Walks the chunks of `au`, copies valid block records into `upload`, and fills `p.recs`.
+/// `upload` must hold at least `au.len()` bytes. Missing (zeroed) chunks are skipped.
+pub fn Parser.parse(
+    mut p: Parser,
+    au: [u8],
+    mut upload: [u8],
+) -> ParseResult fails { Error } {
+    for b in mut p.ballots {
+        b = 0u16
+    }
+    p.recs.clear()
+    p.rejected = 0u64
+    let seq = SequenceHeader {}
+    let have = false
+    let used: u64 = 0u64
+    let c: u64 = 0u64
+    while c < au.len() {
+        let end = std.num.min(c + p.chunk_len, au.len())
+        let aligned_len = ((end - c) >> 2u64) << 2u64
+        let chunk = au[c..(c + aligned_len)]
+        let off: u64 = 0u64
+        while off < chunk.len() {
+            let span_res = try next_record(chunk[off..chunk.len()])
+            let .Ok(span) = span_res else {
+                p.rejected += 1u64
+                break
+            }
+            if span.kind is .End {
+                break
+            }
+            let rec = chunk[off..(off + span.len)]
+            off += span.len
+            if span.kind is .Sequence {
+                if SequenceHeader.parse(rec, 0u64) is .Some(s) {
+                    if !have {
+                        let s_c420 = s.chroma == CHROMA_RES_420
+                        if s.width != p.layout.width || s.height != p.layout.height || s_c420 != p.layout.chroma_420 {
+                            fail .DimensionMismatch {
+                                got_width: s.width,
+                                got_height: s.height,
+                                got_chroma: s.chroma,
+                                want_width: p.layout.width,
+                                want_height: p.layout.height,
+                            }
+                        }
+                        seq = s
+                        have = true
+                    } else if s.sequence != seq.sequence {
+                        p.rejected += 1u64
+                    }
+                }
+            } else if span.kind is .Block {
+                let h = BlockHeader.parse(rec, 0u64)
+                if !p.accept(rec, h, have, seq.sequence) {
+                    p.rejected += 1u64
+                    continue
+                }
+                if used + span.len > upload.len() {
+                    fail .Truncated
+                }
+                p.ballots[h.block_index] = p.ballots[h.block_index] | h.ballot
+                let j: u64 = 0u64
+                while j + 32u64 <= span.len {
+                    let v = std.simd.u8x32.load(rec, j)
+                    std.simd.u8x32.store(v, mut upload, used + j)
+                    j += 32u64
+                }
+                while j < span.len {
+                    upload[used + j] = rec[j]
+                    j += 1u64
+                }
+                let band_idx = match p.layout.band_of(h.block_index) {
+                    .Some(bi) => bi,
+                    .None => 0u64,
+                }
+                p.recs.push(Rec {
+                    word: (used / 4u64).to_u32(),
+                    words: (span.len / 4u64).to_u32(),
+                    block: h.block_index.to_u32(),
+                    band: band_idx.to_u32(),
+                })
+                used += span.len
+            }
+        }
+        c += p.chunk_len
+    }
+    if !have {
+        fail .NoHeader
+    }
+    ParseResult { header: seq, used }
+}

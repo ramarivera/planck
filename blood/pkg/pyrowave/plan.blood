@@ -1,0 +1,176 @@
+namespace planck.pyrowave
+
+// Transform plan, GPU buffer layout table, and shader parameter descriptors.
+
+pub const BAND_WORDS: u64 = 12u64
+pub const STAT_WORDS: u64 = 16u64
+pub const RC_WORDS: u64 = 132u64
+pub const OUT_PAYLOAD: u64 = 16u64
+pub const MAX_BLOCK_WORDS: u64 = 640u64
+pub const GROUPS_X_MAX: u64 = 256u64
+pub const OUTPUT_POOL: u64 = 3u64
+
+/// One DWT decomposition/reconstruction pass for one level of one component.
+@derive(Copy, Eq)
+pub struct DwtPass {
+    pub in_off: u32,
+    pub width: u64,
+    pub height: u64,
+    pub out_off: [u32; 4],
+}
+
+/// Shader constant buffer parameters matching GPU kernels.
+@derive(Eq)
+pub struct Params {
+    pub image_w: i32 = 0i32,
+    pub image_h: i32 = 0i32,
+    pub plane_w: i32 = 0i32,
+    pub plane_h: i32 = 0i32,
+    pub in_off: u32 = 0u32,
+    pub chroma_420: u32 = 0u32,
+    pub total_blocks: u32 = 0u32,
+    pub budget_words: u32 = 0u32,
+    pub out_off: [u32; 4] = [0u32; 4],
+    pub seq: u32 = 0u32,
+    pub num_bands: u32 = 0u32,
+    pub kr: f32 = 0.0f32,
+    pub kb: f32 = 0.0f32,
+    pub chroma_w: i32 = 0i32,
+    pub chroma_h: i32 = 0i32,
+    pub groups_x: u32 = 0u32,
+    pub ten_bit: u32 = 0u32,
+}
+
+/// Flat buffer transform plan for one picture size and chroma mode.
+/// Coded bands come first in block order, followed by intermediate LL bands,
+/// then full-resolution component planes.
+pub struct Plan {
+    pub layout: Layout,
+    /// Flattened `[component * 20 + level * 4 + kind]` band sample offsets.
+    pub band_off: [u32; 60],
+    pub plane_off: [u32; 3],
+    pub coded: u32,
+    pub total: u32,
+    pub table: Vec<u32>,
+    pub passes: Vec<DwtPass>,
+}
+
+@inline
+pub fn band_slot(component: u64, level: u64, kind: u64) -> u64 {
+    component * 20u64 + level * 4u64 + kind
+}
+
+/// Builds a `Plan` for `layout`.
+pub fn Plan.new(move layout: Layout) -> Plan {
+    let band_off: [u32; 60] = [0u32; 60]
+    let plane_off: [u32; 3] = [0u32; 3]
+    let off: u32 = 0u32
+    for i in 0u64..layout.bands.len() {
+        let b = layout.bands[i]
+        band_off[band_slot(b.component, b.level, b.kind)] = off
+        off += (b.width * b.height).to_u32()
+    }
+    let coded = off
+    for c in 0u64..3u64 {
+        let first = layout.first_level(c)
+        for level in first..(LEVELS - 1u64) {
+            band_off[band_slot(c, level, 0u64)] = off
+            let shift = level + 1u64
+            let w = layout.aligned_width >> shift
+            let h = layout.aligned_height >> shift
+            off += (w * h).to_u32()
+        }
+    }
+    for c in 0u64..3u64 {
+        let ps = layout.plane_size(c)
+        plane_off[c] = off
+        off += (ps.0 * ps.1).to_u32()
+    }
+    let total = off
+    let table_len = BAND_WORDS * layout.bands.len()
+    let table: Vec<u32> = Vec.filled<u32>(table_len, 0u32)
+    for i in 0u64..layout.bands.len() {
+        let b = layout.bands[i]
+        let base = i * BAND_WORDS
+        let qres = quant_resolution(b.level, b.component, b.kind)
+        table[base + 0u64] = band_off[band_slot(b.component, b.level, b.kind)]
+        table[base + 1u64] = b.width.to_u32()
+        table[base + 2u64] = b.height.to_u32()
+        table[base + 3u64] = b.blocks_x.to_u32()
+        table[base + 4u64] = b.first_block.to_u32()
+        table[base + 5u64] = b.blocks().to_u32()
+        table[base + 6u64] = encode_quant(1.0f32 / qres).to_u32()
+        table[base + 7u64] = qres.to_bits()
+        table[base + 8u64] = rdo_scale(b.level, b.component, b.kind, layout.chroma_420).to_bits()
+    }
+    let passes: Vec<DwtPass> = Vec.with_capacity<DwtPass>(15u64)
+    for c in 0u64..3u64 {
+        let first = layout.first_level(c)
+        for level in first..LEVELS {
+            let in_off = if level == first {
+                plane_off[c]
+            } else {
+                band_off[band_slot(c, level - 1u64, 0u64)]
+            }
+            let out_off: [u32; 4] = [
+                band_off[band_slot(c, level, 0u64)],
+                band_off[band_slot(c, level, 1u64)],
+                band_off[band_slot(c, level, 2u64)],
+                band_off[band_slot(c, level, 3u64)],
+            ]
+            passes.push(DwtPass {
+                in_off,
+                width: layout.aligned_width >> level,
+                height: layout.aligned_height >> level,
+                out_off,
+            })
+        }
+    }
+    Plan {
+        layout,
+        band_off,
+        plane_off,
+        coded,
+        total,
+        table,
+        passes,
+    }
+}
+
+/// Splits `n` dispatch groups into a 2D grid of at most `GROUPS_X_MAX` columns.
+@inline
+pub fn dispatch_groups(n: u64) -> (u64, u64) {
+    if n <= GROUPS_X_MAX {
+        (std.num.max(n, 1u64), 1u64)
+    } else {
+        (GROUPS_X_MAX, (n + GROUPS_X_MAX - 1u64) / GROUPS_X_MAX)
+    }
+}
+
+/// Luma matrix weights `(kr, kb)` for a sequence header's matrix code.
+@inline
+pub fn matrix_weights(code: u8) -> (f32, f32) {
+    if code == MATRIX_BT2020 {
+        (0.2627f32, 0.0593f32)
+    } else {
+        (0.2126f32, 0.0722f32)
+    }
+}
+
+/// Builds the base `Params` block for `p`.
+pub fn Plan.base_params(p: Plan) -> Params {
+    let cs = p.layout.plane_size(1u64)
+    let c420: u32 = if p.layout.chroma_420 { 1u32 } else { 0u32 }
+    Params {
+        image_w: p.layout.width.to_i32(),
+        image_h: p.layout.height.to_i32(),
+        plane_w: p.layout.aligned_width.to_i32(),
+        plane_h: p.layout.aligned_height.to_i32(),
+        chroma_420: c420,
+        total_blocks: p.layout.total_blocks.to_u32(),
+        num_bands: p.layout.bands.len().to_u32(),
+        out_off: [p.plane_off[0u64], p.plane_off[1u64], p.plane_off[2u64], 0u32],
+        chroma_w: cs.0.to_i32(),
+        chroma_h: cs.1.to_i32(),
+    }
+}

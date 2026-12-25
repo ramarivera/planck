@@ -1,0 +1,397 @@
+// Kernel: SIMD CDF 9/7 2D DWT (forward and inverse) using contiguous f32x8 split-even/odd lifting.
+// Reference: blood/pkg/pyrowave/pyrowave_tests.blood#scalar_forward_2d
+// Test: blood/pkg/pyrowave/pyrowave_tests.blood#SIMD CDF 9/7 DWT matches scalar reference and round-trips
+namespace planck.pyrowave
+
+// CDF 9/7 lifting constants (JPEG 2000, ITU-T T.800 F.4.8.2).
+priv const DWT_ALPHA: f32 = -1.586134342059924f32
+priv const DWT_BETA: f32 = -0.052980118572961f32
+priv const DWT_GAMMA: f32 = 0.882911075530934f32
+priv const DWT_DELTA: f32 = 0.443506852043971f32
+priv const DWT_K_GAIN: f32 = 1.230174104914001f32
+priv const DWT_K_INV: f32 = 1.0f32 / 1.230174104914001f32
+
+/// Four sub-band buffers for one decomposition level of one component.
+pub struct LevelBands {
+    pub ll: Vec<f32>,
+    pub hl: Vec<f32>,
+    pub lh: Vec<f32>,
+    pub hh: Vec<f32>,
+}
+
+pub fn LevelBands.empty() -> LevelBands {
+    LevelBands {
+        ll: [],
+        hl: [],
+        lh: [],
+        hh: [],
+    }
+}
+
+pub fn LevelBands.allocated(w: u64, h: u64) -> LevelBands {
+    let n = w * h
+    LevelBands {
+        ll: Vec.filled<f32>(n, 0.0f32),
+        hl: Vec.filled<f32>(n, 0.0f32),
+        lh: Vec.filled<f32>(n, 0.0f32),
+        hh: Vec.filled<f32>(n, 0.0f32),
+    }
+}
+
+/// All 5 wavelet decomposition levels for one color component.
+pub struct CompBands {
+    pub l0: LevelBands,
+    pub l1: LevelBands,
+    pub l2: LevelBands,
+    pub l3: LevelBands,
+    pub l4: LevelBands,
+}
+
+pub fn CompBands.for_component(l: Layout, c: u64) -> CompBands {
+    let first = l.first_level(c)
+    let l0 = if first == 0u64 {
+        LevelBands.allocated(l.aligned_width >> 1u64, l.aligned_height >> 1u64)
+    } else {
+        LevelBands.empty()
+    }
+    let l1 = LevelBands.allocated(l.aligned_width >> 2u64, l.aligned_height >> 2u64)
+    let l2 = LevelBands.allocated(l.aligned_width >> 3u64, l.aligned_height >> 3u64)
+    let l3 = LevelBands.allocated(l.aligned_width >> 4u64, l.aligned_height >> 4u64)
+    let l4 = LevelBands.allocated(l.aligned_width >> 5u64, l.aligned_height >> 5u64)
+    CompBands { l0, l1, l2, l3, l4 }
+}
+
+@inline
+priv fn lift_row_odd(
+    even: [f32], even_off: u64,
+    mut odd: [f32], odd_off: u64,
+    hw: u64, c: f32,
+) requires hw >= 1u64 && even_off + hw <= even.len && odd_off + hw <= odd.len {
+    let limit = hw - 1u64
+    let cv = std.simd.f32x8.splat(c)
+    let j: u64 = 0u64
+    while j + 8u64 <= limit {
+        let e0 = std.simd.f32x8.load_slice(even, even_off + j)
+        let e1 = std.simd.f32x8.load_slice(even, even_off + j + 1u64)
+        let o = std.simd.f32x8.load_slice(odd, odd_off + j)
+        let r = std.simd.f32x8.add(o, std.simd.f32x8.mul(cv, std.simd.f32x8.add(e0, e1)))
+        std.simd.f32x8.store_slice(r, mut odd, odd_off + j)
+        j += 8u64
+    }
+    while j < limit {
+        odd[odd_off + j] = odd[odd_off + j] + c * (even[even_off + j] + even[even_off + j + 1u64])
+        j += 1u64
+    }
+    let last_e = even[even_off + limit]
+    odd[odd_off + limit] = odd[odd_off + limit] + c * (last_e + last_e)
+}
+
+@inline
+priv fn lift_row_even(
+    mut even: [f32], even_off: u64,
+    odd: [f32], odd_off: u64,
+    hw: u64, c: f32,
+) requires hw >= 1u64 && even_off + hw <= even.len && odd_off + hw <= odd.len {
+    let o0 = odd[odd_off]
+    even[even_off] = even[even_off] + c * (o0 + o0)
+    let cv = std.simd.f32x8.splat(c)
+    let j: u64 = 1u64
+    while j + 8u64 <= hw {
+        let om = std.simd.f32x8.load_slice(odd, odd_off + j - 1u64)
+        let op = std.simd.f32x8.load_slice(odd, odd_off + j)
+        let e = std.simd.f32x8.load_slice(even, even_off + j)
+        let r = std.simd.f32x8.add(e, std.simd.f32x8.mul(cv, std.simd.f32x8.add(om, op)))
+        std.simd.f32x8.store_slice(r, mut even, even_off + j)
+        j += 8u64
+    }
+    while j < hw {
+        even[even_off + j] = even[even_off + j] + c * (odd[odd_off + j - 1u64] + odd[odd_off + j])
+        j += 1u64
+    }
+}
+
+@inline
+priv fn scale_slice_pair(
+    mut a: [f32], a_off: u64, a_scale: f32,
+    mut b: [f32], b_off: u64, b_scale: f32,
+    len: u64,
+) requires a_off + len <= a.len && b_off + len <= b.len {
+    let sa = std.simd.f32x8.splat(a_scale)
+    let sb = std.simd.f32x8.splat(b_scale)
+    let j: u64 = 0u64
+    while j + 8u64 <= len {
+        let va = std.simd.f32x8.mul(std.simd.f32x8.load_slice(a, a_off + j), sa)
+        let vb = std.simd.f32x8.mul(std.simd.f32x8.load_slice(b, b_off + j), sb)
+        std.simd.f32x8.store_slice(va, mut a, a_off + j)
+        std.simd.f32x8.store_slice(vb, mut b, b_off + j)
+        j += 8u64
+    }
+    while j < len {
+        a[a_off + j] = a[a_off + j] * a_scale
+        b[b_off + j] = b[b_off + j] * b_scale
+        j += 1u64
+    }
+}
+
+/// Runs forward 1D CDF 9/7 on a row already split into `even[even_off..+hw]` and `odd[odd_off..+hw]`.
+@inline
+priv fn forward_1d_split(
+    mut even: [f32], even_off: u64,
+    mut odd: [f32], odd_off: u64,
+    hw: u64,
+) requires hw >= 1u64 && even_off + hw <= even.len && odd_off + hw <= odd.len {
+    lift_row_odd(even, even_off, mut odd, odd_off, hw, DWT_ALPHA)
+    lift_row_even(mut even, even_off, odd, odd_off, hw, DWT_BETA)
+    lift_row_odd(even, even_off, mut odd, odd_off, hw, DWT_GAMMA)
+    lift_row_even(mut even, even_off, odd, odd_off, hw, DWT_DELTA)
+    scale_slice_pair(mut even, even_off, DWT_K_INV, mut odd, odd_off, DWT_K_GAIN, hw)
+}
+
+/// Runs inverse 1D CDF 9/7 on a row split into `even[even_off..+hw]` and `odd[odd_off..+hw]`.
+@inline
+priv fn inverse_1d_split(
+    mut even: [f32], even_off: u64,
+    mut odd: [f32], odd_off: u64,
+    hw: u64,
+) requires hw >= 1u64 && even_off + hw <= even.len && odd_off + hw <= odd.len {
+    scale_slice_pair(mut even, even_off, DWT_K_GAIN, mut odd, odd_off, DWT_K_INV, hw)
+    lift_row_even(mut even, even_off, odd, odd_off, hw, -DWT_DELTA)
+    lift_row_odd(even, even_off, mut odd, odd_off, hw, -DWT_GAMMA)
+    lift_row_even(mut even, even_off, odd, odd_off, hw, -DWT_BETA)
+    lift_row_odd(even, even_off, mut odd, odd_off, hw, -DWT_ALPHA)
+}
+
+@inline
+priv fn lift_vert_odd(
+    even_rows: [f32],
+    mut odd_rows: [f32],
+    hw: u64, hh: u64, c: f32,
+) requires hh >= 1u64 && hw * hh <= even_rows.len && hw * hh <= odd_rows.len {
+    let cv = std.simd.f32x8.splat(c)
+    let limit = hh - 1u64
+    for r in 0u64..limit {
+        let e0_off = r * hw
+        let e1_off = (r + 1u64) * hw
+        let o_off = r * hw
+        let x: u64 = 0u64
+        while x + 8u64 <= hw {
+            let e0 = std.simd.f32x8.load_slice(even_rows, e0_off + x)
+            let e1 = std.simd.f32x8.load_slice(even_rows, e1_off + x)
+            let o = std.simd.f32x8.load_slice(odd_rows, o_off + x)
+            let res = std.simd.f32x8.add(o, std.simd.f32x8.mul(cv, std.simd.f32x8.add(e0, e1)))
+            std.simd.f32x8.store_slice(res, mut odd_rows, o_off + x)
+            x += 8u64
+        }
+        while x < hw {
+            odd_rows[o_off + x] = odd_rows[o_off + x] + c * (even_rows[e0_off + x] + even_rows[e1_off + x])
+            x += 1u64
+        }
+    }
+    let last_off = limit * hw
+    let x: u64 = 0u64
+    while x + 8u64 <= hw {
+        let e = std.simd.f32x8.load_slice(even_rows, last_off + x)
+        let o = std.simd.f32x8.load_slice(odd_rows, last_off + x)
+        let res = std.simd.f32x8.add(o, std.simd.f32x8.mul(cv, std.simd.f32x8.add(e, e)))
+        std.simd.f32x8.store_slice(res, mut odd_rows, last_off + x)
+        x += 8u64
+    }
+    while x < hw {
+        let e = even_rows[last_off + x]
+        odd_rows[last_off + x] = odd_rows[last_off + x] + c * (e + e)
+        x += 1u64
+    }
+}
+
+@inline
+priv fn lift_vert_even(
+    mut even_rows: [f32],
+    odd_rows: [f32],
+    hw: u64, hh: u64, c: f32,
+) requires hh >= 1u64 && hw * hh <= even_rows.len && hw * hh <= odd_rows.len {
+    let cv = std.simd.f32x8.splat(c)
+    let x0: u64 = 0u64
+    while x0 + 8u64 <= hw {
+        let o = std.simd.f32x8.load_slice(odd_rows, x0)
+        let e = std.simd.f32x8.load_slice(even_rows, x0)
+        let res = std.simd.f32x8.add(e, std.simd.f32x8.mul(cv, std.simd.f32x8.add(o, o)))
+        std.simd.f32x8.store_slice(res, mut even_rows, x0)
+        x0 += 8u64
+    }
+    while x0 < hw {
+        let o = odd_rows[x0]
+        even_rows[x0] = even_rows[x0] + c * (o + o)
+        x0 += 1u64
+    }
+    for r in 1u64..hh {
+        let om_off = (r - 1u64) * hw
+        let op_off = r * hw
+        let e_off = r * hw
+        let x: u64 = 0u64
+        while x + 8u64 <= hw {
+            let om = std.simd.f32x8.load_slice(odd_rows, om_off + x)
+            let op = std.simd.f32x8.load_slice(odd_rows, op_off + x)
+            let e = std.simd.f32x8.load_slice(even_rows, e_off + x)
+            let res = std.simd.f32x8.add(e, std.simd.f32x8.mul(cv, std.simd.f32x8.add(om, op)))
+            std.simd.f32x8.store_slice(res, mut even_rows, e_off + x)
+            x += 8u64
+        }
+        while x < hw {
+            even_rows[e_off + x] = even_rows[e_off + x] + c * (odd_rows[om_off + x] + odd_rows[op_off + x])
+            x += 1u64
+        }
+    }
+}
+
+priv fn forward_vertical_split(
+    mut even_rows: [f32],
+    mut odd_rows: [f32],
+    hw: u64, hh: u64,
+) requires hh >= 1u64 && hw * hh <= even_rows.len && hw * hh <= odd_rows.len {
+    lift_vert_odd(even_rows, mut odd_rows, hw, hh, DWT_ALPHA)
+    lift_vert_even(mut even_rows, odd_rows, hw, hh, DWT_BETA)
+    lift_vert_odd(even_rows, mut odd_rows, hw, hh, DWT_GAMMA)
+    lift_vert_even(mut even_rows, odd_rows, hw, hh, DWT_DELTA)
+    scale_slice_pair(mut even_rows, 0u64, DWT_K_INV, mut odd_rows, 0u64, DWT_K_GAIN, hw * hh)
+}
+
+priv fn inverse_vertical_split(
+    mut even_rows: [f32],
+    mut odd_rows: [f32],
+    hw: u64, hh: u64,
+) requires hh >= 1u64 && hw * hh <= even_rows.len && hw * hh <= odd_rows.len {
+    scale_slice_pair(mut even_rows, 0u64, DWT_K_GAIN, mut odd_rows, 0u64, DWT_K_INV, hw * hh)
+    lift_vert_even(mut even_rows, odd_rows, hw, hh, -DWT_DELTA)
+    lift_vert_odd(even_rows, mut odd_rows, hw, hh, -DWT_GAMMA)
+    lift_vert_even(mut even_rows, odd_rows, hw, hh, -DWT_BETA)
+    lift_vert_odd(even_rows, mut odd_rows, hw, hh, -DWT_ALPHA)
+}
+
+@inline
+priv fn deinterleave_row(
+    src: [f32], src_off: u64,
+    mut even: [f32], even_off: u64,
+    mut odd: [f32], odd_off: u64,
+    hw: u64,
+) requires src_off + 2u64 * hw <= src.len && even_off + hw <= even.len && odd_off + hw <= odd.len {
+    let j: u64 = 0u64
+    while j + 4u64 <= hw {
+        let s = src_off + 2u64 * j
+        even[even_off + j + 0u64] = src[s + 0u64]
+        odd[odd_off + j + 0u64] = src[s + 1u64]
+        even[even_off + j + 1u64] = src[s + 2u64]
+        odd[odd_off + j + 1u64] = src[s + 3u64]
+        even[even_off + j + 2u64] = src[s + 4u64]
+        odd[odd_off + j + 2u64] = src[s + 5u64]
+        even[even_off + j + 3u64] = src[s + 6u64]
+        odd[odd_off + j + 3u64] = src[s + 7u64]
+        j += 4u64
+    }
+    while j < hw {
+        let s = src_off + 2u64 * j
+        even[even_off + j] = src[s]
+        odd[odd_off + j] = src[s + 1u64]
+        j += 1u64
+    }
+}
+
+@inline
+priv fn interleave_row(
+    even: [f32], even_off: u64,
+    odd: [f32], odd_off: u64,
+    mut dst: [f32], dst_off: u64,
+    hw: u64,
+) requires even_off + hw <= even.len && odd_off + hw <= odd.len && dst_off + 2u64 * hw <= dst.len {
+    let j: u64 = 0u64
+    while j + 4u64 <= hw {
+        let d = dst_off + 2u64 * j
+        dst[d + 0u64] = even[even_off + j + 0u64]
+        dst[d + 1u64] = odd[odd_off + j + 0u64]
+        dst[d + 2u64] = even[even_off + j + 1u64]
+        dst[d + 3u64] = odd[odd_off + j + 1u64]
+        dst[d + 4u64] = even[even_off + j + 2u64]
+        dst[d + 5u64] = odd[odd_off + j + 2u64]
+        dst[d + 6u64] = even[even_off + j + 3u64]
+        dst[d + 7u64] = odd[odd_off + j + 3u64]
+        j += 4u64
+    }
+    while j < hw {
+        let d = dst_off + 2u64 * j
+        dst[d] = even[even_off + j]
+        dst[d + 1u64] = odd[odd_off + j]
+        j += 1u64
+    }
+}
+
+/// Forward 2D CDF 9/7 DWT splitting `src` (`w x h`, both even >= 2) into
+/// `ll`, `hl`, `lh`, `hh` (`(w/2) x (h/2)`) with zero heap allocations.
+pub fn forward_2d_into(
+    src: [f32], w: u64, h: u64,
+    mut ll: [f32], mut hl: [f32], mut lh: [f32], mut hh: [f32],
+) requires w >= 2u64 && h >= 2u64 && (w & 1u64) == 0u64 && (h & 1u64) == 0u64
+    && w * h <= src.len
+    && (w / 2u64) * (h / 2u64) <= ll.len
+    && (w / 2u64) * (h / 2u64) <= hl.len
+    && (w / 2u64) * (h / 2u64) <= lh.len
+    && (w / 2u64) * (h / 2u64) <= hh.len {
+    let hw = w / 2u64
+    let hh_rows = h / 2u64
+    for r in 0u64..hh_rows {
+        let dst_off = r * hw
+        deinterleave_row(src, (2u64 * r) * w, mut ll, dst_off, mut hl, dst_off, hw)
+        forward_1d_split(mut ll, dst_off, mut hl, dst_off, hw)
+        deinterleave_row(src, (2u64 * r + 1u64) * w, mut lh, dst_off, mut hh, dst_off, hw)
+        forward_1d_split(mut lh, dst_off, mut hh, dst_off, hw)
+    }
+    forward_vertical_split(mut ll, mut lh, hw, hh_rows)
+    forward_vertical_split(mut hl, mut hh, hw, hh_rows)
+}
+
+/// Forward 2D CDF 9/7 DWT writing directly into a pre-allocated `LevelBands`.
+pub fn forward_2d_level(src: [f32], w: u64, h: u64, mut dst: LevelBands) {
+    let ll = dst.ll.view_of_mut()
+    let hl = dst.hl.view_of_mut()
+    let lh = dst.lh.view_of_mut()
+    let hh = dst.hh.view_of_mut()
+    forward_2d_into(src, w, h, mut ll, mut hl, mut lh, mut hh)
+}
+
+/// In-place inverse 2D CDF 9/7 DWT reconstructing `out` (`w x h`) from its four
+/// sub-bands (overwrites the input band slices as scratch, zero heap allocations).
+pub fn inverse_2d_in_place(
+    mut ll: [f32], mut hl: [f32], mut lh: [f32], mut hh: [f32],
+    w: u64, h: u64, mut out: [f32],
+) requires w >= 2u64 && h >= 2u64 && (w & 1u64) == 0u64 && (h & 1u64) == 0u64
+    && w * h <= out.len
+    && (w / 2u64) * (h / 2u64) <= ll.len
+    && (w / 2u64) * (h / 2u64) <= hl.len
+    && (w / 2u64) * (h / 2u64) <= lh.len
+    && (w / 2u64) * (h / 2u64) <= hh.len {
+    let hw = w / 2u64
+    let hh_rows = h / 2u64
+    inverse_vertical_split(mut ll, mut lh, hw, hh_rows)
+    inverse_vertical_split(mut hl, mut hh, hw, hh_rows)
+    for r in 0u64..hh_rows {
+        let src_off = r * hw
+        inverse_1d_split(mut ll, src_off, mut hl, src_off, hw)
+        interleave_row(ll, src_off, hl, src_off, mut out, (2u64 * r) * w, hw)
+        inverse_1d_split(mut lh, src_off, mut hh, src_off, hw)
+        interleave_row(lh, src_off, hh, src_off, mut out, (2u64 * r + 1u64) * w, hw)
+    }
+}
+
+/// Non-mutating allocating inverse 2D CDF 9/7 DWT convenience helper.
+pub fn inverse_2d(ll: [f32], hl: [f32], lh: [f32], hh: [f32], w: u64, h: u64) -> Vec<f32> {
+    let w_ll = ll.to_vec()
+    let w_hl = hl.to_vec()
+    let w_lh = lh.to_vec()
+    let w_hh = hh.to_vec()
+    let out: Vec<f32> = Vec.filled<f32>(w * h, 0.0f32)
+    let out_s = out.view_of_mut()
+    let ll_s = w_ll.view_of_mut()
+    let hl_s = w_hl.view_of_mut()
+    let lh_s = w_lh.view_of_mut()
+    let hh_s = w_hh.view_of_mut()
+    inverse_2d_in_place(mut ll_s, mut hl_s, mut lh_s, mut hh_s, w, h, mut out_s)
+    out
+}

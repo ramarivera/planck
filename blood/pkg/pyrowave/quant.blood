@@ -1,0 +1,102 @@
+namespace planck.pyrowave
+
+// PyroWave quantization tables, scale encoding, and perceptual RDO weighting.
+
+priv const MAX_SCALE_EXP: i64 = 4i64
+priv const QUANT_SCALE_IDENTITY: u8 = 6u8
+
+/// Exact IEEE-754 `2^exp` in f64 for `exp` in `[-1022, 1023]`.
+@inline
+priv fn pow2_f64(exp: i64) -> f64 {
+    let biased = (1023i64 + exp).to_u64()
+    std.f64.from_bits(biased << 52u64)
+}
+
+/// Decodes a 32x32 block header's `quant_code` (5-bit exponent, 3-bit mantissa)
+/// into a scale factor in `(0, 32)`.
+@inline
+pub fn block32x32_scale(code: u8) -> f32 {
+    let e: i64 = MAX_SCALE_EXP - (code >> 3u8).to_i64()
+    let m: i64 = (code & 7u8).to_i64()
+    let num: f64 = (8i64 + m).to_f64() * pow2_f64(20i64 + e)
+    (num / 8388608.0f64).to_f32()
+}
+
+/// Encodes a scale factor into the `quant_code` whose `block32x32_scale` is at most
+/// `scale` and shares its exponent.
+@inline
+pub fn encode_quant(scale: f32) -> u8 {
+    let v: u32 = scale.to_bits()
+    let e0: i64 = ((v >> 23u32) & 0xffu32).to_i64() - 127i64 - MAX_SCALE_EXP
+    let m: i64 = ((v >> 20u32) & 7u32).to_i64()
+    let e: i64 = std.num.clamp(-e0, 0i64, 31i64)
+    ((e << 3i64) | m).to_u8()
+}
+
+/// Decodes the high nibble of an 8x8 block's QScale byte.
+@inline
+pub fn block8x8_scale(code: u8) -> f32 {
+    code.to_f32() / 8.0f32 + 0.25f32
+}
+
+/// Picks an 8x8 block's scale code from the magnitude of its largest quantized
+/// coefficient so it lands just below a power of two, returning `(code, 1 / scale)`.
+@inline
+pub fn quant_code_8x8(max_abs: f32) -> (u8, f32) {
+    if max_abs < 1.0f32 {
+        return (QUANT_SCALE_IDENTITY, 1.0f32)
+    }
+    let shifted: f64 = (max_abs - 0.25f32).to_f64()
+    // For positive normal IEEE-754 f64, Go math.Frexp exponent is biased_exp - 1022.
+    let bits: u64 = shifted.to_bits()
+    let e: i64 = ((bits >> 52u64) & 0x7ffu64).to_i64() - 1022i64
+    let target: f32 = pow2_f64(e).to_f32() - 0.25f32
+    let inv: f32 = max_abs / target
+    let raw: f64 = ((inv - 0.25f32) * 8.0f32).to_f64()
+    let code: u8 = std.f64.ceil(raw).to_u8()
+    (code, 1.0f32 / block8x8_scale(code))
+}
+
+/// Initial quantizer resolution bits (flat spectrum after CDF 9/7 gain normalization).
+@inline
+pub fn quant_resolution_bits(level: u64, component: u64, kind: u64) -> u64 {
+    let bits: u64 = 8u64
+    if kind == 0u64 {
+        bits += 2u64
+    } else if kind < 3u64 {
+        bits += 1u64
+    }
+    bits += level
+    if component != 0u64 {
+        bits -= 1u64
+    }
+    bits
+}
+
+/// Factor band coefficients are scaled by before integer truncation, rounded to
+/// what `quant_code` can signal.
+@inline
+pub fn quant_resolution(level: u64, component: u64, kind: u64) -> f32 {
+    let shift = quant_resolution_bits(level, component, kind)
+    let raw: f32 = (1u64 << shift).to_f32()
+    let r: f32 = std.f32.min(4096.0f32, raw)
+    1.0f32 / block32x32_scale(encode_quant(1.0f32 / r))
+}
+
+/// Contrast sensitivity RDO weight for a sub-band (96 DPI, 1 screen height viewing distance).
+pub fn rdo_scale(level: u64, component: u64, kind: u64, chroma_420: bool) -> f32 {
+    let hm: f64 = if (kind & 1u64) != 0u64 { 0.75f64 } else { 0.25f64 }
+    let vm: f64 = if (kind & 2u64) != 0u64 { 0.75f64 } else { 0.25f64 }
+    let nyquist: f64 = 0.34f64 * 1.0f64 * 96.0f64
+    let cpd0: f64 = std.f64.sqrt(hm * hm + vm * vm) * nyquist * std.f64.exp2(-(level.to_f64()))
+    let cpd: f64 = std.f64.max(cpd0, 8.0f64)
+    let csf0: f64 = 2.6f64 * (0.0192f64 + 0.114f64 * cpd) * std.f64.exp(-(std.f64.pow(0.114f64 * cpd, 1.1f64)))
+    let csf: f64 = if component != 0u64 && level != LEVELS - 1u64 && chroma_420 {
+        csf0 * 0.6f64
+    } else {
+        csf0
+    }
+    let res: f64 = (1u64 << quant_resolution_bits(level, component, kind)).to_f64()
+    let w: f64 = csf * res
+    (w * w / 256.0f64).to_f32()
+}
