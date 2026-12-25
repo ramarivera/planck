@@ -1,0 +1,196 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Live loopback integration test for `planck.calibrate.SessionDialer`,
+/// mirroring Go `internal/calibrate/integration_test.go`: starts a real
+/// `planck.session.Host`, runs Phase 1 probe trains + Phase 2 live VA-API
+/// synthetic streams, and persists the resulting `CalibratedRoute` into `client.json`.
+namespace planck.calibrate
+
+priv fn vaapi_hw_ready() -> bool needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.decode_vaapi.Native,
+} {
+    let enc_ok = match try planck.encode_vaapi.adapters() {
+        .Ok(ads) => !ads.is_empty(),
+        .Err(_) => false,
+    }
+    let dec_ok = match try planck.decode_vaapi.adapters() {
+        .Ok(ads) => !ads.is_empty(),
+        .Err(_) => false,
+    }
+    enc_ok && dec_ok
+}
+
+test "live loopback vaapi calibration probe trains and client config persistence" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        planck.gpu.Native,
+        planck.encode_vaapi.Native,
+        planck.encode_nvenc.Native,
+        planck.decode_vaapi.Native,
+        planck.decode_nvdec.Native,
+        planck.capture_linux.Native,
+        planck.session.StopFlag.Never,
+    } {
+        if !vaapi_hw_ready() {
+            return
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("planck-cal-loop-")?
+        defer { let _ = try dir.close() }
+        let host_dir = std.path.join(dir.path(), "host")
+        let client_dir = std.path.join(dir.path(), "client")
+
+        let host_id = planck.quic_mtls.Identity.generate("cal-loop-host")?
+        let host_fp = host_id.fingerprint()
+        let host_pin = "112233"
+
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+
+        let cal_res: Result<CalibrationResult, CalibrateError> = .Err(.Cancelled)
+        let _srv_sessions: u64 = scope {
+            let server_task = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+
+                let h_res = try planck.session.Host.start_synth(planck.session.HostConfig {
+                    config_dir: host_dir.clone(),
+                    name: "cal-loop-host",
+                    listen_addr: std.sys.SocketAddr.localhost(0u16),
+                    codec: .Hevc,
+                    chroma: .Nv12,
+                    width: 1920u32,
+                    height: 1080u32,
+                    fps: 60u32,
+                    bitrate_kbps: 20_000u32,
+                    slices: 1u32,
+                    synth: true,
+                    pin: host_pin.clone(),
+                    identity: .Some(host_id.clone()),
+                    handshake_timeout_ms: 5_000u64,
+                    media_timeout_ms: 5_000u64,
+                })
+                let served: u64 = match move h_res {
+                    .Err(_) => {
+                        let _ = port_tx.send(std.u64.MAX)
+                        0u64
+                    }
+                    .Ok(host) => {
+                        let _ = port_tx.send(host.local_addr().port().to_u64())
+                        loop {
+                            if stop.is_cancelled() {
+                                break
+                            }
+                            match try host.accept_and_serve_synth(100u64) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                        let n = host.sessions_served
+                        host.stop()
+                        n
+                    }
+                }
+                served
+            }
+
+            errdefer {
+                stop.cancel()
+                let _ = server_task.join_ok()
+            }
+
+            let srv_port = port_ch.recv()?
+            assert srv_port != std.u64.MAX
+            let host_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            // Limit client decoders to HEVC (8-bit) so loopback test runs fast and deterministically
+            let client_caps = planck.defaults.ClientCapabilities {
+                os: "linux",
+                decoders: [
+                    planck.defaults.CodecCap { codec: .HEVC, ten_bit: false },
+                    planck.defaults.CodecCap { codec: .H264, ten_bit: false },
+                ],
+            }
+            let dialer = SessionDialer {
+                config: planck.session.ClientConfig {
+                    config_dir: client_dir.clone(),
+                    name: "cal-loop-client",
+                    pin: host_pin.clone(),
+                    host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                    handshake_timeout_ms: 5_000u64,
+                    media_timeout_ms: 5_000u64,
+                },
+                target: host_addr,
+            }
+            let timing = Timing {
+                pings: 6u64,
+                ping_every_ms: 2u64,
+                settle_ms: 5u64,
+                bandwidth_ms: 40u64,
+                warmup_ms: 3_000u64,
+                measure_ms: 500u64,
+                display_measure_ms: 400u64,
+                ramp_up_ms: 150u64,
+            }
+
+            cal_res = try {
+                .Ok(dialer.run(Options { client: client_caps, timing: .Some(timing) }) { _ => () }?)
+            } catch {
+                e => .Err(move e),
+            }
+
+            stop.cancel()
+            server_task.join_ok()
+        }
+
+        let res = match move cal_res {
+            .Ok(r) => r,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[CAL LOOP ERR] ${e.message()}")
+                fail move e
+            }
+        }
+        assert res.link.route == "lan-direct"
+        assert res.link.rtt.p50 > 0.0
+        assert res.link.datagram_bytes > 0i64
+        assert res.link.bandwidth_mbps > 0.0
+
+        let viable: u64 = 0u64
+        for c in res.candidates {
+            if c.viable() {
+                viable += 1u64
+            }
+        }
+        assert viable >= 1u64
+        assert res.best >= 0i64
+        assert res.display.status is .Skipped
+
+        // Pin the host and persist calibration into client.json, then verify round-trip
+        let host_key = res.host_key()
+        let route_key = res.link.route.clone()
+        let stored_cal = res.stored()
+        let expected_rec = res.recommended.clone()
+        planck.config.update_client_config(client_dir.clone()) { mut cfg =>
+            cfg.pinned_hosts.insert(
+                host_key.clone(),
+                planck.config.PinnedHost {
+                    host_id: host_key.clone(),
+                    name: res.host_name.clone(),
+                    cert_fingerprint: planck.quic_mtls.fingerprint_hex(host_fp),
+                },
+            )
+            cfg.apply_calibration(host_key.clone(), route_key.clone(), stored_cal.clone())?
+        }?
+        let loaded = planck.config.load_client_config(client_dir)?
+        let got_cal = loaded.calibration(res.host_key(), "lan-direct")
+        assert got_cal is .Some(c) && c.overrides == expected_rec
+    }
+}

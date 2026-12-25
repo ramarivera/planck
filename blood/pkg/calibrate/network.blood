@@ -1,0 +1,342 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Phase 1 network calibration: RTT & jitter measurement, paced bandwidth probe,
+/// escalating back-to-back burst queue-depth detection, and binary-searched drain
+/// rate calibration. Port of Go `internal/calibrate/network.go`.
+namespace planck.calibrate
+
+/// Back-to-back burst sizes sent twice each, smallest first, until one overflows.
+pub const BURST_COUNTS: [u32; 7] = [32u32, 64u32, 128u32, 256u32, 512u32, 1024u32, 2048u32]
+
+pub const OVERFLOW_SHARE: f64 = 0.1
+pub const QUEUE_MARGIN: f64 = 0.85
+pub const DRAIN_MARGIN: f64 = 0.9
+pub const MIN_DRAIN_MBPS: f64 = 20.0
+pub const DRAIN_STEPS: u64 = 6u64
+pub const DRAIN_TRAINS: i64 = 3i64
+pub const WHOLE_SHARE: f64 = 0.99
+pub const BANDWIDTH_HEADROOM: f64 = 1.25
+
+/// Reports whether a burst lost a queue's worth: past its first loss it lost
+/// at least `OVERFLOW_SHARE` of the remaining datagrams.
+pub fn overflowed(t: planck.transport.ProbeTrain) -> bool {
+    let n = if t.expected > 0u32 { t.expected } else { t.sent }
+    let p = t.prefix
+    if p >= n {
+        return false
+    }
+    let rec = std.num.min(t.received, n)
+    (n - rec).to_f64() >= OVERFLOW_SHARE * (n - p).to_f64()
+}
+
+/// Fewest datagrams a burst that overflowed kept before its first loss,
+/// or `0` when no burst overflowed.
+pub fn queue_depth(bursts: [planck.transport.ProbeTrain]) -> i64 {
+    let depth: i64 = 0i64
+    for b in bursts {
+        if overflowed(b) {
+            let p = b.prefix.to_i64()
+            if depth == 0i64 || p < depth {
+                depth = p
+            }
+        }
+    }
+    depth
+}
+
+/// Drain rate implied by a whole train of `n` datagrams at `rate_mbps` over a
+/// queue of `depth` datagrams.
+pub fn implied_drain_mbps(rate_mbps: f64, n: i64, depth: i64) -> f64 {
+    if n <= depth || n <= 0i64 {
+        return rate_mbps
+    }
+    rate_mbps * (n - depth).to_f64() / n.to_f64()
+}
+
+/// Receive queue pacing target with safety margins applied; zero when no burst overflowed.
+pub fn receive_queue(depth: i64, drain_mbps: f64, dgram: i64) -> planck.defaults.ReceiveQueue {
+    if depth <= 0i64 || drain_mbps <= 0.0 {
+        return planck.defaults.ReceiveQueue {}
+    }
+    let kept = std.num.max(1i64, (depth.to_f64() * QUEUE_MARGIN).to_i64())
+    let drain = std.num.max(1i64, (drain_mbps * DRAIN_MARGIN).to_i64())
+    planck.defaults.ReceiveQueue {
+        bytes: kept * dgram,
+        drain_mbps: drain,
+    }
+}
+
+/// Reports whether a train arrived whole (within `WHOLE_SHARE`).
+pub fn whole(t: planck.transport.ProbeTrain) -> bool {
+    t.sent > 0u32 && t.received.to_f64() >= WHOLE_SHARE * t.sent.to_f64()
+}
+
+/// Computes p50 and p99 of `v` using floor-index percentiles matching Go `stageOf`.
+pub fn stage_of(v: [f64]) -> Stage {
+    if v.len() == 0u64 {
+        return Stage {}
+    }
+    let s: Vec<f64> = Vec.with_capacity(v.len())
+    for x in v {
+        s.push(x)
+    }
+    s.sort()
+    let n = s.len()
+    let idx50 = std.num.min(n - 1u64, (0.5 * n.to_f64()).to_u64())
+    let idx99 = std.num.min(n - 1u64, (0.99 * n.to_f64()).to_u64())
+    Stage { p50: s[idx50], p99: s[idx99] }
+}
+
+/// Computes `(Stage, jitter_ms)` from RTT samples in nanoseconds.
+pub fn rtt_stage(rtts_ns: [i64]) -> (Stage, f64) {
+    if rtts_ns.len() == 0u64 {
+        return (Stage {}, 0.0)
+    }
+    let ms: Vec<f64> = Vec.with_capacity(rtts_ns.len())
+    let jitter: f64 = 0.0
+    for i in 0u64..rtts_ns.len() {
+        let cur = rtts_ns[i].to_f64() / 1_000_000.0
+        if i > 0u64 {
+            let diff = cur - ms[i - 1u64]
+            jitter += if diff < 0.0 { -diff } else { diff }
+        }
+        ms.push(cur)
+    }
+    if ms.len() > 1u64 {
+        jitter = jitter / (ms.len() - 1u64).to_f64()
+    }
+    (stage_of(ms), jitter)
+}
+
+/// Bandwidth probe send rate (Mbit/s): above route ceiling and up to 90% of LAN link.
+pub fn bandwidth_rate(st: planck.session.ClientStats) -> f64 {
+    let rate = st.max_bitrate_kbps.to_f64() / 1000.0 * BANDWIDTH_HEADROOM
+    if rate <= 0.0 {
+        rate = planck.discovery.LAN_MAX_BITRATE_KBPS.to_f64() / 1000.0
+    }
+    if st.profile is .Some(p) {
+        if (p.route is .LAN) && p.link_mbps > 0i64 {
+            let lan_r = 0.9 * p.link_mbps.to_f64()
+            if lan_r > rate {
+                rate = lan_r
+            }
+        }
+    }
+    rate
+}
+
+/// Next step emitted by the sans-I/O `NetworkPhase` state machine.
+@derive(Eq, Show)
+pub enum NetworkAction {
+    Ping { count: u64, every_ms: u64, step: str, percent: i64 },
+    Probe { spec: planck.transport.ProbeSpec, step: str, percent: i64 },
+    Sleep { ms: u64 },
+    Done { step: str, percent: i64 },
+}
+
+@derive(Copy, Eq, Show)
+priv enum NetStage {
+    NeedPing,
+    NeedBandwidth,
+    AfterBandwidthSleep,
+    BurstProbe,
+    BurstSleep,
+    DrainProbe,
+    DrainSleep,
+    Finished,
+}
+
+/// Sans-I/O state machine driving Phase 1 network calibration so both live
+/// `SessionDialer` and scripted unit-test dialers execute identical logic.
+pub struct NetworkPhase {
+    pub timing: Timing,
+    pub dgram: i64,
+    pub bw_rate: f64,
+    pub link: Link,
+    pub warnings: Vec<str>,
+
+    priv stage: NetStage,
+    priv bursts: Vec<planck.transport.ProbeTrain>,
+    priv burst_idx: u64,
+    priv burst_rep: u64,
+    priv burst_over: bool,
+    priv drain_step: u64,
+    priv drain_n: i64,
+    priv drain_lo: f64,
+    priv drain_hi: f64,
+    priv drain_mid: f64,
+}
+
+pub fn NetworkPhase.new(st: planck.session.ClientStats, timing: Timing) -> NetworkPhase {
+    let dgram = if st.datagram_bytes > 0u64 { st.datagram_bytes.to_i64() } else { 1452i64 }
+    let link = Link {
+        route: st.path.clone(),
+        datagram_bytes: dgram,
+    }
+    NetworkPhase {
+        timing,
+        dgram,
+        bw_rate: bandwidth_rate(st),
+        link: move link,
+        warnings: [],
+        stage: .NeedPing,
+        bursts: [],
+        burst_idx: 0u64,
+        burst_rep: 0u64,
+        burst_over: false,
+        drain_step: 0u64,
+        drain_n: 0i64,
+        drain_lo: MIN_DRAIN_MBPS,
+        drain_hi: MIN_DRAIN_MBPS,
+        drain_mid: MIN_DRAIN_MBPS,
+    }
+}
+
+pub fn NetworkPhase.next_action(mut p: NetworkPhase) -> NetworkAction {
+    match p.stage {
+        .NeedPing => NetworkAction.Ping {
+            count: p.timing.pings,
+            every_ms: p.timing.ping_every_ms,
+            step: "round trip",
+            percent: 2i64,
+        },
+        .NeedBandwidth => {
+            let bw_secs = p.timing.bandwidth_ms.to_f64() / 1000.0
+            let raw_count = (p.bw_rate * 1_000_000.0 / 8.0 * bw_secs).to_i64() / std.num.max(p.dgram, 1i64)
+            let count = std.num.clamp(raw_count, 64i64, planck.wire.MAX_PROBE_COUNT.to_i64()).to_u32()
+            NetworkAction.Probe {
+                spec: planck.transport.ProbeSpec {
+                    count,
+                    size: p.dgram.to_u16(),
+                    rate_kbps: (p.bw_rate * 1000.0).to_u32(),
+                },
+                step: "bandwidth",
+                percent: 6i64,
+            }
+        }
+        .AfterBandwidthSleep => NetworkAction.Sleep { ms: p.timing.settle_ms },
+        .BurstProbe => {
+            let n = BURST_COUNTS[p.burst_idx]
+            let step = if p.burst_rep == 0u64 { "burst of ${n} datagrams" } else { "" }
+            NetworkAction.Probe {
+                spec: planck.transport.ProbeSpec {
+                    count: n,
+                    size: p.dgram.to_u16(),
+                    rate_kbps: 0u32,
+                },
+                step,
+                percent: 10i64 + p.burst_idx.to_i64(),
+            }
+        }
+        .BurstSleep => NetworkAction.Sleep { ms: p.timing.settle_ms },
+        .DrainProbe => {
+            p.drain_mid = (p.drain_lo + p.drain_hi) / 2.0
+            NetworkAction.Probe {
+                spec: planck.transport.ProbeSpec {
+                    count: p.drain_n.to_u32(),
+                    size: p.dgram.to_u16(),
+                    rate_kbps: (p.drain_mid * 1000.0).to_u32(),
+                },
+                step: "drain at ${fmt_f64_0(p.drain_mid)} Mbps",
+                percent: 18i64 + p.drain_step.to_i64(),
+            }
+        }
+        .DrainSleep => NetworkAction.Sleep { ms: p.timing.settle_ms },
+        .Finished => {
+            let msg = if p.link.queue_datagrams == 0i64 {
+                "no burst overflowed"
+            } else {
+                "receive queue measured"
+            }
+            NetworkAction.Done { step: msg, percent: 25i64 }
+        }
+    }
+}
+
+pub fn NetworkPhase.on_pings(mut p: NetworkPhase, rtts_ns: [i64]) {
+    let (stage, jitter) = rtt_stage(rtts_ns)
+    p.link.rtt = stage
+    p.link.jitter_ms = jitter
+    p.stage = .NeedBandwidth
+}
+
+pub fn NetworkPhase.on_probe(mut p: NetworkPhase, train: planck.transport.ProbeTrain) {
+    match p.stage {
+        .NeedBandwidth => {
+            let span_ns = train.span_ns()
+            if span_ns > 0u64 && train.received > 1u32 {
+                let span_s = span_ns.to_f64() / 1_000_000_000.0
+                let measured = ((train.received - 1u32).to_i64() * p.dgram * 8i64).to_f64() / span_s / 1_000_000.0
+                p.link.bandwidth_mbps = if measured < p.bw_rate { measured } else { p.bw_rate }
+            }
+            let sent = std.num.max(train.sent, 1u32)
+            let lost = if sent >= train.received { sent - train.received } else { 0u32 }
+            p.link.loss_pct = 100.0 * lost.to_f64() / sent.to_f64()
+            p.stage = .AfterBandwidthSleep
+        }
+        .BurstProbe => {
+            if overflowed(train) {
+                p.burst_over = true
+            }
+            p.bursts.push(train.clone())
+            p.stage = .BurstSleep
+        }
+        .DrainProbe => {
+            if whole(train) {
+                p.drain_lo = p.drain_mid
+            } else {
+                p.drain_hi = p.drain_mid
+            }
+            p.stage = .DrainSleep
+        }
+        _ => {}
+    }
+}
+
+pub fn NetworkPhase.on_slept(mut p: NetworkPhase) {
+    match p.stage {
+        .AfterBandwidthSleep => {
+            p.burst_idx = 0u64
+            p.burst_rep = 0u64
+            p.burst_over = false
+            p.stage = .BurstProbe
+        }
+        .BurstSleep => {
+            p.burst_rep += 1u64
+            if p.burst_rep < 2u64 {
+                p.stage = .BurstProbe
+                return
+            }
+            if p.burst_over || p.burst_idx + 1u64 >= BURST_COUNTS.len() {
+                p.link.queue_datagrams = queue_depth(p.bursts)
+                p.warnings = link_warnings(p.link)
+                if p.link.queue_datagrams == 0i64 {
+                    p.stage = .Finished
+                    return
+                }
+                p.drain_n = std.num.clamp(DRAIN_TRAINS * p.link.queue_datagrams, 64i64, 4096i64)
+                p.drain_lo = MIN_DRAIN_MBPS
+                p.drain_hi = if p.link.bandwidth_mbps > p.bw_rate { p.link.bandwidth_mbps } else { p.bw_rate }
+                p.drain_step = 0u64
+                p.stage = .DrainProbe
+            } else {
+                p.burst_idx += 1u64
+                p.burst_rep = 0u64
+                p.burst_over = false
+                p.stage = .BurstProbe
+            }
+        }
+        .DrainSleep => {
+            p.drain_step += 1u64
+            if p.drain_step >= DRAIN_STEPS {
+                let drain = implied_drain_mbps(p.drain_lo, p.drain_n, p.link.queue_datagrams)
+                p.link.drain_mbps = drain.to_i64()
+                p.link.receive_queue = receive_queue(p.link.queue_datagrams, p.link.drain_mbps.to_f64(), p.dgram)
+                p.stage = .Finished
+            } else {
+                p.stage = .DrainProbe
+            }
+        }
+        _ => {}
+    }
+}

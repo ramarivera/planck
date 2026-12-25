@@ -1,0 +1,108 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Phase 3 display calibration (vsync/phase-lock variants, direct vs composited
+/// scan-out warnings) and Phase 1 link warnings.
+/// Port of Go `internal/calibrate/display.go`.
+namespace planck.calibrate
+
+pub const COMPOSITED_SHARE: f64 = 50.0
+pub const JITTER_WARN_MS: f64 = 2.0
+pub const LOSS_WARN_PCT: f64 = 1.0
+
+/// Display variants Phase 3 tests: Default, then VSync on and Phase lock off
+/// when left auto by `user`.
+pub fn display_variants(user: planck.defaults.UserOverrides) -> Vec<DisplayVariant> {
+    let out: Vec<DisplayVariant> = [DisplayVariant { name: "Default" }]
+    if planck.defaults.is_auto(user.vsync_mode) {
+        out.push(DisplayVariant {
+            name: "VSync on",
+            overrides: planck.defaults.UserOverrides { vsync_mode: planck.defaults.TOGGLE_ON },
+        })
+    }
+    if planck.defaults.is_auto(user.phase_lock) {
+        out.push(DisplayVariant {
+            name: "Phase lock off",
+            overrides: planck.defaults.UserOverrides { phase_lock: planck.defaults.TOGGLE_OFF },
+        })
+    }
+    out
+}
+
+/// Variant score: capture-to-glass p50 plus half its spread to p99.
+pub fn display_score(v: DisplayVariant) -> f64 {
+    let spread = if v.total.p99 > v.total.p50 { v.total.p99 - v.total.p50 } else { 0.0 }
+    v.total.p50 + 0.5 * spread
+}
+
+/// Selects the best display variant index (`-1` when none reported glass samples).
+pub fn pick_display_variant(variants: [DisplayVariant]) -> i64 {
+    let best: i64 = -1i64
+    for i in 0u64..variants.len() {
+        let v = variants[i]
+        if v.err.is_empty() && v.samples > 0i64 {
+            if best < 0i64 || display_score(v) < display_score(variants[best.to_u64()]) {
+                best = i.to_i64()
+            }
+        }
+    }
+    best
+}
+
+/// Fills one `DisplayVariant` from measured `ClientStats` and optional window `hints`.
+pub fn DisplayVariant.fill(
+    mut v: DisplayVariant,
+    st: planck.session.ClientStats,
+    hints: Option<DisplayHints>,
+) {
+    v.hints = hints
+    v.glass = stage_from_latency(st.glass)
+    v.total = stage_from_latency(st.e2e_glass)
+    v.samples = st.glass.samples.to_i64()
+    let mode_str = st.phase.mode.to_str()
+    v.scan_out = if mode_str == "unknown" { "" } else { mode_str }
+    v.composited_pct = st.phase.composited_pct
+    v.refresh_hz = st.phase.refresh_hz()
+    v.locked = st.phase.locked
+}
+
+/// Warnings explaining why the system composites the stream before scan-out.
+pub fn display_warnings(v: DisplayVariant, hints: Option<DisplayHints>) -> Vec<str> {
+    if v.scan_out != "composited" && v.composited_pct < COMPOSITED_SHARE {
+        return []
+    }
+    let cost = if v.refresh_hz > 0.0 {
+        "about ${fmt_f64_1(1000.0 / v.refresh_hz)} ms, a refresh at ${fmt_f64_0(v.refresh_hz)} Hz,"
+    } else {
+        "a refresh"
+    }
+    let out: Vec<str> = [
+        "The system composites the stream before it reaches the screen (${fmt_f64_0(v.composited_pct)}% of pictures), which adds ${cost} to Present.",
+    ]
+    if hints is .Some(h) {
+        if !h.fullscreen {
+            out.push("The stream window is not full screen; only a full-screen window can go straight to the display. Make it full screen and calibrate again.")
+            return out
+        }
+        if h.overlay_open {
+            out.push("The stream's menu, metrics or HUD was open over the picture, which makes the system composite it. Close it while you play.")
+            return out
+        }
+    }
+    out.push("Something draws over the stream or redraws the screen: close overlays such as FPS counters, recording or chat overlays and notifications, then calibrate again.")
+    out
+}
+
+/// Warnings explaining route characteristics that cost latency or frames.
+pub fn link_warnings(l: Link) -> Vec<str> {
+    let out: Vec<str> = []
+    if l.route == planck.discovery.PathKind.TailscaleDerp.as_str() {
+        out.push("The host is reached through a Tailscale relay (DERP), which adds latency and caps the bitrate; a direct tailnet or LAN path is faster.")
+    }
+    if l.jitter_ms > JITTER_WARN_MS {
+        out.push("The round trip changes by ${fmt_f64_1(l.jitter_ms)} ms from one ping to the next, as Wi-Fi does; a wired connection keeps frames on time.")
+    }
+    if l.loss_pct > LOSS_WARN_PCT {
+        out.push("${fmt_f64_1(l.loss_pct)}% of a paced train was lost; parity covers some of it, at a bitrate cost.")
+    }
+    out
+}

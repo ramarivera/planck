@@ -1,0 +1,685 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Unit tests for `planck.calibrate`, ported from Go `internal/calibrate/network_test.go`
+/// and `internal/calibrate/run_test.go`.
+namespace planck.calibrate
+
+@derive(Copy)
+priv struct QueueSim {
+    depth: i64,
+    drain_mbps: f64,
+    line_mbps: f64,
+    loss_every: i64,
+    sent: i64 = 0i64,
+    dropped_by_queue: i64 = 0i64,
+}
+
+priv fn QueueSim.train(mut q: QueueSim, spec: planck.transport.ProbeSpec) -> planck.transport.ProbeTrain {
+    let rate = spec.rate_kbps.to_f64() / 1000.0
+    if rate <= 0.0 || rate > q.line_mbps {
+        rate = q.line_mbps
+    }
+    let bits = (spec.size.to_i64() * 8i64).to_f64()
+    let gap = bits / (rate * 1_000_000.0) * 1_000_000_000.0
+    let drain = q.drain_mbps * 1_000_000.0 / bits / 1_000_000_000.0
+
+    let held: f64 = 0.0
+    let last: f64 = 0.0
+    let received: u32 = 0u32
+    let prefix: u32 = 0u32
+    let saw_loss = false
+    let first_arr: i64 = 0i64
+    let last_arr: i64 = 0i64
+
+    for i in 0u32..spec.count {
+        let now = gap * i.to_f64()
+        let drained = (now - last) * drain
+        held = if held > drained { held - drained } else { 0.0 }
+        last = now
+        q.sent += 1i64
+        if q.loss_every > 0i64 && q.sent % q.loss_every == 0i64 {
+            saw_loss = true
+            continue
+        }
+        if held + 1.0 > q.depth.to_f64() {
+            q.dropped_by_queue += 1i64
+            saw_loss = true
+            continue
+        }
+        held += 1.0
+        let arr = (1_000_000.0 + now + held / drain).to_i64()
+        if first_arr == 0i64 || arr < first_arr {
+            first_arr = arr
+        }
+        if arr > last_arr {
+            last_arr = arr
+        }
+        received += 1u32
+        if !saw_loss {
+            prefix += 1u32
+        }
+    }
+
+    let send_ns: u64 = if spec.count > 1u32 {
+        (gap * (spec.count - 1u32).to_f64()).to_u64()
+    } else {
+        0u64
+    }
+    let recv_ns: u64 = if received >= 2u32 && last_arr > first_arr {
+        (last_arr - first_arr).to_u64()
+    } else {
+        0u64
+    }
+    planck.transport.ProbeTrain {
+        sent: spec.count,
+        expected: spec.count,
+        received,
+        prefix,
+        size: spec.size,
+        send_ns,
+        recv_ns,
+    }
+}
+
+priv fn nvidia_adapter() -> planck.defaults.Adapter {
+    planck.defaults.Adapter {
+        luid: 7u64,
+        vendor: planck.defaults.VENDOR_NVIDIA,
+        name: "NVIDIA GeForce RTX 4080",
+    }
+}
+
+priv fn sample_host_caps() -> planck.defaults.HostCapabilities {
+    let nv = nvidia_adapter()
+    planck.defaults.HostCapabilities {
+        os: "windows",
+        encoders: [
+            planck.defaults.EncoderCap {
+                adapter: nv.clone(),
+                api: planck.defaults.API_NVENC,
+                engines: 2i64,
+                sub_frame: true,
+                codecs: [
+                    planck.defaults.CodecCap { codec: .H264 },
+                    planck.defaults.CodecCap { codec: .HEVC, ten_bit: true },
+                    planck.defaults.CodecCap { codec: .AV1, ten_bit: true },
+                ],
+            },
+            planck.defaults.EncoderCap {
+                adapter: nv,
+                api: planck.defaults.API_PYROWAVE,
+                engines: 1i64,
+                codecs: [
+                    planck.defaults.CodecCap { codec: .PyroWave, ten_bit: true },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn sample_client_caps() -> planck.defaults.ClientCapabilities {
+    planck.defaults.ClientCapabilities {
+        os: "darwin",
+        decoders: [
+            planck.defaults.CodecCap { codec: .HEVC, ten_bit: true },
+            planck.defaults.CodecCap { codec: .AV1, ten_bit: true },
+            planck.defaults.CodecCap { codec: .PyroWave },
+        ],
+    }
+}
+
+priv fn candidate_names(cs: [Candidate]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cs {
+        out.push(c.name.clone())
+    }
+    out
+}
+
+test "overflow tells queue from random loss" {
+    let mac = QueueSim { depth: 140i64, drain_mbps: 175.0, line_mbps: 2500.0, loss_every: 0i64 }
+    let burst = mac.train(planck.transport.ProbeSpec { count: 512u32, size: 1452u16 })
+    assert overflowed(burst)
+    assert burst.prefix >= 140u32 && burst.prefix <= 160u32
+
+    let wifi = QueueSim { depth: 1_048_576i64, drain_mbps: 1000.0, line_mbps: 1000.0, loss_every: 300i64 }
+    let random = wifi.train(planck.transport.ProbeSpec { count: 512u32, size: 1452u16 })
+    assert random.received < 512u32
+    assert !overflowed(random)
+
+    let fast = QueueSim { depth: 1_048_576i64, drain_mbps: 2500.0, line_mbps: 2500.0, loss_every: 0i64 }
+    let whole_b = fast.train(planck.transport.ProbeSpec { count: 2048u32, size: 1452u16 })
+    assert !overflowed(whole_b)
+
+    assert queue_depth([whole_b.clone(), random.clone(), burst.clone()]) == burst.prefix.to_i64()
+    assert queue_depth([whole_b, random]) == 0i64
+}
+
+test "receive queue margins and implied drain" {
+    let q = receive_queue(132i64, 180.0, 1452i64)
+    assert q == planck.defaults.ReceiveQueue { bytes: 112i64 * 1452i64, drain_mbps: 162i64 }
+    let z = receive_queue(0i64, 180.0, 1452i64)
+    assert z == planck.defaults.ReceiveQueue {}
+    let d = implied_drain_mbps(240.0, 300i64, 100i64)
+    assert d == 160.0
+}
+
+test "rtt stage and jitter" {
+    let rtts: Vec<i64> = [1_000_000i64, 3_000_000i64, 1_000_000i64, 3_000_000i64, 1_000_000i64]
+    let (s, jitter) = rtt_stage(rtts)
+    assert s.p50 == 1.0 && s.p99 == 3.0 && jitter == 2.0
+    let (es, ej) = rtt_stage([])
+    assert es == Stage {} && ej == 0.0
+}
+
+test "candidates generation respects capabilities route and user overrides" {
+    let lan = planck.discovery.PathKind.LanDirect.as_str()
+    let got = candidate_names(candidates(sample_host_caps(), sample_client_caps(), lan, planck.defaults.UserOverrides {}))
+    let want: Vec<str> = [
+        "Default",
+        "HEVC, 8-bit",
+        "HEVC, 10-bit",
+        "AV1, 8-bit",
+        "PyroWave",
+        "HEVC, 8-bit, NVENC split",
+        "HEVC, 8-bit, 1 slice",
+    ]
+    assert got == want
+
+    let ts = candidate_names(candidates(
+        sample_host_caps(),
+        sample_client_caps(),
+        planck.discovery.PathKind.TailscaleDirect.as_str(),
+        planck.defaults.UserOverrides {},
+    ))
+    let has_pyro = false
+    for n in ts {
+        if n == "PyroWave" { has_pyro = true }
+    }
+    assert !has_pyro
+
+    let no_av1 = planck.defaults.ClientCapabilities {
+        os: "darwin",
+        decoders: [planck.defaults.CodecCap { codec: .HEVC, ten_bit: true }],
+    }
+    let got_no_av1 = candidate_names(candidates(sample_host_caps(), no_av1, lan, planck.defaults.UserOverrides {}))
+    for n in got_no_av1 {
+        assert !n.starts_with("AV1")
+    }
+
+    let user_all = planck.defaults.UserOverrides {
+        codec: "hevc",
+        bit_depth: "10",
+        nvenc_2engine_split: "off",
+        sub_frame_slices: "4",
+    }
+    let got_locked = candidates(sample_host_caps(), sample_client_caps(), lan, user_all)
+    assert got_locked.len() == 1u64
+
+    let got_depth = candidates(sample_host_caps(), sample_client_caps(), lan, planck.defaults.UserOverrides { bit_depth: "8" })
+    for c in got_depth {
+        assert c.overrides.bit_depth.is_empty()
+    }
+}
+
+priv fn make_scored_cand(
+    name: str,
+    codec: str,
+    depth: i64,
+    p50: f64,
+    p99: f64,
+    frames: u64,
+    dropped: u64,
+) -> Candidate {
+    let c = Candidate {
+        name: name.clone(),
+        codec: codec.clone(),
+        bit_depth: depth,
+        total: Stage { p50, p99 },
+        frames,
+        dropped,
+        expected: 200.0,
+    }
+    c.score = score(c)
+    c
+}
+
+test "pick scoring drop penalty and efficiency tie break" {
+    let fast = make_scored_cand("fast but dropping", "pyrowave", 8i64, 4.0, 5.0, 200u64, 20u64)
+    let steady = make_scored_cand("steady", "hevc", 8i64, 6.0, 7.0, 200u64, 0u64)
+    assert pick([steady.clone(), fast]) == 0i64
+
+    let short = make_scored_cand("missing frames", "hevc", 8i64, 5.0, 6.0, 150u64, 0u64)
+    assert short.bad_pct() == 25.0
+    assert pick([steady.clone(), short]) == 0i64
+
+    let av1 = make_scored_cand("av1", "av1", 8i64, 6.3, 7.0, 200u64, 0u64)
+    assert pick([steady, av1]) == 1i64
+
+    assert pick([
+        Candidate { name: "failed", err: "no picture arrived" },
+        Candidate { name: "few", frames: 3u64 },
+    ]) == -1i64
+}
+
+priv fn join_spaces(ws: [str]) -> str {
+    let out = ""
+    for i in 0u64..ws.len() {
+        if i > 0u64 { out = "${out} " }
+        out = "${out}${ws[i]}"
+    }
+    out
+}
+
+test "display warnings and link warnings" {
+    let composited = DisplayVariant { scan_out: "composited", composited_pct: 97.0, refresh_hz: 120.0 }
+    let w1 = join_spaces(display_warnings(composited.clone(), .Some(DisplayHints { fullscreen: false })))
+    assert w1.contains("8.3 ms") && w1.contains("not full screen")
+
+    let w2 = join_spaces(display_warnings(composited.clone(), .Some(DisplayHints { fullscreen: true, overlay_open: true })))
+    assert w2.contains("HUD")
+
+    let w3 = join_spaces(display_warnings(composited.clone(), .Some(DisplayHints { fullscreen: true })))
+    assert w3.contains("overlays")
+
+    let w4 = join_spaces(display_warnings(composited, .None))
+    assert w4.contains("overlays")
+
+    let direct = display_warnings(DisplayVariant { scan_out: "direct", composited_pct: 2.0, refresh_hz: 120.0 }, .Some(DisplayHints {}))
+    assert direct.is_empty()
+
+    assert link_warnings(Link { route: planck.discovery.PathKind.LanDirect.as_str(), jitter_ms: 0.1 }).is_empty()
+    let lw = join_spaces(link_warnings(Link {
+        route: planck.discovery.PathKind.TailscaleDerp.as_str(),
+        jitter_ms: 4.0,
+        loss_pct: 3.0,
+    }))
+    assert lw.contains("relay") && lw.contains("Wi-Fi") && lw.contains("3.0%")
+}
+
+// --- Scripted DialerService for deterministic full-run tests ---
+
+@derive(Copy)
+priv struct ScriptPerf {
+    p50: f64,
+    p99: f64,
+    dropped: u64,
+    glass: f64,
+    scan_out: planck.phaselock.Mode,
+}
+
+priv fn scripted_perf(o: planck.defaults.UserOverrides) -> ScriptPerf {
+    let p = ScriptPerf {
+        p50: 6.0,
+        p99: 7.0,
+        dropped: 0u64,
+        glass: 9.0,
+        scan_out: .Direct,
+    }
+    if o.codec == "pyrowave" {
+        p.p50 = 3.0
+        p.p99 = 4.0
+        p.dropped = 30u64
+    } else if o.sub_frame_slices == "1" {
+        p.p50 = 7.0
+    } else if o.nvenc_2engine_split == "on" {
+        p.p50 = 4.5
+        p.p99 = 5.5
+    }
+    if o.vsync_mode == "on" {
+        p.glass = 14.0
+    }
+    if o.phase_lock == "off" {
+        p.glass = 11.0
+    }
+    p
+}
+
+priv struct FakeDialerState {
+    sim: QueueSim,
+    fail_codec: str = "",
+    fail_all_video: bool = false,
+    cancel_on_probe: bool = false,
+    cancel_on_video_sleep: bool = false,
+    cur_mode: planck.session.CalibrationMode = .None,
+    cur_overrides: planck.defaults.UserOverrides = planck.defaults.UserOverrides {},
+    cur_display: bool = false,
+    cur_frames: u64 = 0u64,
+    dials: Vec<planck.defaults.UserOverrides> = [],
+    opened: i64 = 0i64,
+    closed: i64 = 0i64,
+    cancelled: bool = false,
+}
+
+priv layer FakeDialerLayer(move st: std.sync.Mutex<FakeDialerState>): DialerService {
+    fn open_session(
+        mode: planck.session.CalibrationMode,
+        overrides: planck.defaults.UserOverrides,
+        display: bool,
+    ) fails { CalibrateError } {
+        let err_opt: Option<CalibrateError> = st.with { mut s =>
+            if s.cancelled {
+                .Some(.Cancelled)
+            } else {
+                if mode is .Video {
+                    s.dials.push(overrides.clone())
+                    if s.fail_all_video {
+                        .Some(CalibrateError.Other { detail: "no encoder" })
+                    } else if !s.fail_codec.is_empty() && overrides.codec == s.fail_codec {
+                        .Some(CalibrateError.Other { detail: "encoder open failed" })
+                    } else {
+                        s.cur_mode = mode
+                        s.cur_overrides = overrides.clone()
+                        s.cur_display = display
+                        s.cur_frames = 0u64
+                        s.opened += 1i64
+                        .None
+                    }
+                } else {
+                    s.cur_mode = mode
+                    s.cur_overrides = overrides.clone()
+                    s.cur_display = display
+                    s.cur_frames = 0u64
+                    s.opened += 1i64
+                    .None
+                }
+            }
+        }
+        if err_opt is .Some(e) {
+            fail move e
+        }
+    }
+
+    fn close_session() {
+        st.with { mut s =>
+            s.closed += 1i64
+        }
+    }
+
+    fn stats() -> planck.session.ClientStats {
+        st.with { mut s =>
+            let st_out = planck.session.ClientStats {
+                connected: true,
+                host_id: "host-1",
+                host_name: "bigboi",
+                path: planck.discovery.PathKind.LanDirect.as_str(),
+                datagram_bytes: 1452u64,
+                max_bitrate_kbps: 150_000i64,
+            }
+            let prof = planck.defaults.ResolvedProfile {
+                route: .LAN,
+                link_mbps: 2500i64,
+                codec: .HEVC,
+                bit_depth: 8i64,
+                fps: 120i64,
+                width: 1920i64,
+                height: 1080i64,
+                slices: 4i64,
+            }
+            if s.cur_overrides.codec == "av1" {
+                prof.codec = .AV1
+            } else if s.cur_overrides.codec == "pyrowave" {
+                prof.codec = .PyroWave
+            }
+            if s.cur_overrides.bit_depth == "10" {
+                prof.bit_depth = 10i64
+            }
+            prof.split = s.cur_overrides.nvenc_2engine_split == "on"
+            st_out.profile = .Some(move prof)
+
+            if s.cur_mode is .Video {
+                let p = scripted_perf(s.cur_overrides)
+                s.cur_frames += 200u64
+                st_out.frames_received = s.cur_frames
+                st_out.frames_dropped = p.dropped
+                st_out.e2e = planck.session.Latency { p50: p.p50, p99: p.p99, samples: 200u64 }
+                if s.cur_display && p.glass > 0.0 {
+                    st_out.glass = planck.session.Latency { p50: p.glass, p99: p.glass + 1.0, samples: 200u64 }
+                    st_out.e2e_glass = planck.session.Latency { p50: p.p50 + p.glass, p99: p.p99 + p.glass + 1.0, samples: 200u64 }
+                    st_out.phase = planck.phaselock.Report {
+                        valid: true,
+                        mode: p.scan_out,
+                        period_ns: 8_333_333i64,
+                        composited_pct: if p.scan_out is .Composited { 98.0 } else { 0.0 },
+                    }
+                }
+            }
+            st_out
+        }
+    }
+
+    fn reset_stats() {
+        st.with { mut s =>
+            s.cur_frames = 0u64
+        }
+    }
+
+    fn host_capabilities() -> Option<planck.defaults.HostCapabilities> {
+        .Some(sample_host_caps())
+    }
+
+    fn probe(spec: planck.transport.ProbeSpec) -> planck.transport.ProbeTrain fails { CalibrateError } {
+        let res: Result<planck.transport.ProbeTrain, CalibrateError> = st.with { mut s =>
+            if s.cancel_on_probe {
+                s.cancelled = true
+                .Err(.Cancelled)
+            } else {
+                .Ok(s.sim.train(spec))
+            }
+        }
+        match move res {
+            .Ok(t) => t,
+            .Err(e) => fail move e,
+        }
+    }
+
+    fn ping(n: u64, every_ms: u64) -> Vec<i64> fails { CalibrateError } {
+        let _ = every_ms
+        let out: Vec<i64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            out.push((400i64 + 20i64 * (i % 2u64).to_i64()) * 1_000i64)
+        }
+        out
+    }
+
+    fn pump_once(timeout_ms: u64) -> bool fails { CalibrateError } {
+        let _ = timeout_ms
+        true
+    }
+
+    fn sleep_ms(ms: u64) fails { CalibrateError } {
+        let _ = ms
+        let aborted = st.with { mut s =>
+            if s.cancel_on_video_sleep && (s.cur_mode is .Video) {
+                s.cancelled = true
+                true
+            } else {
+                s.cancelled
+            }
+        }
+        if aborted {
+            fail .Cancelled
+        }
+    }
+
+    fn is_cancelled() -> bool {
+        st.with { s => s.cancelled }
+    }
+
+    fn display_hints() -> Option<DisplayHints> {
+        .None
+    }
+}
+
+priv fn fast_timing() -> Timing {
+    Timing {
+        pings: 4u64,
+        ping_every_ms: 1u64,
+        settle_ms: 1u64,
+        bandwidth_ms: 10u64,
+        warmup_ms: 1000u64,
+        measure_ms: 5u64,
+        display_measure_ms: 5u64,
+        ramp_up_ms: 1u64,
+    }
+}
+
+test "run scripted full three phases" {
+    provide { std.sys.Host } {
+        let st = std.sync.Mutex.new(FakeDialerState {
+            sim: QueueSim { depth: 140i64, drain_mbps: 175.0, line_mbps: 2500.0, loss_every: 0i64 },
+        })
+        let phases: Vec<Phase> = []
+        let last_pct: i64 = -1i64
+
+        let res = provide { FakeDialerLayer(move st) } {
+            let r = run(
+                Options {
+                    client: sample_client_caps(),
+                    user: planck.defaults.UserOverrides { fps: "120" },
+                    display: true,
+                    timing: .Some(fast_timing()),
+                },
+            ) { p =>
+                assert p.percent >= last_pct
+                last_pct = p.percent
+                if phases.is_empty() || phases[phases.len() - 1u64] != p.phase {
+                    phases.push(p.phase)
+                }
+            }?
+            r
+        }
+
+        assert phases == [Phase.Network, Phase.Codec, Phase.Display, Phase.Done]
+        assert last_pct == 100i64
+
+        let l = res.link
+        assert l.route == "lan-direct"
+        assert l.rtt.p50 == 0.42
+        assert l.queue_datagrams >= 140i64 && l.queue_datagrams <= 160i64
+        assert l.drain_mbps >= 150i64 && l.drain_mbps <= 200i64
+        assert l.receive_queue.bytes > 0i64 && l.receive_queue.bytes <= 140i64 * 1452i64
+
+        assert res.best >= 0i64
+        assert res.candidates[res.best.to_u64()].name == "HEVC, 8-bit, NVENC split"
+        assert res.display.status is .Measured
+        assert res.display.variants.len() == 3u64
+        assert res.display.variants[res.display.best.to_u64()].name == "Default"
+
+        let want = planck.defaults.UserOverrides {
+            codec: "hevc",
+            bit_depth: "8",
+            nvenc_2engine_split: "on",
+        }
+        assert res.recommended == want
+        assert res.before_ms == 15.0
+        assert res.after_ms == 13.5
+
+        let stored = res.stored()
+        assert stored.overrides == want
+        assert stored.receive_queue == l.receive_queue
+        assert stored.link.rtt_p50_micros == 420i64
+        assert stored.glass_ms == res.after_ms
+    }
+}
+
+test "run headless partial failure and all-video fallback" {
+    provide { std.sys.Host } {
+        let st1 = std.sync.Mutex.new(FakeDialerState {
+            sim: QueueSim { depth: 1_048_576i64, drain_mbps: 10_000.0, line_mbps: 10_000.0, loss_every: 0i64 },
+            fail_codec: "pyrowave",
+        })
+        let res = provide { FakeDialerLayer(move st1) } {
+            run(Options { client: sample_client_caps(), timing: .Some(fast_timing()) }) { _ => () }?
+        }
+        assert res.display.status is .Skipped
+        assert res.display.note.contains("headless")
+        assert res.link.queue_datagrams == 0i64
+        assert res.link.receive_queue == planck.defaults.ReceiveQueue {}
+        assert res.best >= 0i64
+        for c in res.candidates {
+            if c.name == "PyroWave" {
+                assert !c.err.is_empty()
+            }
+        }
+        assert res.after_ms > 0.0
+        assert res.stored().glass_ms == 0.0
+
+        let st2 = std.sync.Mutex.new(FakeDialerState {
+            sim: QueueSim { depth: 1_048_576i64, drain_mbps: 10_000.0, line_mbps: 10_000.0, loss_every: 0i64 },
+            fail_all_video: true,
+        })
+        let res2 = provide { FakeDialerLayer(move st2) } {
+            run(Options { client: sample_client_caps(), timing: .Some(fast_timing()) }) { _ => () }?
+        }
+        assert res2.best == -1i64
+        assert res2.recommended == planck.defaults.UserOverrides {}
+        assert join_spaces(res2.warnings).contains("keep their defaults")
+    }
+}
+
+test "run cancel closes open session promptly" {
+    provide { std.sys.Host } {
+        // Cancel during network phase
+        let net_res: Result<CalibrationResult, CalibrateError> = try {
+            let inner = FakeDialerState {
+                sim: QueueSim { depth: 140i64, drain_mbps: 175.0, line_mbps: 2500.0, loss_every: 0i64 },
+                cancel_on_probe: true,
+            }
+            provide { FakeDialerLayer(std.sync.Mutex.new(move inner)) } {
+                .Ok(run(Options { client: sample_client_caps(), timing: .Some(fast_timing()) }) { _ => () }?)
+            }
+        } catch {
+            e => .Err(move e),
+        }
+        assert net_res is .Err(.Cancelled)
+
+        // Cancel during codec phase
+        let vid_res: Result<CalibrationResult, CalibrateError> = try {
+            let inner = FakeDialerState {
+                sim: QueueSim { depth: 140i64, drain_mbps: 175.0, line_mbps: 2500.0, loss_every: 0i64 },
+                cancel_on_video_sleep: true,
+            }
+            provide { FakeDialerLayer(std.sync.Mutex.new(move inner)) } {
+                .Ok(run(Options { client: sample_client_caps(), timing: .Some(fast_timing()) }) { _ => () }?)
+            }
+        } catch {
+            e => .Err(move e),
+        }
+        assert vid_res is .Err(.Cancelled)
+    }
+}
+
+test "stored glass only when measured" {
+    let statuses: [DisplayStatus; 2] = [.Skipped, .Unavailable]
+    for st in statuses {
+        let r = CalibrationResult { after_ms: 5.66, best: 0i64, display: DisplayProbe { status: st, best: -1i64 } }
+        assert r.stored().glass_ms == 0.0
+    }
+    let r = CalibrationResult { after_ms: 13.5, best: 0i64, display: DisplayProbe { status: .Measured, best: 0i64 } }
+    assert r.stored().glass_ms == 13.5
+}
+
+test "result json serialization matches go schema" {
+    let r = CalibrationResult {
+        host_id: "h1",
+        host_name: "desk",
+        addr: "127.0.0.1:41001",
+        seconds: 1.5,
+        link: Link { route: "lan-direct", rtt: Stage { p50: 0.4, p99: 0.9 }, datagram_bytes: 1452i64 },
+        best: 0i64,
+        display: DisplayProbe { status: .Skipped, note: "headless", best: -1i64 },
+        recommended: planck.defaults.UserOverrides { codec: "hevc", bit_depth: "8" },
+        before_ms: 6.0,
+        after_ms: 5.2,
+    }
+    let js = std.json.encode(r)
+    assert js.contains("\"hostID\":\"h1\"")
+    assert js.contains("\"hostName\":\"desk\"")
+    assert js.contains("\"rttMs\":")
+    assert js.contains("\"beforeMs\":6")
+    assert js.contains("\"afterMs\":5.2")
+    assert r.host_key() == "h1"
+    let r2 = CalibrationResult { addr: "10.0.0.2:41001" }
+    assert r2.host_key() == "addr:10.0.0.2:41001"
+}
