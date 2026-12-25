@@ -1,0 +1,188 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Narrow C11 FFI bindings, error mapping, and exact integer QPC timestamp math
+/// for `planck.capture_win`.
+///
+/// Trust boundary: raw C symbols stay `priv` on `Native` and are exposed only
+/// through validated Blood helpers with structured errors and zero `std.Unsafe`.
+namespace planck.capture_win
+
+/// Error categories returned by `planck.capture_win` operations.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    UnsupportedPlatform,
+    Timeout,
+    AccessLost,
+    NotFound,
+    Unsupported,
+    OutputMoved,
+    InvalidArgument,
+    OsError,
+}
+
+/// Structured error returned by `planck.capture_win` operations.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub hr: planck.win.HResult,
+    pub detail: str,
+}
+
+/// Native Windows DXGI Desktop Duplication / QPC / staging readback bridge
+/// backed by `dxgi_windows_shim.c` on Windows and `dxgi_stub.c` elsewhere.
+pub shareable extern service Native {
+    priv fn is_windows() -> i32 = "planck_dxgi_is_windows"
+    priv fn qpc_freq(mut freq_out: i64) -> i32 = "planck_dxgi_qpc_freq"
+    priv fn qpc_now_ns(mut ns_out: u64) -> i32 = "planck_dxgi_qpc_now_ns"
+    priv fn qpc_ticks_to_ns(ticks: i64, mut ns_out: u64) -> i32 = "planck_dxgi_qpc_ticks_to_ns"
+
+    priv fn gdi_mode(
+        gdi_name: [u8],
+        mut x_out: i32,
+        mut y_out: i32,
+        mut w_out: u32,
+        mut h_out: u32,
+        mut hz_out: u32,
+        mut winerr_out: u32,
+    ) -> i32 = "planck_dxgi_gdi_mode"
+
+    priv fn acquire_frame(
+        dup: u64,
+        timeout_ms: u32,
+        mut last_present_qpc_out: i64,
+        mut last_mouse_qpc_out: i64,
+        mut accum_frames_out: u32,
+        mut ptr_visible_out: i32,
+        mut ptr_x_out: i32,
+        mut ptr_y_out: i32,
+        mut res_out: u64,
+        mut tex_out: u64,
+        mut dirty_xywh_out: [i32],
+        mut dirty_rects_out: std.ffi.CSize,
+        mut hr_out: u32,
+    ) -> i32 = "planck_dxgi_acquire_frame"
+
+    priv fn release_frame(
+        dup: u64,
+        tex: u64,
+        res: u64,
+        mut hr_out: u32,
+    ) -> i32 = "planck_dxgi_release_frame"
+
+    priv fn copy_staging(
+        ctx: u64,
+        dst_staging: u64,
+        src_tex: u64,
+        width_bytes: u32,
+        height: u32,
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut hr_out: u32,
+    ) -> i32 = "planck_dxgi_copy_staging"
+}
+
+priv const RC_OK: i32 = 0i32
+priv const RC_UNSUPPORTED: i32 = -100i32
+
+/// Reports whether the native Windows DXGI capture shim is active.
+pub fn is_windows() -> bool needs { Native } {
+    Native.is_windows() != 0i32
+}
+
+/// Exact integer conversion from Windows QPC ticks to nanoseconds without
+/// floating-point precision loss or 64-bit multiplication overflow.
+pub fn qpc_ticks_to_ns(ticks: i64, freq: i64) -> u64 {
+    if ticks <= 0i64 || freq <= 0i64 {
+        return 0u64
+    }
+    let t = ticks.to_u64()
+    let f = freq.to_u64()
+    let sec = t / f
+    let rem = t % f
+    let ns_per_sec: u64 = 1000000000u64
+    let max_safe_rem = std.u64.MAX / ns_per_sec
+    let frac = if rem <= max_safe_rem {
+        (rem * ns_per_sec) / f
+    } else {
+        let q1 = (rem * 1000u64) / f
+        let r1 = (rem * 1000u64) % f
+        let q2 = (r1 * 1000u64) / f
+        let r2 = (r1 * 1000u64) % f
+        let q3 = (r2 * 1000u64) / f
+        q1 * 1000000u64 + q2 * 1000u64 + q3
+    }
+    sec * ns_per_sec + frac
+}
+
+/// Maps `AcquireNextFrame` `HRESULT` to a structured error (`.None` on success).
+/// Both `DXGI_ERROR_ACCESS_LOST` and `DXGI_ERROR_INVALID_CALL` map to `.AccessLost`
+/// (full-screen mode switch on SudoVDA returns `INVALID_CALL`).
+pub fn acquire_error(hr: planck.win.HResult) -> Option<Error> {
+    if hr == planck.win.DXGI_ERROR_WAIT_TIMEOUT {
+        return .Some(Error { kind: .Timeout, hr, detail: "dxgi: acquire timed out" })
+    }
+    if hr == planck.win.DXGI_ERROR_ACCESS_LOST || hr == planck.win.DXGI_ERROR_INVALID_CALL {
+        return .Some(Error { kind: .AccessLost, hr, detail: "dxgi: acquire lost (${hr.hex()})" })
+    }
+    if hr == planck.win.DXGI_ERROR_UNSUPPORTED {
+        return .Some(Error { kind: .Unsupported, hr, detail: "dxgi: acquire unsupported (${hr.hex()})" })
+    }
+    if hr == planck.win.DXGI_ERROR_NOT_FOUND {
+        return .Some(Error { kind: .NotFound, hr, detail: "dxgi: acquire not found (${hr.hex()})" })
+    }
+    if hr.failed() {
+        return .Some(Error { kind: .OsError, hr, detail: "dxgi: acquire failed (${hr.hex()})" })
+    }
+    .None
+}
+
+/// Maps `ReleaseFrame` `HRESULT`: `DXGI_ERROR_INVALID_CALL` on a lost duplication
+/// is treated as success (no frame held), while `DXGI_ERROR_ACCESS_LOST` maps to `.AccessLost`.
+pub fn release_error(hr: planck.win.HResult) -> Option<Error> {
+    if hr == planck.win.DXGI_ERROR_INVALID_CALL {
+        return .None
+    }
+    if hr == planck.win.DXGI_ERROR_ACCESS_LOST {
+        return .Some(Error { kind: .AccessLost, hr, detail: "dxgi: release lost (${hr.hex()})" })
+    }
+    if hr.failed() {
+        return .Some(Error { kind: .OsError, hr, detail: "dxgi: release failed (${hr.hex()})" })
+    }
+    .None
+}
+
+/// Reports whether a duplication/recovery `HRESULT` is transient and retryable
+/// (secure desktop, mode change in progress, session disconnect, or busy duplication).
+pub fn is_retryable_hr(hr: planck.win.HResult) -> bool {
+    hr == planck.win.DXGI_ERROR_ACCESS_LOST ||
+        hr == planck.win.DXGI_ERROR_UNSUPPORTED ||
+        hr == planck.win.DXGI_ERROR_NOT_CURRENTLY_AVAILABLE ||
+        hr == planck.win.E_ACCESSDENIED ||
+        hr == planck.win.DXGI_ERROR_SESSION_DISCONNECTED
+}
+
+priv fn from_win_err(move e: planck.win.Error) -> Error {
+    let kind: Error.Kind = match e.kind {
+        .UnsupportedPlatform => .UnsupportedPlatform
+        .Timeout => .Timeout
+        .AccessLost => .AccessLost
+        .NotFound => .NotFound
+        .Unsupported => .Unsupported
+        .InvalidArgument => .InvalidArgument
+        _ => .OsError
+    }
+    Error { kind, hr: planck.win.HResult.new(e.code), detail: move e.detail }
+}
+
+priv fn release_com_quiet(obj: u64) needs { planck.win.Native } {
+    if obj == 0u64 {
+        return
+    }
+    let _ok = try {
+        planck.win.com_release(obj)?
+        true
+    } catch {
+        planck.win.Error { .. } => false
+    }
+}

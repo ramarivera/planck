@@ -1,0 +1,450 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Windows Service config migration, directory ACL locking, and upgrade-safe
+/// initialization ported from `internal/winsvc/{migrate,install,acl_*}.go`.
+namespace planck.win
+
+/// Host identity and pairing files migrated from a user profile into the
+/// service directory.
+pub fn host_files() -> Vec<str> {
+    ["host.json", "host-cert.pem", "host-key.pem", "paired-clients.json"]
+}
+
+/// Summary of what `migrate_config` did with each host file.
+@derive(Eq, Show)
+pub struct Migration {
+    pub copied: Vec<str>,
+    pub kept: Vec<str>,
+    pub missing: Vec<str>,
+}
+
+/// Outcome of rewriting `host.json`'s `certPath` and `keyPath` fields.
+@derive(Eq, Show)
+pub struct MovePathsResult {
+    pub data: Vec<u8>,
+    pub cert_rel: str,
+    pub key_rel: str,
+    pub outside: Vec<str>,
+}
+
+priv struct HostFileEntry {
+    name: str,
+    data: Vec<u8>,
+    needed: bool,
+    found: bool,
+}
+
+/// Applies `SERVICE_DIR_SDDL` (LocalSystem + Administrators only, protected DACL)
+/// on Windows, and is a no-op on POSIX where `0700` already restricts to owner.
+pub fn lock_dir(dir: str) needs { Native } fails { Error } {
+    if !is_windows() {
+        return
+    }
+    let we: u32 = 0u32
+    let rc = Native.svc_lock_dir_sddl(dir, SERVICE_DIR_SDDL, mut we)
+    if rc != 0i32 {
+        fail shim_error(rc, we, "lock_dir")
+    }
+}
+
+/// Prepares `%ProgramData%\Planck\host` on Windows with protected ACLs, runs
+/// `init_config`, and removes any stale `host.ready` marker.
+pub fn prepare_config(from: str) -> str needs { std.sys.Fs, Native } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(1024u64)
+    let len = std.ffi.CSize.from_u64(0u64)
+    let we: u32 = 0u32
+    let rc = Native.svc_prepare_programdata(
+        SERVICE_DIR_SDDL,
+        mut buf.slice_mut(0u64, 1024u64),
+        mut len,
+        mut we,
+    )
+    if rc != 0i32 {
+        fail shim_error(rc, we, "PrepareConfig")
+    }
+    let dir = std.text.from_utf8_lossy(buf.view_range(0u64, len.to_u64()))
+    init_config(from, dir)?
+    let ready = std.path.join(dir, "host.ready")
+    let _ = try { std.sys.Fs.remove(ready)? } catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is .NotFound) {
+                fail Error { kind: .Io, code: 0u32, detail: "winsvc: remove $path: $kind" }
+            }
+        }
+    }
+    dir
+}
+
+/// Initializes a service config directory `to` from `from` only if neither
+/// `.initialized` nor `host.json` exists yet (`internal/winsvc/install.go`).
+pub fn init_config(from: str, to: str) needs { std.sys.Fs, Native } fails { Error } {
+    init_config_inner(from, to, true)?
+}
+
+/// Initializes `to` without applying OS ACL locking (for unelevated tests).
+pub fn init_config_no_lock(from: str, to: str) needs { std.sys.Fs, Native } fails { Error } {
+    init_config_inner(from, to, false)?
+}
+
+priv fn init_config_inner(from: str, to: str, apply_lock: bool) needs { std.sys.Fs, Native } fails { Error } {
+    let marker = std.path.join(to, ".initialized")
+    let host_json = std.path.join(to, "host.json")
+    if path_exists(marker)? || path_exists(host_json)? {
+        if apply_lock {
+            lock_dir(to)?
+        }
+        return
+    }
+    if !from.is_empty() {
+        let _ = migrate_config_inner(from, to, apply_lock)?
+    } else {
+        make_dir_all_checked(to)?
+        if apply_lock {
+            lock_dir(to)?
+        }
+    }
+    let empty: Vec<u8> = []
+    let _ = write_new(marker, empty.view_of())?
+}
+
+/// Migrates host identity and pairing files from `from` to `to` without
+/// overwriting any existing file in `to` and without touching `to` if any
+/// referenced identity file is missing or malformed (`internal/winsvc/migrate.go`).
+pub fn migrate_config(from: str, to: str) -> Migration needs { std.sys.Fs, Native } fails { Error } {
+    migrate_config_inner(from, to, true)?
+}
+
+/// Migrates host files without applying OS ACL locking (for unelevated tests).
+pub fn migrate_config_no_lock(from: str, to: str) -> Migration needs { std.sys.Fs, Native } fails { Error } {
+    migrate_config_inner(from, to, false)?
+}
+
+priv fn migrate_config_inner(from: str, to: str, apply_lock: bool) -> Migration needs { std.sys.Fs, Native } fails { Error } {
+    let abs_from = std.path.normalize(from)
+    let abs_to = std.path.normalize(to)
+    let files = read_host_files(abs_from, abs_to)?
+    make_dir_all_checked(abs_to)?
+    if apply_lock {
+        lock_dir(abs_to)?
+    }
+
+    // Write identity files and pairings first, and host.json last so host.json
+    // never points at a file that has not been written yet.
+    let kept_map: Map<str, bool> = Map.new()
+    let order: Vec<u64> = []
+    for i in 1u64..files.len() {
+        order.push(i)
+    }
+    if !files.is_empty() {
+        order.push(0u64)
+    }
+    for idx in order {
+        if !files[idx].found {
+            continue
+        }
+        let dst = std.path.join(abs_to, files[idx].name)
+        let parent: Option<str> = try { .Some(std.path.parent(dst)?) } catch { NotFound => .None }
+        if parent is .Some(p) {
+            if !p.is_empty() {
+                make_dir_all_checked(p)?
+            }
+        }
+        let existed = write_new(dst, files[idx].data.view_of())?
+        if existed {
+            kept_map.insert(files[idx].name.clone(), true)
+        }
+    }
+
+    let copied: Vec<str> = []
+    let kept: Vec<str> = []
+    let missing: Vec<str> = []
+    for i in 0u64..files.len() {
+        if !files[i].found {
+            missing.push(files[i].name.clone())
+        } else if kept_map.contains(files[i].name) {
+            kept.push(files[i].name.clone())
+        } else {
+            copied.push(files[i].name.clone())
+        }
+    }
+    Migration { copied: move copied, kept: move kept, missing: move missing }
+}
+
+priv fn read_host_files(from: str, to: str) -> Vec<HostFileEntry> needs { std.sys.Fs } fails { Error } {
+    let names = host_files()
+    let cfg = HostFileEntry { name: names[0u64].clone(), data: [], needed: false, found: false }
+    read_one_host_file(from, mut cfg)?
+
+    let files: Vec<HostFileEntry> = []
+    let cfg_found = cfg.found
+    let cfg_data = cfg.data.clone()
+    files.push(move cfg)
+    files.push(HostFileEntry { name: names[1u64].clone(), data: [], needed: false, found: false })
+    files.push(HostFileEntry { name: names[2u64].clone(), data: [], needed: false, found: false })
+    files.push(HostFileEntry { name: names[3u64].clone(), data: [], needed: false, found: false })
+
+    if cfg_found {
+        let moved = move_paths(cfg_data.view_of(), from, to)?
+        for p in moved.outside {
+            let st = try { std.sys.Fs.stat(p)? } catch {
+                std.sys.IoError { kind, path } => {
+                    let hpath = std.path.join(from, "host.json")
+                    fail Error { kind: .Io, code: 0u32, detail: "$hpath names $path: $kind" }
+                }
+            }
+            if !(st.kind is .File) {
+                let hpath = std.path.join(from, "host.json")
+                fail Error { kind: .InvalidArgument, code: 0u32, detail: "$hpath names $p, which is not a file" }
+            }
+        }
+        files[0u64].data = move moved.data
+        if !moved.cert_rel.is_empty() {
+            files[1u64] = HostFileEntry { name: moved.cert_rel.clone(), data: [], needed: true, found: false }
+        }
+        if !moved.key_rel.is_empty() {
+            files[2u64] = HostFileEntry { name: moved.key_rel.clone(), data: [], needed: true, found: false }
+        }
+    }
+
+    for i in 1u64..files.len() {
+        read_one_host_file(from, mut files[i])?
+    }
+    files
+}
+
+priv fn read_one_host_file(from: str, mut f: HostFileEntry) needs { std.sys.Fs } fails { Error } {
+    let full = std.path.join(from, f.name)
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(full)?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound {
+                if f.needed {
+                    let hpath = std.path.join(from, "host.json")
+                    fail Error { kind: .NotFound, code: 0u32, detail: "$hpath names $path, which is missing" }
+                }
+                .None
+            } else {
+                fail Error { kind: .Io, code: 0u32, detail: "winsvc: read $path: $kind" }
+            }
+        }
+    }
+    if bytes_opt is .Some(b) {
+        f.data = move b
+        f.found = true
+    }
+}
+
+/// Writes `data` exclusively to `path` (failing if already exists -> returns `true` for kept).
+priv fn write_new(path: str, data: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .CreateNew)?)
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is .Exists {
+                .None
+            } else {
+                fail Error { kind: .Io, code: 0u32, detail: "winsvc: create $p: $kind" }
+            }
+        }
+    }
+    let fd = match move fd_opt {
+        .None => return true
+        .Some(f) => move f
+    }
+    let write_ok = try {
+        std.sys.Fs.write_all(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let close_ok = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok || !close_ok {
+        let _removed = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        fail Error { kind: .Io, code: 0u32, detail: "winsvc: write $path failed" }
+    }
+    false
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            fail Error { kind: .Io, code: 0u32, detail: "winsvc: stat $p: $kind" }
+        }
+    }
+}
+
+priv fn make_dir_all_checked(dir: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            fail Error { kind: .Io, code: 0u32, detail: "winsvc: mkdir $path: $kind" }
+        }
+    }
+}
+
+/// Rewrites `certPath` and `keyPath` in a `host.json` object when they point
+/// underneath `from`, preserving every other field verbatim. Returns the
+/// original `data` bytes untouched when neither path is under `from`.
+pub fn move_paths(data: [u8], from: str, to: str) -> MovePathsResult fails { Error } {
+    let cur = std.json.Cursor.new(data)
+    let kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail Error { kind: .Malformed, code: 0u32, detail: "winsvc: host.json is not valid JSON" }
+    }
+    if !(kind is .Object) {
+        fail Error { kind: .Malformed, code: 0u32, detail: "winsvc: host.json must be a JSON object" }
+    }
+
+    let cert_rel = ""
+    let key_rel = ""
+    let outside: Vec<str> = []
+    let keys: Vec<str> = []
+    let raw_vals: Vec<Vec<u8>> = []
+
+    let iter = cur
+    loop () {
+        let field_opt = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail Error { kind: .Malformed, code: 0u32, detail: "winsvc: host.json parse error" }
+        }
+        let f = match field_opt {
+            .None => break
+            .Some(fld) => fld
+        }
+        let k = std.text.from_utf8_lossy(f.key_raw)
+        let raw_val = try { f.value.raw()? } catch {
+            std.json.Bad { .. } => fail Error { kind: .Malformed, code: 0u32, detail: "winsvc: host.json value error for $k" }
+        }
+        if k == "certPath" || k == "keyPath" {
+            let p = try { f.value.as_str()? } catch {
+                std.json.Bad { .. } => fail Error { kind: .Malformed, code: 0u32, detail: "winsvc: $k must be a string" }
+            }
+            if !p.is_empty() {
+                if !is_abs_any(p) {
+                    fail Error { kind: .InvalidArgument, code: 0u32, detail: "$k \"$p\" is relative; make it an absolute path" }
+                }
+                if path_under(from, p) is .Some(rel) {
+                    if k == "certPath" {
+                        cert_rel = rel.clone()
+                    } else {
+                        key_rel = rel.clone()
+                    }
+                    let new_path = std.path.join(to, rel)
+                    let encoded = std.bytes.Bytes.new()
+                    std.json.push_str_with(mut encoded, new_path, std.json.PutStrOptions {})
+                    keys.push(move k)
+                    raw_vals.push(std.bytes.Bytes.into_vec(move encoded))
+                    continue
+                } else {
+                    outside.push(p)
+                }
+            }
+        }
+        keys.push(move k)
+        let copied_val: Vec<u8> = Vec.with_capacity<u8>(raw_val.len())
+        for j in 0u64..raw_val.len() {
+            copied_val.push(raw_val[j])
+        }
+        raw_vals.push(move copied_val)
+    }
+
+    if cert_rel.is_empty() && key_rel.is_empty() {
+        let orig: Vec<u8> = Vec.with_capacity<u8>(data.len())
+        for i in 0u64..data.len() {
+            orig.push(data[i])
+        }
+        return MovePathsResult { data: move orig, cert_rel, key_rel, outside: move outside }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    for i in 0u64..keys.len() {
+        out.push_str("  ")
+        std.json.push_str_with(mut out, keys[i], std.json.PutStrOptions {})
+        out.push_str(": ")
+        out.push_bytes(raw_vals[i].view_of())
+        if i + 1u64 < keys.len() {
+            out.push_str(",\n")
+        } else {
+            out.push_str("\n")
+        }
+    }
+    out.push_str("}")
+    MovePathsResult {
+        data: std.bytes.Bytes.into_vec(move out),
+        cert_rel,
+        key_rel,
+        outside: move outside,
+    }
+}
+
+/// Reports whether `p` is an absolute POSIX or Windows path.
+pub fn is_abs_any(p: str) -> bool {
+    let b: [u8] = p
+    if b.is_empty() {
+        return false
+    }
+    if b[0u64] == '/' {
+        return true
+    }
+    if b.len() >= 2u64 && b[0u64] == '\\' && b[1u64] == '\\' {
+        return true
+    }
+    if b.len() >= 3u64 && is_ascii_alpha(b[0u64]) && b[1u64] == ':' && (b[2u64] == '\\' || b[2u64] == '/') {
+        return true
+    }
+    false
+}
+
+/// Returns `p` relative to `dir` when `p` is strictly below `dir`, or `.None`.
+pub fn path_under(dir: str, p: str) -> Option<str> {
+    let nd = trim_trailing_seps(std.path.normalize(dir))
+    let np = trim_trailing_seps(std.path.normalize(p))
+    let db: [u8] = nd
+    let pb: [u8] = np
+    if pb.len() <= db.len() {
+        return .None
+    }
+    for i in 0u64..db.len() {
+        let a = db[i]
+        let b = pb[i]
+        if a != b && !((a == '/' || a == '\\') && (b == '/' || b == '\\')) {
+            return .None
+        }
+    }
+    let sep = pb[db.len()]
+    if sep != '/' && sep != '\\' {
+        return .None
+    }
+    let rel: str = np[db.len() + 1u64..np.len()].clone()
+    if rel.is_empty() || rel == "." || rel == ".." || rel.starts_with("../") || rel.starts_with("..\\") {
+        return .None
+    }
+    .Some(rel)
+}
+
+priv fn trim_trailing_seps(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 1u64 && (b[end - 1u64] == '/' || b[end - 1u64] == '\\') {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}

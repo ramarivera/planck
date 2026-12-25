@@ -1,0 +1,589 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// SudoVDA virtual display driver protocol constants, RFC 4122 v5 `monitor_id`,
+/// DisplaySpec validation, DPI scale math, DisplayConfig binary layouts and
+/// transforms (`solo_config`, `shift_to_primary`), and watchdog state machine.
+///
+/// Ports Go `pkg/vdd/vdd.go`, `ioctl_windows.go`, `displayconfig_windows.go`,
+/// `isolate_windows.go`, and `watchdog_windows.go`.
+namespace planck.vdd
+
+// SudoVDA protocol 0.2.1 IOCTL codes (`FILE_DEVICE_UNKNOWN`, `METHOD_BUFFERED`, `FILE_ANY_ACCESS`).
+pub const IOCTL_ADD: u32 = 0x222000u32
+pub const IOCTL_REMOVE: u32 = 0x222004u32
+pub const IOCTL_SET_RENDER_ADAPTER: u32 = 0x222008u32
+pub const IOCTL_GET_WATCHDOG: u32 = 0x22200Cu32
+pub const IOCTL_PING: u32 = 0x222220u32
+pub const IOCTL_PROTOCOL_VERSION: u32 = 0x2223FCu32
+
+/// Computes a Windows `CTL_CODE(FILE_DEVICE_UNKNOWN, fn_code, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
+pub fn ctl_code(fn_code: u32) -> u32 {
+    (0x22u32 << 16u32) | (fn_code << 2u32)
+}
+
+/// SudoVDA device interface GUID `{e5bcc234-1e0c-418a-a0d4-ef8b7501414d}`.
+pub const SUDOVDA_INTERFACE_GUID: planck.win.Guid = planck.win.Guid {
+    data1: 0xe5bcc234u32,
+    data2: 0x1e0cu16,
+    data3: 0x418au16,
+    data4: [0xa0u8, 0xd4u8, 0xefu8, 0x8bu8, 0x75u8, 0x01u8, 0x41u8, 0x4du8],
+}
+
+pub const MAX_NAME_LEN: u64 = 13u64
+pub const DEFAULT_NAME: str = "Planck"
+pub const DEFAULT_ATTACH_TIMEOUT_MS: u64 = 5000u64
+pub const WRONG_ADAPTER_GRACE_MS: u64 = 2000u64
+pub const ATTACH_POLL_INTERVAL_MS: u64 = 50u64
+pub const PING_FAILURES_BROKEN: u32 = 3u32
+
+// DisplayConfig constants (`displayconfig_windows.go`, `isolate_windows.go`).
+pub const SDC_USE_DATABASE_CURRENT: u32 = 0x0fu32
+pub const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x20u32
+pub const SDC_APPLY: u32 = 0x80u32
+pub const SDC_SAVE_TO_DATABASE: u32 = 0x200u32
+pub const SDC_ALLOW_CHANGES: u32 = 0x400u32
+
+pub const MODE_INFO_TYPE_SOURCE: u32 = 1u32
+pub const MODE_INFO_TYPE_TARGET: u32 = 2u32
+pub const MODE_IDX_INVALID: u32 = 0xffffffffu32
+
+pub const PATH_INFO_BYTES: u64 = 72u64
+pub const MODE_INFO_BYTES: u64 = 64u64
+
+/// SudoVDA protocol version (`Major.Minor.Incremental[-test]`).
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub major: u8,
+    pub minor: u8,
+    pub incremental: u8,
+    pub is_test: bool,
+}
+
+pub fn Version.format(v: Version) -> str {
+    let base = "${v.major}.${v.minor}.${v.incremental}"
+    if v.is_test {
+        "${base}-test"
+    } else {
+        base
+    }
+}
+
+pub fn Version.is_supported(v: Version) -> bool {
+    v.major == 0u8 && v.minor == 2u8
+}
+
+/// Static information about an installed SudoVDA driver.
+@derive(Eq, Show)
+pub struct Info {
+    pub device_path: str,
+    pub protocol: Version,
+    pub watchdog_sec: u32,
+    pub registry_gpu_name: str,
+    pub max_monitors: u32,
+}
+
+/// Specification for creating a SudoVDA virtual display.
+@derive(Eq, Show)
+pub struct DisplaySpec {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub id: planck.win.Guid,
+    pub name: str,
+    pub serial: str,
+    pub render_adapter: planck.gpu.Luid,
+    pub hdr: bool,
+    pub scale_pct: u32,
+    pub primary: bool,
+    pub attach_timeout_ms: u64,
+}
+
+/// A SudoVDA monitor currently visible on the Windows desktop.
+@derive(Eq, Show)
+pub struct Monitor {
+    pub idd_adapter: planck.gpu.Luid,
+    pub target_id: u32,
+    pub gdi_name: str,
+    pub name: str,
+}
+
+/// Derives a stable RFC 4122 version 5 monitor GUID from `seed`, matching Go
+/// `vdd.MonitorID` (`SHA-256("planck-vdd-v1" || seed)`).
+pub fn monitor_id(seed: [u8]) -> planck.win.Guid {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("planck-vdd-v1"))
+    h.update(seed)
+    let digest = h.finish()
+    let b6: u8 = (digest[6u64] & 0x0fu8) | 0x50u8
+    let b8: u8 = (digest[8u64] & 0x3fu8) | 0x80u8
+    let d1: u32 = (digest[0u64].to_u32() << 24u32) |
+        (digest[1u64].to_u32() << 16u32) |
+        (digest[2u64].to_u32() << 8u32) |
+        digest[3u64].to_u32()
+    let d2: u16 = (digest[4u64].to_u16() << 8u16) | digest[5u64].to_u16()
+    let d3: u16 = (b6.to_u16() << 8u16) | digest[7u64].to_u16()
+    let d4: [u8; 8] = [
+        b8,
+        digest[9u64],
+        digest[10u64],
+        digest[11u64],
+        digest[12u64],
+        digest[13u64],
+        digest[14u64],
+        digest[15u64],
+    ]
+    planck.win.Guid.new(d1, d2, d3, d4)
+}
+
+/// Validates `s` and fills in defaults (`name`, `serial`, `attach_timeout_ms`).
+pub fn DisplaySpec.normalize(s: DisplaySpec) -> DisplaySpec fails { Error } {
+    if s.width == 0u32 || s.height == 0u32 || (s.width % 2u32) != 0u32 || (s.height % 2u32) != 0u32 {
+        fail Error {
+            kind: .InvalidArgument,
+            code: 0u32,
+            detail: "vdd: size ${s.width}x${s.height} must be positive and even",
+        }
+    }
+    if s.refresh_mhz < 1000u32 {
+        fail Error {
+            kind: .InvalidArgument,
+            code: 0u32,
+            detail: "vdd: refresh ${s.refresh_mhz} mHz is below 1 Hz",
+        }
+    }
+    if s.id.is_zero() {
+        fail Error {
+            kind: .InvalidArgument,
+            code: 0u32,
+            detail: "vdd: display spec has no ID",
+        }
+    }
+    let name = if s.name.is_empty() { DEFAULT_NAME } else { s.name.clone() }
+    let serial = if s.serial.is_empty() {
+        default_serial(s.id)
+    } else {
+        s.serial.clone()
+    }
+    validate_ascii_field(name)?
+    validate_ascii_field(serial)?
+    let timeout = if s.attach_timeout_ms == 0u64 {
+        DEFAULT_ATTACH_TIMEOUT_MS
+    } else {
+        s.attach_timeout_ms
+    }
+    DisplaySpec {
+        width: s.width,
+        height: s.height,
+        refresh_mhz: s.refresh_mhz,
+        id: s.id,
+        name: move name,
+        serial: move serial,
+        render_adapter: s.render_adapter,
+        hdr: s.hdr,
+        scale_pct: s.scale_pct,
+        primary: s.primary,
+        attach_timeout_ms: timeout,
+    }
+}
+
+priv fn validate_ascii_field(f: str) fails { Error } {
+    let bytes: [u8] = f
+    if bytes.len() > MAX_NAME_LEN {
+        fail Error {
+            kind: .InvalidArgument,
+            code: 0u32,
+            detail: "vdd: \"$f\" is longer than $MAX_NAME_LEN bytes",
+        }
+    }
+    for i in 0u64..bytes.len() {
+        if bytes[i] < 0x20u8 || bytes[i] > 0x7eu8 {
+            fail Error {
+                kind: .InvalidArgument,
+                code: 0u32,
+                detail: "vdd: \"$f\" is not printable ASCII",
+            }
+        }
+    }
+}
+
+priv fn default_serial(id: planck.win.Guid) -> str {
+    let full = "${hex_u32_8(id.data1)}${hex_u16_4(id.data2)}${hex_u16_4(id.data3)}"
+    let bytes: [u8] = full
+    std.text.from_utf8_lossy(bytes[0u64..MAX_NAME_LEN])
+}
+
+/// One-line PowerShell command to set SudoVDA's default render GPU in the
+/// registry and restart the virtual display adapter.
+pub fn elevated_gpu_name_command(adapter_name: str) -> str {
+    let escaped = adapter_name.replace("'", "''")
+    "New-ItemProperty -Path 'HKLM:\\SOFTWARE\\SudoMaker\\SudoVDA' -Name gpuName -PropertyType String -Value '$escaped' -Force | Out-Null; Get-PnpDevice -FriendlyName 'SudoMaker Virtual Display Adapter' | ForEach-Object { Disable-PnpDevice -InstanceId $$_.InstanceId -Confirm:$$false; Enable-PnpDevice -InstanceId $$_.InstanceId -Confirm:$$false }"
+}
+
+/// Display scale steps offered by Windows, in percent.
+pub fn dpi_steps() -> [i32; 12] {
+    [100i32, 125i32, 150i32, 175i32, 200i32, 225i32, 250i32, 300i32, 350i32, 400i32, 450i32, 500i32]
+}
+
+/// Step nearest `pct`, relative to Windows's recommended scale, clamped to `[min_rel, max_rel]`.
+pub fn dpi_relative(pct: i32, min_rel: i32, max_rel: i32) -> i32 {
+    let steps = dpi_steps()
+    let best: u64 = 0u64
+    for i in 1u64..12u64 {
+        if abs_i32(steps[i] - pct) < abs_i32(steps[best] - pct) {
+            best = i
+        }
+    }
+    let cand = best.to_i32() + min_rel
+    if cand < min_rel {
+        min_rel
+    } else if cand > max_rel {
+        max_rel
+    } else {
+        cand
+    }
+}
+
+/// Display scale percentage `rel` steps from Windows's recommended step.
+pub fn dpi_percent(min_rel: i32, rel: i32) -> i32 {
+    let steps = dpi_steps()
+    let raw = rel - min_rel
+    let idx: u64 = if raw <= 0i32 {
+        0u64
+    } else if raw >= 11i32 {
+        11u64
+    } else {
+        raw.to_u64()
+    }
+    steps[idx]
+}
+
+priv fn abs_i32(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+/// Normalizes a device interface path `\\?\ROOT#DISPLAY#0001#{guid}` to `root#display#0001`.
+pub fn device_instance(interface_path: str) -> str {
+    let stripped = if interface_path.starts_with("\\\\?\\") {
+        let b: [u8] = interface_path
+        std.text.from_utf8_lossy(b[4u64..b.len()])
+    } else {
+        interface_path.clone()
+    }
+    let lower = stripped.lower()
+    let lb: [u8] = lower
+    let cut: Option<u64> = for i in 0u64..lb.len() {
+        let idx = lb.len() - 1u64 - i
+        if idx + 1u64 < lb.len() && lb[idx] == '#' && lb[idx + 1u64] == '{' {
+            break .Some(idx)
+        }
+    } else {
+        .None
+    }
+    match cut {
+        .Some(pos) => std.text.from_utf8_lossy(lb[0u64..pos])
+        .None => lower
+    }
+}
+
+/// `DISPLAYCONFIG_PATH_SOURCE_INFO` (20 bytes).
+@derive(Copy, Eq, Show)
+pub struct PathSourceInfo {
+    pub adapter_id: planck.gpu.Luid,
+    pub id: u32,
+    pub mode_info_idx: u32,
+    pub status_flags: u32,
+}
+
+/// `DISPLAYCONFIG_PATH_TARGET_INFO` (48 bytes).
+@derive(Copy, Eq, Show)
+pub struct PathTargetInfo {
+    pub adapter_id: planck.gpu.Luid,
+    pub id: u32,
+    pub mode_info_idx: u32,
+    pub output_technology: u32,
+    pub rotation: u32,
+    pub scaling: u32,
+    pub refresh_num: u32,
+    pub refresh_den: u32,
+    pub scan_line_ordering: u32,
+    pub target_available: i32,
+    pub status_flags: u32,
+}
+
+/// `DISPLAYCONFIG_PATH_INFO` (72 bytes).
+@derive(Eq, Show)
+pub struct PathInfo {
+    pub source: PathSourceInfo,
+    pub target: PathTargetInfo,
+    pub flags: u32,
+}
+
+/// `DISPLAYCONFIG_MODE_INFO` (64 bytes).
+/// For a source mode: `words[0..5]` are `(width, height, pixel_format, pos_x, pos_y)`.
+@derive(Copy, Eq, Show)
+pub struct ModeInfo {
+    pub info_type: u32,
+    pub id: u32,
+    pub adapter_id: planck.gpu.Luid,
+    pub words: [u32; 12],
+}
+
+/// Snapshot of active Windows DisplayConfig paths and modes.
+@derive(Eq, Show)
+pub struct DisplayConfig {
+    pub paths: Vec<PathInfo>,
+    pub modes: Vec<ModeInfo>,
+}
+
+pub fn DisplayConfig.find_path_index(c: DisplayConfig, idd: planck.gpu.Luid, target: u32) -> Option<u64> {
+    for i in 0u64..c.paths.len() {
+        if c.paths[i].target.adapter_id == idd && c.paths[i].target.id == target {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+}
+
+/// Returns a new `DisplayConfig` containing only `c.paths[keep]`, positioned at
+/// `(0, 0)` with its source/target mode indices renumbered. `c` is unchanged.
+pub fn solo_config(c: DisplayConfig, keep: u64) -> DisplayConfig {
+    let p = c.paths[keep].clone()
+    let modes: Vec<ModeInfo> = []
+    let src_idx = p.source.mode_info_idx
+    if src_idx != MODE_IDX_INVALID && src_idx.to_u64() < c.modes.len() {
+        let m = c.modes[src_idx.to_u64()]
+        if m.info_type == MODE_INFO_TYPE_SOURCE {
+            m.words[3u64] = 0u32
+            m.words[4u64] = 0u32
+        }
+        p.source.mode_info_idx = modes.len().to_u32()
+        modes.push(m)
+    }
+    let tgt_idx = p.target.mode_info_idx
+    if tgt_idx != MODE_IDX_INVALID && tgt_idx.to_u64() < c.modes.len() {
+        p.target.mode_info_idx = modes.len().to_u32()
+        modes.push(c.modes[tgt_idx.to_u64()])
+    }
+    DisplayConfig { paths: [move p], modes: move modes }
+}
+
+/// Shifts every source mode in `c` so `c.paths[target_idx]`'s source sits at `(0, 0)`.
+/// Returns `.None` if already at `(0, 0)`, or fails if the path lacks a source mode.
+pub fn shift_to_primary(c: DisplayConfig, target_idx: u64) -> Option<DisplayConfig> fails { Error } {
+    let sidx = c.paths[target_idx].source.mode_info_idx
+    if sidx == MODE_IDX_INVALID || sidx.to_u64() >= c.modes.len() {
+        fail Error { kind: .InvalidArgument, code: 0u32, detail: "vdd: primary: display has no source mode" }
+    }
+    let own = c.modes[sidx.to_u64()]
+    let dx = own.words[3u64].to_i32()
+    let dy = own.words[4u64].to_i32()
+    if dx == 0i32 && dy == 0i32 {
+        return .None
+    }
+    let paths: Vec<PathInfo> = Vec.with_capacity<PathInfo>(c.paths.len())
+    for i in 0u64..c.paths.len() {
+        paths.push(c.paths[i].clone())
+    }
+    let modes: Vec<ModeInfo> = Vec.with_capacity<ModeInfo>(c.modes.len())
+    for i in 0u64..c.modes.len() {
+        let m = c.modes[i]
+        if m.info_type == MODE_INFO_TYPE_SOURCE {
+            m.words[3u64] = (m.words[3u64].to_i32() - dx).to_u32()
+            m.words[4u64] = (m.words[4u64].to_i32() - dy).to_u32()
+        }
+        modes.push(m)
+    }
+    .Some(DisplayConfig { paths: move paths, modes: move modes })
+}
+
+/// Encodes `paths` as little-endian Win32 `DISPLAYCONFIG_PATH_INFO` structs (72 bytes each).
+pub fn encode_paths(paths: [PathInfo]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(paths.len() * PATH_INFO_BYTES)
+    for p in paths {
+        push_luid_le(mut b, p.source.adapter_id)
+        push_u32_le(mut b, p.source.id)
+        push_u32_le(mut b, p.source.mode_info_idx)
+        push_u32_le(mut b, p.source.status_flags)
+        push_luid_le(mut b, p.target.adapter_id)
+        push_u32_le(mut b, p.target.id)
+        push_u32_le(mut b, p.target.mode_info_idx)
+        push_u32_le(mut b, p.target.output_technology)
+        push_u32_le(mut b, p.target.rotation)
+        push_u32_le(mut b, p.target.scaling)
+        push_u32_le(mut b, p.target.refresh_num)
+        push_u32_le(mut b, p.target.refresh_den)
+        push_u32_le(mut b, p.target.scan_line_ordering)
+        push_u32_le(mut b, p.target.target_available.to_u32())
+        push_u32_le(mut b, p.target.status_flags)
+        push_u32_le(mut b, p.flags)
+    }
+    b.into_vec()
+}
+
+/// Decodes Win32 `DISPLAYCONFIG_PATH_INFO` bytes (72 bytes each).
+pub fn decode_paths(raw: [u8]) -> Vec<PathInfo> fails { Error } {
+    if (raw.len() % PATH_INFO_BYTES) != 0u64 {
+        fail Error { kind: .InvalidArgument, code: 0u32, detail: "vdd: path buffer length ${raw.len()} not multiple of 72" }
+    }
+    let count = raw.len() / PATH_INFO_BYTES
+    let out: Vec<PathInfo> = Vec.with_capacity<PathInfo>(count)
+    for i in 0u64..count {
+        let base = i * PATH_INFO_BYTES
+        let src = PathSourceInfo {
+            adapter_id: read_luid_le(raw, base),
+            id: read_u32_le(raw, base + 8u64),
+            mode_info_idx: read_u32_le(raw, base + 12u64),
+            status_flags: read_u32_le(raw, base + 16u64),
+        }
+        let tgt = PathTargetInfo {
+            adapter_id: read_luid_le(raw, base + 20u64),
+            id: read_u32_le(raw, base + 28u64),
+            mode_info_idx: read_u32_le(raw, base + 32u64),
+            output_technology: read_u32_le(raw, base + 36u64),
+            rotation: read_u32_le(raw, base + 40u64),
+            scaling: read_u32_le(raw, base + 44u64),
+            refresh_num: read_u32_le(raw, base + 48u64),
+            refresh_den: read_u32_le(raw, base + 52u64),
+            scan_line_ordering: read_u32_le(raw, base + 56u64),
+            target_available: read_u32_le(raw, base + 60u64).to_i32(),
+            status_flags: read_u32_le(raw, base + 64u64),
+        }
+        let flags = read_u32_le(raw, base + 68u64)
+        out.push(PathInfo { source: src, target: tgt, flags })
+    }
+    out
+}
+
+/// Encodes `modes` as little-endian Win32 `DISPLAYCONFIG_MODE_INFO` structs (64 bytes each).
+pub fn encode_modes(modes: [ModeInfo]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(modes.len() * MODE_INFO_BYTES)
+    for m in modes {
+        push_u32_le(mut b, m.info_type)
+        push_u32_le(mut b, m.id)
+        push_luid_le(mut b, m.adapter_id)
+        for j in 0u64..12u64 {
+            push_u32_le(mut b, m.words[j])
+        }
+    }
+    b.into_vec()
+}
+
+/// Decodes Win32 `DISPLAYCONFIG_MODE_INFO` bytes (64 bytes each).
+pub fn decode_modes(raw: [u8]) -> Vec<ModeInfo> fails { Error } {
+    if (raw.len() % MODE_INFO_BYTES) != 0u64 {
+        fail Error { kind: .InvalidArgument, code: 0u32, detail: "vdd: mode buffer length ${raw.len()} not multiple of 64" }
+    }
+    let count = raw.len() / MODE_INFO_BYTES
+    let out: Vec<ModeInfo> = Vec.with_capacity<ModeInfo>(count)
+    for i in 0u64..count {
+        let base = i * MODE_INFO_BYTES
+        let words: [u32; 12] = [0u32; 12]
+        for j in 0u64..12u64 {
+            words[j] = read_u32_le(raw, base + 16u64 + j * 4u64)
+        }
+        out.push(ModeInfo {
+            info_type: read_u32_le(raw, base),
+            id: read_u32_le(raw, base + 4u64),
+            adapter_id: read_luid_le(raw, base + 8u64),
+            words,
+        })
+    }
+    out
+}
+
+/// Deterministic watchdog ping tracker matching Go `watchdog_windows.go`.
+@derive(Copy, Eq, Show)
+pub struct WatchdogState {
+    pub ping_interval_ms: u64,
+    pub consecutive_failures: u32,
+    pub broken: bool,
+}
+
+/// Computes the ping interval in milliseconds for a driver watchdog timeout (seconds).
+/// Matches Go: `min(1s, timeout/3)` when `timeout > 0`, otherwise `1000ms`.
+pub fn watchdog_ping_interval_ms(timeout_sec: u32) -> u64 {
+    let default_ms: u64 = 1000u64
+    if timeout_sec == 0u32 {
+        return default_ms
+    }
+    let third = (timeout_sec.to_u64() * 1000u64) / 3u64
+    if third < default_ms { third } else { default_ms }
+}
+
+pub fn WatchdogState.new(timeout_sec: u32) -> WatchdogState {
+    WatchdogState {
+        ping_interval_ms: watchdog_ping_interval_ms(timeout_sec),
+        consecutive_failures: 0u32,
+        broken: false,
+    }
+}
+
+/// Records one ping result. Returns `true` on the exact failure that crosses
+/// `PING_FAILURES_BROKEN` (so the caller emits the broken-driver event once).
+pub fn WatchdogState.record_ping(mut st: WatchdogState, ok: bool) -> bool {
+    if ok {
+        st.consecutive_failures = 0u32
+        return false
+    }
+    st.consecutive_failures += 1u32
+    if st.consecutive_failures == PING_FAILURES_BROKEN {
+        st.broken = true
+        return true
+    }
+    false
+}
+
+priv fn push_u32_le(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte((v & 0xffu32).to_u8())
+    b.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_luid_le(mut b: std.bytes.Bytes, l: planck.gpu.Luid) {
+    let pair = planck.win.LuidPair.from_luid(l)
+    push_u32_le(mut b, pair.low)
+    push_u32_le(mut b, pair.high.to_u32())
+}
+
+priv fn read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32() |
+        (raw[off + 1u64].to_u32() << 8u32) |
+        (raw[off + 2u64].to_u32() << 16u32) |
+        (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_luid_le(raw: [u8], off: u64) -> planck.gpu.Luid {
+    let lo = read_u32_le(raw, off)
+    let hi = read_u32_le(raw, off + 4u64).to_i32()
+    planck.win.LuidPair { low: lo, high: hi }.to_luid()
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    let d = n & 0xfu8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+priv fn hex_u16_4(v: u16) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_byte(hex_nibble((v >> 12u16).to_u8()))
+    b.push_byte(hex_nibble((v >> 8u16).to_u8()))
+    b.push_byte(hex_nibble((v >> 4u16).to_u8()))
+    b.push_byte(hex_nibble(v.to_u8()))
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn hex_u32_8(v: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_byte(hex_nibble((v >> 28u32).to_u8()))
+    b.push_byte(hex_nibble((v >> 24u32).to_u8()))
+    b.push_byte(hex_nibble((v >> 20u32).to_u8()))
+    b.push_byte(hex_nibble((v >> 16u32).to_u8()))
+    b.push_byte(hex_nibble((v >> 12u32).to_u8()))
+    b.push_byte(hex_nibble((v >> 8u32).to_u8()))
+    b.push_byte(hex_nibble((v >> 4u32).to_u8()))
+    b.push_byte(hex_nibble(v.to_u8()))
+    std.text.from_utf8_lossy(b.view_of())
+}

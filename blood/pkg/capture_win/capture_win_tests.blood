@@ -1,0 +1,185 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for `planck.capture_win` (ports `devmode_windows_test.go`,
+/// `dxgi_windows_test.go`, `hdr_windows_test.go`, exact integer QPC math, and
+/// non-Windows stub contracts).
+namespace planck.capture_win
+
+priv fn put_i32_le(mut buf: [u8; 220], off: u64, v: i32) {
+    let u = v.to_u32()
+    buf[off] = (u & 0xffu32).to_u8()
+    buf[off + 1u64] = ((u >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((u >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((u >> 24u32) & 0xffu32).to_u8()
+}
+
+test "parse_devmode handles negative monitor coordinates and rejects empty buffer" {
+    let dm: [u8; 220] = [0u8; 220]
+    put_i32_le(mut dm, 76u64, -3840i32)
+    put_i32_le(mut dm, 80u64, -720i32)
+    put_i32_le(mut dm, 172u64, 3840i32)
+    put_i32_le(mut dm, 176u64, 2160i32)
+    put_i32_le(mut dm, 184u64, 120i32)
+    let m_opt = parse_devmode(dm)
+    assert m_opt is .Some(_)
+    if m_opt is .Some(m) {
+        assert m.x == -3840i32
+        assert m.y == -720i32
+        assert m.width == 3840u32
+        assert m.height == 2160u32
+        assert m.hz == 120.0
+    }
+
+    let empty: [u8; 220] = [0u8; 220]
+    assert parse_devmode(empty) is .None
+    let short: [u8; 16] = [0u8; 16]
+    assert parse_devmode(short) is .None
+}
+
+test "acquire_error, release_error, and is_retryable_hr match Go dxgi_windows_test" {
+    assert acquire_error(planck.win.S_OK) is .None
+    assert acquire_error(planck.win.DXGI_ERROR_WAIT_TIMEOUT) is .Some(Error { kind: .Timeout, .. })
+    assert acquire_error(planck.win.DXGI_ERROR_ACCESS_LOST) is .Some(Error { kind: .AccessLost, .. })
+    assert acquire_error(planck.win.DXGI_ERROR_INVALID_CALL) is .Some(Error { kind: .AccessLost, .. })
+    assert acquire_error(planck.win.DXGI_ERROR_UNSUPPORTED) is .Some(Error { kind: .Unsupported, .. })
+    assert acquire_error(planck.win.DXGI_ERROR_NOT_FOUND) is .Some(Error { kind: .NotFound, .. })
+
+    assert release_error(planck.win.S_OK) is .None
+    assert release_error(planck.win.DXGI_ERROR_INVALID_CALL) is .None
+    assert release_error(planck.win.DXGI_ERROR_ACCESS_LOST) is .Some(Error { kind: .AccessLost, .. })
+
+    assert is_retryable_hr(planck.win.DXGI_ERROR_ACCESS_LOST)
+    assert is_retryable_hr(planck.win.DXGI_ERROR_UNSUPPORTED)
+    assert is_retryable_hr(planck.win.DXGI_ERROR_NOT_CURRENTLY_AVAILABLE)
+    assert is_retryable_hr(planck.win.E_ACCESSDENIED)
+    assert is_retryable_hr(planck.win.DXGI_ERROR_SESSION_DISCONNECTED)
+    assert !is_retryable_hr(planck.win.DXGI_ERROR_NOT_FOUND)
+}
+
+priv fn make_frame(fmt: planck.capture.Format, hdr: bool) -> planck.capture.Frame {
+    planck.capture.Frame {
+        surface: 1u64,
+        adapter: planck.gpu.Luid.new(1u64),
+        format: fmt,
+        width: 1920u32,
+        height: 1080u32,
+        hdr,
+        presented_ns: 0u64,
+        acquired_ns: 0u64,
+        dirty: [],
+    }
+}
+
+test "plan_conversion covers HDR10/scRGB/SDR passthrough and GPU conversion cases" {
+    // HDR10 RGB10A2 -> PQ passes through untouched.
+    let p1 = plan_conversion(make_frame(.Rgb10A2, true), true, .Bgra8)
+    assert p1.passthrough && p1.format is .Rgb10A2
+
+    // SDR BGRA8 -> SDR passes through untouched.
+    let p2 = plan_conversion(make_frame(.Bgra8, false), false, .Bgra8)
+    assert p2.passthrough && p2.format is .Bgra8
+
+    // HDR desktop captured as BGRA8 -> SDR passes through when sdr_fmt is BGRA8 (DWM mapped).
+    let p3 = plan_conversion(make_frame(.Bgra8, true), false, .Bgra8)
+    assert p3.passthrough && p3.format is .Bgra8
+
+    // scRGB FP16 HDR -> PQ converts ScRgb -> Pq into RGB10A2.
+    let p4 = plan_conversion(make_frame(.Rgba16F, true), true, .Bgra8)
+    assert !p4.passthrough && p4.in_enc is .ScRgb && p4.out_enc is .Pq && p4.format is .Rgb10A2
+
+    // scRGB FP16 HDR -> SDR converts ScRgb -> SRgb into sdr_fmt (BGRA8 or RGB10A2 fallback).
+    let p5 = plan_conversion(make_frame(.Rgba16F, true), false, .Bgra8)
+    assert !p5.passthrough && p5.in_enc is .ScRgb && p5.out_enc is .SRgb && p5.format is .Bgra8
+    let p6 = plan_conversion(make_frame(.Rgba16F, true), false, .Rgb10A2)
+    assert !p6.passthrough && p6.in_enc is .ScRgb && p6.out_enc is .SRgb && p6.format is .Rgb10A2
+
+    // HDR10 RGB10A2 -> SDR converts Pq -> SRgb.
+    let p7 = plan_conversion(make_frame(.Rgb10A2, true), false, .Bgra8)
+    assert !p7.passthrough && p7.in_enc is .Pq && p7.out_enc is .SRgb && p7.format is .Bgra8
+
+    // SDR BGRA8 -> PQ converts SRgb -> Pq into RGB10A2.
+    let p8 = plan_conversion(make_frame(.Bgra8, false), true, .Bgra8)
+    assert !p8.passthrough && p8.in_enc is .SRgb && p8.out_enc is .Pq && p8.format is .Rgb10A2
+}
+
+test "HLSL constant buffer layout, format mapping, and IEEE f16 encoding" {
+    assert CONVERT_HLSL.contains("pqEncode")
+    assert CONVERT_HLSL.contains("srgbEncode")
+    assert hlsl_encoding_id(.ScRgb) == 1u32
+    assert hlsl_encoding_id(.SRgb) == 2u32
+    assert hlsl_encoding_id(.Pq) == 3u32
+
+    assert dxgi_format_for(.Rgba16F) == planck.win.DXGI_FORMAT_R16G16B16A16_FLOAT
+    assert dxgi_format_for(.Rgb10A2) == planck.win.DXGI_FORMAT_R10G10B10A2_UNORM
+    assert dxgi_format_for(.Bgra8) == planck.win.DXGI_FORMAT_B8G8R8A8_UNORM
+    assert capture_format_from_dxgi(planck.win.DXGI_FORMAT_R16G16B16A16_FLOAT) is .Rgba16F
+    assert capture_format_from_dxgi(planck.win.DXGI_FORMAT_R10G10B10A2_UNORM) is .Rgb10A2
+    assert capture_format_from_dxgi(planck.win.DXGI_FORMAT_B8G8R8A8_UNORM) is .Bgra8
+
+    let p = ConvertParams {
+        in_enc: 1u32,
+        out_enc: 3u32,
+        sdr_white_bits: std.f32.to_bits(200.0f32),
+        width: 3840u32,
+        height: 2160u32,
+    }
+    let raw = encode_convert_params(p)
+    assert raw[0u64] == 1u8
+    assert raw[4u64] == 3u8
+    assert raw[16u64] == 0x00u8 && raw[17u64] == 0x0fu8 // 3840 = 0x0f00
+    assert raw[20u64] == 0x70u8 && raw[21u64] == 0x08u8 // 2160 = 0x0870
+
+    assert f16_from_f32(0.0f32) == 0x0000u16
+    assert f16_from_f32(1.0f32) == 0x3c00u16
+    assert f16_from_f32(-1.0f32) == 0xbc00u16
+    assert f16_from_f32(0.5f32) == 0x3800u16
+    assert f16_from_f32(2.5f32) == 0x4100u16
+}
+
+test "qpc_ticks_to_ns preserves exact integer precision for large uptime ticks" {
+    assert qpc_ticks_to_ns(0i64, 10000000i64) == 0u64
+    assert qpc_ticks_to_ns(-5i64, 10000000i64) == 0u64
+    assert qpc_ticks_to_ns(10000000i64, 0i64) == 0u64
+
+    // 10 MHz QPC (Windows 10/11 standard): 1 tick = 100 ns exactly.
+    assert qpc_ticks_to_ns(1i64, 10000000i64) == 100u64
+    // 100 days at 10 MHz = 86,400,000,000,000 ticks -> 8,640,000,000,000,000 ns (exceeds f64 53-bit exact range!).
+    let ticks_100d: i64 = 86400000000001i64
+    assert qpc_ticks_to_ns(ticks_100d, 10000000i64) == 8640000000000100u64
+
+    // 24 MHz QPC: 3 ticks = 125 ns exactly.
+    assert qpc_ticks_to_ns(3i64, 24000000i64) == 125u64
+}
+
+test "non-Windows stub returns UnsupportedPlatform cleanly" {
+    provide { Native, planck.win.Native } {
+        if !is_windows() {
+            let a_err = try {
+                let _ = adapters()?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert a_err
+
+            let d_err = try {
+                let _ = displays()?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert d_err
+
+            let o_err = try {
+                let _ = Source.open_display("", Options { max_dirty_rects: 16u32 })?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert o_err
+        } else {
+            assert is_windows()
+        }
+    }
+}

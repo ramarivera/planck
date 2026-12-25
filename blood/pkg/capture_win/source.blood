@@ -1,0 +1,526 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// DXGI Desktop Duplication capture source: zero-copy GPU texture capture,
+/// dirty-rect & cursor metadata, HDR state tracking, and secure-desktop /
+/// mode-change recovery.
+///
+/// Ports Go `pkg/capture/dxgi/dxgi_windows.go`.
+namespace planck.capture_win
+
+/// Options configuring `Source.open_display`.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// Maximum number of dirty rectangles to request per frame (0 = skip dirty rects).
+    pub max_dirty_rects: u32 = 64u32,
+}
+
+/// Cursor metadata reported by `IDXGIOutputDuplication::AcquireNextFrame`.
+@derive(Copy, Eq, Show)
+pub struct CursorState {
+    pub visible: bool,
+    pub x: i32,
+    pub y: i32,
+    pub last_mouse_update_ns: u64,
+}
+
+/// Active DXGI Desktop Duplication capture session.
+pub struct Source {
+    priv dup: u64,
+    priv device: u64,
+    priv output: u64,
+    priv owned: Option<Device>,
+    priv adapter: planck.gpu.Adapter,
+    priv name: str,
+    priv format: planck.capture.Format,
+    priv width: u32,
+    priv height: u32,
+    priv refresh: f64,
+    priv hdr: bool,
+    priv white_nits: f64,
+    priv max_dirty_rects: u32,
+    priv conv: Option<Converter>,
+
+    priv held: bool,
+    priv held_res: u64,
+    priv held_tex: u64,
+    priv accum_frames: u32,
+    priv cursor: CursorState,
+}
+
+/// Preferred formats passed to `IDXGIOutput5::DuplicateOutput1` (HDR scRGB FP16,
+/// HDR10 RGB10A2, SDR BGRA8).
+pub fn duplicate_formats() -> [u32; 3] {
+    [
+        planck.win.DXGI_FORMAT_R16G16B16A16_FLOAT,
+        planck.win.DXGI_FORMAT_R10G10B10A2_UNORM,
+        planck.win.DXGI_FORMAT_B8G8R8A8_UNORM,
+    ]
+}
+
+/// Duplicates the display `id` (`\\.\DISPLAY1`, or `""` for primary) on a new
+/// D3D11 device owned by the returned `Source`.
+pub fn Source.open_display(
+    id: str,
+    opts: Options,
+) -> Source needs { Native, planck.win.Native } fails { Error } {
+    let found = find_output(id)?
+    let out = found.0
+    let adapter = found.1
+    let dev = try { open_device(adapter.luid)? } catch {
+        e => {
+            release_com_quiet(out)
+            fail e
+        }
+    }
+    let src_res: Result<Source, Error> = try {
+        .Ok(Source.open(dev.d3d, dev.info, out, opts)?)
+    } catch {
+        e => .Err(move e)
+    }
+    release_com_quiet(out)
+    match move src_res {
+        .Ok(s) => {
+            s.owned = .Some(move dev)
+            s
+        }
+        .Err(e) => {
+            dev.close()
+            fail e
+        }
+    }
+}
+
+/// Duplicates `output` on an existing D3D11 `device` of `adapter`.
+pub fn Source.open(
+    device: u64,
+    adapter: planck.gpu.Adapter,
+    output: u64,
+    opts: Options,
+) -> Source needs { Native, planck.win.Native } fails { Error } {
+    let name_opt: Option<str> = try {
+        .Some(planck.win.output_desc(output)?.device_name)
+    } catch {
+        planck.win.Error { .. } => .None
+    }
+    let gdi_name = match move name_opt {
+        .Some(n) => move n
+        .None => ""
+    }
+    let s = Source {
+        dup: 0u64,
+        device,
+        output,
+        owned: .None,
+        adapter: adapter.clone(),
+        name: move gdi_name,
+        format: .Bgra8,
+        width: 0u32,
+        height: 0u32,
+        refresh: 0.0,
+        hdr: false,
+        white_nits: planck.win.DEFAULT_SDR_WHITE_NITS,
+        max_dirty_rects: opts.max_dirty_rects,
+        conv: .None,
+        held: false,
+        held_res: 0u64,
+        held_tex: 0u64,
+        accum_frames: 0u32,
+        cursor: CursorState { visible: false, x: 0i32, y: 0i32, last_mouse_update_ns: 0u64 },
+    }
+    s.start_duplication()?
+    try { planck.win.com_add_ref(output)? } catch {
+        e => {
+            release_com_quiet(s.dup)
+            s.dup = 0u64
+            fail from_win_err(move e)
+        }
+    }
+    s
+}
+
+pub fn Source.live_hdr(s: Source) -> bool {
+    let _ = s.width
+    true
+}
+
+pub fn Source.size(s: Source) -> (u32, u32) { (s.width, s.height) }
+pub fn Source.refresh(s: Source) -> f64 { s.refresh }
+pub fn Source.format(s: Source) -> planck.capture.Format { s.format }
+pub fn Source.adapter(s: Source) -> planck.gpu.Adapter { s.adapter.clone() }
+pub fn Source.hdr(s: Source) -> bool { s.hdr }
+pub fn Source.sdr_white_nits(s: Source) -> f64 { s.white_nits }
+pub fn Source.accumulated_frames(s: Source) -> u32 { s.accum_frames }
+pub fn Source.cursor_state(s: Source) -> CursorState { s.cursor }
+
+/// Waits up to `timeout_ms` for the next compositor desktop image, skipping
+/// cursor-only updates (`LastPresentTime == 0`).
+pub fn Source.next(
+    mut s: Source,
+    timeout_ms: u64,
+) -> planck.capture.Frame needs { Native, planck.win.Native } fails { Error } {
+    if s.held {
+        s.release()?
+    }
+    let start_ns = qpc_now_ns_or_fail()?
+    let deadline_ns = start_ns + timeout_ms * 1000000u64
+    let dirty_buf: [i32; 256] = [0i32; 256]
+    loop {
+        let now_ns = qpc_now_ns_or_fail()?
+        let left_ms: u32 = if now_ns >= deadline_ns {
+            0u32
+        } else {
+            let rem = (deadline_ns - now_ns) / 1000000u64
+            if rem > std.u32.MAX.to_u64() { std.u32.MAX } else { rem.to_u32() }
+        }
+        let lpt: i64 = 0i64
+        let lmt: i64 = 0i64
+        let accum: u32 = 0u32
+        let pvis: i32 = 0i32
+        let px: i32 = 0i32
+        let py: i32 = 0i32
+        let res: u64 = 0u64
+        let tex: u64 = 0u64
+        let dirty_n = std.ffi.CSize.from_u64(0u64)
+        let hr_raw: u32 = 0u32
+        let want_slots = if s.max_dirty_rects == 0u32 {
+            0u64
+        } else {
+            let capped = if s.max_dirty_rects > 64u32 { 64u32 } else { s.max_dirty_rects }
+            capped.to_u64() * 4u64
+        }
+        let rc = Native.acquire_frame(
+            s.dup,
+            left_ms,
+            mut lpt,
+            mut lmt,
+            mut accum,
+            mut pvis,
+            mut px,
+            mut py,
+            mut res,
+            mut tex,
+            mut dirty_buf[0u64..want_slots],
+            mut dirty_n,
+            mut hr_raw,
+        )
+        let acquired_ns = qpc_now_ns_or_fail()?
+        if rc == RC_UNSUPPORTED {
+            fail Error {
+                kind: .UnsupportedPlatform,
+                hr: planck.win.HResult.new(hr_raw),
+                detail: "dxgi: AcquireNextFrame unsupported on non-Windows",
+            }
+        }
+        let hr = planck.win.HResult.new(hr_raw)
+        if acquire_error(hr) is .Some(err) {
+            fail err
+        }
+        s.held = true
+        s.held_res = res
+        s.held_tex = tex
+        s.accum_frames = accum
+        let mouse_ns = qpc_ticks_to_ns_native(lmt)
+        s.cursor = CursorState { visible: pvis != 0i32, x: px, y: py, last_mouse_update_ns: mouse_ns }
+
+        if lpt == 0i64 {
+            // Cursor-only update: release and wait for an actual image present.
+            s.release()?
+            if acquired_ns >= deadline_ns {
+                fail Error {
+                    kind: .Timeout,
+                    hr: planck.win.DXGI_ERROR_WAIT_TIMEOUT,
+                    detail: "dxgi: acquire timed out (cursor-only updates)",
+                }
+            }
+            continue
+        }
+        let presented_ns = qpc_ticks_to_ns_native(lpt)
+        let nrects = dirty_n.to_u64()
+        let dirty: Vec<planck.capture.Rect> = Vec.with_capacity<planck.capture.Rect>(nrects)
+        for i in 0u64..nrects {
+            let base = i * 4u64
+            dirty.push(planck.capture.Rect {
+                x: dirty_buf[base],
+                y: dirty_buf[base + 1u64],
+                w: dirty_buf[base + 2u64],
+                h: dirty_buf[base + 3u64],
+            })
+        }
+        return planck.capture.Frame {
+            surface: tex,
+            adapter: s.adapter.luid,
+            format: s.format,
+            width: s.width,
+            height: s.height,
+            hdr: s.hdr,
+            presented_ns,
+            acquired_ns,
+            dirty: move dirty,
+        }
+    }
+}
+
+/// Releases the currently acquired DXGI frame and its texture/resource COM references.
+pub fn Source.release(mut s: Source) needs { Native } fails { Error } {
+    if !s.held {
+        return
+    }
+    let tex = s.held_tex
+    let res = s.held_res
+    s.held_tex = 0u64
+    s.held_res = 0u64
+    s.held = false
+    let hr_raw: u32 = 0u32
+    let rc = Native.release_frame(s.dup, tex, res, mut hr_raw)
+    if rc == RC_UNSUPPORTED {
+        fail Error {
+            kind: .UnsupportedPlatform,
+            hr: planck.win.HResult.new(hr_raw),
+            detail: "dxgi: ReleaseFrame unsupported on non-Windows",
+        }
+    }
+    if release_error(planck.win.HResult.new(hr_raw)) is .Some(err) {
+        fail err
+    }
+}
+
+/// Reopens Desktop Duplication after `AccessLost` (mode switch, HDR toggle, UAC/lock screen).
+pub fn Source.recover(
+    mut s: Source,
+    timeout_ms: u64,
+    interval_ms: u64,
+) needs { Native, planck.win.Native, std.sys.Clock } fails { Error } {
+    let _rel_ok = try {
+        s.release()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    if s.dup != 0u64 {
+        release_com_quiet(s.dup)
+        s.dup = 0u64
+    }
+    let conv_opt = move s.conv
+    s.conv = match move conv_opt {
+        .Some(c) => {
+            let cc = move c
+            cc.drop_views()
+            .Some(move cc)
+        }
+        .None => .None
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000u64
+    loop {
+        let attempt_err: Option<Error> = try {
+            s.refresh_output()?
+            s.start_duplication()?
+            .None
+        } catch {
+            e => .Some(move e)
+        }
+        let err = match move attempt_err {
+            .None => return
+            .Some(e) => move e
+        }
+        if !is_retryable_hr(err.hr) || std.sys.Clock.now() + interval_ms * 1000000u64 > deadline_ns {
+            fail Error {
+                kind: .AccessLost,
+                hr: err.hr,
+                detail: "dxgi: recover failed: ${err.detail}",
+            }
+        }
+        planck.clock.sleep_ms(interval_ms.to_i64())
+    }
+}
+
+/// Converts `f` on the GPU into BT.2020 PQ (`pq == true`) or SDR BT.709 (`pq == false`),
+/// returning `f` unchanged when it is already in an acceptable encoder format.
+pub fn Source.convert(
+    mut s: Source,
+    move f: planck.capture.Frame,
+    pq: bool,
+) -> planck.capture.Frame needs { planck.win.Native } fails { Error } {
+    let sdr_fmt: planck.capture.Format = match s.conv {
+        .Some(c) => c.sdr_fmt
+        .None => .Bgra8
+    }
+    let plan = plan_conversion(f, pq, sdr_fmt)
+    if plan.passthrough {
+        return f
+    }
+    if s.conv is .None {
+        let c = Converter.new(s.device)?
+        let p2 = plan_conversion(f, pq, c.sdr_fmt)
+        s.conv = .Some(move c)
+        if p2.passthrough {
+            return f
+        }
+        plan = p2
+    }
+    let white = if s.white_nits > 0.0 { s.white_nits } else { planck.win.DEFAULT_SDR_WHITE_NITS }
+    let conv_opt = move s.conv
+    s.conv = .None
+    match move conv_opt {
+        .Some(c) => {
+            let cc = move c
+            let out_res: Result<u64, Error> = try {
+                .Ok(cc.run(f, plan.in_enc, plan.out_enc, plan.format, white)?)
+            } catch {
+                e => .Err(move e)
+            }
+            s.conv = .Some(move cc)
+            match move out_res {
+                .Ok(surface) => {
+                    f.surface = surface
+                    f.format = plan.format
+                    f
+                }
+                .Err(e) => fail e
+            }
+        }
+        .None => fail Error { kind: .OsError, hr: planck.win.S_OK, detail: "dxgi: converter missing" }
+    }
+}
+
+/// Releases all DXGI/D3D11/converter/device resources owned by `s`.
+pub fn Source.close(mut s: Source) needs { Native, planck.win.Native } {
+    let _rel_ok = try {
+        s.release()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    release_com_quiet(s.dup)
+    s.dup = 0u64
+    release_com_quiet(s.output)
+    s.output = 0u64
+    let conv_opt = move s.conv
+    s.conv = .None
+    if conv_opt is .Some(c) {
+        let cc = move c
+        cc.close()
+    }
+    let own_opt = move s.owned
+    s.owned = .None
+    if own_opt is .Some(d) {
+        let dd = move d
+        dd.close()
+    }
+}
+
+priv fn Source.start_duplication(mut s: Source) needs { planck.win.Native } fails { Error } {
+    let _desk_ok = try {
+        planck.win.sync_thread_desktop()?
+        true
+    } catch {
+        planck.win.Error { .. } => false
+    }
+    let prev_dpi: Option<u64> = try {
+        .Some(planck.win.per_monitor_dpi()?)
+    } catch {
+        planck.win.Error { .. } => .None
+    }
+    let dup_res: Result<u64, Error> = try {
+        .Ok(planck.win.output_duplicate(s.output, s.device, duplicate_formats())?)
+    } catch {
+        e => .Err(from_win_err(move e))
+    }
+    if prev_dpi is .Some(prev) {
+        let _restored = try {
+            planck.win.restore_dpi(prev)?
+            true
+        } catch {
+            planck.win.Error { .. } => false
+        }
+    }
+    let dup = match move dup_res {
+        .Ok(h) => h
+        .Err(e) => fail e
+    }
+    let desc = try { planck.win.duplication_desc(dup)? } catch {
+        e => {
+            release_com_quiet(dup)
+            fail from_win_err(move e)
+        }
+    }
+    s.dup = dup
+    s.width = desc.width
+    s.height = desc.height
+    s.refresh = if desc.refresh_den != 0u32 {
+        desc.refresh_num.to_f64() / desc.refresh_den.to_f64()
+    } else {
+        0.0
+    }
+    s.format = capture_format_from_dxgi(desc.format)
+    s.hdr = try {
+        let d1 = planck.win.output_desc1(s.output)?
+        d1.color_space == planck.win.DXGI_COLOR_SPACE_HDR10
+    } catch {
+        planck.win.Error { .. } => false
+    }
+    s.white_nits = planck.win.DEFAULT_SDR_WHITE_NITS
+    if s.hdr && !s.name.is_empty() {
+        let w_opt: Option<f64> = try { .Some(planck.win.sdr_white_nits(s.name)?) } catch {
+            planck.win.Error { .. } => .None
+        }
+        if w_opt is .Some(w) {
+            s.white_nits = w
+        }
+    }
+}
+
+priv fn Source.refresh_output(mut s: Source) needs { Native, planck.win.Native } fails { Error } {
+    if s.name.is_empty() {
+        return
+    }
+    let found = try { find_output(s.name)? } catch {
+        Error { detail, .. } => {
+            fail Error {
+                kind: .AccessLost,
+                hr: planck.win.DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+                detail: move detail,
+            }
+        }
+    }
+    let out = found.0
+    let adapter = found.1
+    if adapter.luid != s.adapter.luid {
+        release_com_quiet(out)
+        fail Error {
+            kind: .OutputMoved,
+            hr: planck.win.S_OK,
+            detail: "dxgi: the display moved to another GPU (${adapter.name})",
+        }
+    }
+    release_com_quiet(s.output)
+    s.output = out
+}
+
+priv fn qpc_now_ns_or_fail() -> u64 needs { Native } fails { Error } {
+    let ns: u64 = 0u64
+    let rc = Native.qpc_now_ns(mut ns)
+    if rc == RC_UNSUPPORTED {
+        fail Error {
+            kind: .UnsupportedPlatform,
+            hr: planck.win.S_OK,
+            detail: "dxgi: QPC clock unsupported on non-Windows",
+        }
+    }
+    if rc != RC_OK {
+        fail Error { kind: .OsError, hr: planck.win.S_OK, detail: "dxgi: QueryPerformanceCounter failed" }
+    }
+    ns
+}
+
+priv fn qpc_ticks_to_ns_native(ticks: i64) -> u64 needs { Native } {
+    if ticks <= 0i64 {
+        return 0u64
+    }
+    let ns: u64 = 0u64
+    if Native.qpc_ticks_to_ns(ticks, mut ns) == RC_OK {
+        ns
+    } else {
+        0u64
+    }
+}
