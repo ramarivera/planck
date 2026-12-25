@@ -1,0 +1,569 @@
+/// Unit tests for `planck.clipboard`, covering all Go `pkg/clipboard` tests plus
+/// `planck.wire.Clip` and `ClipSyncEngine` tests.
+namespace planck.clipboard
+
+// --- Guard tests ---
+
+test "guard stops loops between host and client" {
+    provide { std.sys.Random.Live } {
+        let host = Guard.new()
+        defer Guard.close(move host)
+        let client = Guard.new()
+        defer Guard.close(move client)
+        assert host.origin() != client.origin()
+
+        let data = std.bytes.of_str("copied on the client")
+        let (hash, send) = client.outgoing(data.view_of())
+        assert send
+        assert host.incoming(client.origin(), hash)
+        // Host's own write coming back from its OS watcher is suppressed.
+        let (_, host_echo) = host.outgoing(data.view_of())
+        assert !host_echo
+        // Own-origin echo is dropped.
+        assert !client.incoming(client.origin(), hash)
+        // Re-stamped echo of last sent hash is dropped.
+        assert !client.incoming(host.origin(), hash)
+        // Duplicate remote item is dropped.
+        assert !host.incoming(client.origin(), hash)
+
+        // New content flows again.
+        let host_data = std.bytes.of_str("copied on the host")
+        let (h2, send2) = host.outgoing(host_data.view_of())
+        assert send2
+        assert client.incoming(host.origin(), h2)
+        assert h2 == std.crypto.sha256(host_data.view_of())
+    }
+}
+
+test "guard forgets older transfers so re-copying flows again" {
+    provide { std.sys.Random.Live } {
+        let host = Guard.new()
+        defer Guard.close(move host)
+        let client = Guard.new()
+        defer Guard.close(move client)
+        let a = std.bytes.of_str("A")
+        let b = std.bytes.of_str("B")
+
+        let (ha, send_a1) = client.outgoing(a.view_of())
+        assert send_a1
+        assert host.incoming(client.origin(), ha)
+
+        let (hb, send_b1) = host.outgoing(b.view_of())
+        assert send_b1
+        assert client.incoming(host.origin(), hb)
+
+        // Re-copying A on client after B arrived must send A again.
+        let (_, send_a2) = client.outgoing(a.view_of())
+        assert send_a2
+        assert host.incoming(client.origin(), ha)
+
+        let (_, send_b2) = host.outgoing(b.view_of())
+        assert send_b2
+        assert client.incoming(host.origin(), hb)
+    }
+}
+
+test "guard transfer rolls back on error" {
+    let g = Guard.with_origin([1u8; 16])
+    defer Guard.close(move g)
+    let h = std.crypto.sha256(std.bytes.of_str("retry me").view_of())
+    let failed = try g.transfer(h) {
+        fail Error.TooLarge
+    }
+    assert failed.is_err()
+    // Failed transfer must not poison `last`.
+    let ok = g.transfer(h) { () }
+    assert ok
+    // Repeating after success is suppressed.
+    let dup = g.transfer(h) { () }
+    assert !dup
+}
+
+// --- DIB <-> PNG tests ---
+
+priv fn make_test_image() -> RgbaImage {
+    let w: u64 = 5u64
+    let h: u64 = 3u64
+    let pix = Vec.filled<u8>(w * h * 4u64, 0u8)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let o = (y * w + x) * 4u64
+            pix[o] = (40u64 * x).to_u8()
+            pix[o + 1u64] = (80u64 * y).to_u8()
+            pix[o + 2u64] = 7u8
+            pix[o + 3u64] = 255u8
+        }
+    }
+    RgbaImage { width: 5u32, height: 3u32, pixels: pix }
+}
+
+test "png to dib and back preserves all pixels" {
+    let want = make_test_image()
+    let png_bytes = encode_png_rgba(want)?
+    let dib = png_to_dib(png_bytes.view_of())?
+    let back = dib_to_png(dib.view_of())?
+    let got = decode_png_rgba(back.view_of())?
+    std.test.assert_eq("width", got.width, want.width)
+    std.test.assert_eq("height", got.height, want.height)
+    std.test.assert_eq("pixels", got.pixels, want.pixels)
+}
+
+test "dib 24-bit bottom-up converts accurately to png" {
+    let stride: u64 = 8u64
+    let dib = Vec.filled<u8>(40u64 + stride * 2u64, 0u8)
+    let hdr = dib.items.slice_mut(0u64, 40u64)
+    std.bytes.store_u32_le_slice(mut hdr, 0u64, 40u32)
+    std.bytes.store_u32_le_slice(mut hdr, 4u64, 2u32)
+    std.bytes.store_u32_le_slice(mut hdr, 8u64, 2u32)
+    std.bytes.store_u16_le_slice(mut hdr, 12u64, 1u16)
+    std.bytes.store_u16_le_slice(mut hdr, 14u64, 24u16)
+    // Bottom row first (y=1): blue (255,0,0 BGR), green (0,255,0 BGR)
+    dib[40u64] = 255u8; dib[41u64] = 0u8; dib[42u64] = 0u8
+    dib[43u64] = 0u8; dib[44u64] = 255u8; dib[45u64] = 0u8
+    // Top row (y=0): red (0,0,255 BGR), white (255,255,255 BGR)
+    dib[40u64 + stride] = 0u8; dib[41u64 + stride] = 0u8; dib[42u64 + stride] = 255u8
+    dib[43u64 + stride] = 255u8; dib[44u64 + stride] = 255u8; dib[45u64 + stride] = 255u8
+
+    let png_bytes = dib_to_png(dib.view_of())?
+    let img = decode_png_rgba(png_bytes.view_of())?
+    std.test.assert_eq("w", img.width, 2u32)
+    std.test.assert_eq("h", img.height, 2u32)
+    let want_pix: Vec<u8> = [
+        255u8, 0u8, 0u8, 255u8,     // (0,0) red
+        255u8, 255u8, 255u8, 255u8, // (1,0) white
+        0u8, 0u8, 255u8, 255u8,     // (0,1) blue
+        0u8, 255u8, 0u8, 255u8,     // (1,1) green
+    ]
+    std.test.assert_eq("24-bit pixels", img.pixels, want_pix)
+}
+
+test "dib 32-bit zero alpha treated as opaque and truncated dib rejected" {
+    let want = make_test_image()
+    let png_bytes = encode_png_rgba(want)?
+    let dib = png_to_dib(png_bytes.view_of())?
+
+    // Truncated DIB must be rejected.
+    let trunc = try dib_to_png(dib.view_of()[0u64..(dib.len() - 1u64)])
+    assert trunc.is_err()
+
+    // Clear all alpha bytes in 32-bit DIB -> must decode back as opaque (alpha=255).
+    let i: u64 = 43u64
+    while i < dib.len() {
+        dib[i] = 0u8
+        i += 4u64
+    }
+    let out_png = dib_to_png(dib.view_of())?
+    let img = decode_png_rgba(out_png.view_of())?
+    std.test.assert_eq("opaque pixels", img.pixels, want.pixels)
+}
+
+// --- Mocked CmdRunner for Linux CmdBoard tests ---
+
+priv struct FakeToolsState {
+    tools: Vec<str>,
+    content: Map<str, Vec<u8>>,
+    calls: Vec<str>,
+    written: Map<str, Vec<u8>>,
+    fail: bool,
+}
+
+priv fn fake_tools_new(move tools: Vec<str>) -> std.sync.Shared<std.sync.Mutex<FakeToolsState>> {
+    std.sync.Shared.new_mutex(FakeToolsState {
+        tools,
+        content: Map.new<str, Vec<u8>>(),
+        calls: [],
+        written: Map.new<str, Vec<u8>>(),
+        fail: false,
+    })
+}
+
+priv fn drop_fake_tools(move st: std.sync.Shared<std.sync.Mutex<FakeToolsState>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+priv fn fake_set_content(st: std.sync.Shared<std.sync.Mutex<FakeToolsState>>, move m: Map<str, Vec<u8>>) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.content = m
+    }
+}
+
+priv fn fake_set_fail(st: std.sync.Shared<std.sync.Mutex<FakeToolsState>>, f: bool) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.fail = f
+    }
+}
+
+priv layer MockToolLookup(move st: std.sync.Shared<std.sync.Mutex<FakeToolsState>>): ToolLookup {
+    defer drop_fake_tools(move st)
+
+    fn has_tool(tool: str) -> bool {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.tools.contains(tool)
+        }
+    }
+}
+
+priv layer MockCmdRunner(move st: std.sync.Shared<std.sync.Mutex<FakeToolsState>>): CmdRunner {
+    defer drop_fake_tools(move st)
+
+    fn run(stdin: Option<Vec<u8>>, max_out: u64, _timeout_ms: u64, name: str, args: Vec<str>) -> Vec<u8> fails { Error } {
+        let cmd_str = if args.is_empty() {
+            name.clone()
+        } else {
+            "$name ${std.text.join(args, " ")}"
+        }
+        let res: Result<Vec<u8>, Error> = std.sync.Shared.with_mutex(st) { mut s =>
+            s.calls.push(cmd_str.clone())
+            if s.fail {
+                return .Err(Error.Command { tool: name.clone(), msg: "Nothing is copied" })
+            }
+            if stdin is .Some(in_bytes) {
+                s.written.insert(cmd_str.clone(), in_bytes.clone())
+                return .Ok([])
+            }
+            if cmd_str.contains("--list-types") || cmd_str.ends_with("-t TARGETS") {
+                let ts: Vec<str> = []
+                for k in s.content.keys_view() {
+                    ts.push(k.clone())
+                }
+                ts.sort()
+                let out = std.text.join(ts, "\n")
+                out.push("\n")
+                return .Ok(std.bytes.of_str(out))
+            }
+            let target = if name == TOOL_XSEL {
+                "UTF8_STRING"
+            } else if !args.is_empty() {
+                args[args.len() - 1u64].clone()
+            } else {
+                ""
+            }
+            match s.content.lookup(target) {
+                .None => .Err(Error.Command { tool: name.clone(), msg: "no such target" }),
+                .Some(data) => {
+                    if data.len() > max_out {
+                        let out = Vec.with_capacity<u8>(max_out + 1u64)
+                        for i in 0u64..(max_out + 1u64) {
+                            out.push(data[i])
+                        }
+                        .Ok(out)
+                    } else {
+                        .Ok(data)
+                    }
+                },
+            }
+        }
+        match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn check_tools_case(move tools: Vec<str>, env: SessionEnv, want_ok: bool, want_wl: bool, want_xsel: bool) needs { std.test.Asserts } {
+    let st = fake_tools_new(move tools)
+    provide { ToolLookup = MockToolLookup(move st) } {
+        let r = try choose_tools(env)
+        if want_ok {
+            assert r.is_ok()
+            if r is .Ok(c) {
+                std.test.assert_eq("wayland", c.wayland, want_wl)
+                std.test.assert_eq("xsel", c.xsel, want_xsel)
+            }
+        } else {
+            assert r is .Err(Error.Unsupported { .. })
+        }
+    }
+}
+
+test "choose_tools selects wayland, xclip, xsel, or reports unsupported" {
+    check_tools_case(["wl-paste", "wl-copy", "xclip"], SessionEnv { wayland: "wayland-0", display: ":0" }, true, true, false)
+    check_tools_case(["xclip"], SessionEnv { wayland: "wayland-0", display: ":0" }, true, false, false)
+    check_tools_case([], SessionEnv { wayland: "wayland-0" }, false, false, false)
+    check_tools_case(["xclip", "xsel"], SessionEnv { display: ":0" }, true, false, false)
+    check_tools_case(["xsel"], SessionEnv { display: ":0" }, true, false, true)
+    check_tools_case([], SessionEnv { display: ":0" }, false, false, false)
+    check_tools_case(["xclip"], SessionEnv {}, false, false, false)
+}
+
+test "pick_target prefers text over png and skips password manager secrets" {
+    let t1: Vec<str> = ["text/plain", "text/plain;charset=utf-8", "image/png"]
+    std.test.assert_eq("wl text", pick_target(t1.view_of(), true), .Some(TargetPick { target: "text/plain;charset=utf-8", format: .Text }))
+
+    let t2: Vec<str> = ["TARGETS", "STRING", "UTF8_STRING", "text/plain;charset=utf-8"]
+    std.test.assert_eq("x11 text", pick_target(t2.view_of(), false), .Some(TargetPick { target: "UTF8_STRING", format: .Text }))
+
+    let t3: Vec<str> = ["image/png", "image/bmp"]
+    std.test.assert_eq("png", pick_target(t3.view_of(), true), .Some(TargetPick { target: "image/png", format: .Png }))
+
+    let t4: Vec<str> = ["image/jpeg"]
+    std.test.assert_eq("unsupported", pick_target(t4.view_of(), true), .None)
+
+    let t5: Vec<str> = ["text/plain", PASSWORD_MANAGER_HINT.clone()]
+    std.test.assert_eq("secret skipped", pick_target(t5.view_of(), true), .None)
+
+    let empty: Vec<str> = []
+    std.test.assert_eq("empty", pick_target(empty.view_of(), false), .None)
+}
+
+test "cmd board reads text, png, invalid utf8, secrets, oversize, and xsel" {
+    for wl in [true, false] {
+        let st = fake_tools_new(["wl-paste", "wl-copy", "xclip"])
+        let m = Map.new<str, Vec<u8>>()
+        m.insert("text/plain;charset=utf-8", std.bytes.of_str("héllo"))
+        m.insert("UTF8_STRING", std.bytes.of_str("héllo"))
+        m.insert("image/png", std.bytes.of_str("png"))
+        fake_set_content(st, move m)
+
+        let st_run = std.sync.Shared.share(st)
+        defer std.sync.Shared.release_mutex(move st)
+        provide { CmdRunner = MockCmdRunner(move st_run) } {
+            let b = CmdBoard.with_tools(ToolChoice { wayland: wl, xsel: false }, 5u64)
+            let got = b.read()
+            assert got is .Some(_)
+            if got is .Some(it) {
+                std.test.assert_eq("format", it.format, .Text)
+                std.test.assert_eq("data", it.data, std.bytes.of_str("héllo"))
+                std.test.assert_eq("size", it.size, 6u64)
+            }
+            let last_call = std.sync.Shared.with_mutex(st) { mut s => s.calls[s.calls.len() - 1u64].clone() }
+            let want = if wl {
+                "wl-paste --no-newline --type text/plain;charset=utf-8"
+            } else {
+                "xclip -selection clipboard -o -t UTF8_STRING"
+            }
+            std.test.assert_eq("command", last_call, want)
+        }
+    }
+
+    // PNG, empty/failing clipboard, password manager hint, invalid UTF-8, oversize
+    let st2 = fake_tools_new(["wl-paste", "wl-copy", "xclip", "xsel"])
+    let st2_run = std.sync.Shared.share(st2)
+    defer std.sync.Shared.release_mutex(move st2)
+    provide { CmdRunner = MockCmdRunner(move st2_run) } {
+        let b_wl = CmdBoard.with_tools(ToolChoice { wayland: true, xsel: false }, 5u64)
+        let m1 = Map.new<str, Vec<u8>>()
+        m1.insert("image/png", [137u8, 80u8, 78u8, 71u8])
+        fake_set_content(st2, move m1)
+        let r_png = b_wl.read()
+        assert r_png is .Some(_)
+        if r_png is .Some(it) {
+            std.test.assert_eq("png fmt", it.format, .Png)
+            std.test.assert_eq("png data", it.data, [137u8, 80u8, 78u8, 71u8])
+        }
+
+        fake_set_fail(st2, true)
+        assert b_wl.read() is .None
+        fake_set_fail(st2, false)
+
+        // Password manager hint skipped
+        let m2 = Map.new<str, Vec<u8>>()
+        m2.insert("text/plain", std.bytes.of_str("hunter2"))
+        m2.insert(PASSWORD_MANAGER_HINT.clone(), std.bytes.of_str("secret"))
+        fake_set_content(st2, move m2)
+        assert b_wl.read() is .None
+
+        // Oversize item reports TooLarge with empty data
+        let m3 = Map.new<str, Vec<u8>>()
+        m3.insert("text/plain", Vec.filled<u8>(MAX_SIZE + 1u64, 65u8))
+        fake_set_content(st2, move m3)
+        let r_big = b_wl.read()
+        assert r_big is .Some(_)
+        if r_big is .Some(it) {
+            assert it.too_large()
+            assert it.data.is_empty()
+        }
+
+        // Invalid UTF-8 repaired with U+FFFD
+        let b_x11 = CmdBoard.with_tools(ToolChoice { wayland: false, xsel: false }, 5u64)
+        let m4 = Map.new<str, Vec<u8>>()
+        m4.insert("UTF8_STRING", [97u8, 255u8, 98u8])
+        fake_set_content(st2, move m4)
+        let r_utf8 = b_x11.read()
+        assert r_utf8 is .Some(_)
+        if r_utf8 is .Some(it) {
+            std.test.assert_eq("repaired utf8", std.text.from_utf8(it.data)?, "a\u{FFFD}b")
+        }
+
+        // xsel reads text and rejects PNG write
+        let b_xsel = CmdBoard.with_tools(ToolChoice { wayland: false, xsel: true }, 5u64)
+        let m5 = Map.new<str, Vec<u8>>()
+        m5.insert("UTF8_STRING", std.bytes.of_str("x"))
+        fake_set_content(st2, move m5)
+        let r_xsel = b_xsel.read()
+        assert r_xsel is .Some(_)
+        if r_xsel is .Some(it) {
+            std.test.assert_eq("xsel text", it.data, std.bytes.of_str("x"))
+        }
+        let xsel_png = try b_xsel.write(Item.new(.Png, std.bytes.of_str("p")))
+        assert xsel_png is .Err(Error.Unsupported { .. })
+    }
+}
+
+priv fn verify_write_case(wl: bool, xsel: bool, it: Item, want_cmd: str) needs { std.test.Asserts } fails { Error } {
+    let st = fake_tools_new(["wl-paste", "wl-copy", "xclip", "xsel"])
+    let st_run = std.sync.Shared.share(st)
+    defer std.sync.Shared.release_mutex(move st)
+    let want_data = it.data.clone()
+    provide { CmdRunner = MockCmdRunner(move st_run) } {
+        let b = CmdBoard.with_tools(ToolChoice { wayland: wl, xsel }, 5u64)
+        b.write(it)?
+        let wrote = std.sync.Shared.with_mutex(st) { mut s => s.written.lookup(want_cmd) }
+        assert wrote is .Some(_)
+        if wrote is .Some(got) {
+            std.test.assert_eq("written bytes", got, want_data)
+        }
+    }
+}
+
+test "cmd board writes expected commands and validates format/size" {
+    verify_write_case(true, false, Item.new(.Text, std.bytes.of_str("a")), "wl-copy --type text/plain;charset=utf-8")?
+    verify_write_case(true, false, Item.new(.Png, std.bytes.of_str("p")), "wl-copy --type image/png")?
+    verify_write_case(false, false, Item.new(.Text, std.bytes.of_str("a")), "xclip -selection clipboard -i -t UTF8_STRING")?
+    verify_write_case(false, false, Item.new(.Png, std.bytes.of_str("p")), "xclip -selection clipboard -i -t image/png")?
+    verify_write_case(false, true, Item.new(.Text, std.bytes.of_str("a")), "xsel --clipboard --input")?
+    verify_write_case(false, false, Item { format: .Text, data: [], size: 0u64 }, "xclip -selection clipboard -i -t UTF8_STRING")?
+
+    let st_err = fake_tools_new(["wl-paste", "wl-copy"])
+    provide { CmdRunner = MockCmdRunner(move st_err) } {
+        let b = CmdBoard.with_tools(ToolChoice { wayland: true, xsel: false }, 5u64)
+        let bad_fmt = try b.write(Item { format: .Unknown(9u8), data: [], size: 0u64 })
+        assert bad_fmt is .Err(Error.Format { .. })
+        let too_big = try b.write(Item.new(.Text, Vec.filled<u8>(MAX_SIZE + 1u64, 65u8)))
+        assert too_big is .Err(Error.TooLarge)
+    }
+}
+
+priv fn watch_task_fn(
+    b: CmdBoard,
+    stop_ch: std.sync.Channel<()>,
+    got_ch: std.sync.Channel<Item>,
+) needs { CmdRunner } fails { Error } {
+    let out_sink = got_ch.sink()
+    defer std.sync.Sink.release<Item>(move out_sink)
+    std.sync.Channel.with_receiver<(), Result<(), Error>>(stop_ch) { rx =>
+        try b.watch_to_sink(rx, out_sink)
+    }?
+}
+
+test "watch reports only changes and rejects concurrent second watcher" {
+    provide { std.tasks.PoolTasks } {
+        let st = fake_tools_new(["xclip"])
+        let m0 = Map.new<str, Vec<u8>>()
+        m0.insert("UTF8_STRING", std.bytes.of_str("before"))
+        fake_set_content(st, move m0)
+
+        let st_run = std.sync.Shared.share(st)
+        defer std.sync.Shared.release_mutex(move st)
+        provide { CmdRunner = MockCmdRunner(move st_run) } {
+            let b = CmdBoard.with_tools(ToolChoice { wayland: false, xsel: false }, 3u64)
+            let stop_ch = std.sync.Channel.new<()>(1u64)
+            defer std.sync.Channel.release<()>(move stop_ch)
+            let got_ch = std.sync.Channel.new<Item>(8u64)
+            defer std.sync.Channel.release<Item>(move got_ch)
+
+            scope(max_concurrency = 4) {
+                let w1 = fork {
+                    watch_task_fn(b, stop_ch, got_ch)?
+                }
+                // Wait briefly via recv_timeout (no initial item should arrive).
+                let init_wait = got_ch.recv_timeout(25_000_000u64)
+                assert init_wait is .Err(.Timeout)
+
+                // Second concurrent watcher must fail with Error.Watching.
+                let stop2 = std.sync.Channel.new<()>(1u64)
+                let dup_res = std.sync.Channel.with_receiver<(), Result<(), Error>>(stop2) { rx2 =>
+                    try b.watch(rx2) { _it => () }
+                }
+                std.sync.Channel.release<()>(move stop2)
+                assert dup_res is .Err(Error.Watching)
+
+                // Change content -> watcher reports it.
+                let m1 = Map.new<str, Vec<u8>>()
+                m1.insert("UTF8_STRING", std.bytes.of_str("after"))
+                fake_set_content(st, move m1)
+                let ev = got_ch.recv_timeout(1_000_000_000u64)
+                assert ev is .Ok(_)
+                if ev is .Ok(it) {
+                    std.test.assert_eq("reported after", it.data, std.bytes.of_str("after"))
+                }
+
+                stop_ch.close()
+                let w1_res = std.tasks.Task.join(move w1)
+                assert w1_res.is_ok()
+            }
+
+            // Re-watchable after stopping.
+            let stop3 = std.sync.Channel.new<()>(1u64)
+            stop3.close()
+            let rewatch = std.sync.Channel.with_receiver<(), Result<(), Error>>(stop3) { rx3 =>
+                try b.watch(rx3) { _it => () }
+            }
+            std.sync.Channel.release<()>(move stop3)
+            assert rewatch.is_ok()
+        }
+    }
+}
+
+test "signature distinguishes text, png, and empty" {
+    let a = signature(.Some(Item.new(.Text, std.bytes.of_str("x"))))
+    let b = signature(.Some(Item.new(.Png, std.bytes.of_str("x"))))
+    let c = signature(.None)
+    assert a != b
+    assert a != c
+    assert b != c
+}
+
+test "wire.Clip conversion and ClipSyncEngine loop/route-switch behavior" {
+    let orig_a = [1u8; 16]
+    let orig_b = [2u8; 16]
+    let fp1 = [10u8; 32]
+    let fp2 = [20u8; 32]
+
+    // Wire round-trip via planck.wire.append_clip / read_clip
+    let item = Item.new(.Text, std.bytes.of_str("hello wire"))
+    let clip = item.to_wire_clip(orig_a)?
+    let buf = std.bytes.Bytes.new()
+    planck.wire.append_clip(mut buf, clip)?
+    let r = std.bytes.Reader.new(buf.view_of())
+    let decoded = planck.wire.read_clip(mut r, 0u64)?
+    assert decoded is .Some(_)
+    if decoded is .Some(c) {
+        let back = Item.from_wire_clip(c)?
+        std.test.assert_eq("wire roundtrip item", back, item)
+    }
+
+    // ClipSyncEngine: send, route-switch preserve, peer change clears, incoming suppresses echo
+    let eng_a = ClipSyncEngine.with_guard(Guard.with_origin(orig_a), ClipboardConfig { send: true, receive: true })
+    defer ClipSyncEngine.close(move eng_a)
+    let eng_b = ClipSyncEngine.with_guard(Guard.with_origin(orig_b), ClipboardConfig { send: true, receive: true })
+    defer ClipSyncEngine.close(move eng_b)
+
+    eng_a.connected(fp1)
+    eng_b.connected(fp2)
+    eng_a.on_local_change(Item.new(.Text, std.bytes.of_str("sync payload")))
+    // Transient disconnect with reconnect preserves pending copy for same peer within 10s.
+    eng_a.disconnected(true, 1_000_000_000u64)
+    eng_a.expire(5_000_000_000u64)
+    eng_a.connected(fp1)
+
+    let out_clip = eng_a.take_outgoing(fp1, true)
+    assert out_clip is .Some(_)
+    if out_clip is .Some(c) {
+        let written: Vec<Item> = []
+        let applied = eng_b.apply_incoming(c) { it => written.push(it.duplicate()) }
+        assert applied
+        std.test.assert_eq("written len", written.len(), 1u64)
+        std.test.assert_eq("written data", written[0u64].data, std.bytes.of_str("sync payload"))
+        // Echo from B's local watcher is suppressed by B's guard.
+        eng_b.on_local_change(Item.new(.Text, std.bytes.of_str("sync payload")))
+        assert eng_b.take_outgoing(fp2, true) is .None
+    }
+
+    // Oversize item increments skipped.
+    eng_a.on_local_change(Item { format: .Text, data: [], size: MAX_SIZE + 1u64 })
+    assert eng_a.take_outgoing(fp1, true) is .None
+    std.test.assert_eq("sent", eng_a.stats().sent, 1u64)
+    std.test.assert_eq("skipped", eng_a.stats().skipped, 1u64)
+    std.test.assert_eq("received", eng_b.stats().received, 1u64)
+}

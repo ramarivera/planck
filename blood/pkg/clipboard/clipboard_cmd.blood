@@ -1,0 +1,285 @@
+/// Linux command-line clipboard board (`wl-paste`/`wl-copy`, `xclip`, `xsel`),
+/// ported from Go's `pkg/clipboard/clipboard_cmd.go`.
+namespace planck.clipboard
+
+pub const TOOL_WL_PASTE: str = "wl-paste"
+pub const TOOL_WL_COPY: str = "wl-copy"
+pub const TOOL_XCLIP: str = "xclip"
+pub const TOOL_XSEL: str = "xsel"
+
+pub const CMD_POLL_INTERVAL_MS: u64 = 300u64
+pub const CMD_TIMEOUT_MS: u64 = 3000u64
+pub const MIME_PNG: str = "image/png"
+
+/// Target set by KeePassXC, Bitwarden, and other password managers on concealed copies.
+pub const PASSWORD_MANAGER_HINT: str = "x-kde-passwordManagerHint"
+
+/// Injectable PATH lookup service for Linux clipboard tools (separate from `CmdRunner` because `std.sys.Env` is non-shareable).
+pub service ToolLookup default LiveToolLookup {
+    fn has_tool(tool: str) -> bool;
+}
+
+/// Injectable process runner service for clipboard CLI tools (shareable so `CmdBoard.watch` works inside `fork`).
+pub shareable service CmdRunner default LiveCmdRunner {
+    /// Runs `name args...` with optional `stdin`; captures at most `max_out + 1` stdout bytes when `stdin` is `.None`.
+    fn run(stdin: Option<Vec<u8>>, max_out: u64, timeout_ms: u64, name: str, args: Vec<str>) -> Vec<u8> fails { Error };
+}
+
+/// Display session environment variables that pick clipboard CLI tools.
+@derive(Eq, Show)
+pub struct SessionEnv {
+    pub wayland: str = "",
+    pub display: str = "",
+}
+
+/// Resolved Linux clipboard tool selection.
+@derive(Copy, Eq, Show)
+pub struct ToolChoice {
+    pub wayland: bool = false,
+    pub xsel: bool = false,
+}
+
+/// Picks clipboard tools for a Linux session: `wl-clipboard` under Wayland when present,
+/// else `xclip` or `xsel` under X11/XWayland.
+pub fn choose_tools(env: SessionEnv) -> ToolChoice needs { ToolLookup } fails { Error } {
+    if !env.wayland.is_empty() && ToolLookup.has_tool(TOOL_WL_PASTE) && ToolLookup.has_tool(TOOL_WL_COPY) {
+        return ToolChoice { wayland: true, xsel: false }
+    }
+    if !env.display.is_empty() {
+        if ToolLookup.has_tool(TOOL_XCLIP) {
+            return ToolChoice { wayland: false, xsel: false }
+        }
+        if ToolLookup.has_tool(TOOL_XSEL) {
+            return ToolChoice { wayland: false, xsel: true }
+        }
+    }
+    if !env.wayland.is_empty() {
+        fail Error.Unsupported { msg: "clipboard: install wl-clipboard (wl-paste and wl-copy) for the Wayland clipboard" }
+    }
+    if !env.display.is_empty() {
+        fail Error.Unsupported { msg: "clipboard: install xclip or xsel for the X11 clipboard" }
+    }
+    fail Error.Unsupported { msg: "clipboard: no Wayland or X11 session (WAYLAND_DISPLAY and DISPLAY are empty)" }
+}
+
+/// Selected clipboard MIME/atom target and its canonical `Format`.
+@derive(Eq, Show)
+pub struct TargetPick {
+    pub target: str,
+    pub format: Format,
+}
+
+priv fn targets_contain(targets: [str], needle: str) -> bool {
+    for t in targets {
+        if t == needle { return true }
+    }
+    false
+}
+
+/// Picks the best offered format: text before PNG, returning `.None` when empty, unsupported,
+/// or marked secret (`x-kde-passwordManagerHint`).
+pub fn pick_target(targets: [str], wayland: bool) -> Option<TargetPick> {
+    if targets_contain(targets, PASSWORD_MANAGER_HINT) {
+        return .None
+    }
+    let text_pref: [str; 5] = if wayland {
+        ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
+    } else {
+        ["UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "STRING", "TEXT"]
+    }
+    for cand in text_pref {
+        if targets_contain(targets, cand) {
+            return .Some(TargetPick { target: cand.clone(), format: .Text })
+        }
+    }
+    if targets_contain(targets, MIME_PNG) {
+        return .Some(TargetPick { target: MIME_PNG.clone(), format: .Png })
+    }
+    .None
+}
+
+/// Identifies clipboard content (format + data) for poll-based change detection.
+pub fn signature(it: Option<Item>) -> [u8; 32] {
+    let .Some(item) = it else {
+        return [0u8; 32]
+    }
+    let h = std.crypto.Sha256.new()
+    let fbyte: [u8; 1] = [item.format.to_u8()]
+    h.update(fbyte)
+    h.update(item.data.view_of())
+    h.finish()
+}
+
+priv fn split_ascii_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let b = s.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        let start = i
+        while i < n {
+            let b = s.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+                break
+            }
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Linux clipboard board backed by `wl-clipboard`, `xclip`, or `xsel`.
+pub struct CmdBoard {
+    pub wayland: bool,
+    pub xsel: bool,
+    pub interval_ms: u64,
+    priv watching: std.sync.Atomic<bool>,
+}
+
+/// Constructs a `CmdBoard` with an explicit `ToolChoice` and poll interval.
+pub fn CmdBoard.with_tools(choice: ToolChoice, interval_ms: u64) -> CmdBoard {
+    CmdBoard {
+        wayland: choice.wayland,
+        xsel: choice.xsel,
+        interval_ms: if interval_ms == 0u64 { CMD_POLL_INTERVAL_MS } else { interval_ms },
+        watching: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+/// Opens the system clipboard using `WAYLAND_DISPLAY` / `DISPLAY` and available CLI tools.
+pub fn CmdBoard.open() -> CmdBoard needs { std.sys.Env, ToolLookup } fails { Error } {
+    let env = SessionEnv {
+        wayland: std.sys.Env.var("WAYLAND_DISPLAY") ?? "",
+        display: std.sys.Env.var("DISPLAY") ?? "",
+    }
+    let choice = choose_tools(env)?
+    CmdBoard.with_tools(choice, CMD_POLL_INTERVAL_MS)
+}
+
+priv fn CmdBoard.targets(b: CmdBoard) -> Vec<str> needs { CmdRunner } fails { Error } {
+    if b.wayland {
+        let out = CmdRunner.run(.None, 65_536u64, CMD_TIMEOUT_MS, TOOL_WL_PASTE, ["--list-types"])?
+        return split_ascii_fields(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if b.xsel {
+        return ["UTF8_STRING"]
+    }
+    let out = CmdRunner.run(.None, 65_536u64, CMD_TIMEOUT_MS, TOOL_XCLIP, ["-selection", "clipboard", "-o", "-t", "TARGETS"])?
+    split_ascii_fields(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn CmdBoard.fetch(b: CmdBoard, target: str) -> Vec<u8> needs { CmdRunner } fails { Error } {
+    if b.wayland {
+        return CmdRunner.run(.None, MAX_SIZE, CMD_TIMEOUT_MS, TOOL_WL_PASTE, ["--no-newline", "--type", target.clone()])?
+    }
+    if b.xsel {
+        return CmdRunner.run(.None, MAX_SIZE, CMD_TIMEOUT_MS, TOOL_XSEL, ["--clipboard", "--output"])?
+    }
+    CmdRunner.run(.None, MAX_SIZE, CMD_TIMEOUT_MS, TOOL_XCLIP, ["-selection", "clipboard", "-o", "-t", target.clone()])?
+}
+
+/// Reads the current clipboard item; returns `.None` when empty, concealed, or unsupported.
+/// Items larger than `MAX_SIZE` return `.Some(Item { format, data: [], size })`.
+pub fn CmdBoard.read(b: CmdBoard) -> Option<Item> needs { CmdRunner } {
+    let targets = match try b.targets() {
+        .Ok(ts) => ts,
+        .Err(_) => return .None,
+    }
+    let .Some(pick) = pick_target(targets.view_of(), b.wayland) else {
+        return .None
+    }
+    let raw = match try b.fetch(pick.target) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    if raw.len() > MAX_SIZE {
+        return .Some(Item { format: pick.format, data: [], size: raw.len() })
+    }
+    if pick.format is .Text && !std.bytes.is_valid_utf8(raw.view_of()) {
+        let fixed = std.bytes.of_str(std.text.from_utf8_lossy(raw.view_of()))
+        let sz = fixed.len()
+        return .Some(Item { format: .Text, data: fixed, size: sz })
+    }
+    let sz = raw.len()
+    .Some(Item { format: pick.format, data: raw, size: sz })
+}
+
+/// Writes `it` to the system clipboard.
+pub fn CmdBoard.write(b: CmdBoard, it: Item) needs { CmdRunner } fails { Error } {
+    if it.data.len() > MAX_SIZE {
+        fail Error.TooLarge
+    }
+    if !it.format.is_valid() {
+        fail Error.Format { format: it.format.to_u8() }
+    }
+    let (tool, args): (str, Vec<str>) = if b.wayland && (it.format is .Text) {
+        (TOOL_WL_COPY, ["--type", "text/plain;charset=utf-8"])
+    } else if b.wayland {
+        (TOOL_WL_COPY, ["--type", MIME_PNG.clone()])
+    } else if b.xsel && (it.format is .Text) {
+        (TOOL_XSEL, ["--clipboard", "--input"])
+    } else if b.xsel {
+        fail Error.Unsupported { msg: "clipboard: xsel carries text only; install xclip for images" }
+    } else if it.format is .Text {
+        (TOOL_XCLIP, ["-selection", "clipboard", "-i", "-t", "UTF8_STRING"])
+    } else {
+        (TOOL_XCLIP, ["-selection", "clipboard", "-i", "-t", MIME_PNG.clone()])
+    }
+    let _ = CmdRunner.run(.Some(it.data.clone()), 0u64, CMD_TIMEOUT_MS, tool, args)?
+}
+
+/// Polls the clipboard until `stop_rx` signals or closes, invoking `on_change` only when content changes.
+/// Rejects a second concurrent watcher with `Error.Watching`.
+pub fn CmdBoard.watch(
+    b: CmdBoard,
+    stop_rx: std.sync.Receiver<()>,
+    on_change: (Item) -> (),
+) needs { CmdRunner } fails { Error } {
+    let (_, won) = b.watching.compare_exchange(false, true, .AcqRel, .Acquire)
+    if !won {
+        fail Error.Watching
+    }
+    defer b.watching.store(false, .Release)
+
+    let init = b.read()
+    let last = signature(init)
+    let wait_ns = b.interval_ms * 1_000_000u64
+
+    while true {
+        match stop_rx.recv_timeout(wait_ns) {
+            .Ok(_) => break,
+            .Err(.Closed) => break,
+            .Err(.Timeout) => {
+                let cur = b.read()
+                let sig = signature(cur)
+                if sig != last {
+                    last = sig
+                    if cur is .Some(item) {
+                        on_change(item)
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Convenience watcher that sends each changed `Item` onto `out_sink` (usable directly inside `fork`).
+pub fn CmdBoard.watch_to_sink(
+    b: CmdBoard,
+    stop_rx: std.sync.Receiver<()>,
+    out_sink: std.sync.Sink<Item>,
+) needs { CmdRunner } fails { Error } {
+    b.watch(stop_rx) { item =>
+        let _ = out_sink.try_send(item.duplicate())
+    }?
+}

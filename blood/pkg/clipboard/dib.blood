@@ -1,0 +1,417 @@
+/// Windows CF_DIB / CF_DIBV5 <-> PNG conversion and pure-Blood PNG codec over `std.compress.deflate`
+/// and `std.hash.crc32`, ported from Go's `pkg/clipboard/dib.go`.
+namespace planck.clipboard
+
+priv const BI_RGB: u32 = 0u32
+priv const BI_BITFIELDS: u32 = 3u32
+pub const MAX_PIXELS: u64 = 1u64 << 26u64
+
+priv const PNG_SIG: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+
+/// Decoded 8-bit non-premultiplied RGBA image (`pixels.len() == width * height * 4`).
+@derive(Eq, Show)
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+priv fn append_png_chunk(mut out: std.bytes.Bytes, tag: [u8; 4], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(crc)
+}
+
+/// Encodes `img` (non-premultiplied 8-bit RGBA) as a valid PNG byte stream.
+pub fn encode_png_rgba(img: RgbaImage) -> Vec<u8> fails { Error } {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    if w == 0u64 || h == 0u64 || w * h > MAX_PIXELS || img.pixels.len() != w * h * 4u64 {
+        fail Error.Dib { msg: "clipboard: invalid RGBA image dimensions" }
+    }
+    let row_bytes = w * 4u64
+    let raw = std.bytes.Bytes.with_capacity(h * (row_bytes + 1u64))
+    for y in 0u64..h {
+        raw.push_byte(0u8) // Filter type 0 (None)
+        let row_off = y * row_bytes
+        raw.push_bytes(img.pixels.view_of()[row_off..(row_off + row_bytes)])
+    }
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(compressed.len() + 64u64)
+    out.push_bytes(PNG_SIG)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(img.width)
+    ihdr.push_u32_be(img.height)
+    ihdr.push_byte(8u8) // bit depth 8
+    ihdr.push_byte(6u8) // color type RGBA
+    ihdr.push_byte(0u8) // compression DEFLATE
+    ihdr.push_byte(0u8) // filter method 0
+    ihdr.push_byte(0u8) // interlace None
+    append_png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr.view_of()) // IHDR
+    append_png_chunk(mut out, [73u8, 68u8, 65u8, 84u8], compressed.view_of()) // IDAT
+    let empty: [u8; 0] = []
+    append_png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty) // IEND
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@inline
+priv fn abs_i32(x: i32) -> i32 {
+    if x < 0i32 { -x } else { x }
+}
+
+@inline
+priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = abs_i32(p - ai)
+    let pb = abs_i32(p - bi)
+    let pc = abs_i32(p - ci)
+    if pa <= pb && pa <= pc { a }
+    else if pb <= pc { b }
+    else { c }
+}
+
+@overflow(wrap)
+priv fn unfilter_row(ftype: u8, bpp: u64, src: [u8], prev: [u8], has_prev: bool, mut dst: [u8]) fails { Error } {
+    let n = src.len()
+    if ftype == 0u8 {
+        for i in 0u64..n {
+            dst[i] = src[i]
+        }
+    } else if ftype == 1u8 {
+        for i in 0u64..n {
+            let left = if i >= bpp { dst[i - bpp] } else { 0u8 }
+            dst[i] = src[i] + left
+        }
+    } else if ftype == 2u8 {
+        for i in 0u64..n {
+            let up = if has_prev { prev[i] } else { 0u8 }
+            dst[i] = src[i] + up
+        }
+    } else if ftype == 3u8 {
+        for i in 0u64..n {
+            let left = if i >= bpp { dst[i - bpp].to_u16() } else { 0u16 }
+            let up = if has_prev { prev[i].to_u16() } else { 0u16 }
+            dst[i] = src[i] + ((left + up) >> 1u16).to_u8()
+        }
+    } else if ftype == 4u8 {
+        for i in 0u64..n {
+            let left = if i >= bpp { dst[i - bpp] } else { 0u8 }
+            let up = if has_prev { prev[i] } else { 0u8 }
+            let up_left = if has_prev && i >= bpp { prev[i - bpp] } else { 0u8 }
+            dst[i] = src[i] + paeth_predictor(left, up, up_left)
+        }
+    } else {
+        fail Error.Dib { msg: "clipboard: unsupported PNG filter type" }
+    }
+}
+
+priv fn tag_eq(data: [u8], off: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> bool {
+    data[off] == t0 && data[off + 1u64] == t1 && data[off + 2u64] == t2 && data[off + 3u64] == t3
+}
+
+/// Decodes a non-interlaced 8-bit PNG (grayscale, RGB, palette, gray+alpha, or RGBA) to `RgbaImage`.
+pub fn decode_png_rgba(data: [u8]) -> RgbaImage fails { Error } {
+    if data.len() < 8u64 {
+        fail Error.Dib { msg: "clipboard: truncated PNG signature" }
+    }
+    for i in 0u64..8u64 {
+        if data[i] != PNG_SIG[i] {
+            fail Error.Dib { msg: "clipboard: invalid PNG signature" }
+        }
+    }
+    let pos: u64 = 8u64
+    let seen_ihdr = false
+    let seen_iend = false
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let color_type: u8 = 0u8
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat = std.bytes.Bytes.new()
+
+    while pos < data.len() {
+        if data.len() - pos < 12u64 {
+            fail Error.Dib { msg: "clipboard: truncated PNG chunk header" }
+        }
+        let clen = std.bytes.load_u32_be(data, pos).to_u64()
+        let tag_off = pos + 4u64
+        let body_off = pos + 8u64
+        if clen > data.len() - body_off || data.len() - (body_off + clen) < 4u64 {
+            fail Error.Dib { msg: "clipboard: truncated PNG chunk body" }
+        }
+        let crc_off = body_off + clen
+        let want_crc = std.bytes.load_u32_be(data, crc_off)
+        let got_crc = std.hash.crc32(data[tag_off..crc_off])
+        if got_crc != want_crc {
+            fail Error.Dib { msg: "clipboard: PNG chunk CRC mismatch" }
+        }
+        let body = data[body_off..crc_off]
+        if tag_eq(data, tag_off, 73u8, 72u8, 68u8, 82u8) {
+            // IHDR
+            if seen_ihdr || clen != 13u64 {
+                fail Error.Dib { msg: "clipboard: malformed PNG IHDR" }
+            }
+            width = std.bytes.load_u32_be(body, 0u64)
+            height = std.bytes.load_u32_be(body, 4u64)
+            let depth = body[8u64]
+            color_type = body[9u64]
+            let comp = body[10u64]
+            let filt = body[11u64]
+            let interlace = body[12u64]
+            if width == 0u32 || height == 0u32 || width.to_u64() * height.to_u64() > MAX_PIXELS {
+                fail Error.Dib { msg: "clipboard: unsupported PNG dimensions" }
+            }
+            if depth != 8u8 || comp != 0u8 || filt != 0u8 || interlace != 0u8 {
+                fail Error.Dib { msg: "clipboard: unsupported PNG format" }
+            }
+            if color_type != 0u8 && color_type != 2u8 && color_type != 3u8 && color_type != 4u8 && color_type != 6u8 {
+                fail Error.Dib { msg: "clipboard: unsupported PNG color type" }
+            }
+            seen_ihdr = true
+        } else if tag_eq(data, tag_off, 80u8, 76u8, 84u8, 69u8) {
+            // PLTE
+            palette = body.to_vec()
+        } else if tag_eq(data, tag_off, 116u8, 82u8, 78u8, 83u8) {
+            // tRNS
+            trns = body.to_vec()
+        } else if tag_eq(data, tag_off, 73u8, 68u8, 65u8, 84u8) {
+            // IDAT
+            if !seen_ihdr {
+                fail Error.Dib { msg: "clipboard: IDAT before IHDR" }
+            }
+            idat.push_bytes(body)
+        } else if tag_eq(data, tag_off, 73u8, 69u8, 78u8, 68u8) {
+            // IEND
+            seen_iend = true
+            break
+        }
+        pos = crc_off + 4u64
+    }
+
+    if !seen_ihdr || !seen_iend {
+        fail Error.Dib { msg: "clipboard: incomplete PNG stream" }
+    }
+    let bpp: u64 = match color_type {
+        0u8 => 1u64,
+        2u8 => 3u64,
+        3u8 => 1u64,
+        4u8 => 2u64,
+        6u8 => 4u64,
+        _ => fail Error.Dib { msg: "clipboard: unsupported PNG color type" },
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = w * bpp
+    let expected_raw = h * (stride + 1u64)
+    let inflated = try {
+        std.compress.deflate.inflate_zlib(
+            idat.view_of(),
+            std.compress.deflate.Options {
+                max_out: expected_raw,
+                max_blocks: std.u64.MAX,
+                size_hint: expected_raw,
+            },
+        )?
+    } catch {
+        e => fail Error.Dib { msg: "clipboard: PNG inflate failed: $e" }
+    }
+    if inflated.len() != expected_raw {
+        fail Error.Dib { msg: "clipboard: PNG raw scanline length mismatch" }
+    }
+
+    let prev = Vec.filled<u8>(stride, 0u8)
+    let cur = Vec.filled<u8>(stride, 0u8)
+    let pixels = Vec.filled<u8>(w * h * 4u64, 0u8)
+
+    for y in 0u64..h {
+        let row_in = y * (stride + 1u64)
+        let ftype = inflated[row_in]
+        let src = inflated.view_of()[(row_in + 1u64)..(row_in + 1u64 + stride)]
+        unfilter_row(ftype, bpp, src, prev.view_of(), y > 0u64, mut cur.items.slice_mut(0u64, stride))?
+
+        let out_row = y * w * 4u64
+        for x in 0u64..w {
+            let o = out_row + x * 4u64
+            if color_type == 6u8 {
+                let p = x * 4u64
+                pixels[o] = cur[p]
+                pixels[o + 1u64] = cur[p + 1u64]
+                pixels[o + 2u64] = cur[p + 2u64]
+                pixels[o + 3u64] = cur[p + 3u64]
+            } else if color_type == 2u8 {
+                let p = x * 3u64
+                pixels[o] = cur[p]
+                pixels[o + 1u64] = cur[p + 1u64]
+                pixels[o + 2u64] = cur[p + 2u64]
+                pixels[o + 3u64] = 255u8
+            } else if color_type == 0u8 {
+                let g = cur[x]
+                pixels[o] = g
+                pixels[o + 1u64] = g
+                pixels[o + 2u64] = g
+                pixels[o + 3u64] = 255u8
+            } else if color_type == 4u8 {
+                let p = x * 2u64
+                let g = cur[p]
+                pixels[o] = g
+                pixels[o + 1u64] = g
+                pixels[o + 2u64] = g
+                pixels[o + 3u64] = cur[p + 1u64]
+            } else {
+                let idx = cur[x].to_u64()
+                if idx * 3u64 + 2u64 >= palette.len() {
+                    fail Error.Dib { msg: "clipboard: PNG palette index out of range" }
+                }
+                pixels[o] = palette[idx * 3u64]
+                pixels[o + 1u64] = palette[idx * 3u64 + 1u64]
+                pixels[o + 2u64] = palette[idx * 3u64 + 2u64]
+                pixels[o + 3u64] = if idx < trns.len() { trns[idx] } else { 255u8 }
+            }
+        }
+        for i in 0u64..stride {
+            prev[i] = cur[i]
+        }
+    }
+    RgbaImage { width, height, pixels }
+}
+
+/// Extracts the 8-bit channel value of `mask` from `v` (matching Go `field`).
+priv fn mask_field(v: u32, mask_in: u32) -> u8 {
+    if mask_in == 0u32 {
+        return 0u8
+    }
+    let mask = mask_in
+    let shift: u32 = 0u32
+    while (mask & 1u32) == 0u32 {
+        mask >>= 1u32
+        shift += 1u32
+    }
+    let bits: u32 = 0u32
+    let m = mask
+    while (m & 1u32) == 1u32 {
+        bits += 1u32
+        m >>= 1u32
+    }
+    let x = (v >> shift) & mask
+    if bits >= 8u32 {
+        (x >> (bits - 8u32)).to_u8()
+    } else {
+        ((x.to_u64() * 255u64) / mask.to_u64()).to_u8()
+    }
+}
+
+/// Converts a Windows `CF_DIB` or `CF_DIBV5` bitmap (24- or 32-bit, `BI_RGB` or `BI_BITFIELDS`)
+/// to PNG. 32-bit bitmaps preserve alpha only when at least one pixel has non-zero alpha.
+pub fn dib_to_png(dib: [u8]) -> Vec<u8> fails { Error } {
+    if dib.len() < 40u64 {
+        fail Error.Dib { msg: "clipboard: unsupported bitmap" }
+    }
+    let hdr = std.bytes.load_u32_le(dib, 0u64).to_u64()
+    let w_signed = std.bytes.load_u32_le(dib, 4u64).to_i32()
+    let h_signed = std.bytes.load_u32_le(dib, 8u64).to_i32()
+    let bpp = std.bytes.load_u16_le(dib, 14u64).to_u64()
+    let comp = std.bytes.load_u32_le(dib, 16u64)
+    let colors = std.bytes.load_u32_le(dib, 32u64)
+    if hdr < 40u64 || hdr > dib.len() || w_signed <= 0i32 || h_signed == 0i32 || (bpp != 24u64 && bpp != 32u64) || colors != 0u32 {
+        fail Error.Dib { msg: "clipboard: unsupported bitmap" }
+    }
+    let top_down = h_signed < 0i32
+    let w = w_signed.to_u64()
+    let h: u64 = if top_down { (0i64 - h_signed.to_i64()).to_u64() } else { h_signed.to_u64() }
+    if w * h > MAX_PIXELS {
+        fail Error.Dib { msg: "clipboard: unsupported bitmap" }
+    }
+
+    let masks: [u32; 4] = [0x00ff0000u32, 0x0000ff00u32, 0x000000ffu32, 0xff000000u32]
+    let off = hdr
+    if comp == BI_BITFIELDS && bpp == 32u64 && hdr >= 56u64 {
+        for i in 0u64..4u64 {
+            masks[i] = std.bytes.load_u32_le(dib, 40u64 + 4u64 * i)
+        }
+    } else if comp == BI_BITFIELDS && bpp == 32u64 && hdr == 40u64 && dib.len() >= 52u64 {
+        for i in 0u64..3u64 {
+            masks[i] = std.bytes.load_u32_le(dib, 40u64 + 4u64 * i)
+        }
+        masks[3u64] = 0u32
+        off = 52u64
+    } else if comp != BI_RGB {
+        fail Error.Dib { msg: "clipboard: unsupported bitmap" }
+    }
+
+    let stride = ((w * (bpp / 8u64)) + 3u64) & ~3u64
+    if off > dib.len() || stride * h > dib.len() - off {
+        fail Error.Dib { msg: "clipboard: unsupported bitmap" }
+    }
+
+    let pixels = Vec.filled<u8>(w * h * 4u64, 0u8)
+    let has_alpha = false
+    for y in 0u64..h {
+        let row_off = off + stride * y
+        let dy = if top_down { y } else { h - 1u64 - y }
+        let dst_row = dy * w * 4u64
+        for x in 0u64..w {
+            let dst = dst_row + x * 4u64
+            if bpp == 24u64 {
+                let p = row_off + 3u64 * x
+                pixels[dst] = dib[p + 2u64]
+                pixels[dst + 1u64] = dib[p + 1u64]
+                pixels[dst + 2u64] = dib[p]
+                pixels[dst + 3u64] = 255u8
+            } else {
+                let v = std.bytes.load_u32_le(dib, row_off + 4u64 * x)
+                let a = mask_field(v, masks[3u64])
+                pixels[dst] = mask_field(v, masks[0u64])
+                pixels[dst + 1u64] = mask_field(v, masks[1u64])
+                pixels[dst + 2u64] = mask_field(v, masks[2u64])
+                pixels[dst + 3u64] = a
+                if a != 0u8 { has_alpha = true }
+            }
+        }
+    }
+    if bpp == 32u64 && !has_alpha {
+        let i: u64 = 3u64
+        while i < pixels.len() {
+            pixels[i] = 255u8
+            i += 4u64
+        }
+    }
+    encode_png_rgba(RgbaImage { width: w.to_u32(), height: h.to_u32(), pixels })?
+}
+
+/// Converts a PNG to a `CF_DIB` bitmap (40-byte `BITMAPINFOHEADER` + bottom-up 32-bit BGRA rows).
+pub fn png_to_dib(data: [u8]) -> Vec<u8> fails { Error } {
+    let img = decode_png_rgba(data)?
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let pix_bytes = 4u64 * w * h
+    let dib = Vec.filled<u8>(40u64 + pix_bytes, 0u8)
+    let hdr = dib.items.slice_mut(0u64, 40u64)
+    std.bytes.store_u32_le_slice(mut hdr, 0u64, 40u32)
+    std.bytes.store_u32_le_slice(mut hdr, 4u64, img.width)
+    std.bytes.store_u32_le_slice(mut hdr, 8u64, img.height)
+    std.bytes.store_u16_le_slice(mut hdr, 12u64, 1u16)
+    std.bytes.store_u16_le_slice(mut hdr, 14u64, 32u16)
+    std.bytes.store_u32_le_slice(mut hdr, 20u64, pix_bytes.to_u32())
+
+    for y in 0u64..h {
+        let dst_row = 40u64 + 4u64 * w * (h - 1u64 - y)
+        let src_row = y * w * 4u64
+        for x in 0u64..w {
+            let s = src_row + 4u64 * x
+            let d = dst_row + 4u64 * x
+            dib[d] = img.pixels[s + 2u64]     // B
+            dib[d + 1u64] = img.pixels[s + 1u64] // G
+            dib[d + 2u64] = img.pixels[s]        // R
+            dib[d + 3u64] = img.pixels[s + 3u64] // A
+        }
+    }
+    dib
+}
