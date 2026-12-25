@@ -1,0 +1,740 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// High-level SudoVDA driver, virtual display lifecycle, DisplayConfig queries,
+/// and privacy isolation (`isolate_display`) backed by `Native` and `planck.win.Native`.
+namespace planck.vdd
+
+/// Reports whether SudoVDA is installed and accessible to this process.
+pub fn available() -> bool needs { Native } {
+    try {
+        let _ = driver_info()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+}
+
+/// Probes SudoVDA device path, protocol version, watchdog timeout, and registry config.
+pub fn driver_info() -> Info needs { Native } fails { Error } {
+    let gpu_buf = std.bytes.Bytes.zeroed(512u64)
+    let gpu_len = std.ffi.CSize.from_u64(0u64)
+    let max_mon: u32 = 10u32
+    let _reg_rc = Native.read_registry(mut gpu_buf.slice_mut(0u64, 512u64), mut gpu_len, mut max_mon)
+    let glen = gpu_len.to_u64()
+    let reg_gpu = if glen > 0u64 && glen <= 512u64 {
+        std.text.from_utf8_lossy(gpu_buf.view_range(0u64, glen))
+    } else {
+        ""
+    }
+
+    let h: u64 = 0u64
+    let path_buf = std.bytes.Bytes.zeroed(1024u64)
+    let path_len = std.ffi.CSize.from_u64(0u64)
+    let winerr: u32 = 0u32
+    let rc = Native.open_device(mut h, mut path_buf.slice_mut(0u64, 1024u64), mut path_len, mut winerr)
+    check_rc(rc, winerr, "open_device")?
+
+    let plen = path_len.to_u64()
+    let dev_path = if plen > 0u64 && plen <= 1024u64 {
+        std.text.from_utf8_lossy(path_buf.view_range(0u64, plen))
+    } else {
+        ""
+    }
+
+    let maj: u8 = 0u8
+    let min: u8 = 0u8
+    let inc: u8 = 0u8
+    let tst: u8 = 0u8
+    let rc_p = Native.get_protocol(h, mut maj, mut min, mut inc, mut tst, mut winerr)
+    if rc_p != RC_OK {
+        let _ = Native.close_device(h)
+        check_rc(rc_p, winerr, "get_protocol")?
+    }
+    let wd_timeout: u32 = 0u32
+    let wd_countdown: u32 = 0u32
+    let rc_w = Native.get_watchdog(h, mut wd_timeout, mut wd_countdown, mut winerr)
+    let _ = Native.close_device(h)
+    check_rc(rc_w, winerr, "get_watchdog")?
+
+    Info {
+        device_path: move dev_path,
+        protocol: Version { major: maj, minor: min, incremental: inc, is_test: tst != 0u8 },
+        watchdog_sec: wd_timeout,
+        registry_gpu_name: move reg_gpu,
+        max_monitors: max_mon,
+    }
+}
+
+/// Lists all active SudoVDA monitors currently attached to the Windows desktop.
+pub fn monitors() -> Vec<Monitor> needs { Native } fails { Error } {
+    let iface = query_device_path()?
+    let want_inst = device_instance(iface)
+    let cfg = query_active_config()?
+    let out: Vec<Monitor> = []
+    let seen: Map<u64, bool> = Map.new()
+    for p in cfg.paths {
+        let raw_luid = p.target.adapter_id.raw
+        let ours = match seen.lookup(raw_luid) {
+            .Some(v) => v
+            .None => {
+                let is_ours = try {
+                    let apath = query_adapter_device_path(p.target.adapter_id)?
+                    device_instance(apath) == want_inst
+                } catch {
+                    Error { .. } => false
+                }
+                seen.insert(raw_luid, is_ours)
+                is_ours
+            }
+        }
+        if !ours {
+            continue
+        }
+        let gdi_opt: Option<str> = try { .Some(query_source_gdi_name(p.source.adapter_id, p.source.id)?) } catch {
+            Error { .. } => .None
+        }
+        let friendly_opt: Option<str> = try { .Some(query_target_friendly_name(p.target.adapter_id, p.target.id)?) } catch {
+            Error { .. } => .None
+        }
+        out.push(Monitor {
+            idd_adapter: p.target.adapter_id,
+            target_id: p.target.id,
+            gdi_name: match move gdi_opt { .Some(s) => move s, .None => "" },
+            name: match move friendly_opt { .Some(s) => move s, .None => "" },
+        })
+    }
+    out
+}
+
+/// Maps each active display's GDI name (`\\.\DISPLAYn`) to its monitor friendly name.
+pub fn display_names() -> Map<str, str> needs { Native } fails { Error } {
+    let cfg = query_active_config()?
+    let out: Map<str, str> = Map.new()
+    for p in cfg.paths {
+        let gdi_opt: Option<str> = try { .Some(query_source_gdi_name(p.source.adapter_id, p.source.id)?) } catch {
+            Error { .. } => .None
+        }
+        let gdi = match move gdi_opt {
+            .Some(s) => move s
+            .None => continue
+        }
+        if gdi.is_empty() {
+            continue
+        }
+        let friendly_opt: Option<str> = try { .Some(query_target_friendly_name(p.target.adapter_id, p.target.id)?) } catch {
+            Error { .. } => .None
+        }
+        if friendly_opt is .Some(friendly) {
+            if !friendly.is_empty() {
+                out.insert(move gdi, move friendly)
+            }
+        }
+    }
+    out
+}
+
+/// Saved display layout returned by `isolate_display` for restoring privacy mode.
+pub struct IsolationGuard {
+    pub active: bool,
+    priv saved: DisplayConfig,
+}
+
+/// Privacy mode: hides every active display except `gdi_name`, placing it at `(0, 0)`.
+/// Call `guard.restore()` to reinstate the previous layout.
+pub fn isolate_display(gdi_name: str) -> IsolationGuard needs { Native } fails { Error } {
+    if !is_windows() {
+        fail Error {
+            kind: .PrivacyUnsupported,
+            code: 0u32,
+            detail: "vdd: privacy mode needs a virtual display, which needs Windows",
+        }
+    }
+    let saved = query_active_config()?
+    let want_lower = gdi_name.lower()
+    let keep: Option<u64> = .None
+    for i in 0u64..saved.paths.len() {
+        let src = saved.paths[i].source
+        let name_opt: Option<str> = try { .Some(query_source_gdi_name(src.adapter_id, src.id)?) } catch {
+            Error { .. } => .None
+        }
+        if name_opt is .Some(name) {
+            if !name.is_empty() && name.lower() == want_lower {
+                keep = .Some(i)
+            }
+        }
+    }
+    let keep_idx = match keep {
+        .Some(idx) => idx
+        .None => fail Error {
+            kind: .NotFound,
+            code: 0u32,
+            detail: "vdd: privacy: $gdi_name is not on the desktop",
+        }
+    }
+    if saved.paths.len() == 1u64 {
+        return IsolationGuard { active: false, saved: move saved }
+    }
+    let solo = solo_config(saved, keep_idx)
+    apply_display_config(solo, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)?
+    IsolationGuard { active: true, saved: move saved }
+}
+
+/// Restores the display layout captured prior to `isolate_display`.
+pub fn IsolationGuard.restore(mut g: IsolationGuard) needs { Native } fails { Error } {
+    if !g.active {
+        return
+    }
+    g.active = false
+    let ok = try {
+        apply_display_config(g.saved, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    if !ok {
+        let empty = DisplayConfig { paths: [], modes: [] }
+        apply_display_config(empty, SDC_APPLY | SDC_USE_DATABASE_CURRENT)?
+    }
+}
+
+/// Open SudoVDA driver handle and tracked virtual displays.
+pub struct Driver {
+    priv handle: u64,
+    pub watchdog: WatchdogState,
+    priv closed: bool,
+    priv tracked: Map<planck.win.Guid, bool>,
+}
+
+/// Active virtual display created by `Driver.create_display`.
+@derive(Eq, Show)
+pub struct VirtualDisplay {
+    pub id: planck.win.Guid,
+    pub idd_adapter: planck.gpu.Luid,
+    pub target_id: u32,
+    pub gdi_name: str,
+    pub render_adapter: planck.gpu.Luid,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub hdr: bool,
+    pub scale_pct: i32,
+    pub scale_error: Option<str>,
+    pub spec: DisplaySpec,
+}
+
+/// Opens the SudoVDA device and validates protocol version `0.2.x`.
+pub fn Driver.open() -> Driver needs { Native } fails { Error } {
+    let h: u64 = 0u64
+    let path_buf = std.bytes.Bytes.zeroed(1024u64)
+    let path_len = std.ffi.CSize.from_u64(0u64)
+    let winerr: u32 = 0u32
+    let rc = Native.open_device(mut h, mut path_buf.slice_mut(0u64, 1024u64), mut path_len, mut winerr)
+    check_rc(rc, winerr, "open_device")?
+
+    let maj: u8 = 0u8
+    let min: u8 = 0u8
+    let inc: u8 = 0u8
+    let tst: u8 = 0u8
+    let rc_p = Native.get_protocol(h, mut maj, mut min, mut inc, mut tst, mut winerr)
+    if rc_p != RC_OK {
+        let _ = Native.close_device(h)
+        check_rc(rc_p, winerr, "get_protocol")?
+    }
+    let proto = Version { major: maj, minor: min, incremental: inc, is_test: tst != 0u8 }
+    if !proto.is_supported() {
+        let _ = Native.close_device(h)
+        fail Error {
+            kind: .Protocol,
+            code: 0u32,
+            detail: "vdd: unsupported SudoVDA protocol ${proto.format()}",
+        }
+    }
+    let wd_timeout: u32 = 0u32
+    let wd_countdown: u32 = 0u32
+    let rc_w = Native.get_watchdog(h, mut wd_timeout, mut wd_countdown, mut winerr)
+    if rc_w != RC_OK {
+        let _ = Native.close_device(h)
+        check_rc(rc_w, winerr, "get_watchdog")?
+    }
+    Driver {
+        handle: h,
+        watchdog: WatchdogState.new(wd_timeout),
+        closed: false,
+        tracked: Map.new(),
+    }
+}
+
+pub fn Driver.is_closed(d: Driver) -> bool { d.closed }
+
+pub fn Driver.tracked_count(d: Driver) -> u64 { d.tracked.len() }
+
+/// Sends one watchdog keepalive ping and updates `d.watchdog`.
+pub fn Driver.ping_once(mut d: Driver) -> bool needs { Native } fails { Error } {
+    if d.closed {
+        fail Error { kind: .Closed, code: 0u32, detail: "vdd: driver closed" }
+    }
+    let winerr: u32 = 0u32
+    let rc = Native.ping(d.handle, mut winerr)
+    let ok = rc == RC_OK
+    let tripped = d.watchdog.record_ping(ok)
+    if tripped {
+        fail Error {
+            kind: .OsError,
+            code: winerr,
+            detail: "vdd: driver stopped answering pings (winerr=$winerr)",
+        }
+    }
+    ok
+}
+
+/// Sets the global SudoVDA render adapter LUID (`IOCTL_SET_RENDER_ADAPTER`).
+pub fn Driver.set_render_adapter(d: Driver, luid: planck.gpu.Luid) needs { Native } fails { Error } {
+    if d.closed {
+        fail Error { kind: .Closed, code: 0u32, detail: "vdd: driver closed" }
+    }
+    let winerr: u32 = 0u32
+    let rc = Native.set_render_adapter(d.handle, luid.raw, mut winerr)
+    check_rc(rc, winerr, "set_render_adapter")?
+}
+
+/// Adds a virtual display, waits for Windows DisplayConfig + DXGI attach,
+/// applies mode, DPI scale, HDR, and primary layout. On error, removes it.
+pub fn Driver.create_display(
+    mut d: Driver,
+    raw_spec: DisplaySpec,
+) -> VirtualDisplay needs { Native, planck.win.Native, std.sys.Clock } fails { Error } {
+    let spec = raw_spec.normalize()?
+    if d.closed {
+        fail Error { kind: .Closed, code: 0u32, detail: "vdd: driver closed" }
+    }
+    if spec.render_adapter.raw != 0u64 {
+        d.set_render_adapter(spec.render_adapter)?
+    }
+    let guid_buf = std.bytes.Bytes.with_capacity(16u64)
+    spec.id.encode_le(mut guid_buf)
+    let idd_raw: u64 = 0u64
+    let target_id: u32 = 0u32
+    let winerr: u32 = 0u32
+    let rc = Native.add(
+        d.handle,
+        spec.width,
+        spec.height,
+        spec.refresh_mhz,
+        guid_buf.view_of(),
+        std.bytes.of_str(spec.name),
+        std.bytes.of_str(spec.serial),
+        mut idd_raw,
+        mut target_id,
+        mut winerr,
+    )
+    check_rc(rc, winerr, "add")?
+    d.tracked.insert(spec.id, true)
+
+    let vd = VirtualDisplay {
+        id: spec.id,
+        idd_adapter: planck.gpu.Luid.new(idd_raw),
+        target_id,
+        gdi_name: "",
+        render_adapter: planck.gpu.Luid.zero(),
+        width: spec.width,
+        height: spec.height,
+        refresh_mhz: spec.refresh_mhz,
+        hdr: false,
+        scale_pct: 0i32,
+        scale_error: .None,
+        spec: move spec,
+    }
+    let attach_err: Option<Error> = try {
+        attach_virtual_display(mut vd)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    if attach_err is .Some(e) {
+        let _removed = try { d.remove(vd.id)?; true } catch { Error { .. } => false }
+        fail e
+    }
+    vd
+}
+
+/// Resizes `vd` in place via GDI if supported, or removes and re-adds it under the same GUID.
+pub fn Driver.resize_display(
+    mut d: Driver,
+    mut vd: VirtualDisplay,
+    w: u32,
+    h: u32,
+) needs { Native, planck.win.Native, std.sys.Clock } fails { Error } {
+    let next_spec = DisplaySpec {
+        width: w,
+        height: h,
+        refresh_mhz: vd.spec.refresh_mhz,
+        id: vd.spec.id,
+        name: vd.spec.name.clone(),
+        serial: vd.spec.serial.clone(),
+        render_adapter: vd.spec.render_adapter,
+        hdr: vd.spec.hdr,
+        scale_pct: vd.spec.scale_pct,
+        primary: vd.spec.primary,
+        attach_timeout_ms: vd.spec.attach_timeout_ms,
+    }.normalize()?
+    if w == vd.width && h == vd.height {
+        return
+    }
+    let in_place = try {
+        set_gdi_mode(vd.gdi_name, w, h, next_spec.refresh_mhz)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    if in_place {
+        vd.width = w
+        vd.height = h
+        vd.spec = move next_spec
+        apply_scale_best_effort(mut vd)
+        return
+    }
+    if d.closed {
+        fail Error { kind: .Closed, code: 0u32, detail: "vdd: driver closed" }
+    }
+    d.remove(vd.id)?
+    let created = d.create_display(next_spec)?
+    vd = move created
+}
+
+/// Removes the display with GUID `id` (idempotent; `NOT_FOUND` counts as success).
+pub fn Driver.remove(mut d: Driver, id: planck.win.Guid) needs { Native } fails { Error } {
+    if d.closed {
+        fail Error { kind: .Closed, code: 0u32, detail: "vdd: driver closed" }
+    }
+    let guid_buf = std.bytes.Bytes.with_capacity(16u64)
+    id.encode_le(mut guid_buf)
+    let winerr: u32 = 0u32
+    let rc = Native.remove(d.handle, guid_buf.view_of(), mut winerr)
+    let _ = d.tracked.remove(id)
+    check_rc(rc, winerr, "remove")?
+}
+
+/// Removes every tracked display and closes the SudoVDA handle.
+pub fn Driver.close(mut d: Driver) needs { Native } fails { Error } {
+    if d.closed {
+        return
+    }
+    let ids: Vec<planck.win.Guid> = []
+    for k in d.tracked.keys_view() {
+        ids.push(k)
+    }
+    let first_err: Option<Error> = .None
+    for id in ids {
+        let _ok = try {
+            d.remove(id)?
+            true
+        } catch {
+            e => {
+                if first_err is .None {
+                    first_err = .Some(move e)
+                }
+                false
+            }
+        }
+    }
+    d.closed = true
+    let _ = Native.close_device(d.handle)
+    d.handle = 0u64
+    if first_err is .Some(e) {
+        fail e
+    }
+}
+
+priv fn attach_virtual_display(
+    mut vd: VirtualDisplay,
+) needs { Native, planck.win.Native, std.sys.Clock } fails { Error } {
+    let deadline_ns = std.sys.Clock.now() + vd.spec.attach_timeout_ms * 1000000u64
+    let attached_target: Option<PathTargetInfo> = .None
+    loop {
+        let cfg = query_active_config()?
+        if cfg.find_path_index(vd.idd_adapter, vd.target_id) is .Some(idx) {
+            let src = cfg.paths[idx].source
+            let tgt = cfg.paths[idx].target
+            let gdi_opt: Option<str> = try { .Some(query_source_gdi_name(src.adapter_id, src.id)?) } catch {
+                Error { .. } => .None
+            }
+            if gdi_opt is .Some(gdi) {
+                if !gdi.is_empty() {
+                    vd.gdi_name = move gdi
+                    attached_target = .Some(tgt)
+                    break
+                }
+            }
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail Error {
+                kind: .AttachTimeout,
+                code: 0u32,
+                detail: "vdd: virtual display did not attach: target ${vd.target_id}",
+            }
+        }
+        planck.clock.sleep_ms(ATTACH_POLL_INTERVAL_MS.to_i64())
+    }
+
+    let tgt = match attached_target {
+        .Some(t) => t
+        .None => fail Error { kind: .AttachTimeout, code: 0u32, detail: "vdd: attach path missing" }
+    }
+
+    let grace_ns = std.sys.Clock.now() + WRONG_ADAPTER_GRACE_MS * 1000000u64
+    let until_ns = if grace_ns > deadline_ns { grace_ns } else { deadline_ns }
+    match_dxgi_output(mut vd, until_ns)?
+    set_gdi_mode(vd.gdi_name, vd.spec.width, vd.spec.height, vd.spec.refresh_mhz)?
+    apply_scale_best_effort(mut vd)
+    vd.hdr = apply_hdr(tgt.adapter_id, tgt.id, vd.spec.hdr)?
+    if vd.spec.primary {
+        let cfg2 = query_active_config()?
+        let pidx = match cfg2.find_path_index(vd.idd_adapter, vd.target_id) {
+            .Some(i) => i
+            .None => fail Error { kind: .NotFound, code: 0u32, detail: "vdd: primary: target not active" }
+        }
+        if shift_to_primary(cfg2, pidx)? is .Some(shifted) {
+            apply_display_config(
+                shifted,
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES,
+            )?
+        }
+    }
+}
+
+priv fn match_dxgi_output(
+    mut vd: VirtualDisplay,
+    until_ns: u64,
+) needs { planck.win.Native, std.sys.Clock } fails { Error } {
+    loop {
+        let found_luid = lookup_dxgi_output_adapter(vd.gdi_name)?
+        if found_luid.raw != 0u64 {
+            vd.render_adapter = found_luid
+        }
+        if vd.render_adapter.raw != 0u64 &&
+            (vd.spec.render_adapter.raw == 0u64 || vd.render_adapter == vd.spec.render_adapter) {
+            return
+        }
+        if std.sys.Clock.now() >= until_ns {
+            if vd.render_adapter.raw == 0u64 {
+                fail Error {
+                    kind: .AttachTimeout,
+                    code: 0u32,
+                    detail: "vdd: virtual display did not attach: no DXGI output named ${vd.gdi_name}",
+                }
+            }
+            fail Error {
+                kind: .WrongAdapter,
+                code: 0u32,
+                detail: "vdd: virtual display rendered on another GPU (${vd.gdi_name})",
+            }
+        }
+        planck.clock.sleep_ms(ATTACH_POLL_INTERVAL_MS.to_i64())
+    }
+}
+
+priv fn release_com_quiet(obj: u64) needs { planck.win.Native } {
+    let _ok = try {
+        planck.win.com_release(obj)?
+        true
+    } catch {
+        planck.win.Error { .. } => false
+    }
+}
+
+priv fn lookup_dxgi_output_adapter(
+    gdi_name: str,
+) -> planck.gpu.Luid needs { planck.win.Native } fails { Error } {
+    let factory = try { planck.win.create_factory()? } catch {
+        planck.win.Error { detail, code, .. } => fail Error { kind: .OsError, code, detail }
+    }
+    let matched = planck.gpu.Luid.zero()
+    let ai: u32 = 0u32
+    loop {
+        let adapter_opt: Option<u64> = try {
+            planck.win.enum_adapters1(factory, ai)?
+        } catch {
+            planck.win.Error { code, detail, .. } => {
+                release_com_quiet(factory)
+                fail Error { kind: .OsError, code, detail }
+            }
+        }
+        let adapter = match adapter_opt {
+            .Some(a) => a
+            .None => break
+        }
+        let info_opt: Option<planck.gpu.Adapter> = try { .Some(planck.win.adapter_info(adapter)?) } catch {
+            planck.win.Error { .. } => .None
+        }
+        if info_opt is .Some(info) {
+            let oi: u32 = 0u32
+            loop {
+                let out_opt: Option<u64> = try {
+                    planck.win.enum_outputs(adapter, oi)?
+                } catch {
+                    planck.win.Error { .. } => .None
+                }
+                let out = match out_opt {
+                    .Some(o) => o
+                    .None => break
+                }
+                let desc_opt: Option<planck.win.OutputDesc> = try { .Some(planck.win.output_desc(out)?) } catch {
+                    planck.win.Error { .. } => .None
+                }
+                release_com_quiet(out)
+                if desc_opt is .Some(desc) {
+                    if desc.attached_to_desktop && desc.device_name == gdi_name {
+                        matched = info.luid
+                    }
+                }
+                oi += 1u32
+            }
+        }
+        release_com_quiet(adapter)
+        ai += 1u32
+    }
+    release_com_quiet(factory)
+    matched
+}
+
+priv fn apply_scale_best_effort(mut vd: VirtualDisplay) needs { Native } {
+    vd.scale_error = .None
+    if vd.spec.scale_pct == 0u32 {
+        return
+    }
+    let res: Option<str> = try {
+        let cfg = query_active_config()?
+        let idx = match cfg.find_path_index(vd.idd_adapter, vd.target_id) {
+            .Some(i) => i
+            .None => fail Error { kind: .NotFound, code: 0u32, detail: "vdd: scale: target ${vd.target_id} is not on the desktop" }
+        }
+        let src = cfg.paths[idx].source
+        let pct = apply_dpi_scale(src.adapter_id, src.id, vd.spec.scale_pct.to_i32())?
+        vd.scale_pct = pct
+        .None
+    } catch {
+        Error { detail, .. } => .Some(move detail)
+    }
+    vd.scale_error = move res
+}
+
+priv fn query_device_path() -> str needs { Native } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(1024u64)
+    let n = std.ffi.CSize.from_u64(0u64)
+    let winerr: u32 = 0u32
+    let rc = Native.device_path(mut buf.slice_mut(0u64, 1024u64), mut n, mut winerr)
+    check_rc(rc, winerr, "device_path")?
+    std.text.from_utf8_lossy(buf.view_range(0u64, n.to_u64()))
+}
+
+priv fn query_active_config() -> DisplayConfig needs { Native } fails { Error } {
+    let pbuf = std.bytes.Bytes.zeroed(4608u64)
+    let mbuf = std.bytes.Bytes.zeroed(8192u64)
+    let plen = std.ffi.CSize.from_u64(0u64)
+    let mlen = std.ffi.CSize.from_u64(0u64)
+    let winerr: u32 = 0u32
+    let rc = Native.query_active(
+        mut pbuf.slice_mut(0u64, 4608u64),
+        mut plen,
+        mut mbuf.slice_mut(0u64, 8192u64),
+        mut mlen,
+        mut winerr,
+    )
+    if rc == RC_BUFFER_TOO_SMALL {
+        let pneed = plen.to_u64()
+        let mneed = mlen.to_u64()
+        let pbig = std.bytes.Bytes.zeroed(pneed)
+        let mbig = std.bytes.Bytes.zeroed(mneed)
+        let rc2 = Native.query_active(
+            mut pbig.slice_mut(0u64, pneed),
+            mut plen,
+            mut mbig.slice_mut(0u64, mneed),
+            mut mlen,
+            mut winerr,
+        )
+        check_rc(rc2, winerr, "query_active")?
+        let paths = decode_paths(pbig.view_range(0u64, plen.to_u64()))?
+        let modes = decode_modes(mbig.view_range(0u64, mlen.to_u64()))?
+        return DisplayConfig { paths: move paths, modes: move modes }
+    }
+    check_rc(rc, winerr, "query_active")?
+    let paths = decode_paths(pbuf.view_range(0u64, plen.to_u64()))?
+    let modes = decode_modes(mbuf.view_range(0u64, mlen.to_u64()))?
+    DisplayConfig { paths: move paths, modes: move modes }
+}
+
+priv fn apply_display_config(cfg: DisplayConfig, flags: u32) needs { Native } fails { Error } {
+    let pbytes = encode_paths(cfg.paths.view_of())
+    let mbytes = encode_modes(cfg.modes.view_of())
+    let winerr: u32 = 0u32
+    let rc = Native.set_display_config(pbytes.view_of(), mbytes.view_of(), flags, mut winerr)
+    check_rc(rc, winerr, "set_display_config")?
+}
+
+priv fn query_source_gdi_name(adapter: planck.gpu.Luid, source_id: u32) -> str needs { Native } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(128u64)
+    let n = std.ffi.CSize.from_u64(0u64)
+    let winerr: u32 = 0u32
+    let rc = Native.get_source_gdi_name(adapter.raw, source_id, mut buf.slice_mut(0u64, 128u64), mut n, mut winerr)
+    check_rc(rc, winerr, "get_source_gdi_name")?
+    std.text.from_utf8_lossy(buf.view_range(0u64, n.to_u64()))
+}
+
+priv fn query_target_friendly_name(adapter: planck.gpu.Luid, target_id: u32) -> str needs { Native } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(256u64)
+    let n = std.ffi.CSize.from_u64(0u64)
+    let winerr: u32 = 0u32
+    let rc = Native.get_target_friendly_name(adapter.raw, target_id, mut buf.slice_mut(0u64, 256u64), mut n, mut winerr)
+    check_rc(rc, winerr, "get_target_friendly_name")?
+    std.text.from_utf8_lossy(buf.view_range(0u64, n.to_u64()))
+}
+
+priv fn query_adapter_device_path(adapter: planck.gpu.Luid) -> str needs { Native } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(512u64)
+    let n = std.ffi.CSize.from_u64(0u64)
+    let winerr: u32 = 0u32
+    let rc = Native.get_adapter_device_path(adapter.raw, mut buf.slice_mut(0u64, 512u64), mut n, mut winerr)
+    check_rc(rc, winerr, "get_adapter_device_path")?
+    std.text.from_utf8_lossy(buf.view_range(0u64, n.to_u64()))
+}
+
+priv fn apply_hdr(adapter: planck.gpu.Luid, target_id: u32, want_on: bool) -> bool needs { Native } fails { Error } {
+    let supported: i32 = 0i32
+    let enabled: i32 = 0i32
+    let winerr: u32 = 0u32
+    let rc = Native.get_hdr(adapter.raw, target_id, mut supported, mut enabled, mut winerr)
+    check_rc(rc, winerr, "get_hdr")?
+    let cur = enabled != 0i32
+    if cur == want_on {
+        return cur
+    }
+    if want_on && supported == 0i32 {
+        fail Error { kind: .Unsupported, code: 0u32, detail: "vdd: virtual display does not support HDR" }
+    }
+    let rc2 = Native.set_hdr(adapter.raw, target_id, if want_on { 1i32 } else { 0i32 }, mut winerr)
+    check_rc(rc2, winerr, "set_hdr")?
+    want_on
+}
+
+priv fn apply_dpi_scale(adapter: planck.gpu.Luid, source_id: u32, pct: i32) -> i32 needs { Native } fails { Error } {
+    let min_rel: i32 = 0i32
+    let cur_rel: i32 = 0i32
+    let max_rel: i32 = 0i32
+    let winerr: u32 = 0u32
+    let rc = Native.get_dpi_scale(adapter.raw, source_id, mut min_rel, mut cur_rel, mut max_rel, mut winerr)
+    check_rc(rc, winerr, "get_dpi_scale")?
+    let rel = dpi_relative(pct, min_rel, max_rel)
+    if rel == cur_rel {
+        return dpi_percent(min_rel, rel)
+    }
+    let rc2 = Native.set_dpi_scale(adapter.raw, source_id, rel, mut winerr)
+    check_rc(rc2, winerr, "set_dpi_scale")?
+    dpi_percent(min_rel, rel)
+}
+
+priv fn set_gdi_mode(gdi_name: str, w: u32, h: u32, refresh_mhz: u32) needs { Native } fails { Error } {
+    let winerr: u32 = 0u32
+    let rc = Native.set_gdi_mode(std.bytes.of_str(gdi_name), w, h, refresh_mhz, mut winerr)
+    check_rc(rc, winerr, "set_gdi_mode")?
+}
