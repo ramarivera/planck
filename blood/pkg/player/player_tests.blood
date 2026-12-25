@@ -1,0 +1,762 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Verification tests for `planck.player`: vsync pacing, phase estimation on
+/// recorded 60fps-on-120Hz traces, decoupled concurrent mailbox/resize, and
+/// zero-allocation hot-path budgets.
+namespace planck.player
+
+priv const REFRESH_120: i64 = 1_000_000_000i64 / 120i64
+priv const MS_NS: i64 = 1_000_000i64
+priv const US_NS: i64 = 1_000i64
+
+// --- VsyncClock / Pacing tests (`pkg/player/pacing_test.go`) ---
+
+test "vsync clock locks on 120Hz refresh times with skipped refreshes" {
+    let c = VsyncState.new()
+    let at: i64 = 5_000_000i64
+    let n = LOCK_FITS + 2i64
+    for i in 0i64..n {
+        let (_, _, ok) = c.deadline(at)
+        assert !ok
+        c.observe(i, at)
+        if i % 3i64 == 2i64 {
+            at += 2i64 * REFRESH_120
+        } else {
+            at += REFRESH_120
+        }
+    }
+    let (start, r, ok) = c.deadline(at + 1i64)
+    assert ok
+    let d = c.period - REFRESH_120
+    assert d <= 1000i64 && d >= -1000i64
+    let off = (r - 5_000_000i64) % REFRESH_120
+    assert off <= 1000i64 || off >= REFRESH_120 - 1000i64
+    assert r - start == c.lead
+    assert start >= at + 1i64
+}
+
+test "vsync clock stays unlocked on variable refresh" {
+    let c = VsyncState.new()
+    let rng = std.rand.seeded(0x12345678u64)
+    let at: i64 = 0i64
+    for i in 0i64..200i64 {
+        let jitter = (rng.next() % (8u64 * MS_NS.to_u64())).to_i64()
+        at += 6i64 * MS_NS + jitter
+        c.observe(i, at)
+    }
+    let (_, _, ok) = c.deadline(at)
+    assert !ok
+}
+
+test "vsync clock lead follows misses and hits" {
+    let c = VsyncState.new()
+    for i in 0i64..(LOCK_FITS + 2i64) {
+        c.observe(i, (i + 1i64) * REFRESH_120)
+    }
+    let lead = c.lead
+    let (_, r, _) = c.deadline(20i64 * REFRESH_120)
+    c.aim(100i64, r)
+    c.observe(100i64, r + REFRESH_120)
+    assert c.lead == lead + LEAD_STEP_NS
+
+    let (_, r2, _) = c.deadline(r + 2i64 * REFRESH_120)
+    c.aim(101i64, r2)
+    c.observe(101i64, r2)
+    assert c.lead == lead + LEAD_STEP_NS - LEAD_DRIFT_NS
+}
+
+test "vsync clock never locks faster than display nominal rate" {
+    let c = VsyncState.new()
+    c.set_nominal(REFRESH_120)
+    let at: i64 = 5_000_000i64
+    for i in 0i64..600i64 {
+        c.observe(i, at)
+        if i % 50i64 == 10i64 {
+            c.observe(i + 10_000i64, at + REFRESH_120 / 3i64)
+        }
+        at += 2i64 * REFRESH_120
+        let (p, _, _) = c.grid()
+        assert p == 0i64 || p >= REFRESH_120 - FIT_TOLERANCE_NS
+    }
+}
+
+test "vsync clock never locks on slower 60Hz harmonic of 120Hz display" {
+    let c = VsyncState.new()
+    c.set_nominal(REFRESH_120)
+    let rng = std.rand.seeded(0x30405060u64)
+    let at: i64 = 5_000_000i64
+    for i in 0i64..600i64 {
+        let jitter = (rng.next() % 200_000u64).to_i64() - 100_000i64
+        c.observe(i, at + jitter)
+        at += 2i64 * REFRESH_120
+        if i % 7i64 == 6i64 {
+            at += REFRESH_120
+        }
+    }
+    let (p, anchor, ok) = c.grid()
+    assert ok
+    assert p >= REFRESH_120 - FIT_TOLERANCE_NS / 8i64
+    assert p <= REFRESH_120 + FIT_TOLERANCE_NS / 8i64
+    let off = (anchor - 5_000_000i64) % REFRESH_120
+    assert off <= 200_000i64 || off >= REFRESH_120 - 200_000i64
+}
+
+// --- Phase estimation tests (`pkg/player/phase_test.go`) ---
+
+test "phase from screen times distinguishes direct and composited scan-out" {
+    let cases = [(0i64, planck.phaselock.Mode.Direct), (1i64, planck.phaselock.Mode.Composited)]
+    for (extra, want) in cases {
+        let p = PlayerCore.new(0u64, 1920i32, 1080i32, 1.0)
+        let origin: i64 = 1_000_000_000i64
+        for i in 0i64..200i64 {
+            let v = origin + (i + 2i64) * REFRESH_120
+            let ready = v - 3i64 * MS_NS
+            let f = PlayerFrame {
+                surface: (i + 1i64).to_u64(),
+                ref_id: (i + 1i64).to_u64(),
+                format: .Nv12,
+                width: 64u32,
+                height: 64u32,
+                pts: i,
+            }
+            let _ = p.submit_frame(f, ready)
+            let start = ready + 200i64 * US_NS
+            let done = start + 400i64 * US_NS
+            p.on_screen_gpu(i, start, done, v + extra * REFRESH_120)
+        }
+        let r = p.phase()
+        assert r.valid
+        assert r.mode == want
+        assert r.slack_ns == 3i64 * MS_NS
+        assert r.period_ns == REFRESH_120
+        assert r.newest == 199u32
+        assert r.oldest == 168u32
+    }
+}
+
+priv fn run_phase_recorded_csv(csv_path: str, max_late: f64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let text = std.sys.Fs.read_text(csv_path)?
+    let p = PlayerCore.new(0u64, 1920i32, 1080i32, 1.0)
+    p.set_nominal_period(REFRESH_120)
+
+    let path = "window"
+    let next: i64 = 0i64
+    let pts: i64 = 0i64
+    let count_from: i64 = 0i64
+    let direct_late: f64 = 0.0
+
+    let win_comp: i64 = 0i64
+    let win_dir: i64 = 0i64
+    let hand_count: i64 = 0i64
+    let hand_last: planck.phaselock.Mode = .Unknown
+    let dir_dir: i64 = 0i64
+    let dir_comp: i64 = 0i64
+
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let parts = trimmed.split(",")
+        assert parts.len() >= 4u64
+        let col0 = parts[0u64]
+        let a0 = std.num.parse_i64(parts[1u64])? * 1000i64
+        let a1 = std.num.parse_i64(parts[2u64])? * 1000i64
+        let a2 = std.num.parse_i64(parts[3u64])? * 1000i64
+
+        if col0 != path {
+            let new_is_win = col0 == "window"
+            let old_is_win = path == "window"
+            if new_is_win != old_is_win {
+                next = a2
+                count_from = 0i64
+                p.reset_phase(!new_is_win, a0)
+            } else {
+                count_from = a2 + 4_000_000_000i64
+            }
+            path = col0.clone()
+        }
+
+        while next <= a2 {
+            if next > 0i64 && next >= count_from {
+                let r = p.phase()
+                if path == "window" {
+                    if r.mode == .Composited {
+                        win_comp += 1i64
+                    } else if r.mode == .Direct {
+                        win_dir += 1i64
+                    }
+                } else if path == "handover" {
+                    hand_count += 1i64
+                    hand_last = r.mode
+                } else if path == "direct" {
+                    if r.mode == .Direct {
+                        dir_dir += 1i64
+                    } else if r.mode == .Composited {
+                        dir_comp += 1i64
+                    }
+                    if r.composited_pct > direct_late {
+                        direct_late = r.composited_pct
+                    }
+                }
+                let hz = r.refresh_hz()
+                assert hz == 0.0 || (hz >= 100.0 && hz <= 140.0)
+            }
+            next += 250i64 * MS_NS
+        }
+
+        p.on_screen_gpu(pts, a0, a1, a2)
+        pts += 1i64
+    }
+
+    assert win_comp >= 50i64
+    assert win_dir == 0i64
+    if hand_count > 0i64 {
+        assert hand_last == .Composited
+    }
+    assert dir_dir >= 150i64
+    assert dir_comp == 0i64
+    assert direct_late <= max_late
+}
+
+test "phase recorded 60fps on 120Hz CSV traces (a, b, c)" {
+    provide { std.sys.SystemFs } {
+        run_phase_recorded_csv("pkg/player/testdata/glass_60fps_120hz.csv", 25.0)?
+        run_phase_recorded_csv("pkg/player/testdata/glass_60fps_120hz_b.csv", 25.0)?
+        run_phase_recorded_csv("pkg/player/testdata/glass_60fps_120hz_c.csv", 45.0)?
+    }
+}
+
+test "phase reset on path change ignores pre-reset and settle-window frames" {
+    let p = PlayerCore.new(0u64, 1920i32, 1080i32, 1.0)
+    p.set_nominal_period(REFRESH_120)
+    let at: i64 = 1_000_000_000i64
+    let rng = std.rand.seeded(0x34343434u64)
+    let pts: i64 = 0i64
+
+    while pts < 120i64 {
+        at += 8i64 * MS_NS + (rng.next() % (4u64 * MS_NS.to_u64())).to_i64()
+        let to_glass = 2i64 * MS_NS + (pts % 2i64) * 12i64 * MS_NS
+        p.on_screen_gpu(pts, at, at + MS_NS, at + MS_NS + to_glass)
+        pts += 1i64
+    }
+    assert p.phase().mode == .Composited
+
+    let submitted = at
+    p.reset_phase(false, at)
+    for i in 0i64..10i64 {
+        p.on_screen_gpu(pts, submitted - 1i64, submitted, submitted + 15i64 * MS_NS + i)
+        pts += 1i64
+    }
+    let start_at = at
+    while at < start_at + 400i64 * MS_NS {
+        at += 8i64 * MS_NS + (rng.next() % (4u64 * MS_NS.to_u64())).to_i64()
+        p.on_screen_gpu(pts, at, at + MS_NS, at + MS_NS + 14i64 * MS_NS)
+        pts += 1i64
+    }
+    for _ in 0i64..60i64 {
+        at += 8i64 * MS_NS + (rng.next() % (4u64 * MS_NS.to_u64())).to_i64()
+        p.on_screen_gpu(pts, at, at + MS_NS, at + MS_NS + 2i64 * MS_NS)
+        pts += 1i64
+    }
+    assert p.phase().mode == .Direct
+}
+
+// --- Concurrent mailbox & resize tests (`mailbox_test.go`, `resize_test.go`) ---
+
+priv struct FakeDecoderState {
+    next_id: u64 = 0u64,
+    outstanding: Map<u64, bool> = Map.new(),
+    released: i64 = 0i64,
+    double_release: bool = false,
+}
+
+priv fn fake_decode(dec: std.sync.Shared<std.sync.Mutex<FakeDecoderState>>, pts: i64) -> PlayerFrame {
+    dec.with_mutex { mut d =>
+        d.next_id += 1u64
+        let id = d.next_id
+        d.outstanding.insert(id, true)
+        PlayerFrame {
+            surface: id,
+            ref_id: id,
+            format: .Nv12,
+            width: 64u32,
+            height: 64u32,
+            pts,
+        }
+    }
+}
+
+priv fn fake_release(dec: std.sync.Shared<std.sync.Mutex<FakeDecoderState>>, f: PlayerFrame) {
+    dec.with_mutex { mut d =>
+        if d.outstanding.remove(f.ref_id).is_none() {
+            d.double_release = true
+        }
+        d.released += 1i64
+    }
+}
+
+priv fn fake_outstanding(dec: std.sync.Shared<std.sync.Mutex<FakeDecoderState>>) -> u64 {
+    dec.with_mutex { d => d.outstanding.len() }
+}
+
+priv fn must_submit(h: PlayerHandle, f: PlayerFrame, now_ns: i64) -> PushResult {
+    match try h.submit(f, now_ns) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            PushResult { accepted: false, superseded_count: 0u64, superseded: [PlayerFrame.empty(); 2] }
+        }
+    }
+}
+
+priv fn must_resize(h: PlayerHandle, width: i32, height: i32) {
+    let r = try h.resize(width, height)
+    assert r.is_ok()
+}
+
+priv fn stall_worker_loop(
+    move w_slot: std.sync.Shared<std.sync.Mutex<Option<PlayerWorker>>>,
+    move dec: std.sync.Shared<std.sync.Mutex<FakeDecoderState>>,
+    move presented_pts: std.sync.Shared<std.sync.Mutex<Vec<i64>>>,
+    move entered: std.sync.Shared<std.sync.Atomic<u32>>,
+    move stall: std.sync.Shared<std.sync.WaitFlag>,
+) needs { Native } {
+    if PlayerWorker.take_handoff(w_slot) is .Some(worker) {
+        let shown = PlayerFrame.empty()
+        while true {
+            match worker.next_event() {
+                .Quit => break
+                .Resize { width, height } => {
+                    if shown.is_present() {
+                        let _ = entered.with { e => e.fetch_add(1u32, .AcqRel) }
+                    }
+                    worker.complete_resize(width, height, 0i32)
+                }
+                .Present { frame, dropped_count, dropped } => {
+                    for i in 0u64..dropped_count {
+                        if dropped[i].is_present() {
+                            fake_release(dec, dropped[i])
+                        }
+                    }
+                    if frame.is_present() {
+                        let t0 = screen_now_ns()
+                        let _ = entered.with { e => e.fetch_add(1u32, .AcqRel) }
+                        if frame.pts == 0i64 {
+                            while !(stall.with { s => s.is_set() }) {
+                                let _ = stall.with { s => s.wait_timeout(1_000_000u64) }
+                            }
+                        }
+                        presented_pts.with_mutex { mut v => v.push(frame.pts) }
+                        let t1 = screen_now_ns()
+                        worker.complete_present(frame, true, t1 - t0, t1)
+                        if shown.is_present() {
+                            fake_release(dec, shown)
+                        }
+                        shown = frame
+                    }
+                }
+            }
+        }
+        let left = worker.drain_close()
+        for i in 0u64..left.dropped_count {
+            if left.dropped[i].is_present() {
+                fake_release(dec, left.dropped[i])
+            }
+        }
+        if shown.is_present() {
+            fake_release(dec, shown)
+        }
+        worker.close()
+    }
+    PlayerWorker.release_handoff(move w_slot)
+    let _ = std.sync.Shared.release_mutex(move dec)
+    let _ = std.sync.Shared.release_mutex(move presented_pts)
+    let _ = std.sync.Shared.release_atomic(move entered)
+    let _ = std.sync.Shared.release_with(move stall) { move s => std.sync.WaitFlag.close(move s) }
+}
+
+test "stalled present does not block decode and releases all superseded/unshown frames" {
+    provide { std.tasks.PoolTasks, Native } {
+        let dec = std.sync.Shared.new_mutex(FakeDecoderState {})
+        let presented_pts = std.sync.Shared.new_mutex(Vec.new<i64>())
+        let entered = std.sync.Shared.new_atomic(0u32)
+        let stall = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let (handle, worker) = player_pair(16u64, 64i32, 64i32, 1.0)
+        let handoff = PlayerWorker.into_handoff(move worker)
+
+        scope {
+            let t = fork {
+                stall_worker_loop(
+                    handoff.share(),
+                    dec.share(),
+                    presented_pts.share(),
+                    entered.share(),
+                    stall.share(),
+                )
+            }
+
+            // Submit frame 0 and wait for the present worker to enter show and stall.
+            let f0 = fake_decode(dec, 0i64)
+            let r0 = must_submit(handle, f0, screen_now_ns())
+            for i in 0u64..r0.superseded_count {
+                fake_release(dec, r0.superseded[i])
+            }
+            let wait_tries: i32 = 0i32
+            while (entered.with { e => e.load(.Acquire) }) < 1u32 && wait_tries < 2000i32 {
+                sleep_ns(1_000_000u64)
+                wait_tries += 1i32
+            }
+            assert (entered.with { e => e.load(.Acquire) }) >= 1u32
+
+            // Submit 50 frames while present is stalled: must never block decode.
+            for i in 1i64..=50i64 {
+                let fi = fake_decode(dec, i)
+                let ri = must_submit(handle, fi, screen_now_ns())
+                for k in 0u64..ri.superseded_count {
+                    fake_release(dec, ri.superseded[k])
+                }
+            }
+            // Exactly 2 pictures out: one stalled in present, one waiting in mailbox.
+            assert fake_outstanding(dec) == 2u64
+
+            // Release the stall and wait for frame 50 to present.
+            stall.with { s => s.notify_all() }
+            let tries: i32 = 0i32
+            while handle.stats().presented < 2i64 && tries < 2000i32 {
+                sleep_ns(1_000_000u64)
+                tries += 1i32
+            }
+            let st = handle.stats()
+            assert st.pictures == 51i64
+            assert st.presented == 2i64
+            assert st.superseded == 49i64
+
+            let got = presented_pts.with_mutex { v => v.clone() }
+            assert got.len() == 2u64
+            assert got[0u64] == 0i64
+            assert got[1u64] == 50i64
+            assert fake_outstanding(dec) == 1u64
+
+            must_resize(handle, 10i32, 10i32)
+            handle.signal_close()
+            t.join_ok()
+        }
+
+        assert fake_outstanding(dec) == 0u64
+        assert !(dec.with_mutex { d => d.double_release })
+
+        // Post-close Submit and Resize must fail and not leak pictures.
+        let f99 = fake_decode(dec, 99i64)
+        let sub_res = try handle.submit(f99, screen_now_ns())
+        assert sub_res.is_err()
+        fake_release(dec, f99)
+        assert fake_outstanding(dec) == 0u64
+
+        let rsz_res = try handle.resize(10i32, 10i32)
+        assert rsz_res.is_err()
+
+        PlayerWorker.release_handoff(move handoff)
+        handle.close()
+        let _ = std.sync.Shared.release_with(move stall) { move s => std.sync.WaitFlag.close(move s) }
+        let _ = std.sync.Shared.release_atomic(move entered)
+        let _ = std.sync.Shared.release_mutex(move presented_pts)
+        let _ = std.sync.Shared.release_mutex(move dec)
+    }
+}
+
+priv fn noop_worker_loop(
+    move w_slot: std.sync.Shared<std.sync.Mutex<Option<PlayerWorker>>>,
+    move dec: std.sync.Shared<std.sync.Mutex<FakeDecoderState>>,
+) needs { Native } {
+    if PlayerWorker.take_handoff(w_slot) is .Some(worker) {
+        let shown = PlayerFrame.empty()
+        while true {
+            match worker.next_event() {
+                .Quit => break
+                .Resize { width, height } => worker.complete_resize(width, height, 0i32)
+                .Present { frame, dropped_count, dropped } => {
+                    for i in 0u64..dropped_count {
+                        if dropped[i].is_present() {
+                            fake_release(dec, dropped[i])
+                        }
+                    }
+                    if frame.is_present() {
+                        let t0 = screen_now_ns()
+                        worker.complete_present(frame, true, 0i64, t0)
+                        if shown.is_present() {
+                            fake_release(dec, shown)
+                        }
+                        shown = frame
+                    }
+                }
+            }
+        }
+        let left = worker.drain_close()
+        for i in 0u64..left.dropped_count {
+            if left.dropped[i].is_present() {
+                fake_release(dec, left.dropped[i])
+            }
+        }
+        if shown.is_present() {
+            fake_release(dec, shown)
+        }
+        worker.close()
+    }
+    PlayerWorker.release_handoff(move w_slot)
+    let _ = std.sync.Shared.release_mutex(move dec)
+}
+
+test "close releases unshown frames across 200 concurrent iterations" {
+    provide { std.tasks.PoolTasks, Native } {
+        for _ in 0i32..200i32 {
+            let dec = std.sync.Shared.new_mutex(FakeDecoderState {})
+            let (handle, worker) = player_pair(0u64, 64i32, 64i32, 1.0)
+            let handoff = PlayerWorker.into_handoff(move worker)
+            scope {
+                let t = fork {
+                    noop_worker_loop(handoff.share(), dec.share())
+                }
+                for i in 0i64..5i64 {
+                    let fi = fake_decode(dec, i)
+                    let ri = must_submit(handle, fi, screen_now_ns())
+                    for k in 0u64..ri.superseded_count {
+                        fake_release(dec, ri.superseded[k])
+                    }
+                }
+                handle.signal_close()
+                t.join_ok()
+            }
+            assert fake_outstanding(dec) == 0u64
+            assert !(dec.with_mutex { d => d.double_release })
+            PlayerWorker.release_handoff(move handoff)
+            handle.close()
+            let _ = std.sync.Shared.release_mutex(move dec)
+        }
+    }
+}
+
+priv struct ResizeRecorder {
+    w: i32 = 100i32,
+    h: i32 = 100i32,
+    shown_w: Vec<i32> = [],
+    shown_h: Vec<i32> = [],
+}
+
+priv fn resize_worker_loop(
+    move w_slot: std.sync.Shared<std.sync.Mutex<Option<PlayerWorker>>>,
+    move dec: std.sync.Shared<std.sync.Mutex<FakeDecoderState>>,
+    move rec: std.sync.Shared<std.sync.Mutex<ResizeRecorder>>,
+) needs { Native } {
+    if PlayerWorker.take_handoff(w_slot) is .Some(worker) {
+        let shown = PlayerFrame.empty()
+        while true {
+            match worker.next_event() {
+                .Quit => break
+                .Resize { width, height } => {
+                    rec.with_mutex { mut r =>
+                        r.w = width
+                        r.h = height
+                    }
+                    if shown.is_present() {
+                        rec.with_mutex { mut r =>
+                            r.shown_w.push(r.w)
+                            r.shown_h.push(r.h)
+                        }
+                    }
+                    worker.complete_resize(width, height, 0i32)
+                }
+                .Present { frame, dropped_count, dropped } => {
+                    for i in 0u64..dropped_count {
+                        if dropped[i].is_present() {
+                            fake_release(dec, dropped[i])
+                        }
+                    }
+                    if frame.is_present() {
+                        let t0 = screen_now_ns()
+                        rec.with_mutex { mut r =>
+                            r.shown_w.push(r.w)
+                            r.shown_h.push(r.h)
+                        }
+                        let t1 = screen_now_ns()
+                        worker.complete_present(frame, true, t1 - t0, t1)
+                        if shown.is_present() {
+                            fake_release(dec, shown)
+                        }
+                        shown = frame
+                    }
+                }
+            }
+        }
+        let left = worker.drain_close()
+        for i in 0u64..left.dropped_count {
+            if left.dropped[i].is_present() {
+                fake_release(dec, left.dropped[i])
+            }
+        }
+        if shown.is_present() {
+            fake_release(dec, shown)
+        }
+        worker.close()
+    }
+    PlayerWorker.release_handoff(move w_slot)
+    let _ = std.sync.Shared.release_mutex(move dec)
+    let _ = std.sync.Shared.release_mutex(move rec)
+}
+
+priv fn concurrent_submitter(
+    move dec: std.sync.Shared<std.sync.Mutex<FakeDecoderState>>,
+    move state: std.sync.Shared<std.sync.Mutex<PlayerCore>>,
+    move wake_slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<u8>>>>,
+) needs { Native } {
+    let wake_opt = wake_slot.with_mutex { mut o => o.take() }
+    match wake_opt {
+        .Some(wake_tx) => {
+            for i in 1i64..=20i64 {
+                let fi = fake_decode(dec, i)
+                let res = state.with_mutex { mut s => s.submit_frame(fi, screen_now_ns()) }
+                if !res.accepted {
+                    fake_release(dec, fi)
+                } else {
+                    for k in 0u64..res.superseded_count {
+                        fake_release(dec, res.superseded[k])
+                    }
+                    let _ = wake_tx.try_send(0u8)
+                }
+            }
+            std.sync.Sink.release(move wake_tx)
+        }
+        .None => {}
+    }
+    let _ = std.sync.Shared.release_with(move wake_slot) { move m =>
+        let opt = std.sync.Mutex.into_inner(move m)
+        match opt {
+            .Some(s) => std.sync.Sink.release(move s)
+            .None => {}
+        }
+    }
+    let _ = std.sync.Shared.release_mutex(move state)
+    let _ = std.sync.Shared.release_mutex(move dec)
+}
+
+test "resize shows current picture again at new size concurrently with submits" {
+    provide { std.tasks.PoolTasks, Native } {
+        let dec = std.sync.Shared.new_mutex(FakeDecoderState {})
+        let rec = std.sync.Shared.new_mutex(ResizeRecorder {})
+        let (handle, worker) = player_pair(0u64, 100i32, 100i32, 1.0)
+        let handoff = PlayerWorker.into_handoff(move worker)
+        let state_ref = handle.state.share()
+        let wake_init: Option<std.sync.Sink<u8>> = .Some(std.sync.Sink.share(handle.wake))
+        let wake_box = std.sync.Shared.new_mutex(move wake_init)
+
+        scope {
+            let t = fork {
+                resize_worker_loop(handoff.share(), dec.share(), rec.share())
+            }
+
+            let f0 = fake_decode(dec, 0i64)
+            let r0 = must_submit(handle, f0, screen_now_ns())
+            for k in 0u64..r0.superseded_count {
+                fake_release(dec, r0.superseded[k])
+            }
+            let tries: i32 = 0i32
+            while handle.stats().presented < 1i64 && tries < 2000i32 {
+                sleep_ns(1_000_000u64)
+                tries += 1i32
+            }
+            assert handle.stats().presented >= 1i64
+
+            must_resize(handle, 300i32, 100i32)
+            let (last_w, last_h) = rec.with_mutex { r =>
+                let idx = r.shown_w.len() - 1u64
+                (r.shown_w[idx], r.shown_h[idx])
+            }
+            assert last_w == 300i32 && last_h == 100i32
+
+            // Submit 20 more frames concurrently with a second Resize.
+            let sub_task = fork {
+                concurrent_submitter(dec.share(), state_ref.share(), wake_box.share())
+            }
+            must_resize(handle, 200i32, 100i32)
+            sub_task.join_ok()
+
+            handle.signal_close()
+            t.join_ok()
+        }
+
+        assert fake_outstanding(dec) == 0u64
+        let _ = std.sync.Shared.release_with(move wake_box) { move m =>
+            let opt = std.sync.Mutex.into_inner(move m)
+            match opt {
+                .Some(s) => std.sync.Sink.release(move s)
+                .None => {}
+            }
+        }
+        let _ = std.sync.Shared.release_mutex(move state_ref)
+        PlayerWorker.release_handoff(move handoff)
+        handle.close()
+        let _ = std.sync.Shared.release_mutex(move rec)
+        let _ = std.sync.Shared.release_mutex(move dec)
+    }
+}
+
+// --- Zero-allocation hot-path budget tests ---
+
+@budget(max_heap_allocs: 0)
+priv fn hot_mailbox_cycle(mut mb: Mailbox) -> i64 {
+    let acc: i64 = 0i64
+    for i in 0i64..128i64 {
+        let f = PlayerFrame {
+            surface: (i + 1i64).to_u64(),
+            ref_id: (i + 1i64).to_u64(),
+            format: .Nv12,
+            width: 1920u32,
+            height: 1080u32,
+            pts: i,
+            latency_ns: 1_500_000i64,
+        }
+        let pr = mb.push(f, false, i * REFRESH_120)
+        acc += pr.superseded_count.to_i64()
+        let pop = mb.take_newest()
+        if pop.frame.is_present() {
+            mb.record_present(Timing { pts: pop.frame.pts, decode_ns: 1_500_000i64, present_ns: 200_000i64 }, true)
+            acc += pop.frame.pts
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_vsync_cycle(mut vs: VsyncState) -> i64 {
+    let acc: i64 = 0i64
+    let at: i64 = 5_000_000i64
+    for i in 0i64..128i64 {
+        vs.observe(i, at)
+        let (start, refresh, ok) = vs.deadline(at + 100_000i64)
+        if ok {
+            vs.aim(i + 1i64, refresh)
+            acc += start
+        }
+        at += REFRESH_120
+    }
+    acc
+}
+
+test "hot path mailbox and vsync clock allocate zero heap" {
+    let mb = Mailbox.new(32u64)
+    let before_mb = std.perf.heap_allocs()
+    let acc_mb = hot_mailbox_cycle(mut mb)
+    let after_mb = std.perf.heap_allocs()
+    assert acc_mb > 0i64
+    assert after_mb == before_mb
+    assert mb.stats.presented == 128i64
+
+    let vs = VsyncState.new()
+    vs.set_nominal(REFRESH_120)
+    let before_vs = std.perf.heap_allocs()
+    let acc_vs = hot_vsync_cycle(mut vs)
+    let after_vs = std.perf.heap_allocs()
+    assert acc_vs > 0i64
+    assert after_vs == before_vs
+}

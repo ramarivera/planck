@@ -1,0 +1,226 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Cursor shape image representation, FNV-1a 64-bit hashing, color/monochrome
+/// mask conversion, and nearest-neighbor downscaling (`pkg/capture/cursor/shape.go`).
+namespace planck.capture_linux
+
+/// Maximum width or height of a normalized cursor shape.
+pub const CURSOR_MAX_SIDE: i32 = 256i32
+
+priv const PX_OPAQUE: u8 = 0u8
+priv const PX_CLEAR: u8 = 1u8
+priv const PX_INVERT: u8 = 2u8
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+
+/// Image of the system cursor (straight non-premultiplied RGBA, rows top-down).
+@derive(Eq, Show)
+pub struct CursorShape {
+    pub w: i32,
+    pub h: i32,
+    pub hot_x: i32,
+    pub hot_y: i32,
+    /// Display DPI the cursor was sized for (`96` = 100%).
+    pub dpi: i32,
+    pub rgba: Vec<u8>,
+}
+
+@overflow(wrap)
+priv fn fnv64a_write(hash: u64, data: [u8]) -> u64 {
+    let h = hash
+    for b in data {
+        h = (h ^ b.to_u64()) * FNV64_PRIME
+    }
+    h
+}
+
+/// FNV-1a 64-bit hash over `(w, h, hot_x, hot_y, dpi)` (big-endian 32-bit each)
+/// followed by `rgba` pixels, matching Go `cursor.Shape.Hash()`.
+pub fn CursorShape.hash(s: CursorShape) -> u64 {
+    let hdr = std.bytes.Bytes.with_capacity(20u64)
+    hdr.push_u32_be(s.w.to_u32())
+    hdr.push_u32_be(s.h.to_u32())
+    hdr.push_u32_be(s.hot_x.to_u32())
+    hdr.push_u32_be(s.hot_y.to_u32())
+    hdr.push_u32_be(s.dpi.to_u32())
+    let h = fnv64a_write(FNV64_OFFSET, hdr.view_of())
+    fnv64a_write(h, s.rgba.view_of())
+}
+
+/// Converts a color cursor's BGRA pixels and 1-byte-per-pixel AND mask into straight RGBA.
+pub fn from_color(bgra: [u8], and_mask: [u8], w: i32, h: i32) -> Vec<u8> {
+    if w <= 0i32 || h <= 0i32 {
+        return []
+    }
+    let count = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.filled(count * 4u64, 0u8)
+    let has_alpha = false
+    let ai: u64 = 3u64
+    while ai < bgra.len() {
+        if bgra[ai] != 0u8 {
+            has_alpha = true
+            break
+        }
+        ai += 4u64
+    }
+    let kind: Vec<u8> = Vec.filled(count, PX_OPAQUE)
+    for i in 0u64..count {
+        let base = i * 4u64
+        let b = bgra[base]
+        let g = bgra[base + 1u64]
+        let r = bgra[base + 2u64]
+        let a = bgra[base + 3u64]
+        if has_alpha {
+            out[base] = r
+            out[base + 1u64] = g
+            out[base + 2u64] = b
+            out[base + 3u64] = a
+        } else if and_mask[i] == 0u8 {
+            out[base] = r
+            out[base + 1u64] = g
+            out[base + 2u64] = b
+            out[base + 3u64] = 255u8
+        } else if (r | g | b) == 0u8 {
+            kind[i] = PX_CLEAR
+        } else {
+            kind[i] = PX_INVERT
+        }
+    }
+    if !has_alpha {
+        draw_inverted(mut out, kind.view_of(), w, h)
+    }
+    out
+}
+
+/// Converts a monochrome cursor's `w x 2h` mask (AND mask over XOR mask, 1 byte/px)
+/// into straight RGBA, outlining inverted pixels in white so I-beams remain visible.
+pub fn from_mono(mask: [u8], w: i32, h: i32) -> Vec<u8> {
+    if w <= 0i32 || h <= 0i32 {
+        return []
+    }
+    let count = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.filled(count * 4u64, 0u8)
+    let kind: Vec<u8> = Vec.filled(count, PX_OPAQUE)
+    for i in 0u64..count {
+        let and_bit = mask[i]
+        let xor_bit = mask[count + i]
+        if and_bit == 0u8 {
+            let c: u8 = if xor_bit != 0u8 { 255u8 } else { 0u8 }
+            let base = i * 4u64
+            out[base] = c
+            out[base + 1u64] = c
+            out[base + 2u64] = c
+            out[base + 3u64] = 255u8
+        } else if xor_bit == 0u8 {
+            kind[i] = PX_CLEAR
+        } else {
+            kind[i] = PX_INVERT
+        }
+    }
+    draw_inverted(mut out, kind.view_of(), w, h)
+    out
+}
+
+priv fn draw_inverted(mut out: Vec<u8>, kind: [u8], w: i32, h: i32) {
+    let wu = w.to_u64()
+    for y in 0i32..h {
+        let yu = y.to_u64()
+        for x in 0i32..w {
+            let idx = yu * wu + x.to_u64()
+            let base = idx * 4u64
+            if kind[idx] == PX_INVERT {
+                out[base] = 0u8
+                out[base + 1u64] = 0u8
+                out[base + 2u64] = 0u8
+                out[base + 3u64] = 255u8
+            } else if kind[idx] == PX_CLEAR && beside_invert(kind, w, h, x, y) {
+                out[base] = 255u8
+                out[base + 1u64] = 255u8
+                out[base + 2u64] = 255u8
+                out[base + 3u64] = 255u8
+            }
+        }
+    }
+}
+
+priv fn beside_invert(kind: [u8], w: i32, h: i32, x: i32, y: i32) -> bool {
+    let wu = w.to_u64()
+    for dy in -1i32..=1i32 {
+        for dx in -1i32..=1i32 {
+            let nx = x + dx
+            let ny = y + dy
+            if nx >= 0i32 && ny >= 0i32 && nx < w && ny < h {
+                if kind[ny.to_u64() * wu + nx.to_u64()] == PX_INVERT {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Scales a cursor shape larger than `CURSOR_MAX_SIDE` down to fit.
+pub fn fit_default(move s: CursorShape) -> CursorShape {
+    fit(move s, CURSOR_MAX_SIDE)
+}
+
+/// Scales `s` down to fit within `side x side` (nearest pixel at cell center),
+/// adjusting `hot_x`, `hot_y`, and `dpi` proportionally. Shapes already within
+/// `side` are returned untouched without reallocating `rgba`.
+pub fn fit(move s: CursorShape, side: i32) -> CursorShape {
+    let lim = if side < 1i32 { 1i32 } else { side }
+    let n = if s.w > s.h { s.w } else { s.h }
+    if n <= lim || s.w <= 0i32 || s.h <= 0i32 {
+        return s
+    }
+    let nw = std.num.max((s.w.to_i64() * lim.to_i64() / n.to_i64()).to_i32(), 1i32)
+    let nh = std.num.max((s.h.to_i64() * lim.to_i64() / n.to_i64()).to_i32(), 1i32)
+    let px: Vec<u8> = Vec.filled(nw.to_u64() * nh.to_u64() * 4u64, 0u8)
+    let src_w = s.w.to_u64()
+    let dst_w = nw.to_u64()
+    for y in 0i32..nh {
+        let sy = (((2i64 * y.to_i64() + 1i64) * s.h.to_i64()) / (2i64 * nh.to_i64())).to_u64()
+        let yu = y.to_u64()
+        for x in 0i32..nw {
+            let sx = (((2i64 * x.to_i64() + 1i64) * s.w.to_i64()) / (2i64 * nw.to_i64())).to_u64()
+            let dst_off = (yu * dst_w + x.to_u64()) * 4u64
+            let src_off = (sy * src_w + sx) * 4u64
+            px[dst_off] = s.rgba[src_off]
+            px[dst_off + 1u64] = s.rgba[src_off + 1u64]
+            px[dst_off + 2u64] = s.rgba[src_off + 2u64]
+            px[dst_off + 3u64] = s.rgba[src_off + 3u64]
+        }
+    }
+    let hot_x = std.num.min((s.hot_x.to_i64() * nw.to_i64() / s.w.to_i64()).to_i32(), nw - 1i32)
+    let hot_y = std.num.min((s.hot_y.to_i64() * nh.to_i64() / s.h.to_i64()).to_i32(), nh - 1i32)
+    let dpi = std.num.max((s.dpi.to_i64() * lim.to_i64() / n.to_i64()).to_i32(), 1i32)
+    CursorShape {
+        w: nw,
+        h: nh,
+        hot_x,
+        hot_y,
+        dpi,
+        rgba: move px,
+    }
+}
+
+/// Unpacks a 1-bpp monochrome DIB mask (rows of `stride` bytes, MSB-first) into
+/// one byte per pixel (`0` or `1`).
+pub fn unpack_mask(bits: [u8], stride: i32, w: i32, h: i32) -> Vec<u8> {
+    if w <= 0i32 || h <= 0i32 || stride <= 0i32 {
+        return []
+    }
+    let wu = w.to_u64()
+    let su = stride.to_u64()
+    let out: Vec<u8> = Vec.filled(wu * h.to_u64(), 0u8)
+    for y in 0u64..h.to_u64() {
+        for x in 0u64..wu {
+            let b = bits[y * su + (x / 8u64)]
+            let shift = (7u64 - (x % 8u64)).to_u8()
+            out[y * wu + x] = (b >> shift) & 1u8
+        }
+    }
+    out
+}

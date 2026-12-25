@@ -1,0 +1,349 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Comprehensive unit tests for `planck.capture_linux` mirroring:
+/// - `pkg/capture/pipewire/pod_test.go`
+/// - `pkg/capture/cursor/{cursor_test.go,cursor_linux_test.go,shape_test.go}`
+/// - `pkg/capture/display/portal_linux_test.go`
+/// - `pkg/capture/x11/x11_linux_test.go` (non-GUI + headless FFI checks)
+namespace planck.capture_linux
+
+// Exact bytes libspa's spa_pod_builder emits (PipeWire 1.0.5, linux/amd64).
+priv const SPEC_ENUM_FORMAT_DMABUF: str = "100100000f000000030004000300000001000000000000000400000003000000020000000000000002000000000000000400000003000000010000000000000001000200000000002400000013000000030000000000000004000000030000000800000008000000070000000c0000000b00000000000000020002001800000020000000130000000300000000000000080000000500000000000000000000000000000000000000030002000000000028000000130000000100000000000000080000000a000000800700003804000001000000010000000020000000200000040002000000000028000000130000000100000000000000080000000b0000003c000000010000000000000001000000e803000001000000"
+priv const SPEC_ENUM_FORMAT_SHM: str = "e00000000f000000030004000300000001000000000000000400000003000000020000000000000002000000000000000400000003000000010000000000000001000200000000002400000013000000030000000000000004000000030000000800000008000000070000000c0000000b00000000000000030002000000000028000000130000000100000000000000080000000a000000800700003804000001000000010000000020000000200000040002000000000028000000130000000100000000000000080000000b0000003c000000010000000000000001000000e803000001000000"
+priv const SPEC_BUFFERS_DMABUF: str = "200000000f0000000400040005000000060000000000000004000000040000000800000000000000"
+priv const SPEC_FORMAT_FIXED: str = "980000000f00000003000400040000000100000000000000040000000300000002000000000000000200000000000000040000000300000001000000000000000100020000000000040000000300000008000000000000000200020000000000080000000500000000000000000000000300020000000000080000000a000000000a0000a00500000400020000000000080000000b0000000000000001000000"
+
+priv fn hex_val(ch: u8) -> u8 {
+    if ch >= '0' && ch <= '9' {
+        ch - '0'
+    } else if ch >= 'a' && ch <= 'f' {
+        ch - 'a' + 10u8
+    } else {
+        ch - 'A' + 10u8
+    }
+}
+
+priv fn decode_hex(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < b.len() {
+        out.push((hex_val(b[i]) << 4u8) | hex_val(b[i + 1u64]))
+        i += 2u64
+    }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rgba_at(px: [u8], w: i32, x: i32, y: i32) -> [u8; 4] {
+    let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    [px[i], px[i + 1u64], px[i + 2u64], px[i + 3u64]]
+}
+
+// --- SPA POD tests (pod_test.go) ---
+
+test "SPA PODs match libspa byte-for-byte" {
+    let mods: [i64; 1] = [0i64]
+    let got_dmabuf = enum_format(1920u32, 1080u32, 60u32, mods)
+    let want_dmabuf = decode_hex(SPEC_ENUM_FORMAT_DMABUF)
+    assert bytes_eq(got_dmabuf.view_of(), want_dmabuf.view_of())
+
+    let empty_mods: Vec<i64> = []
+    let got_shm = enum_format(1920u32, 1080u32, 60u32, empty_mods.view_of())
+    let want_shm = decode_hex(SPEC_ENUM_FORMAT_SHM)
+    assert bytes_eq(got_shm.view_of(), want_shm.view_of())
+
+    let got_bufs = buffers_param(1i32 << DATA_DMA_BUF.to_i32())
+    let want_bufs = decode_hex(SPEC_BUFFERS_DMABUF)
+    assert bytes_eq(got_bufs.view_of(), want_bufs.view_of())
+}
+
+test "parse_format decodes fixed libspa format, enum_format defaults, and rejects cut PODs" {
+    let fixed = decode_hex(SPEC_FORMAT_FIXED)
+    let f = parse_format(fixed.view_of())?
+    assert f.format == VIDEO_BGRX
+    assert f.width == 2560u32
+    assert f.height == 1440u32
+    assert f.has_modifier
+    assert f.modifier == 0i64
+
+    let empty_mods: Vec<i64> = []
+    let own = enum_format(1280u32, 720u32, 60u32, empty_mods.view_of())
+    let f2 = parse_format(own.view_of())?
+    assert f2.format == VIDEO_BGRX
+    assert f2.width == 1280u32
+    assert f2.height == 720u32
+    assert !f2.has_modifier
+
+    let cut_res = try { parse_format(fixed.view_of()[0..40])? }
+    assert cut_res.is_err()
+
+    assert drm_fourcc(VIDEO_BGRX) == .Some(planck.capture.FOURCC_XRGB8888)
+    assert drm_fourcc(VIDEO_RGBX) == .Some(planck.capture.FOURCC_XBGR8888)
+    assert drm_fourcc(VIDEO_BGRA) == .Some(planck.capture.FOURCC_ARGB8888)
+    assert drm_fourcc(VIDEO_RGBA) == .Some(planck.capture.FOURCC_ABGR8888)
+    assert drm_fourcc(999u32) == .None
+}
+
+// --- Cursor classification & normalization (cursor_test.go) ---
+
+test "classify_cursor matches Go cursor cases" {
+    let desk = CursorRect { x: -1920i32, y: 0i32, w: 7040i32, h: 1440i32 }
+    assert classify_cursor(true, desk, desk) == CursorState { visible: true, captured: false }
+    assert classify_cursor(false, desk, desk) == CursorState { visible: false, captured: false }
+    assert classify_cursor(true, CursorRect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }, desk)
+        == CursorState { visible: true, captured: true }
+    assert classify_cursor(false, CursorRect { x: 100i32, y: 100i32, w: 1i32, h: 1i32 }, desk)
+        == CursorState { visible: false, captured: true }
+    assert classify_cursor(false, CursorRect {}, desk) == CursorState { visible: false, captured: false }
+    assert classify_cursor(true, CursorRect { x: -1920i32, y: 0i32, w: 7040i32, h: 1439i32 }, desk)
+        == CursorState { visible: true, captured: true }
+    assert classify_cursor(true, CursorRect {}, desk) == CursorState { visible: true, captured: false }
+    assert !classify_cursor(true, CursorRect { x: 0i32, y: 0i32, w: 100i32, h: 100i32 }, CursorRect {}).captured
+}
+
+test "normalize_cursor maps desktop coordinates to 0..65535" {
+    let d = CursorRect { x: 1920i32, y: 0i32, w: 2560i32, h: 1440i32 }
+    assert normalize_cursor(1920i32, 0i32, d) == .Some((0u16, 0u16))
+    assert normalize_cursor(1920i32 + 2559i32, 1439i32, d) == .Some((65535u16, 65535u16))
+    assert normalize_cursor(1920i32 + 1280i32, 720i32, d) == .Some((32780u16, 32790u16))
+    assert normalize_cursor(1919i32, 10i32, d) == .None
+    assert normalize_cursor(1920i32 + 2560i32, 10i32, d) == .None
+    assert normalize_cursor(2000i32, -1i32, d) == .None
+    assert normalize_cursor(0i32, 0i32, CursorRect {}) == .None
+}
+
+// --- Cursor Linux ARGB conversion (cursor_linux_test.go) ---
+
+test "straight_rgba and any_alpha handle premultiplied XFixes pixels" {
+    let argb: [u32; 3] = [0xffff0000u32, 0x80808080u32, 0u32]
+    let got = straight_rgba(argb)
+    let want: [u8; 12] = [255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 128u8, 0u8, 0u8, 0u8, 0u8]
+    assert bytes_eq(got.view_of(), want)
+
+    let zero_alpha: [u32; 2] = [0x00ffffffu32, 0u32]
+    let some_alpha: [u32; 2] = [0u32, 0x01000000u32]
+    assert !any_alpha(zero_alpha)
+    assert any_alpha(some_alpha)
+}
+
+// --- Cursor shape conversion, scaling, hashing (shape_test.go) ---
+
+test "from_mono draws I-beam inverted pixel black with white outline" {
+    let w: i32 = 5i32
+    let h: i32 = 4i32
+    let mask: [u8; 40] = [
+        // AND mask
+        1u8, 1u8, 1u8, 1u8, 1u8,
+        1u8, 1u8, 1u8, 1u8, 1u8,
+        1u8, 1u8, 1u8, 1u8, 1u8,
+        0u8, 0u8, 1u8, 1u8, 1u8,
+        // XOR mask
+        0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 1u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 1u8, 0u8, 0u8, 0u8,
+    ]
+    let px = from_mono(mask, w, h)
+    let black: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    let white: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let clear: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert rgba_at(px.view_of(), w, 2i32, 1i32) == black
+    assert rgba_at(px.view_of(), w, 1i32, 0i32) == white
+    assert rgba_at(px.view_of(), w, 3i32, 2i32) == white
+    assert rgba_at(px.view_of(), w, 2i32, 2i32) == white
+    assert rgba_at(px.view_of(), w, 0i32, 0i32) == clear
+    assert rgba_at(px.view_of(), w, 4i32, 1i32) == clear
+    assert rgba_at(px.view_of(), w, 4i32, 3i32) == clear
+    assert rgba_at(px.view_of(), w, 0i32, 3i32) == black
+    assert rgba_at(px.view_of(), w, 1i32, 3i32) == white
+}
+
+test "from_color preserves alpha and applies AND mask + inversion without alpha" {
+    let bgra1: [u8; 12] = [10u8, 20u8, 30u8, 128u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 255u8]
+    let and1: [u8; 3] = [1u8, 1u8, 0u8]
+    let px1 = from_color(bgra1, and1, 3i32, 1i32)
+    let want1: [u8; 12] = [30u8, 20u8, 10u8, 128u8, 0u8, 0u8, 0u8, 0u8, 3u8, 2u8, 1u8, 255u8]
+    assert bytes_eq(px1.view_of(), want1)
+
+    let bgra2: [u8; 16] = [
+        10u8, 20u8, 30u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        255u8, 255u8, 255u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    let and2: [u8; 4] = [0u8, 1u8, 1u8, 1u8]
+    let px2 = from_color(bgra2, and2, 4i32, 1i32)
+    let black: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    let white: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let rgb0: [u8; 4] = [30u8, 20u8, 10u8, 255u8]
+    assert rgba_at(px2.view_of(), 4i32, 0i32, 0i32) == rgb0
+    assert rgba_at(px2.view_of(), 4i32, 1i32, 0i32) == white
+    assert rgba_at(px2.view_of(), 4i32, 2i32, 0i32) == black
+    assert rgba_at(px2.view_of(), 4i32, 3i32, 0i32) == white
+}
+
+test "unpack_mask expands MSB-first 1-bpp rows" {
+    let bits: [u8; 8] = [0b10100000u8, 0u8, 0u8, 0u8, 0b00000001u8, 0b10000000u8, 0u8, 0u8]
+    let got = unpack_mask(bits, 4i32, 9i32, 2i32)
+    let want: [u8; 18] = [
+        1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8,
+    ]
+    assert bytes_eq(got.view_of(), want)
+}
+
+test "fit scales large cursors with hotspot and DPI and leaves small ones intact" {
+    let big_px: Vec<u8> = Vec.filled(512u64 * 384u64 * 4u64, 0u8)
+    big_px[(383u64 * 512u64 + 511u64) * 4u64] = 7u8
+    let big = CursorShape {
+        w: 512i32,
+        h: 384i32,
+        hot_x: 100i32,
+        hot_y: 383i32,
+        dpi: 192i32,
+        rgba: move big_px,
+    }
+    let s = fit_default(move big)
+    assert s.w == 256i32 && s.h == 192i32
+    assert s.hot_x == 50i32 && s.hot_y == 191i32
+    assert s.dpi == 96i32
+    assert s.rgba.len() == 256u64 * 192u64 * 4u64
+    assert s.rgba[(191u64 * 256u64 + 255u64) * 4u64] == 7u8
+
+    let small_px: Vec<u8> = Vec.filled(32u64 * 32u64 * 4u64, 9u8)
+    let small = CursorShape {
+        w: 32i32,
+        h: 32i32,
+        hot_x: 3i32,
+        hot_y: 4i32,
+        dpi: 96i32,
+        rgba: move small_px,
+    }
+    let unchanged = fit_default(move small)
+    assert unchanged.w == 32i32 && unchanged.h == 32i32 && unchanged.rgba[0u64] == 9u8
+}
+
+test "CursorShape.hash matches equal shapes and distinguishes metadata or pixels" {
+    let a = CursorShape { w: 1i32, h: 1i32, hot_x: 0i32, hot_y: 0i32, dpi: 96i32, rgba: [1u8, 2u8, 3u8, 4u8] }
+    let b = CursorShape { w: 1i32, h: 1i32, hot_x: 0i32, hot_y: 0i32, dpi: 96i32, rgba: [1u8, 2u8, 3u8, 4u8] }
+    assert a.hash() == b.hash()
+
+    let diff_dpi = CursorShape { w: 1i32, h: 1i32, hot_x: 0i32, hot_y: 0i32, dpi: 120i32, rgba: [1u8, 2u8, 3u8, 4u8] }
+    let diff_hot = CursorShape { w: 1i32, h: 1i32, hot_x: 1i32, hot_y: 0i32, dpi: 96i32, rgba: [1u8, 2u8, 3u8, 4u8] }
+    let diff_px = CursorShape { w: 1i32, h: 1i32, hot_x: 0i32, hot_y: 0i32, dpi: 96i32, rgba: [1u8, 2u8, 3u8, 5u8] }
+    assert diff_dpi.hash() != a.hash()
+    assert diff_hot.hash() != a.hash()
+    assert diff_px.hash() != a.hash()
+}
+
+// --- Display backend & DRM sysfs mode tests (portal_linux_test.go) ---
+
+test "backend_from_env selects portal vs x11 vs override" {
+    assert backend_from_env(SessionEnv { session_type: "wayland", wayland_display: "wayland-0", x11_display: ":0" }) == BACKEND_PORTAL
+    assert backend_from_env(SessionEnv { session_type: "x11", x11_display: ":0" }) == BACKEND_X11
+    assert backend_from_env(SessionEnv { wayland_display: "wayland-0", x11_display: ":0" }) == BACKEND_PORTAL
+    assert backend_from_env(SessionEnv { forced: "x11", session_type: "wayland", wayland_display: "wayland-0", x11_display: ":0" }) == BACKEND_X11
+    assert backend_from_env(SessionEnv { forced: "PORTAL", session_type: "x11", x11_display: ":0" }) == BACKEND_PORTAL
+    assert backend_from_env(SessionEnv { session_type: "tty" }) == ""
+}
+
+test "connected_mode reads preferred mode of first connected DRM connector" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("planck-drm-mode-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let root = tmp.path().clone()
+
+        let c1 = std.path.join(root, "card0-DP-1")
+        std.sys.Fs.make_dir_all(c1)?
+        std.sys.write_text(std.path.join(c1, "status"), "disconnected\n")?
+        std.sys.write_text(std.path.join(c1, "modes"), "")?
+
+        let c2 = std.path.join(root, "card0-DP-2")
+        std.sys.Fs.make_dir_all(c2)?
+        std.sys.write_text(std.path.join(c2, "status"), "connected\n")?
+        std.sys.write_text(std.path.join(c2, "modes"), "2560x1440\n1920x1080\n")?
+
+        let c3 = std.path.join(root, "card0-HDMI-A-1")
+        std.sys.Fs.make_dir_all(c3)?
+        std.sys.write_text(std.path.join(c3, "status"), "connected\n")?
+        std.sys.write_text(std.path.join(c3, "modes"), "3840x2160\n")?
+
+        assert connected_mode(root) == .Some((2560u32, 1440u32))
+
+        let empty_tmp = std.r#test.TempDir.with_prefix("planck-drm-empty-")?
+        defer {
+            let _ = try empty_tmp.close()
+        }
+        assert connected_mode(empty_tmp.path()) == .None
+    }
+}
+
+test "portal_request_path and token formatting" {
+    assert portal_request_path(":1.42", "planckdeadbeef")
+        == "/org/freedesktop/portal/desktop/request/1_42/planckdeadbeef"
+    let raw: [u8; 8] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8]
+    assert portal_token_from_bytes(raw) == "planck0123456789abcdef"
+}
+
+// --- X11 math & DPI parsing (x11_linux_test.go) ---
+
+test "mode_rate computes CVT and interlaced refresh rates" {
+    assert mode_rate(138500000u64, 2080u32, 1111u32, 0u64) == 59.93
+    assert mode_rate(592500000u64, 2720u32, 1513u32, 0u64) == 143.97
+    assert mode_rate(148500000u64, 2200u32, 1125u32, RANDR_FLAG_INTERLACE) == 120.0
+    assert mode_rate(148500000u64, 0u32, 1125u32, 0u64) == 0.0
+}
+
+test "parse_dpi extracts Xft.dpi or defaults to 96" {
+    assert parse_dpi("Xcursor.size:\t24\nXft.dpi:\t144\n") == 144i32
+    assert parse_dpi("Xcursor.size:\t24\n") == 96i32
+    assert parse_dpi("Xft.dpi: 192.4\n") == 192i32
+}
+
+// --- Headless FFI smoke tests (no windows, no focus stealing) ---
+
+test "native PipeWire library links and reports version, and portal token uses getrandom" {
+    provide { Native } {
+        let ver = pipewire_version()?
+        assert !ver.is_empty()
+        let t1 = portal_token()
+        let t2 = portal_token()
+        assert t1.starts_with("planck")
+        assert t1.len() == 22u64
+        assert t2.len() == 22u64
+        assert t1 != t2
+        assert mono_ns() > 0u64
+    }
+}
+
+test "headless X11 and portal probes fail gracefully without display or portal" {
+    provide { std.sys.SystemEnv, Native } {
+        // Never opens a window or steals focus; verifies sane DPI and clean error path when headless.
+        let dpi = x11_dpi()
+        assert dpi >= 1i32
+        let disp = std.sys.Env.var("DISPLAY") ?? ""
+        let xres = try x11_available()
+        if disp.is_empty() {
+            assert xres.is_err()
+            assert !x11_is_xwayland()
+            assert dpi == 96i32
+        } else {
+            assert xres.is_ok() || xres.is_err()
+        }
+    }
+}

@@ -1,0 +1,116 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// XDG Desktop Portal ScreenCast session lifecycle and restore-token storage
+/// (`pkg/capture/pipewire/screencast_linux.go`).
+namespace planck.capture_linux
+
+priv const PORTAL_PROBE_TIMEOUT_MS: u32 = 5000u32
+priv const PORTAL_DIALOG_TIMEOUT_MS: u32 = 120000u32
+
+/// Reports whether the session bus exposes `org.freedesktop.portal.ScreenCast`.
+pub fn screencast_available() needs { Native } fails { Error } {
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.portal_available(PORTAL_PROBE_TIMEOUT_MS, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != SHIM_OK {
+        fail shim_error(rc, cstr_buf_to_str(err_buf.view_of()), "pipewire: no desktop portal with ScreenCast")
+    }
+}
+
+/// Active XDG Desktop Portal ScreenCast session owning the D-Bus portal session
+/// and yielding the PipeWire node ID and remote file descriptor.
+pub linear struct ScreenCastSession {
+    priv ptr: std.ffi.MutPtr<u8>,
+    pub node_id: u32,
+    pub pw_fd: i32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+priv fn load_restore_token(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Option<str> = try std.sys.Fs.read_text(path)
+    if res is .Some(text) {
+        let trimmed = text.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+priv fn persist_restore_token(path: str, token: str) -> bool needs { std.sys.Fs } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() {
+            let dir_res = try std.sys.Fs.make_dir_all(parent)
+            if dir_res.is_err() {
+                return false
+            }
+        }
+    }
+    let write_res = try std.sys.write_text(path, token)
+    write_res.is_ok()
+}
+
+/// Starts a ScreenCast session for one monitor, loading and updating any saved
+/// restore token under `$XDG_CONFIG_HOME/planck/screencast-restore-token`.
+pub fn ScreenCastSession.start() -> ScreenCastSession needs { std.sys.Fs, std.sys.Env, Native } fails { Error } {
+    let tok_path = restore_token_path()
+    let saved_token = ""
+    if tok_path is .Some(p) {
+        saved_token = load_restore_token(p) ?? ""
+    }
+
+    let tok_bytes: [u8] = saved_token
+    let node_id: u32 = 0u32
+    let pw_fd: i32 = -1i32
+    let geom = [0i32; 4]
+    let new_tok_buf = std.bytes.Bytes.zeroed(512u64)
+    let new_tok_len = std.ffi.CSize.from_u64(0u64)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+
+    let .Some(ptr) = Native.portal_screencast_start(
+        tok_bytes,
+        PORTAL_DIALOG_TIMEOUT_MS,
+        mut node_id,
+        mut pw_fd,
+        mut geom,
+        mut new_tok_buf.slice_mut(0u64, 512u64),
+        mut new_tok_len,
+        mut err_buf.slice_mut(0u64, 256u64),
+    ) else {
+        let msg = cstr_buf_to_str(err_buf.view_of())
+        let kind: Error.Kind = if msg.contains("declined") || msg.contains("cancelled") {
+            .Declined
+        } else if msg.contains("no desktop portal") {
+            .NoPortal
+        } else {
+            .Backend
+        }
+        fail Error { kind, detail: if msg.is_empty() { "pipewire: ScreenCast portal failed" } else { msg } }
+    }
+
+    let ntl = new_tok_len.to_u64()
+    if ntl > 0u64 && tok_path is .Some(p) {
+        let new_tok = std.text.from_utf8_lossy(new_tok_buf.view_range(0u64, ntl))
+        let _ = persist_restore_token(p, new_tok)
+    }
+
+    ScreenCastSession {
+        ptr,
+        node_id,
+        pw_fd,
+        x: geom[0u64],
+        y: geom[1u64],
+        w: geom[2u64],
+        h: geom[3u64],
+    }
+}
+
+/// Closes the D-Bus portal session.
+pub fn ScreenCastSession.close(move s: ScreenCastSession) needs { Native } {
+    let ScreenCastSession { ptr, .. } = move s
+    Native.portal_screencast_close(ptr)
+}

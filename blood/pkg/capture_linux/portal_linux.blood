@@ -1,0 +1,147 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// XDG Desktop Portal helpers and DRM sysfs connector mode inspection
+/// (`pkg/capture/display/portal_linux.go` and `internal/linux/portal/portal_linux.go`).
+namespace planck.capture_linux
+
+pub const PORTAL_NAME: str = "org.freedesktop.portal.Desktop"
+pub const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+pub const SCREENCAST_IFACE: str = "org.freedesktop.portal.ScreenCast"
+
+pub const PORTAL_SOURCE_MONITOR: u32 = 1u32
+pub const PORTAL_CURSOR_HIDDEN: u32 = 1u32
+pub const PORTAL_CURSOR_EMBEDDED: u32 = 2u32
+pub const PORTAL_PERSIST_UNTIL_REVOKED: u32 = 2u32
+
+/// Computes the D-Bus object path on which a portal request answers for a
+/// caller with unique bus name `sender` and `handle_token` `token`.
+pub fn portal_request_path(sender: str, token: str) -> str {
+    let trimmed = if sender.starts_with(":") {
+        sender[1u64..sender.len()].clone()
+    } else {
+        sender.clone()
+    }
+    let clean = trimmed.replace(".", "_")
+    "/org/freedesktop/portal/desktop/request/$clean/$token"
+}
+
+/// Formats 8 random bytes as a portal `handle_token` / `session_handle_token`.
+pub fn portal_token_from_bytes(raw: [u8]) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(6u64 + raw.len() * 2u64)
+    out.push_str("planck")
+    for b in raw {
+        out.push_byte(hex[(b >> 4u8).to_u64()])
+        out.push_byte(hex[(b & 0x0fu8).to_u64()])
+    }
+    out.to_str() ?? "planck"
+}
+
+/// Generates a fresh cryptographically random portal token via `getrandom`.
+pub fn portal_token() -> str needs { Native } {
+    let raw = [0u8; 8]
+    let _ = Native.portal_random_bytes(mut raw)
+    portal_token_from_bytes(raw)
+}
+
+/// Returns the preferred mode `(width, height)` — the first line of `modes` —
+/// of the first connected DRM connector (`card*-*`) under `sys_dir`.
+pub fn connected_mode(sys_dir: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(sys_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let conns: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("card") && e.name.contains("-") {
+            conns.push(e.name.clone())
+        }
+    }
+    conns.sort()
+    for name in conns {
+        let conn_dir = std.path.join(sys_dir, name)
+        let status = try {
+            std.sys.Fs.read_text(std.path.join(conn_dir, "status"))?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        if status.trim() != "connected" {
+            continue
+        }
+        let modes = try {
+            std.sys.Fs.read_text(std.path.join(conn_dir, "modes"))?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        let first = match try { modes.find("\n")? } catch { NotFound => modes.len() } {
+            idx => modes[0u64..idx].trim()
+        }
+        let trimmed = strip_trailing_i(first)
+        let x_idx = try {
+            trimmed.find("x")?
+        } catch {
+            NotFound => continue
+        }
+        let ws: view str = trimmed[0u64..x_idx]
+        let hs: view str = trimmed[x_idx + 1u64..trimmed.len()]
+        let w = try {
+            std.num.parse_u64(ws)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u64
+        }
+        let h = try {
+            std.num.parse_u64(hs)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u64
+        }
+        if w > 0u64 && h > 0u64 {
+            return .Some((w.to_u32(), h.to_u32()))
+        }
+    }
+    .None
+}
+
+priv fn strip_trailing_i(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == 'i' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Path to the persisted ScreenCast restore token (`$XDG_CONFIG_HOME/planck/screencast-restore-token`).
+pub fn restore_token_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return .Some(std.path.join(std.path.join(xdg, "planck"), "screencast-restore-token"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return .Some(std.path.join(std.path.join(std.path.join(home, ".config"), "planck"), "screencast-restore-token"))
+    }
+    .None
+}
+
+/// Lists the single portal display entry (reporting the first connected DRM
+/// connector's preferred mode until the stream negotiates its actual size).
+pub fn portal_displays() -> Vec<planck.capture.Display> needs { std.sys.Fs, Native } fails { Error } {
+    screencast_available()?
+    let d = planck.capture.Display {
+        id: "portal",
+        name: "Screen shared through the desktop portal",
+        adapter: planck.gpu.Adapter.empty(),
+        x: 0i32,
+        y: 0i32,
+        width: 1920u32,
+        height: 1080u32,
+        refresh: 60.0,
+        hdr: false,
+        primary: true,
+    }
+    if connected_mode("/sys/class/drm") is .Some((w, h)) {
+        d.width = w
+        d.height = h
+    }
+    [d]
+}
