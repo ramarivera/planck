@@ -1,0 +1,405 @@
+namespace planck.pyrowave
+
+// Pure-Blood PyroWave CPU decoder with SIMD inverse DWT and zero-copy band reuse.
+
+/// Pure-Blood PyroWave reference decoder.
+pub struct Decoder {
+    pub layout: Layout,
+    pub parser: Parser,
+    priv upload: Vec<u8>,
+    priv y_bands: CompBands,
+    priv cb_bands: CompBands,
+    priv cr_bands: CompBands,
+    priv plane_buf: Vec<f32>,
+    /// Sequence header of the most recently decoded chunked frame.
+    pub header: SequenceHeader,
+}
+
+/// Creates a new `Decoder` for a `width x height` picture and `chunk_len` framing.
+pub fn Decoder.new(width: u64, height: u64, chroma_420: bool, chunk_len: u64) -> Decoder fails { Error } {
+    let layout = Layout.new(width, height, chroma_420)?
+    let parser_layout = Layout.new(width, height, chroma_420)?
+    let parser = Parser.new(move parser_layout, chunk_len)
+    let y_bands = CompBands.for_component(layout, 0u64)
+    let cb_bands = CompBands.for_component(layout, 1u64)
+    let cr_bands = CompBands.for_component(layout, 2u64)
+    let plane_len = layout.aligned_width * layout.aligned_height
+    Decoder {
+        layout,
+        parser,
+        upload: [],
+        y_bands,
+        cb_bands,
+        cr_bands,
+        plane_buf: Vec.filled<f32>(plane_len, 0.0f32),
+        header: SequenceHeader {},
+    }
+}
+
+priv fn zero_f32_vec(mut v: Vec<f32>) {
+    let s = v.view_of_mut()
+    let z = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    let n = s.len()
+    while i + 8u64 <= n {
+        std.simd.f32x8.store_slice(z, mut s, i)
+        i += 8u64
+    }
+    while i < n {
+        s[i] = 0.0f32
+        i += 1u64
+    }
+}
+
+priv fn clear_comp_coded_bands(mut comp: CompBands, first: u64) {
+    if first == 0u64 {
+        zero_f32_vec(mut comp.l0.hl)
+        zero_f32_vec(mut comp.l0.lh)
+        zero_f32_vec(mut comp.l0.hh)
+    }
+    zero_f32_vec(mut comp.l1.hl)
+    zero_f32_vec(mut comp.l1.lh)
+    zero_f32_vec(mut comp.l1.hh)
+    zero_f32_vec(mut comp.l2.hl)
+    zero_f32_vec(mut comp.l2.lh)
+    zero_f32_vec(mut comp.l2.hh)
+    zero_f32_vec(mut comp.l3.hl)
+    zero_f32_vec(mut comp.l3.lh)
+    zero_f32_vec(mut comp.l3.hh)
+    zero_f32_vec(mut comp.l4.ll)
+    zero_f32_vec(mut comp.l4.hl)
+    zero_f32_vec(mut comp.l4.lh)
+    zero_f32_vec(mut comp.l4.hh)
+}
+
+priv fn dequant_into_band(rec: [u8], band: Band, block: u64, mut out: [f32]) {
+    let h = BlockHeader.parse(rec, 0u64)
+    let nb = h.ballot.popcount().to_u64()
+    let local = block - band.first_block
+    let bx = local % band.blocks_x
+    let by = local / band.blocks_x
+    let scale32 = block32x32_scale(h.quant_code)
+    let rec_len = rec.len()
+
+    let plane_off = 8u64 + 3u64 * nb
+    let vals: [u32; 1024] = [0u32; 1024]
+    let k: u64 = 0u64
+    for j in 0u64..16u64 {
+        if (h.ballot & (1u16 << j.to_u16())) == 0u16 {
+            continue
+        }
+        let cw = if 8u64 + 2u64 * k + 2u64 <= rec_len {
+            std.bytes.load_u16_le(rec, 8u64 + 2u64 * k)
+        } else {
+            0u16
+        }
+        let qs = if 8u64 + 2u64 * nb + k < rec_len {
+            rec[8u64 + 2u64 * nb + k]
+        } else {
+            0u8
+        }
+        let k_base = k * 64u64
+        for s in 0u64..8u64 {
+            let np = subblock_planes(cw, qs, s)
+            let v0: u32 = 0u32
+            let v1: u32 = 0u32
+            let v2: u32 = 0u32
+            let v3: u32 = 0u32
+            let v4: u32 = 0u32
+            let v5: u32 = 0u32
+            let v6: u32 = 0u32
+            let v7: u32 = 0u32
+            for _ in 0u64..np {
+                let b: u8 = if plane_off < rec_len { rec[plane_off] } else { 0u8 }
+                plane_off += 1u64
+                v0 = (v0 << 1u32) | (b & 1u8).to_u32()
+                v1 = (v1 << 1u32) | ((b >> 1u8) & 1u8).to_u32()
+                v2 = (v2 << 1u32) | ((b >> 2u8) & 1u8).to_u32()
+                v3 = (v3 << 1u32) | ((b >> 3u8) & 1u8).to_u32()
+                v4 = (v4 << 1u32) | ((b >> 4u8) & 1u8).to_u32()
+                v5 = (v5 << 1u32) | ((b >> 5u8) & 1u8).to_u32()
+                v6 = (v6 << 1u32) | ((b >> 6u8) & 1u8).to_u32()
+                v7 = (v7 << 1u32) | ((b >> 7u8) & 1u8).to_u32()
+            }
+            let s_base = k_base + s * 8u64
+            vals[s_base + 0u64] = v0
+            vals[s_base + 1u64] = v1
+            vals[s_base + 2u64] = v2
+            vals[s_base + 3u64] = v3
+            vals[s_base + 4u64] = v4
+            vals[s_base + 5u64] = v5
+            vals[s_base + 6u64] = v6
+            vals[s_base + 7u64] = v7
+        }
+        k += 1u64
+    }
+
+    let sign_base = plane_off * 8u64
+    let sign_bit: u64 = 0u64
+    let bw = band.width
+    let bh = band.height
+    k = 0u64
+    for j in 0u64..16u64 {
+        if (h.ballot & (1u16 << j.to_u16())) == 0u16 {
+            continue
+        }
+        let qs = if 8u64 + 2u64 * nb + k < rec_len {
+            rec[8u64 + 2u64 * nb + k]
+        } else {
+            0u8
+        }
+        let scale = scale32 * block8x8_scale(qs >> 4u8)
+        let ox = bx * 32u64 + (j & 3u64) * 8u64
+        let oy = by * 32u64 + (j >> 2u64) * 8u64
+        let k_base = k * 64u64
+        for i in 0u64..64u64 {
+            let v = vals[k_base + i]
+            if v == 0u32 {
+                continue
+            }
+            let sb = sign_base + sign_bit
+            sign_bit += 1u64
+            let c = (v.to_f32() + 0.5f32) * scale
+            let s_byte_idx = sb >> 3u64
+            let s_byte: u8 = if s_byte_idx < rec_len { rec[s_byte_idx] } else { 0u8 }
+            if ((s_byte >> (sb & 7u64).to_u8()) & 1u8) != 0u8 {
+                c = -c
+            }
+            let gx = ox + UNSWIZZLE_X[i].to_u64()
+            let gy = oy + UNSWIZZLE_Y[i].to_u64()
+            if gx < bw && gy < bh {
+                out[gy * bw + gx] = c
+            }
+        }
+        k += 1u64
+    }
+}
+
+priv fn dequant_comp_band(mut comp: CompBands, rec: [u8], band: Band, block: u64) {
+    if band.level == 0u64 {
+        if band.kind == 0u64 { dequant_into_band(rec, band, block, mut comp.l0.ll.view_of_mut()) }
+        else if band.kind == 1u64 { dequant_into_band(rec, band, block, mut comp.l0.hl.view_of_mut()) }
+        else if band.kind == 2u64 { dequant_into_band(rec, band, block, mut comp.l0.lh.view_of_mut()) }
+        else { dequant_into_band(rec, band, block, mut comp.l0.hh.view_of_mut()) }
+    } else if band.level == 1u64 {
+        if band.kind == 0u64 { dequant_into_band(rec, band, block, mut comp.l1.ll.view_of_mut()) }
+        else if band.kind == 1u64 { dequant_into_band(rec, band, block, mut comp.l1.hl.view_of_mut()) }
+        else if band.kind == 2u64 { dequant_into_band(rec, band, block, mut comp.l1.lh.view_of_mut()) }
+        else { dequant_into_band(rec, band, block, mut comp.l1.hh.view_of_mut()) }
+    } else if band.level == 2u64 {
+        if band.kind == 0u64 { dequant_into_band(rec, band, block, mut comp.l2.ll.view_of_mut()) }
+        else if band.kind == 1u64 { dequant_into_band(rec, band, block, mut comp.l2.hl.view_of_mut()) }
+        else if band.kind == 2u64 { dequant_into_band(rec, band, block, mut comp.l2.lh.view_of_mut()) }
+        else { dequant_into_band(rec, band, block, mut comp.l2.hh.view_of_mut()) }
+    } else if band.level == 3u64 {
+        if band.kind == 0u64 { dequant_into_band(rec, band, block, mut comp.l3.ll.view_of_mut()) }
+        else if band.kind == 1u64 { dequant_into_band(rec, band, block, mut comp.l3.hl.view_of_mut()) }
+        else if band.kind == 2u64 { dequant_into_band(rec, band, block, mut comp.l3.lh.view_of_mut()) }
+        else { dequant_into_band(rec, band, block, mut comp.l3.hh.view_of_mut()) }
+    } else {
+        if band.kind == 0u64 { dequant_into_band(rec, band, block, mut comp.l4.ll.view_of_mut()) }
+        else if band.kind == 1u64 { dequant_into_band(rec, band, block, mut comp.l4.hl.view_of_mut()) }
+        else if band.kind == 2u64 { dequant_into_band(rec, band, block, mut comp.l4.lh.view_of_mut()) }
+        else { dequant_into_band(rec, band, block, mut comp.l4.hh.view_of_mut()) }
+    }
+}
+
+priv fn Decoder.dequant(mut d: Decoder, rec: [u8], band: Band, block: u64) {
+    if band.component == 0u64 {
+        dequant_comp_band(mut d.y_bands, rec, band, block)
+    } else if band.component == 1u64 {
+        dequant_comp_band(mut d.cb_bands, rec, band, block)
+    } else {
+        dequant_comp_band(mut d.cr_bands, rec, band, block)
+    }
+}
+
+priv fn reconstruct_component(
+    mut comp: CompBands,
+    aligned_w: u64, aligned_h: u64,
+    first: u64,
+    iw: u64, ih: u64,
+    mut plane_buf: [f32],
+    mut dst: [f32],
+) {
+    // Level 4 -> l3.ll
+    {
+        let ll = comp.l4.ll.view_of_mut()
+        let hl = comp.l4.hl.view_of_mut()
+        let lh = comp.l4.lh.view_of_mut()
+        let hh = comp.l4.hh.view_of_mut()
+        let out = comp.l3.ll.view_of_mut()
+        inverse_2d_in_place(mut ll, mut hl, mut lh, mut hh, aligned_w >> 4u64, aligned_h >> 4u64, mut out)
+    }
+    // Level 3 -> l2.ll
+    {
+        let ll = comp.l3.ll.view_of_mut()
+        let hl = comp.l3.hl.view_of_mut()
+        let lh = comp.l3.lh.view_of_mut()
+        let hh = comp.l3.hh.view_of_mut()
+        let out = comp.l2.ll.view_of_mut()
+        inverse_2d_in_place(mut ll, mut hl, mut lh, mut hh, aligned_w >> 3u64, aligned_h >> 3u64, mut out)
+    }
+    // Level 2 -> l1.ll
+    {
+        let ll = comp.l2.ll.view_of_mut()
+        let hl = comp.l2.hl.view_of_mut()
+        let lh = comp.l2.lh.view_of_mut()
+        let hh = comp.l2.hh.view_of_mut()
+        let out = comp.l1.ll.view_of_mut()
+        inverse_2d_in_place(mut ll, mut hl, mut lh, mut hh, aligned_w >> 2u64, aligned_h >> 2u64, mut out)
+    }
+    // Level 1 -> l0.ll (if first == 0) or plane_buf (if first == 1)
+    let pw = if first == 0u64 { aligned_w } else { aligned_w >> 1u64 }
+    if first == 0u64 {
+        {
+            let ll = comp.l1.ll.view_of_mut()
+            let hl = comp.l1.hl.view_of_mut()
+            let lh = comp.l1.lh.view_of_mut()
+            let hh = comp.l1.hh.view_of_mut()
+            let out = comp.l0.ll.view_of_mut()
+            inverse_2d_in_place(mut ll, mut hl, mut lh, mut hh, aligned_w >> 1u64, aligned_h >> 1u64, mut out)
+        }
+        {
+            let ll = comp.l0.ll.view_of_mut()
+            let hl = comp.l0.hl.view_of_mut()
+            let lh = comp.l0.lh.view_of_mut()
+            let hh = comp.l0.hh.view_of_mut()
+            inverse_2d_in_place(mut ll, mut hl, mut lh, mut hh, aligned_w, aligned_h, mut plane_buf)
+        }
+    } else {
+        let ll = comp.l1.ll.view_of_mut()
+        let hl = comp.l1.hl.view_of_mut()
+        let lh = comp.l1.lh.view_of_mut()
+        let hh = comp.l1.hh.view_of_mut()
+        inverse_2d_in_place(mut ll, mut hl, mut lh, mut hh, aligned_w >> 1u64, aligned_h >> 1u64, mut plane_buf)
+    }
+
+    // Crop to visible dimensions and shift DC back by +0.5 with clamp to [0, 1].
+    let half = std.simd.f32x8.splat(0.5f32)
+    for y in 0u64..ih {
+        let src_row = y * pw
+        let dst_row = y * iw
+        let x: u64 = 0u64
+        while x + 8u64 <= iw {
+            let v = std.simd.f32x8.add(std.simd.f32x8.load_slice(plane_buf, src_row + x), half)
+            let c = std.simd.f32x8.clamp(v, 0.0f32, 1.0f32)
+            std.simd.f32x8.store_slice(c, mut dst, dst_row + x)
+            x += 8u64
+        }
+        while x < iw {
+            dst[dst_row + x] = clamp01(plane_buf[src_row + x] + 0.5f32)
+            x += 1u64
+        }
+    }
+}
+
+priv fn Decoder.reconstruct_into(mut d: Decoder, mut img: Image) {
+    let aw = d.layout.aligned_width
+    let ah = d.layout.aligned_height
+    let y_is = img.plane_size(0u64)
+    let c_is = img.plane_size(1u64)
+    {
+        let pbuf = d.plane_buf.view_of_mut()
+        let dst = img.y.view_of_mut()
+        reconstruct_component(mut d.y_bands, aw, ah, d.layout.first_level(0u64), y_is.0, y_is.1, mut pbuf, mut dst)
+    }
+    {
+        let pbuf = d.plane_buf.view_of_mut()
+        let dst = img.cb.view_of_mut()
+        reconstruct_component(mut d.cb_bands, aw, ah, d.layout.first_level(1u64), c_is.0, c_is.1, mut pbuf, mut dst)
+    }
+    {
+        let pbuf = d.plane_buf.view_of_mut()
+        let dst = img.cr.view_of_mut()
+        reconstruct_component(mut d.cr_bands, aw, ah, d.layout.first_level(2u64), c_is.0, c_is.1, mut pbuf, mut dst)
+    }
+}
+
+priv fn Decoder.alloc_image(d: Decoder) -> Image {
+    let w = d.layout.width
+    let h = d.layout.height
+    let c420 = d.layout.chroma_420
+    let cw = if c420 { w / 2u64 } else { w }
+    let ch = if c420 { h / 2u64 } else { h }
+    Image {
+        width: w,
+        height: h,
+        chroma_420: c420,
+        y: Vec.filled<f32>(w * h, 0.0f32),
+        cb: Vec.filled<f32>(cw * ch, 0.0f32),
+        cr: Vec.filled<f32>(cw * ch, 0.0f32),
+    }
+}
+
+/// Decodes one chunked frame into a newly allocated `Image`.
+pub fn Decoder.decode(mut d: Decoder, au: [u8]) -> Image fails { Error } {
+    let img = d.alloc_image()
+    d.decode_into(au, mut img)?
+    img
+}
+
+/// Decodes one chunked frame into a pre-allocated `Image` (zero heap allocations after warm-up).
+pub fn Decoder.decode_into(mut d: Decoder, au: [u8], mut img: Image) fails { Error } {
+    if d.upload.len() < au.len() {
+        d.upload = Vec.zeroed_u8(au.len())
+    }
+    let res = {
+        let up = d.upload.view_of_mut()
+        d.parser.parse(au, mut up)?
+    }
+    d.header = res.header
+    clear_comp_coded_bands(mut d.y_bands, d.layout.first_level(0u64))
+    clear_comp_coded_bands(mut d.cb_bands, d.layout.first_level(1u64))
+    clear_comp_coded_bands(mut d.cr_bands, d.layout.first_level(2u64))
+    for i in 0u64..d.parser.recs.len() {
+        let r = d.parser.recs[i]
+        let start = r.word.to_u64() * 4u64
+        let end = (r.word.to_u64() + r.words.to_u64()) * 4u64
+        let band = d.layout.bands[r.band.to_u64()]
+        let block = r.block.to_u64()
+        let rec = d.upload.view_of()[start..end]
+        if band.component == 0u64 {
+            dequant_comp_band(mut d.y_bands, rec, band, block)
+        } else if band.component == 1u64 {
+            dequant_comp_band(mut d.cb_bands, rec, band, block)
+        } else {
+            dequant_comp_band(mut d.cr_bands, rec, band, block)
+        }
+    }
+    d.reconstruct_into(mut img)
+}
+
+/// Decodes raw block records laid end-to-end (as returned by `Encoder.encode` or `.pyro` goldens).
+pub fn Decoder.decode_records(mut d: Decoder, records: [u8]) -> Image {
+    let img = d.alloc_image()
+    d.decode_records_into(records, mut img)
+    img
+}
+
+/// Decodes raw block records into a pre-allocated `Image` (zero heap allocations).
+pub fn Decoder.decode_records_into(mut d: Decoder, records: [u8], mut img: Image) {
+    clear_comp_coded_bands(mut d.y_bands, d.layout.first_level(0u64))
+    clear_comp_coded_bands(mut d.cb_bands, d.layout.first_level(1u64))
+    clear_comp_coded_bands(mut d.cr_bands, d.layout.first_level(2u64))
+    let off: u64 = 0u64
+    while off < records.len() {
+        let span_res = try next_record(records[off..records.len()])
+        let .Ok(span) = span_res else {
+            break
+        }
+        if span.len == 0u64 {
+            break
+        }
+        if span.kind is .Block {
+            let h = BlockHeader.parse(records, off)
+            if d.layout.band_of(h.block_index) is .Some(bi) {
+                let band = d.layout.bands[bi]
+                let rec = records[off..(off + span.len)]
+                d.dequant(rec, band, h.block_index)
+            }
+        }
+        off += span.len
+    }
+    d.reconstruct_into(mut img)
+}

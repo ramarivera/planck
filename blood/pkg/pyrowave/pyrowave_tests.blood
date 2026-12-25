@@ -1,0 +1,677 @@
+namespace planck.pyrowave
+
+// Comprehensive tests for planck.pyrowave:
+// - Bitstream headers, NextRecord, swizzle, Layout, Quant, Plan
+// - SIMD CDF 9/7 DWT bit-exactness vs scalar reference + round-trip
+// - Color space BGRA8 <-> YCbCr 4:4:4 & 4:2:0
+// - Chunk Packer & Parser (1080p pack, oversize block splitting, chunk loss, rejects, fuzzing, zero-alloc)
+// - Reference Encoder & Decoder round-trip PSNR & chunked == records parity
+// - Upstream golden .pyro fixture parity (decode + encode)
+
+// --- Deterministic synthetic frame generator (exact port of internal/synth/synth.go) ---
+
+@overflow(wrap)
+priv fn synth_hash(x: u32, y: u32) -> u32 {
+    let h = x * 374761393u32 + y * 668265263u32
+    let h2 = (h ^ (h >> 13u32)) * 1274126177u32
+    h2 ^ (h2 >> 16u32)
+}
+
+priv fn synth_pixel(x: u64, y: u64, w: u64, h: u64, frame: u64) -> (u8, u8, u8) {
+    let r = (x * 255u64 / w).to_u8()
+    let g = ((y % h) * 255u64 / h).to_u8()
+    let b = (128u64 + (x + y) % 64u64).to_u8()
+    if x > w / 8u64 && x < w * 7u64 / 8u64 && ((y / 16u64) % 3u64) != 0u64 {
+        let cell = synth_hash((x / 8u64).to_u32(), (y / 16u64).to_u32())
+        if (cell & 3u32) != 0u32 && (synth_hash(x.to_u32(), y.to_u32()) & ((cell >> 8u32) | 1u32) & 1u32) != 0u32 {
+            return (20u8, 20u8, 24u8)
+        }
+    }
+    let cx = (frame * 13u64) % w
+    let cy = h / 2u64
+    let ym = y % h
+    if x > cx && x < cx + h / 4u64 && ym > cy - h / 8u64 && ym < cy + h / 8u64 {
+        return (230u8, 80u8, 40u8)
+    }
+    (r, g, b)
+}
+
+priv fn synth_bgra(w: u64, h: u64, frame: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(w * h * 4u64)
+    let scroll = frame * 7u64
+    for y in 0u64..h {
+        let sy = y + scroll
+        let row = y * w * 4u64
+        for x in 0u64..w {
+            let p = synth_pixel(x, sy, w, h, frame)
+            let o = row + x * 4u64
+            out[o + 0u64] = p.2
+            out[o + 1u64] = p.1
+            out[o + 2u64] = p.0
+            out[o + 3u64] = 255u8
+        }
+    }
+    out
+}
+
+priv fn synth_image(w: u64, h: u64, frame: u64, chroma_420: bool) -> Image {
+    let px = synth_bgra(w, h, frame)
+    Image.from_bgra8(px.view_of(), w, h, chroma_420, BT709)
+}
+
+// --- Scalar CDF 9/7 reference for verifying SIMD DWT bit-exactness ---
+
+priv fn mirror_idx(i: i64, n: i64) -> u64 {
+    if i < 0i64 {
+        (-i).to_u64()
+    } else if i >= n {
+        (2i64 * n - 2i64 - i).to_u64()
+    } else {
+        i.to_u64()
+    }
+}
+
+priv fn scalar_lift(mut x: [f32], parity: u64, c: f32, n: u64) {
+    let ni = n.to_i64()
+    let i = parity
+    while i < n {
+        let ii = i.to_i64()
+        let prev = x[mirror_idx(ii - 1i64, ni)]
+        let next = x[mirror_idx(ii + 1i64, ni)]
+        x[i] = x[i] + c * (prev + next)
+        i += 2u64
+    }
+}
+
+priv fn scalar_forward_1d(mut x: [f32]) {
+    let n = x.len()
+    scalar_lift(mut x, 1u64, DWT_ALPHA, n)
+    scalar_lift(mut x, 0u64, DWT_BETA, n)
+    scalar_lift(mut x, 1u64, DWT_GAMMA, n)
+    scalar_lift(mut x, 0u64, DWT_DELTA, n)
+    let i: u64 = 0u64
+    while i < n {
+        x[i] = x[i] * DWT_K_INV
+        x[i + 1u64] = x[i + 1u64] * DWT_K_GAIN
+        i += 2u64
+    }
+}
+
+priv fn scalar_forward_2d(src: [f32], w: u64, h: u64) -> LevelBands {
+    let tmp = src.to_vec()
+    let row: Vec<f32> = Vec.filled<f32>(w, 0.0f32)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            row[x] = tmp[y * w + x]
+        }
+        let rs = row.view_of_mut()
+        scalar_forward_1d(mut rs)
+        for x in 0u64..w {
+            tmp[y * w + x] = row[x]
+        }
+    }
+    let col: Vec<f32> = Vec.filled<f32>(h, 0.0f32)
+    for x in 0u64..w {
+        for y in 0u64..h {
+            col[y] = tmp[y * w + x]
+        }
+        let cs = col.view_of_mut()
+        scalar_forward_1d(mut cs)
+        for y in 0u64..h {
+            tmp[y * w + x] = col[y]
+        }
+    }
+    let hw = w / 2u64
+    let hh = h / 2u64
+    let lb = LevelBands.allocated(hw, hh)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let kind = (x & 1u64) | ((y & 1u64) << 1u64)
+            let dst_i = (y / 2u64) * hw + x / 2u64
+            let v = tmp[y * w + x]
+            if kind == 0u64 { lb.ll[dst_i] = v }
+            else if kind == 1u64 { lb.hl[dst_i] = v }
+            else if kind == 2u64 { lb.lh[dst_i] = v }
+            else { lb.hh[dst_i] = v }
+        }
+    }
+    lb
+}
+
+// --- Deterministic PRNG for test signals & chunk loss ---
+
+@overflow(wrap)
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+priv fn rand_unit_f64(mut state: u64) -> f64 {
+    let v = xorshift64(mut state) >> 11u64
+    v.to_f64() / 9007199254740992.0f64
+}
+
+// --- Golden plane PSNR helpers (exact port of pkg/pyrowave/ref/golden_test.go) ---
+
+priv fn quantize_plane8(plane: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(plane.len())
+    for i in 0u64..plane.len() {
+        out[i] = (clamp01(plane[i]) * 255.0f32 + 0.5f32).to_u8()
+    }
+    out
+}
+
+priv fn psnr_planes8(src: Image, got: Image) -> f64 {
+    let sy = quantize_plane8(src.y.view_of())
+    let scb = quantize_plane8(src.cb.view_of())
+    let scr = quantize_plane8(src.cr.view_of())
+    let se: f64 = 0.0f64
+    let n: u64 = 0u64
+    for i in 0u64..sy.len() {
+        let d = sy[i].to_f64() - std.f64.round(clamp01(got.y[i]).to_f64() * 255.0f64)
+        se += d * d
+        n += 1u64
+    }
+    for i in 0u64..scb.len() {
+        let d = scb[i].to_f64() - std.f64.round(clamp01(got.cb[i]).to_f64() * 255.0f64)
+        se += d * d
+        n += 1u64
+    }
+    for i in 0u64..scr.len() {
+        let d = scr[i].to_f64() - std.f64.round(clamp01(got.cr[i]).to_f64() * 255.0f64)
+        se += d * d
+        n += 1u64
+    }
+    if se == 0.0f64 {
+        return std.f64.INFINITY
+    }
+    10.0f64 * std.f64.log10(255.0f64 * 255.0f64 * n.to_f64() / se)
+}
+
+priv const TEST_CHUNK_LEN: u64 = 1391u64
+
+// --- 1. Bitstream, Layout, Quant, and Plan unit tests ---
+
+test "bitstream headers, next_record, and 8x8 swizzle round-trip" {
+    let buf: [u8; 32] = [0u8; 32]
+    let seq = SequenceHeader {
+        width: 1920u64,
+        height: 1080u64,
+        sequence: 5u8,
+        total_blocks: 12345u64,
+        chroma: CHROMA_RES_444,
+        primaries: PRIMARIES_BT2020,
+        transfer: TRANSFER_PQ,
+        matrix: MATRIX_BT2020,
+        range: RANGE_LIMITED,
+        siting: SITING_LEFT,
+    }
+    seq.put(mut buf, 0u64)
+    let parsed = SequenceHeader.parse(buf, 0u64)
+    assert parsed == .Some(seq)
+    let span = next_record(buf)?
+    assert span == RecordSpan { kind: .Sequence, len: 8u64 }
+
+    let bh = BlockHeader {
+        ballot: 0xa55au16,
+        payload_words: 4u64,
+        sequence: 6u8,
+        quant_code: 0x7bu8,
+        block_index: 9999u64,
+    }
+    bh.put(mut buf, 8u64)
+    assert BlockHeader.parse(buf, 8u64) == bh
+    let bspan = next_record(buf[8u64..32u64])?
+    assert bspan == RecordSpan { kind: .Block, len: 16u64 }
+
+    // Padding record: 0xFFFFFFFF followed by word count 1 => 12 bytes total.
+    let pad: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut pad, 0u64, 0xffffffffu32)
+    std.bytes.store_u32_le_slice(mut pad, 4u64, 1u32)
+    assert next_record(pad)? == RecordSpan { kind: .Padding, len: 12u64 }
+    assert (try next_record(pad[0u64..8u64])) == .Err(.Truncated)
+    assert next_record([0u8, 0u8, 0u8, 0u8])? == RecordSpan { kind: .End, len: 0u64 }
+
+    // Unswizzle8x8 is a bijection onto [0..8) x [0..8) and matches lookup tables.
+    let seen: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        let xy = unswizzle_8x8(i)
+        assert xy.0 == UNSWIZZLE_X[i].to_u64()
+        assert xy.1 == UNSWIZZLE_Y[i].to_u64()
+        assert xy.0 < 8u64 && xy.1 < 8u64
+        let idx = xy.1 * 8u64 + xy.0
+        assert seen[idx] == 0u8
+        seen[idx] = 1u8
+    }
+}
+
+test "layout, quant, and plan invariants" {
+    assert (try Layout.new(0u64, 100u64, false)).is_err()
+    assert (try Layout.new(101u64, 100u64, true)).is_err()
+    let l420 = Layout.new(640u64, 360u64, true)?
+    assert l420.aligned_width == 640u64
+    assert l420.aligned_height == 384u64
+    assert l420.first_level(0u64) == 0u64
+    assert l420.first_level(1u64) == 1u64
+    assert l420.plane_size(0u64) == (640u64, 384u64)
+    assert l420.plane_size(1u64) == (320u64, 192u64)
+    assert l420.critical_blocks > 0u64 && l420.critical_blocks < l420.total_blocks
+    for bi in 0u64..l420.total_blocks {
+        let .Some(idx) = l420.band_of(bi) else { assert false }
+        let b = l420.bands[idx]
+        assert bi >= b.first_block && bi < b.first_block + b.blocks()
+    }
+    assert l420.band_of(l420.total_blocks) is .None
+
+    // Quant round-trip: encode_quant(block32x32_scale(code)) == code for all 256 codes.
+    for code_u64 in 0u64..256u64 {
+        let code = code_u64.to_u8()
+        let sc = block32x32_scale(code)
+        assert sc > 0.0f32 && sc <= 30.0f32
+        assert encode_quant(sc) == code
+    }
+    let qc0 = quant_code_8x8(0.5f32)
+    assert qc0.0 == 6u8 && qc0.1 == 1.0f32
+    let qc1 = quant_code_8x8(10.0f32)
+    assert qc1.0 == 4u8 && qc1.1 > 1.0f32
+
+    // Plan builds band table and DWT passes cleanly.
+    let l444 = Layout.new(640u64, 360u64, false)?
+    let plan = Plan.new(move l444)
+    assert plan.passes.len() == 15u64
+    assert plan.table.len() == BAND_WORDS * plan.layout.bands.len()
+    let bp = plan.base_params()
+    assert bp.image_w == 640i32 && bp.image_h == 360i32 && bp.chroma_420 == 0u32
+    assert dispatch_groups(100u64) == (100u64, 1u64)
+    assert dispatch_groups(513u64) == (256u64, 3u64)
+}
+
+// --- 2. SIMD CDF 9/7 DWT bit-exactness vs scalar reference and round-trip ---
+
+test "SIMD CDF 9/7 DWT matches scalar reference and round-trips" {
+    let dims: Vec<(u64, u64)> = [
+        (64u64, 32u64),
+        (8u64, 8u64),
+        (18u64, 14u64),
+        (128u64, 96u64),
+    ]
+    let rng: u64 = 0x123456789abcdef1u64
+    for pair in dims {
+        let w = pair.0
+        let h = pair.1
+        let src: Vec<f32> = Vec.filled<f32>(w * h, 0.0f32)
+        for i in 0u64..(w * h) {
+            src[i] = rand_unit_f64(mut rng).to_f32() - 0.5f32
+        }
+        let ref_lb = scalar_forward_2d(src.view_of(), w, h)
+        let simd_lb = LevelBands.allocated(w / 2u64, h / 2u64)
+        forward_2d_level(src.view_of(), w, h, mut simd_lb)
+
+        let qlen = (w / 2u64) * (h / 2u64)
+        for i in 0u64..qlen {
+            assert simd_lb.ll[i].to_bits() == ref_lb.ll[i].to_bits()
+            assert simd_lb.hl[i].to_bits() == ref_lb.hl[i].to_bits()
+            assert simd_lb.lh[i].to_bits() == ref_lb.lh[i].to_bits()
+            assert simd_lb.hh[i].to_bits() == ref_lb.hh[i].to_bits()
+        }
+
+        let got = inverse_2d(
+            simd_lb.ll.view_of(),
+            simd_lb.hl.view_of(),
+            simd_lb.lh.view_of(),
+            simd_lb.hh.view_of(),
+            w,
+            h,
+        )
+        for i in 0u64..(w * h) {
+            let diff = std.f64.abs(got[i].to_f64() - src[i].to_f64())
+            assert diff <= 1.0e-5f64
+        }
+    }
+}
+
+// --- 3. Upstream golden .pyro fixture parity (decode + encode) ---
+
+test "upstream golden .pyro fixtures decode and encode with exact parity" {
+    provide { std.sys.SystemFs } {
+        let cases: Vec<(str, u64, u64, u64, bool, u64, f64, str, u64, str)> = [
+            (
+                "synth-640x360-420",
+                640u64,
+                360u64,
+                2u64,
+                true,
+                92160u64,
+                32.678f64,
+                "f5e00e2202036ce14d093bbdd0dafe93647c11d47e5b1f5f4ff7e5225134c107",
+                92144u64,
+                "db1c0eea0736875bd0075e185c3e306499cff3fde363f0837c290ff94df7d7a9",
+            ),
+            (
+                "synth-640x360-444",
+                640u64,
+                360u64,
+                5u64,
+                false,
+                115200u64,
+                30.360f64,
+                "a6db02642e3c0ffcb10033156b1e1ee346366c8892b3d8b2c2d0343f1e9c62a5",
+                115120u64,
+                "88d4289e4957be34feb282c5fe69dfcf7c2ff5c0d681e7fa5c88954991068e56",
+            ),
+            (
+                "synth-300x170-420",
+                300u64,
+                170u64,
+                1u64,
+                true,
+                25500u64,
+                33.868f64,
+                "d8d1a1275075420b521f9a1bd21a252320324bc0c223fceb20e9097830f7c4e1",
+                25488u64,
+                "ae40ad791b2d557593a163b9ffc9813ffe320aa5f235bb3503b481e9f8acf7dc",
+            ),
+        ]
+        for tc in cases {
+            let name = tc.0
+            let w = tc.1
+            let h = tc.2
+            let frame = tc.3
+            let c420 = tc.4
+            let budget = tc.5
+            let upstream_psnr = tc.6
+            let want_golden_bgra_sha = tc.7
+            let want_enc_len = tc.8
+            let want_enc_sha = tc.9
+
+            let path = "pkg/pyrowave/ref/testdata/$name.pyro"
+            let bs = std.sys.Fs.read(path)?
+            let img = synth_image(w, h, frame, c420)
+            let dec = Decoder.new(w, h, c420, TEST_CHUNK_LEN)?
+            let decoded = dec.decode_records(bs.view_of())
+            let psnr = psnr_planes8(img, decoded)
+            assert psnr >= upstream_psnr - 0.1f64
+
+            // Byte-for-byte decode parity against Go's pkg/pyrowave/ref Decoder.
+            let decoded_bgra = decoded.to_bgra8(BT709)
+            let got_golden_sha = std.enc.hex_32(std.crypto.sha256(decoded_bgra.view_of()))
+            assert got_golden_sha == want_golden_bgra_sha
+
+            // Byte-for-byte encode parity against Go's pkg/pyrowave/ref Encoder.
+            let enc = Encoder.new(w, h, c420)?
+            let recs = enc.encode(img, budget)
+            assert recs.len() == want_enc_len
+            let got_enc_sha = std.enc.hex_32(std.crypto.sha256(recs.view_of()))
+            assert got_enc_sha == want_enc_sha
+
+            let rt_img = dec.decode_records(recs.view_of())
+            let rt_psnr = psnr_planes8(img, rt_img)
+            assert rt_psnr >= upstream_psnr - 0.5f64
+        }
+    }
+}
+
+// --- 4. Reference round-trip PSNR and chunked == records parity (ref_test.go) ---
+
+test "round-trip PSNR meets targets across resolutions and chroma modes" {
+    let cases: Vec<(u64, u64, bool, f64, f64)> = [
+        (1920u64, 1080u64, true, 4.0f64, 35.0f64),
+        (1280u64, 720u64, false, 8.0f64, 35.0f64),
+        (200u64, 100u64, true, 4.0f64, 30.0f64),
+        (1280u64, 720u64, true, 24.0f64, 45.0f64),
+    ]
+    for tc in cases {
+        let w = tc.0
+        let h = tc.1
+        let c420 = tc.2
+        let bpp = tc.3
+        let min_psnr = tc.4
+        let img = synth_image(w, h, 3u64, c420)
+        let px = img.to_bgra8(BT709)
+        let enc = Encoder.new(w, h, c420)?
+        let budget = (bpp * (w * h).to_f64() / 8.0f64).to_u64()
+        let recs = enc.encode(img, budget)
+        assert recs.len() <= budget
+        let dec = Decoder.new(w, h, c420, TEST_CHUNK_LEN)?
+        let out_img = dec.decode_records(recs.view_of())
+        let out_px = out_img.to_bgra8(BT709)
+        let psnr = psnr_bgra8(px.view_of(), out_px.view_of())
+        assert psnr >= min_psnr
+    }
+}
+
+test "chunked decode matches record decode bit-for-bit" {
+    let w: u64 = 640u64
+    let h: u64 = 360u64
+    let img = synth_image(w, h, 1u64, true)
+    let enc = Encoder.new(w, h, true)?
+    let recs = enc.encode(img, w * h * 3u64)
+    let layout = Layout.new(w, h, true)?
+    let packer = Packer.new(move layout, TEST_CHUNK_LEN)?
+    let pk = packer.pack(enc.header, recs.view_of())?
+    let dec = Decoder.new(w, h, true, TEST_CHUNK_LEN)?
+    let a = dec.decode_records(recs.view_of()).to_bgra8(BT709)
+    let b = dec.decode(pk.data.view_of())?.to_bgra8(BT709)
+    assert std.f64.is_infinite(psnr_bgra8(a.view_of(), b.view_of()))
+}
+
+// --- 5. Chunk packetizer, splitting, loss, parser rejections, fuzzing, zero-alloc (chunk_test.go) ---
+
+test "pack chunks produces valid 1080p slices and headers" {
+    let w: u64 = 1920u64
+    let h: u64 = 1080u64
+    let img = synth_image(w, h, 4u64, true)
+    let enc = Encoder.new(w, h, true)?
+    let recs = enc.encode(img, (4.0f64 * (w * h).to_f64() / 8.0f64).to_u64())
+    let layout = Layout.new(w, h, true)?
+    let p = Packer.new(move layout, TEST_CHUNK_LEN)?
+    assert p.overhead() > 0.025f64
+    let pk = p.pack(enc.header, recs.view_of())?
+    assert pk.data.len() == pk.chunks * TEST_CHUNK_LEN
+    assert pk.slice_ends.len() >= 1u64 && pk.slice_ends.len() <= MAX_SLICES
+    assert pk.slice_ends[pk.slice_ends.len() - 1u64] == pk.data.len()
+    assert pk.critical >= 1u64
+    let prev: u64 = 0u64
+    for i in 0u64..pk.slice_ends.len() {
+        let e = pk.slice_ends[i]
+        assert e % TEST_CHUNK_LEN == 0u64
+        assert (e - prev) / TEST_CHUNK_LEN <= MAX_SLICE_CHUNKS
+        prev = e
+    }
+    for c in 0u64..pk.chunks {
+        assert SequenceHeader.parse(pk.data.view_of(), c * TEST_CHUNK_LEN) is .Some(_)
+    }
+}
+
+test "split oversize blocks preserves exact decode" {
+    let w: u64 = 512u64
+    let h: u64 = 256u64
+    let img = synth_image(w, h, 4u64, false)
+    let enc = Encoder.new(w, h, false)?
+    let recs = enc.encode(img, (16.0f64 * (w * h).to_f64() / 8.0f64).to_u64())
+    let big: u64 = 0u64
+    let off: u64 = 0u64
+    while off < recs.len() {
+        let span = next_record(recs.view_of()[off..recs.len()])?
+        if span.len > 300u64 {
+            big += 1u64
+        }
+        off += span.len
+    }
+    assert big > 0u64
+
+    let layout = Layout.new(w, h, false)?
+    let p = Packer.new(move layout, 300u64)?
+    let pk = p.pack(enc.header, recs.view_of())?
+
+    let dec_ref = Decoder.new(w, h, false, TEST_CHUNK_LEN)?
+    let want = dec_ref.decode_records(recs.view_of()).to_bgra8(BT709)
+
+    let dec = Decoder.new(w, h, false, 300u64)?
+    let got = dec.decode(pk.data.view_of())?.to_bgra8(BT709)
+    assert dec.parser.rejected == 0u64
+    assert std.slice.eq(want.view_of(), got.view_of())
+}
+
+test "chunk loss degrades locally and total loss returns NoHeader" {
+    let w: u64 = 1280u64
+    let h: u64 = 720u64
+    let img = synth_image(w, h, 4u64, true)
+    let src_px = img.to_bgra8(BT709)
+    let enc = Encoder.new(w, h, true)?
+    let recs = enc.encode(img, (4.0f64 * (w * h).to_f64() / 8.0f64).to_u64())
+    let layout = Layout.new(w, h, true)?
+    let p = Packer.new(move layout, TEST_CHUNK_LEN)?
+    let pk = p.pack(enc.header, recs.view_of())?
+
+    let dec = Decoder.new(w, h, true, TEST_CHUNK_LEN)?
+    let full = dec.decode(pk.data.view_of())?
+    let clean = psnr_bgra8(src_px.view_of(), full.to_bgra8(BT709).view_of())
+
+    let rng: u64 = 7u64
+    let rates: Vec<f64> = [0.01f64, 0.05f64, 0.20f64]
+    let lossy = pk.data.clone()
+    for rate in rates {
+        let ls = lossy.view_of_mut()
+        let _ = std.slice.copy_bytes(mut ls, pk.data.view_of())
+        for c in 0u64..pk.chunks {
+            if rand_unit_f64(mut rng) < rate {
+                let base = c * TEST_CHUNK_LEN
+                for k in 0u64..TEST_CHUNK_LEN {
+                    lossy[base + k] = 0u8
+                }
+            }
+        }
+        let d_img = dec.decode(lossy.view_of())?
+        let psnr = psnr_bgra8(src_px.view_of(), d_img.to_bgra8(BT709).view_of())
+        assert psnr < clean && psnr >= 10.0f64
+    }
+
+    // Drop all critical slices: still decodes cleanly.
+    let ls2 = lossy.view_of_mut()
+    let _ = std.slice.copy_bytes(mut ls2, pk.data.view_of())
+    let crit_end = pk.slice_ends[pk.critical - 1u64]
+    for i in 0u64..crit_end {
+        lossy[i] = 0u8
+    }
+    let crit_lost_img = dec.decode(lossy.view_of())?
+    let crit_psnr = psnr_bgra8(src_px.view_of(), crit_lost_img.to_bgra8(BT709).view_of())
+    assert crit_psnr < clean && crit_psnr > 0.0f64
+
+    // Drop every chunk: must return Error.NoHeader.
+    for i in 0u64..lossy.len() {
+        lossy[i] = 0u8
+    }
+    assert (try dec.decode(lossy.view_of())).is_err()
+    let err_res = try dec.decode(lossy.view_of())
+    let .Err(e) = err_res else { assert false }
+    assert e == .NoHeader
+}
+
+test "parser rejects conflicting, out-of-range, truncated, and short records" {
+    let layout = Layout.new(256u64, 128u64, true)?
+    let total_blocks = layout.total_blocks
+    let chunk: Vec<u8> = Vec.zeroed_u8(512u64)
+    {
+        let cs = chunk.view_of_mut()
+        SequenceHeader { width: 256u64, height: 128u64 }.put(mut cs, 0u64)
+        // 8+0: valid one-8x8 record with no planes.
+        BlockHeader { ballot: 1u16, payload_words: 3u64, block_index: 0u64 }.put(mut cs, 8u64)
+        // 8+12: conflicting ballot for same block.
+        BlockHeader { ballot: 1u16, payload_words: 3u64, block_index: 0u64 }.put(mut cs, 20u64)
+        // 8+24: block index out of range.
+        BlockHeader { ballot: 1u16, payload_words: 3u64, block_index: total_blocks }.put(mut cs, 32u64)
+        // 8+36: code word claims more planes than record holds.
+        BlockHeader { ballot: 2u16, payload_words: 3u64, block_index: 1u64 }.put(mut cs, 44u64)
+        std.bytes.store_u16_le_slice(mut cs, 52u64, 0xffffu16)
+        // 8+48: payload_words below HEADER_WORDS ends chunk.
+        std.bytes.store_u32_le_slice(mut cs, 56u64, 1u32 | (1u32 << 16u32))
+    }
+    let parser = Parser.new(move layout, 512u64)
+    let upload: Vec<u8> = Vec.zeroed_u8(512u64)
+    let us = upload.view_of_mut()
+    let _ = parser.parse(chunk.view_of(), mut us)?
+    assert parser.recs.len() == 1u64
+    assert parser.rejected == 4u64
+}
+
+test "decoder handles arbitrary mutated record payloads safely" (seed: u64) {
+    let w: u64 = 128u64
+    let h: u64 = 128u64
+    let img = synth_image(w, h, 4u64, true)
+    let enc = Encoder.new(w, h, true)?
+    let recs = enc.encode(img, (4.0f64 * (w * h).to_f64() / 8.0f64).to_u64())
+    let layout = Layout.new(w, h, true)?
+    let p = Packer.new(move layout, 256u64)?
+    let pk = p.pack(enc.header, recs.view_of())?
+    let dec = Decoder.new(w, h, true, 256u64)?
+
+    let rng: u64 = seed ^ 0x9e3779b97f4a7c15u64
+    if rng == 0u64 {
+        rng = 1u64
+    }
+    let sample_len = std.num.min(pk.data.len(), 1024u64)
+    let buf: Vec<u8> = Vec.zeroed_u8(sample_len)
+    for trial in 0u64..16u64 {
+        let bs = buf.view_of_mut()
+        let _ = std.slice.copy_bytes(mut bs, pk.data.view_of()[0u64..sample_len])
+        let flips = (xorshift64(mut rng) % 24u64) + 1u64
+        for _ in 0u64..flips {
+            let pos = xorshift64(mut rng) % sample_len
+            buf[pos] = (xorshift64(mut rng) & 0xffu64).to_u8()
+        }
+        let trunc_len = (xorshift64(mut rng) % sample_len) + 1u64
+        let _ = try dec.decode(buf.view_of()[0u64..trunc_len])
+        let _ = trial
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_pack_zero_alloc(
+    mut packer: Packer,
+    mut dst: std.bytes.Bytes,
+    hdr: SequenceHeader,
+    recs: [u8],
+) -> PackInfo fails { Error } {
+    packer.pack_into(mut dst, hdr, recs)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_parse_zero_alloc(
+    mut parser: Parser,
+    au: [u8],
+    mut upload: [u8],
+) -> ParseResult fails { Error } {
+    parser.parse(au, mut upload)?
+}
+
+test "pack_into and parse perform zero heap allocations" {
+    let w: u64 = 1280u64
+    let h: u64 = 720u64
+    let img = synth_image(w, h, 4u64, true)
+    let enc = Encoder.new(w, h, true)?
+    let recs = enc.encode(img, (4.0f64 * (w * h).to_f64() / 8.0f64).to_u64())
+
+    let layout1 = Layout.new(w, h, true)?
+    let packer = Packer.new(move layout1, TEST_CHUNK_LEN)?
+    let dst = std.bytes.Bytes.with_capacity(packer.max_frame_len())
+    // Warm-up call
+    let info = packer.pack_into(mut dst, enc.header, recs.view_of())?
+    assert info.data_len == dst.len()
+
+    let layout2 = Layout.new(w, h, true)?
+    let parser = Parser.new(move layout2, TEST_CHUNK_LEN)
+    let upload: Vec<u8> = Vec.zeroed_u8(dst.len())
+
+    for _ in 0u64..5u64 {
+        let pi = run_pack_zero_alloc(mut packer, mut dst, enc.header, recs.view_of())?
+        assert pi.chunks == info.chunks
+        let us = upload.view_of_mut()
+        let pr = run_parse_zero_alloc(mut parser, dst.view_of(), mut us)?
+        assert pr.used > 0u64
+    }
+}

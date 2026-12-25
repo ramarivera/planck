@@ -1,0 +1,240 @@
+namespace planck.pyrowave
+
+// Micro-benchmarks for planck.pyrowave:
+// - 640x360 4:4:4 full encode, full decode, chunk packetize, chunk reassemble
+// - 640x384 single-level SIMD CDF 9/7 forward and inverse 2D DWT
+// - 1440p chunk Packer & Parser (matching Go's BenchmarkPack1440p / BenchmarkParse1440p)
+
+@overflow(wrap)
+priv fn bench_synth_hash(x: u32, y: u32) -> u32 {
+    let h = x * 374761393u32 + y * 668265263u32
+    let h2 = (h ^ (h >> 13u32)) * 1274126177u32
+    h2 ^ (h2 >> 16u32)
+}
+
+priv fn bench_synth_pixel(x: u64, y: u64, w: u64, h: u64, frame: u64) -> (u8, u8, u8) {
+    let r = (x * 255u64 / w).to_u8()
+    let g = ((y % h) * 255u64 / h).to_u8()
+    let b = (128u64 + (x + y) % 64u64).to_u8()
+    if x > w / 8u64 && x < w * 7u64 / 8u64 && ((y / 16u64) % 3u64) != 0u64 {
+        let cell = bench_synth_hash((x / 8u64).to_u32(), (y / 16u64).to_u32())
+        if (cell & 3u32) != 0u32 && (bench_synth_hash(x.to_u32(), y.to_u32()) & ((cell >> 8u32) | 1u32) & 1u32) != 0u32 {
+            return (20u8, 20u8, 24u8)
+        }
+    }
+    let cx = (frame * 13u64) % w
+    let cy = h / 2u64
+    let ym = y % h
+    if x > cx && x < cx + h / 4u64 && ym > cy - h / 8u64 && ym < cy + h / 8u64 {
+        return (230u8, 80u8, 40u8)
+    }
+    (r, g, b)
+}
+
+priv fn bench_synth_image(w: u64, h: u64, frame: u64, chroma_420: bool) -> Image {
+    let px: Vec<u8> = Vec.zeroed_u8(w * h * 4u64)
+    let scroll = frame * 7u64
+    for y in 0u64..h {
+        let sy = y + scroll
+        let row = y * w * 4u64
+        for x in 0u64..w {
+            let p = bench_synth_pixel(x, sy, w, h, frame)
+            let o = row + x * 4u64
+            px[o + 0u64] = p.2
+            px[o + 1u64] = p.1
+            px[o + 2u64] = p.0
+            px[o + 3u64] = 255u8
+        }
+    }
+    Image.from_bgra8(px.view_of(), w, h, chroma_420, BT709)
+}
+
+priv const BENCH_CHUNK_LEN: u64 = 1391u64
+
+/// Full PyroWave reference encode on a 640x360 4:4:4 frame (115,200 B budget).
+pub fn bench_encode_640x360_444(mut b: std.perf.Bencher) -> u64 {
+    let img = bench_synth_image(640u64, 360u64, 5u64, false)
+    let enc_res = try Encoder.new(640u64, 360u64, false)
+    let .Ok(enc) = enc_res else { return 0u64 }
+    let out = std.bytes.Bytes.with_capacity(131072u64)
+    let acc: u64 = 0u64
+    b.set_bytes_per_iter(640u64 * 360u64 * 3u64)
+    while b.step() {
+        enc.encode_into(img, 115200u64, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// Full PyroWave reference decode (records -> planar YCbCr) on a 640x360 4:4:4 frame.
+pub fn bench_decode_640x360_444(mut b: std.perf.Bencher) -> u64 {
+    let img = bench_synth_image(640u64, 360u64, 5u64, false)
+    let enc_res = try Encoder.new(640u64, 360u64, false)
+    let .Ok(enc) = enc_res else { return 0u64 }
+    let recs = enc.encode(img, 115200u64)
+    let dec_res = try Decoder.new(640u64, 360u64, false, BENCH_CHUNK_LEN)
+    let .Ok(dec) = dec_res else { return 0u64 }
+    let out_img = dec.decode_records(recs.view_of())
+    let acc: u64 = 0u64
+    b.set_bytes_per_iter(640u64 * 360u64 * 3u64)
+    while b.step() {
+        dec.decode_records_into(recs.view_of(), mut out_img)
+        acc = acc.wrapping_add(out_img.y[0u64].to_bits().to_u64())
+    }
+    acc
+}
+
+/// Forward 2D SIMD CDF 9/7 DWT on a 640x384 float32 plane.
+pub fn bench_dwt_forward_640x384(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 640u64
+    let h: u64 = 384u64
+    let src: Vec<f32> = Vec.filled<f32>(w * h, 0.0f32)
+    for i in 0u64..(w * h) {
+        src[i] = ((i % 256u64).to_f32() / 255.0f32) - 0.5f32
+    }
+    let lb = LevelBands.allocated(w / 2u64, h / 2u64)
+    let acc: u64 = 0u64
+    b.set_bytes_per_iter(w * h * 4u64)
+    while b.step() {
+        forward_2d_level(src.view_of(), w, h, mut lb)
+        acc = acc.wrapping_add(lb.ll[0u64].to_bits().to_u64())
+    }
+    acc
+}
+
+/// Inverse 2D SIMD CDF 9/7 DWT on a 640x384 float32 plane.
+pub fn bench_dwt_inverse_640x384(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 640u64
+    let h: u64 = 384u64
+    let src: Vec<f32> = Vec.filled<f32>(w * h, 0.0f32)
+    for i in 0u64..(w * h) {
+        src[i] = ((i % 256u64).to_f32() / 255.0f32) - 0.5f32
+    }
+    let lb = LevelBands.allocated(w / 2u64, h / 2u64)
+    forward_2d_level(src.view_of(), w, h, mut lb)
+    let w_ll = lb.ll.clone()
+    let w_hl = lb.hl.clone()
+    let w_lh = lb.lh.clone()
+    let w_hh = lb.hh.clone()
+    let out: Vec<f32> = Vec.filled<f32>(w * h, 0.0f32)
+    let acc: u64 = 0u64
+    b.set_bytes_per_iter(w * h * 4u64)
+    while b.step() {
+        let ll_s = w_ll.view_of_mut()
+        let hl_s = w_hl.view_of_mut()
+        let lh_s = w_lh.view_of_mut()
+        let hh_s = w_hh.view_of_mut()
+        let _ = std.slice.copy_from(mut ll_s, lb.ll.view_of())
+        let _ = std.slice.copy_from(mut hl_s, lb.hl.view_of())
+        let _ = std.slice.copy_from(mut lh_s, lb.lh.view_of())
+        let _ = std.slice.copy_from(mut hh_s, lb.hh.view_of())
+        let out_s = out.view_of_mut()
+        inverse_2d_in_place(mut ll_s, mut hl_s, mut lh_s, mut hh_s, w, h, mut out_s)
+        acc = acc.wrapping_add(out[0u64].to_bits().to_u64())
+    }
+    acc
+}
+
+/// Chunk packetize (`Packer.pack_into`) on a 640x360 4:4:4 frame.
+pub fn bench_pack_640x360_444(mut b: std.perf.Bencher) -> u64 {
+    let img = bench_synth_image(640u64, 360u64, 5u64, false)
+    let enc_res = try Encoder.new(640u64, 360u64, false)
+    let .Ok(enc) = enc_res else { return 0u64 }
+    let recs = enc.encode(img, 115200u64)
+    let l_res = try Layout.new(640u64, 360u64, false)
+    let .Ok(layout) = l_res else { return 0u64 }
+    let p_res = try Packer.new(move layout, BENCH_CHUNK_LEN)
+    let .Ok(packer) = p_res else { return 0u64 }
+    let dst = std.bytes.Bytes.with_capacity(packer.max_frame_len())
+    let acc: u64 = 0u64
+    b.set_bytes_per_iter(recs.len())
+    while b.step() {
+        let info_res = try packer.pack_into(mut dst, enc.header, recs.view_of())
+        if info_res is .Ok(info) {
+            acc = acc.wrapping_add(info.data_len)
+        }
+    }
+    acc
+}
+
+/// Chunk reassemble/validate (`Parser.parse`) on a 640x360 4:4:4 frame.
+pub fn bench_parse_640x360_444(mut b: std.perf.Bencher) -> u64 {
+    let img = bench_synth_image(640u64, 360u64, 5u64, false)
+    let enc_res = try Encoder.new(640u64, 360u64, false)
+    let .Ok(enc) = enc_res else { return 0u64 }
+    let recs = enc.encode(img, 115200u64)
+    let l_res = try Layout.new(640u64, 360u64, false)
+    let .Ok(layout) = l_res else { return 0u64 }
+    let p_res = try Packer.new(move layout, BENCH_CHUNK_LEN)
+    let .Ok(packer) = p_res else { return 0u64 }
+    let pk_res = try packer.pack(enc.header, recs.view_of())
+    let .Ok(pk) = pk_res else { return 0u64 }
+    let pl_res = try Layout.new(640u64, 360u64, false)
+    let .Ok(pl) = pl_res else { return 0u64 }
+    let parser = Parser.new(move pl, BENCH_CHUNK_LEN)
+    let upload: Vec<u8> = Vec.zeroed_u8(pk.data.len())
+    let acc: u64 = 0u64
+    b.set_bytes_per_iter(pk.data.len())
+    while b.step() {
+        let up_s = upload.view_of_mut()
+        let r = try parser.parse(pk.data.view_of(), mut up_s)
+        if r is .Ok(pr) {
+            acc = acc.wrapping_add(pr.used)
+        }
+    }
+    acc
+}
+
+/// Chunk packetize on 2560x1440 4:2:0 1.6 bpp (matches Go BenchmarkPack1440p).
+pub fn bench_pack_1440p(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 2560u64
+    let h: u64 = 1440u64
+    let img = bench_synth_image(w, h, 4u64, true)
+    let enc_res = try Encoder.new(w, h, true)
+    let .Ok(enc) = enc_res else { return 0u64 }
+    let recs = enc.encode(img, (1.6f64 * (w * h).to_f64() / 8.0f64).to_u64())
+    let l_res = try Layout.new(w, h, true)
+    let .Ok(layout) = l_res else { return 0u64 }
+    let p_res = try Packer.new(move layout, BENCH_CHUNK_LEN)
+    let .Ok(packer) = p_res else { return 0u64 }
+    let dst = std.bytes.Bytes.with_capacity(packer.max_frame_len())
+    let acc: u64 = 0u64
+    b.set_bytes_per_iter(recs.len())
+    while b.step() {
+        let info_res = try packer.pack_into(mut dst, enc.header, recs.view_of())
+        if info_res is .Ok(info) {
+            acc = acc.wrapping_add(info.data_len)
+        }
+    }
+    acc
+}
+
+/// Chunk parse/reassemble on 2560x1440 4:2:0 1.6 bpp (matches Go BenchmarkParse1440p).
+pub fn bench_parse_1440p(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 2560u64
+    let h: u64 = 1440u64
+    let img = bench_synth_image(w, h, 4u64, true)
+    let enc_res = try Encoder.new(w, h, true)
+    let .Ok(enc) = enc_res else { return 0u64 }
+    let recs = enc.encode(img, (1.6f64 * (w * h).to_f64() / 8.0f64).to_u64())
+    let l_res = try Layout.new(w, h, true)
+    let .Ok(layout) = l_res else { return 0u64 }
+    let p_res = try Packer.new(move layout, BENCH_CHUNK_LEN)
+    let .Ok(packer) = p_res else { return 0u64 }
+    let pk_res = try packer.pack(enc.header, recs.view_of())
+    let .Ok(pk) = pk_res else { return 0u64 }
+    let pl_res = try Layout.new(w, h, true)
+    let .Ok(pl) = pl_res else { return 0u64 }
+    let parser = Parser.new(move pl, BENCH_CHUNK_LEN)
+    let upload: Vec<u8> = Vec.zeroed_u8(pk.data.len())
+    let acc: u64 = 0u64
+    b.set_bytes_per_iter(pk.data.len())
+    while b.step() {
+        let up_s = upload.view_of_mut()
+        let r = try parser.parse(pk.data.view_of(), mut up_s)
+        if r is .Ok(pr) {
+            acc = acc.wrapping_add(pr.used)
+        }
+    }
+    acc
+}
