@@ -1,0 +1,537 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Darwin runtime primitives mirrored from Go `internal/apple/`:
+/// - CoreMedia 24-byte `CmTime`
+/// - Mach monotonic clock & timebase (`mach_absolute_time` -> nanoseconds)
+/// - Darwin thread QoS (`QOS_CLASS_USER_INTERACTIVE` via `pthread_set_qos_class_self_np`)
+/// - Main-thread detection, GCD main-queue bridge, and AppKit borderless animator
+/// - CoreFoundation `CfRef` / dictionary and IOSurface inspection bridge
+namespace planck.apple
+
+// ============================================================================
+// CoreMedia CMTime
+// ============================================================================
+
+/// `kCMTimeFlags_Valid`.
+pub const CM_TIME_FLAG_VALID: u32 = 1u32
+/// `kCMTimeFlags_HasBeenRounded`.
+pub const CM_TIME_FLAG_ROUNDED: u32 = 2u32
+/// `kCMTimeFlags_PositiveInfinity`.
+pub const CM_TIME_FLAG_POSITIVE_INFINITY: u32 = 4u32
+/// `kCMTimeFlags_NegativeInfinity`.
+pub const CM_TIME_FLAG_NEGATIVE_INFINITY: u32 = 8u32
+/// `kCMTimeFlags_Indefinite`.
+pub const CM_TIME_FLAG_INDEFINITE: u32 = 16u32
+
+/// Mirrors CoreMedia's 24-byte `CMTime` C struct layout.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct CmTime {
+    pub value: i64,
+    pub timescale: i32,
+    pub flags: u32,
+    pub epoch: i64,
+}
+
+/// Builds a valid `CmTime` with `flags = CM_TIME_FLAG_VALID` (matching `apple.Time`).
+pub fn CmTime.new(value: i64, timescale: i32) -> CmTime {
+    CmTime {
+        value,
+        timescale,
+        flags: CM_TIME_FLAG_VALID,
+        epoch: 0i64,
+    }
+}
+
+/// Returns an invalid (`kCMTimeInvalid`-style) `CmTime`.
+pub fn CmTime.invalid() -> CmTime {
+    CmTime {
+        value: 0i64,
+        timescale: 0i32,
+        flags: 0u32,
+        epoch: 0i64,
+    }
+}
+
+/// Reports whether `t` has `CM_TIME_FLAG_VALID` set and is neither indefinite nor infinite.
+pub fn CmTime.is_valid(t: CmTime) -> bool {
+    let special = CM_TIME_FLAG_POSITIVE_INFINITY | CM_TIME_FLAG_NEGATIVE_INFINITY | CM_TIME_FLAG_INDEFINITE
+    (t.flags & CM_TIME_FLAG_VALID) != 0u32 && (t.flags & special) == 0u32
+}
+
+/// Converts a valid `CmTime` with positive timescale to nanoseconds (truncating toward zero).
+pub fn CmTime.to_ns(t: CmTime) -> Option<i64> {
+    if !t.is_valid() || t.timescale <= 0i32 {
+        return .None
+    }
+    let ts = t.timescale.to_i64()
+    let neg = t.value < 0i64
+    let mag: u64 = if neg {
+        (0i64 - t.value).to_u64()
+    } else {
+        t.value.to_u64()
+    }
+    let q = mag / ts.to_u64()
+    let rem = mag % ts.to_u64()
+    let ns_u64 = q * 1000000000u64 + (rem * 1000000000u64) / ts.to_u64()
+    if neg {
+        .Some(0i64 - ns_u64.to_i64())
+    } else {
+        .Some(ns_u64.to_i64())
+    }
+}
+
+// ============================================================================
+// Platform & Mach Monotonic Clock
+// ============================================================================
+
+/// Mach timebase rational factor (`ticks * numer / denom = nanoseconds`).
+@derive(Copy, Eq, Show)
+pub struct Timebase {
+    pub numer: u32,
+    pub denom: u32,
+}
+
+/// Converts `mach_absolute_time` ticks into nanoseconds without intermediate 64-bit
+/// overflow (splits quotient and remainder before multiplying by `numer`).
+pub fn Timebase.ticks_to_ns(tb: Timebase, ticks: u64) -> i64 {
+    if tb.denom == 0u32 {
+        return 0i64
+    }
+    if tb.numer == tb.denom {
+        return ticks.to_i64()
+    }
+    let n = tb.numer.to_u64()
+    let d = tb.denom.to_u64()
+    let q = ticks / d
+    let rem = ticks % d
+    (q * n + (rem * n) / d).to_i64()
+}
+
+/// Reports whether this process is running on macOS (Darwin).
+pub fn is_darwin() -> bool needs { Native } {
+    Native.is_darwin() != 0i32
+}
+
+/// Reports whether the calling thread is the macOS AppKit/Cocoa main thread (`pthread_main_np`).
+pub fn is_main_thread() -> bool needs { Native } {
+    Native.is_main_thread() != 0i32
+}
+
+/// Queries the host's Mach clock timebase (`mach_timebase_info`).
+pub fn mach_timebase() -> Timebase needs { Native } fails { Error } {
+    let numer: u32 = 0u32
+    let denom: u32 = 0u32
+    let rc = Native.mach_timebase(mut numer, mut denom)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "mach_timebase_info")
+    }
+    Timebase { numer, denom }
+}
+
+/// Reads raw `mach_absolute_time()` ticks.
+pub fn mach_absolute_time() -> u64 needs { Native } fails { Error } {
+    let ticks: u64 = 0u64
+    let rc = Native.mach_absolute_time(mut ticks)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "mach_absolute_time")
+    }
+    ticks
+}
+
+/// Reads the Mach monotonic clock in nanoseconds (matching Go `apple.Now()`).
+pub fn now_ns() -> i64 needs { Native } fails { Error } {
+    let ns: i64 = 0i64
+    let rc = Native.mach_now_ns(mut ns)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "now_ns")
+    }
+    ns
+}
+
+/// Converts raw Mach ticks to nanoseconds using the host's Mach timebase.
+pub fn nanos_from_ticks(ticks: u64) -> i64 needs { Native } fails { Error } {
+    let tb = mach_timebase()?
+    tb.ticks_to_ns(ticks)
+}
+
+// ============================================================================
+// Darwin Thread QoS (qos_darwin.go)
+// ============================================================================
+
+/// `QOS_CLASS_USER_INTERACTIVE` from `<sys/qos.h>`.
+pub const QOS_USER_INTERACTIVE: u32 = 0x21u32
+/// `QOS_CLASS_USER_INITIATED` from `<sys/qos.h>`.
+pub const QOS_USER_INITIATED: u32 = 0x19u32
+/// `QOS_CLASS_DEFAULT` from `<sys/qos.h>`.
+pub const QOS_DEFAULT: u32 = 0x15u32
+/// `QOS_CLASS_UTILITY` from `<sys/qos.h>`.
+pub const QOS_UTILITY: u32 = 0x11u32
+/// `QOS_CLASS_BACKGROUND` from `<sys/qos.h>`.
+pub const QOS_BACKGROUND: u32 = 0x09u32
+
+/// Minimum valid relative priority accepted by `pthread_set_qos_class_self_np`.
+pub const QOS_MIN_RELATIVE_PRIORITY: i32 = -15i32
+
+/// macOS thread Quality-of-Service class.
+@derive(Copy, Eq, Show)
+pub enum QosClass {
+    UserInteractive,
+    UserInitiated,
+    Default,
+    Utility,
+    Background,
+}
+
+/// Returns the `<sys/qos.h>` integer constant for `q`.
+pub fn QosClass.raw(q: QosClass) -> u32 {
+    match q {
+        .UserInteractive => QOS_USER_INTERACTIVE
+        .UserInitiated => QOS_USER_INITIATED
+        .Default => QOS_DEFAULT
+        .Utility => QOS_UTILITY
+        .Background => QOS_BACKGROUND
+    }
+}
+
+/// Decodes a `<sys/qos.h>` raw class constant into `QosClass`.
+pub fn QosClass.from_raw(raw: u32) -> Option<QosClass> {
+    match raw {
+        0x21u32 => .Some(.UserInteractive)
+        0x19u32 => .Some(.UserInitiated)
+        0x15u32 => .Some(.Default)
+        0x11u32 => .Some(.Utility)
+        0x09u32 => .Some(.Background)
+        _ => .None
+    }
+}
+
+/// Human-readable QoS class label.
+pub fn QosClass.label(q: QosClass) -> str {
+    match q {
+        .UserInteractive => "QOS_CLASS_USER_INTERACTIVE"
+        .UserInitiated => "QOS_CLASS_USER_INITIATED"
+        .Default => "QOS_CLASS_DEFAULT"
+        .Utility => "QOS_CLASS_UTILITY"
+        .Background => "QOS_CLASS_BACKGROUND"
+    }
+}
+
+/// Sets the calling OS thread's QoS class (`pthread_set_qos_class_self_np`) with
+/// relative priority 0 so the macOS scheduler keeps media threads on P-cores.
+pub fn set_thread_qos(class: QosClass) needs { Native } fails { Error } {
+    set_thread_qos_raw(class.raw(), 0i32)?
+}
+
+/// Sets the calling OS thread's raw QoS class and relative priority (`-15..=0`).
+pub fn set_thread_qos_raw(class_raw: u32, rel_priority: i32) needs { Native } fails { Error } {
+    if QosClass.from_raw(class_raw) is .None {
+        fail Error {
+            kind: .InvalidArgument,
+            code: 0i32,
+            detail: "apple: unknown QoS class $class_raw",
+        }
+    }
+    if rel_priority > 0i32 || rel_priority < QOS_MIN_RELATIVE_PRIORITY {
+        fail Error {
+            kind: .InvalidArgument,
+            code: 0i32,
+            detail: "apple: relative priority $rel_priority outside [-15, 0]",
+        }
+    }
+    let err_code: i32 = 0i32
+    let rc = Native.set_thread_qos(class_raw, rel_priority, mut err_code)
+    if rc != SHIM_OK {
+        fail shim_error(rc, err_code, "pthread_set_qos_class_self_np")
+    }
+}
+
+/// Returns the calling OS thread's active QoS class (`qos_class_self`).
+pub fn current_thread_qos() -> QosClass needs { Native } fails { Error } {
+    let raw = current_thread_qos_raw()?
+    let .Some(cls) = QosClass.from_raw(raw) else {
+        return .Default
+    }
+    cls
+}
+
+/// Returns the raw `<sys/qos.h>` QoS class of the calling OS thread.
+pub fn current_thread_qos_raw() -> u32 needs { Native } fails { Error } {
+    let raw: u32 = 0u32
+    let rc = Native.current_thread_qos(mut raw)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "qos_class_self")
+    }
+    raw
+}
+
+// ============================================================================
+// Main-Queue Dispatch & AppKit Borderless Animator (animator_darwin.go)
+// ============================================================================
+
+/// Dispatches a synchronous no-op onto Darwin's main dispatch queue (runs inline
+/// if already on the main thread so it cannot self-deadlock).
+pub fn dispatch_main_sync_noop() needs { Native } fails { Error } {
+    let rc = Native.dispatch_main_sync_noop()
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "dispatch_main_sync_noop")
+    }
+}
+
+/// Configuration for the borderless accessory-policy AppKit animator window
+/// used to keep ScreenCaptureKit seeing frame updates during capture tests.
+@derive(Copy, Eq, Show)
+pub struct AnimatorConfig {
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+    pub hz: f64,
+}
+
+/// Default small corner animator matching Go's 240 Hz color-cycling timer.
+pub fn AnimatorConfig.default_corner() -> AnimatorConfig {
+    AnimatorConfig {
+        x: 16.0f64,
+        y: 16.0f64,
+        size: 32.0f64,
+        hz: 240.0f64,
+    }
+}
+
+/// Validates animator dimensions and tick rate.
+pub fn AnimatorConfig.validate(cfg: AnimatorConfig) fails { Error } {
+    if cfg.size <= 0.0f64 || cfg.size > 4096.0f64 {
+        fail Error {
+            kind: .InvalidArgument,
+            code: 0i32,
+            detail: "apple: animator size must be in (0, 4096]",
+        }
+    }
+    if cfg.hz <= 0.0f64 || cfg.hz > 1000.0f64 {
+        fail Error {
+            kind: .InvalidArgument,
+            code: 0i32,
+            detail: "apple: animator hz must be in (0, 1000]",
+        }
+    }
+}
+
+/// Deterministic sRGB color progression for tick `i`, matching Go's
+/// `animator_darwin.go` (`(i*37%256)/255`, `(i*91%256)/255`, `(i*13%256)/255`).
+pub fn animator_rgb_for_tick(tick: u64) -> (f64, f64, f64) {
+    let r = ((tick * 37u64) % 256u64).to_f64() / 255.0f64
+    let g = ((tick * 91u64) % 256u64).to_f64() / 255.0f64
+    let b = ((tick * 13u64) % 256u64).to_f64() / 255.0f64
+    (r, g, b)
+}
+
+/// Linear handle to a running macOS borderless AppKit animator window.
+///
+/// Must be started on the macOS main thread (`start`). Call `stop` (safe from
+/// any thread) to post the AppKit stop event and dismiss the window, and
+/// consume the handle with `close`.
+pub linear struct Animator {
+    priv handle: u64,
+    priv cfg: AnimatorConfig,
+}
+
+/// Starts the borderless accessory `NSWindow` and `NSTimer` on the macOS main thread.
+pub fn Animator.start(cfg: AnimatorConfig) -> Animator needs { Native } fails { Error } {
+    cfg.validate()?
+    let handle: u64 = 0u64
+    let rc = Native.animator_start(cfg.x, cfg.y, cfg.size, cfg.hz, mut handle)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "animator_start")
+    }
+    Animator { handle, cfg }
+}
+
+/// Returns the configuration this animator was started with.
+pub fn Animator.config(a: Animator) -> AnimatorConfig {
+    a.cfg
+}
+
+/// Runs `NSApplication.run` on the main thread until `stop()` is called.
+pub fn Animator.run_loop(a: Animator) needs { Native } fails { Error } {
+    let rc = Native.animator_run_loop(a.handle)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "animator_run_loop")
+    }
+}
+
+/// Stops the animator timer, orders out the window, and wakes `NSApp.run` on
+/// the main dispatch queue (safe to call from a background worker thread).
+pub fn Animator.stop(a: Animator) needs { Native } fails { Error } {
+    let rc = Native.animator_stop(a.handle)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "animator_stop")
+    }
+}
+
+/// Stops and destroys the animator state, consuming the linear handle.
+pub fn Animator.close(move a: Animator) needs { Native } {
+    let h = a.handle
+    let Animator { handle: _, cfg: _ } = move a
+    if h != 0u64 {
+        let _ = Native.animator_destroy(h)
+    }
+}
+
+// ============================================================================
+// CoreFoundation & IOSurface Bridge
+// ============================================================================
+
+/// Retained CoreFoundation object reference (`CFTypeRef`) managed linearly.
+pub linear struct CfRef {
+    priv raw: u64,
+}
+
+/// Wraps an already-retained non-zero `CFTypeRef` pointer into a linear `CfRef`.
+pub fn CfRef.from_retained(raw: u64) -> CfRef fails { Error } {
+    if raw == 0u64 {
+        fail Error {
+            kind: .InvalidArgument,
+            code: 0i32,
+            detail: "apple: CfRef requires a non-null pointer",
+        }
+    }
+    CfRef { raw }
+}
+
+/// Returns the raw opaque pointer value without transferring ownership.
+pub fn CfRef.raw(r: CfRef) -> u64 {
+    r.raw
+}
+
+/// Calls `CFRetain` and returns a new owned `CfRef`.
+pub fn CfRef.retain_copy(r: CfRef) -> CfRef needs { Native } fails { Error } {
+    let dup = cf_retain(r.raw)?
+    CfRef { raw: dup }
+}
+
+/// Queries `CFGetRetainCount` for this reference.
+pub fn CfRef.retain_count(r: CfRef) -> i64 needs { Native } fails { Error } {
+    cf_retain_count(r.raw)?
+}
+
+/// Consumes `r` and calls `CFRelease` on its underlying `CFTypeRef`.
+pub fn CfRef.release(move r: CfRef) needs { Native } {
+    let raw = r.raw
+    let CfRef { raw: _ } = move r
+    if raw != 0u64 {
+        let _ = Native.cf_release(raw)
+    }
+}
+
+/// Calls `CFRetain` on a non-zero `CFTypeRef`.
+pub fn cf_retain(cf_ref: u64) -> u64 needs { Native } fails { Error } {
+    if cf_ref == 0u64 {
+        fail Error { kind: .InvalidArgument, code: 0i32, detail: "apple: cf_retain null ref" }
+    }
+    let out: u64 = 0u64
+    let rc = Native.cf_retain(cf_ref, mut out)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "CFRetain")
+    }
+    out
+}
+
+/// Calls `CFRelease` on a non-zero `CFTypeRef`.
+pub fn cf_release(cf_ref: u64) needs { Native } fails { Error } {
+    if cf_ref == 0u64 {
+        fail Error { kind: .InvalidArgument, code: 0i32, detail: "apple: cf_release null ref" }
+    }
+    let rc = Native.cf_release(cf_ref)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "CFRelease")
+    }
+}
+
+/// Calls `CFGetRetainCount` on a non-zero `CFTypeRef`.
+pub fn cf_retain_count(cf_ref: u64) -> i64 needs { Native } fails { Error } {
+    if cf_ref == 0u64 {
+        fail Error { kind: .InvalidArgument, code: 0i32, detail: "apple: cf_retain_count null ref" }
+    }
+    let out: i64 = 0i64
+    let rc = Native.cf_retain_count(cf_ref, mut out)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "CFGetRetainCount")
+    }
+    out
+}
+
+/// Creates a new empty `CFMutableDictionary` wrapped in a linear `CfRef`.
+pub fn cf_dict_create() -> CfRef needs { Native } fails { Error } {
+    let raw: u64 = 0u64
+    let rc = Native.cf_dict_create(mut raw)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "CFDictionaryCreateMutable")
+    }
+    CfRef.from_retained(raw)?
+}
+
+/// Sets a `CFNumber` (`kCFNumberSInt64Type`) entry in a `CFMutableDictionary`.
+pub fn cf_dict_set_int64(dict: CfRef, key: str, value: i64) needs { Native } fails { Error } {
+    let kb = std.bytes.of_str(key)
+    let rc = Native.cf_dict_set_int64(dict.raw, kb.view_of(), value)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "cf_dict_set_int64")
+    }
+}
+
+/// Reads a `CFNumber` (`kCFNumberSInt64Type`) entry from a `CFDictionary`.
+pub fn cf_dict_get_int64(dict: CfRef, key: str) -> Option<i64> needs { Native } fails { Error } {
+    let kb = std.bytes.of_str(key)
+    let found: i32 = 0i32
+    let value: i64 = 0i64
+    let rc = Native.cf_dict_get_int64(dict.raw, kb.view_of(), mut found, mut value)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "cf_dict_get_int64")
+    }
+    if found != 0i32 { .Some(value) } else { .None }
+}
+
+/// Sets a `CFBoolean` entry in a `CFMutableDictionary`.
+pub fn cf_dict_set_bool(dict: CfRef, key: str, value: bool) needs { Native } fails { Error } {
+    let kb = std.bytes.of_str(key)
+    let rc = Native.cf_dict_set_bool(dict.raw, kb.view_of(), if value { 1i32 } else { 0i32 })
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "cf_dict_set_bool")
+    }
+}
+
+/// Sets a UTF-8 `CFString` entry in a `CFMutableDictionary`.
+pub fn cf_dict_set_string(dict: CfRef, key: str, value: str) needs { Native } fails { Error } {
+    let kb = std.bytes.of_str(key)
+    let vb = std.bytes.of_str(value)
+    let rc = Native.cf_dict_set_string(dict.raw, kb.view_of(), vb.view_of())
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "cf_dict_set_string")
+    }
+}
+
+/// Basic geometry and FourCC metadata read from an `IOSurfaceRef`.
+@derive(Copy, Eq, Show)
+pub struct IoSurfaceInfo {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: u32,
+}
+
+/// Queries ID, dimensions, and FourCC pixel format of a non-null `IOSurfaceRef`.
+pub fn iosurface_info(surface: u64) -> IoSurfaceInfo needs { Native } fails { Error } {
+    if surface == 0u64 {
+        fail Error { kind: .InvalidArgument, code: 0i32, detail: "apple: iosurface_info null surface" }
+    }
+    let id: u32 = 0u32
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let pixel_format: u32 = 0u32
+    let rc = Native.iosurface_info(surface, mut id, mut width, mut height, mut pixel_format)
+    if rc != SHIM_OK {
+        fail shim_error(rc, 0i32, "iosurface_info")
+    }
+    IoSurfaceInfo { id, width, height, pixel_format }
+}

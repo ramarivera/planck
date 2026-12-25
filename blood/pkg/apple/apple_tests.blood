@@ -1,0 +1,210 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace planck.apple
+
+test "CmTime valid construction, invalidation, and nanosecond conversion" {
+    let t = CmTime.new(1i64, 60i32)
+    assert t.value == 1i64
+    assert t.timescale == 60i32
+    assert t.flags == CM_TIME_FLAG_VALID
+    assert t.epoch == 0i64
+    assert t.is_valid()
+    assert t.to_ns() == .Some(16666666i64)
+
+    let t_sec = CmTime.new(120i64, 60i32)
+    assert t_sec.to_ns() == .Some(2000000000i64)
+
+    let t_neg = CmTime.new(-30i64, 60i32)
+    assert t_neg.to_ns() == .Some(-500000000i64)
+
+    let inv = CmTime.invalid()
+    assert !inv.is_valid()
+    assert inv.to_ns() is .None
+
+    let indef = CmTime { value: 0i64, timescale: 60i32, flags: CM_TIME_FLAG_VALID | CM_TIME_FLAG_INDEFINITE, epoch: 0i64 }
+    assert !indef.is_valid()
+    assert indef.to_ns() is .None
+}
+
+test "Timebase ticks_to_ns handles 1:1, 125:3 Apple Silicon, and large tick counts" {
+    // Intel macOS 1:1 nanoseconds.
+    let intel = Timebase { numer: 1u32, denom: 1u32 }
+    assert intel.ticks_to_ns(123456789u64) == 123456789i64
+
+    // Apple Silicon 24 MHz (125 / 3 ns per tick).
+    let arm = Timebase { numer: 125u32, denom: 3u32 }
+    assert arm.ticks_to_ns(24000000u64) == 1000000000i64
+    // Large uptime (~10 years of 24 MHz ticks = ~7.56e15) must not overflow ticks*125.
+    let big_ticks: u64 = 7560000000000000u64
+    assert arm.ticks_to_ns(big_ticks) == 315000000000000000i64
+
+    let bad = Timebase { numer: 125u32, denom: 0u32 }
+    assert bad.ticks_to_ns(100u64) == 0i64
+}
+
+test "QosClass raw constants and labels match sys/qos.h" {
+    let classes: Vec<QosClass> = [
+        .UserInteractive,
+        .UserInitiated,
+        .Default,
+        .Utility,
+        .Background,
+    ]
+    for c in classes {
+        let raw = c.raw()
+        assert QosClass.from_raw(raw) == .Some(c)
+        assert !c.label().is_empty()
+    }
+    assert QosClass.UserInteractive.raw() == QOS_USER_INTERACTIVE
+    assert QOS_USER_INTERACTIVE == 0x21u32
+    assert QosClass.from_raw(0xdeadbeefu32) is .None
+}
+
+test "AnimatorConfig validation and color progression match Go animator_darwin.go" {
+    let def = AnimatorConfig.default_corner()
+    def.validate()?
+    assert def.hz == 240.0f64
+
+    let bad_size = AnimatorConfig { x: 0.0f64, y: 0.0f64, size: 0.0f64, hz: 60.0f64 }
+    let rejected_size = try {
+        bad_size.validate()?
+        false
+    } catch {
+        Error { kind, .. } => kind is .InvalidArgument
+    }
+    assert rejected_size
+
+    let bad_hz = AnimatorConfig { x: 0.0f64, y: 0.0f64, size: 16.0f64, hz: 0.0f64 }
+    let rejected_hz = try {
+        bad_hz.validate()?
+        false
+    } catch {
+        Error { kind, .. } => kind is .InvalidArgument
+    }
+    assert rejected_hz
+
+    // Tick 1: (37/255, 91/255, 13/255).
+    let c1 = animator_rgb_for_tick(1u64)
+    assert c1.0 == 37.0f64 / 255.0f64
+    assert c1.1 == 91.0f64 / 255.0f64
+    assert c1.2 == 13.0f64 / 255.0f64
+}
+
+test "CfRef rejects null pointers" {
+    let rejected = try {
+        let r = CfRef.from_retained(0u64)?
+        provide { Native } { r.release() }
+        false
+    } catch {
+        Error { kind, .. } => kind is .InvalidArgument
+    }
+    assert rejected
+}
+
+test "set_thread_qos_raw rejects invalid class and priority before FFI" {
+    provide { Native } {
+        let bad_cls = try {
+            set_thread_qos_raw(0x99u32, 0i32)?
+            false
+        } catch {
+            Error { kind, .. } => kind is .InvalidArgument
+        }
+        assert bad_cls
+
+        let bad_prio = try {
+            set_thread_qos_raw(QOS_USER_INTERACTIVE, 1i32)?
+            false
+        } catch {
+            Error { kind, .. } => kind is .InvalidArgument
+        }
+        assert bad_prio
+    }
+}
+
+test "native Darwin clock, QoS, and CoreFoundation behavior (or structured UnsupportedPlatform on Linux)" {
+    provide { Native, std.tasks.PoolTasks } {
+        if !is_darwin() {
+            assert !is_main_thread()
+
+            let clock_unsup = try {
+                let _ = now_ns()?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert clock_unsup
+
+            let qos_unsup = try {
+                set_thread_qos(.UserInteractive)?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert qos_unsup
+
+            let cur_qos_unsup = try {
+                let _ = current_thread_qos()?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert cur_qos_unsup
+
+            let dict_unsup = try {
+                let d = cf_dict_create()?
+                d.release()
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert dict_unsup
+
+            let anim_unsup = try {
+                let a = Animator.start(AnimatorConfig.default_corner())?
+                a.close()
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert anim_unsup
+
+            let surf_unsup = try {
+                let _ = iosurface_info(1u64)?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert surf_unsup
+        } else {
+            // Mirrors Go TestNowIsMonotonic.
+            let a = now_ns()?
+            let b = now_ns()?
+            assert b >= a
+            let tb = mach_timebase()?
+            assert tb.numer > 0u32 && tb.denom > 0u32
+
+            // Mirrors Go TestSetThreadQoS on a worker thread.
+            let got = scope {
+                let t = fork {
+                    try {
+                        set_thread_qos(.UserInteractive)?
+                        current_thread_qos()?
+                    }
+                }
+                std.tasks.Task.join_ok(move t)
+            }?
+            assert got == .UserInteractive
+
+            // Exercise CoreFoundation dictionary retain/release roundtrip.
+            let d = cf_dict_create()?
+            defer d.release()
+            cf_dict_set_int64(d, "fps", 120i64)?
+            cf_dict_set_bool(d, "realtime", true)?
+            cf_dict_set_string(d, "codec", "hevc")?
+            assert cf_dict_get_int64(d, "fps")? == .Some(120i64)
+            assert cf_dict_get_int64(d, "missing")? is .None
+            assert d.retain_count()? >= 1i64
+        }
+    }
+}
