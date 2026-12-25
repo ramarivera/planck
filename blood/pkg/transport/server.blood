@@ -189,6 +189,12 @@ priv struct PendingHandshake {
     peer_caps: Vec<u8>,
 }
 
+@derive(Copy, Eq, Show)
+priv struct DrainingConn {
+    conn_id: u64,
+    close_at_ns: u64,
+}
+
 /// Live Planck v1 host listener accepting concurrent mTLS QUIC handshakes and producing
 /// independent bidirectional `Session` handles.
 pub linear struct Server {
@@ -211,6 +217,7 @@ pub linear struct Server {
     priv default_pacing: planck.transport_core.Pacing,
     priv default_hooks: DefaultHooks,
     priv pending: Vec<PendingHandshake>,
+    priv draining: Vec<DrainingConn>,
     priv rx_tmp: std.bytes.Bytes,
 }
 
@@ -261,6 +268,7 @@ pub fn listen(
             host_identity,
         },
         pending: [],
+        draining: [],
         rx_tmp: std.bytes.Bytes.with_capacity(4096u64),
     }
 }
@@ -299,6 +307,48 @@ priv fn Server.reject_conn(
     std.sync.Shared.with_mutex(s.hub) { mut h =>
         let _ = try h.server.close_conn(conn_id, planck.quic_mtls.ERR_APPLICATION_ERROR, reason)
         hub_forget_conn(mut h, conn_id)
+    }
+}
+
+/// Schedules a graceful post-FIN close so a rejected client reliably receives its
+/// `AuthResponse` / `Goodbye` stream frame before QUIC `CONNECTION_CLOSE` arrives.
+priv fn Server.drain_reject_conn(
+    mut s: Server,
+    conn_id: u64,
+    now_ns: u64,
+) {
+    s.draining.push(DrainingConn {
+        conn_id,
+        close_at_ns: std.u64.saturating_add(now_ns, 150_000_000u64),
+    })
+}
+
+priv fn Server.reap_draining(
+    mut s: Server,
+    now_ns: u64,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < s.draining.len() {
+        let d = s.draining[i]
+        let peer_closed = std.sync.Shared.with_mutex(s.hub) { mut h =>
+            hub_is_conn_closed(h, d.conn_id)
+        }
+        if peer_closed || now_ns >= d.close_at_ns {
+            std.sync.Shared.with_mutex(s.hub) { mut h =>
+                if !peer_closed {
+                    let _ = try h.server.close_conn(d.conn_id, planck.quic_mtls.ERR_APPLICATION_ERROR, "handshake rejected")
+                }
+                hub_forget_conn(mut h, d.conn_id)
+            }
+            let last = s.draining.len() - 1u64
+            if (try s.draining.pop()) is .Ok(tail) {
+                if i < last {
+                    s.draining[i] = tail
+                }
+            }
+            continue
+        }
+        i += 1u64
     }
 }
 
@@ -531,7 +581,7 @@ priv fn Server.step_pending<H: ServerHooks>(
                                 pin_proof: [0u8; 32],
                                 message: dec.message,
                             }), true)
-                            s.reject_conn(conn_id, "auth denied")
+                            s.drain_reject_conn(conn_id, now_ns)
                             return .Drop
                         }
                         let resp_id = if dec.identity.len() > 0u64 { dec.identity } else { s.host_identity.clone() }
@@ -650,7 +700,7 @@ priv fn Server.finish_session<H: ServerHooks>(
             reason: .ProtocolError,
             message: "pyrowave requires capabilities negotiation",
         }), true)
-        s.reject_conn(conn_id, "pyrowave requires capabilities")
+        s.drain_reject_conn(conn_id, planck.transport_core.mono_ns())
         fail .PyroWaveNeedsCaps
     }
 
@@ -868,6 +918,7 @@ pub fn Server.accept_with<H: ServerHooks>(
         if drv is .Err(e) { fail move e }
 
         let step_now = planck.transport_core.mono_ns()
+        s.reap_draining(step_now)
         s.admit_new_peers(step_now)
 
         let i: u64 = 0u64
@@ -937,12 +988,16 @@ pub fn Server.accept(
 pub fn Server.close(
     move s: Server,
 ) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let Server { hub, pending, .. } = move s
+    let Server { hub, pending, draining, .. } = move s
     std.sync.Shared.with_mutex(hub) { mut h =>
         h.shutting_down = true
         for p in pending {
             let _ = try h.server.close_conn(p.conn_id, planck.quic_mtls.ERR_NO_ERROR, "server shutdown")
             hub_forget_conn(mut h, p.conn_id)
+        }
+        for d in draining {
+            let _ = try h.server.close_conn(d.conn_id, planck.quic_mtls.ERR_NO_ERROR, "server shutdown")
+            hub_forget_conn(mut h, d.conn_id)
         }
     }
     std.sync.Shared.release_mutex_with(move hub) { move h => h.close() }

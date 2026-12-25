@@ -199,6 +199,7 @@ pub linear struct Session {
     priv clip_rx: Vec<ClipboardRxStream>,
     priv file_rx: Vec<FileRxStream>,
     priv pending_probe_done: Option<planck.wire.ProbeDone>,
+    priv probe_in_flight: bool,
 }
 
 priv fn session_from_init(move init: SessionInit) -> Session {
@@ -318,6 +319,7 @@ priv fn session_from_init(move init: SessionInit) -> Session {
         clip_rx: [],
         file_rx: [],
         pending_probe_done: .None,
+        probe_in_flight: false,
     }
 }
 
@@ -1051,12 +1053,7 @@ pub fn Session.send_probe_train(
     }
     let count = std.num.min(req.count, planck.wire.MAX_PROBE_COUNT)
     let max_plain = s.max_datagram - planck.transport_core.AEAD_OVERHEAD
-    let req_wire = req.size.to_u64()
-    let plain_len = if req_wire > planck.transport_core.AEAD_OVERHEAD {
-        std.num.min(req_wire - planck.transport_core.AEAD_OVERHEAD, max_plain)
-    } else {
-        planck.wire.PROBE_HEADER_LEN
-    }
+    let plain_len = std.num.min(req.size.to_u64(), max_plain)
     if plain_len < planck.wire.PROBE_HEADER_LEN {
         plain_len = planck.wire.PROBE_HEADER_LEN
     }
@@ -1116,34 +1113,62 @@ pub fn Session.probe(
     s.next_probe_train = s.next_probe_train.wrapping_add(1u32)
     if s.next_probe_train == 0u32 { s.next_probe_train = 1u32 }
     let train_id = s.next_probe_train
-    let size = if spec.size == 0u16 { s.max_datagram.to_u16() } else { spec.size }
-    s.probe_collector.begin(train_id, spec.count, size)
+    let wire_size = if spec.size == 0u16 { s.max_datagram.to_u16() } else { spec.size }
+    let plain_size = if wire_size.to_u64() > planck.transport_core.AEAD_OVERHEAD {
+        (wire_size.to_u64() - planck.transport_core.AEAD_OVERHEAD).to_u16()
+    } else {
+        planck.wire.PROBE_HEADER_LEN.to_u16()
+    }
+    s.probe_collector.begin(train_id, spec.count, wire_size)
     s.pending_probe_done = .None
+    s.probe_in_flight = true
     s.send_control(.ProbeRequest(planck.wire.ProbeRequest {
         train: train_id,
         count: spec.count,
-        size,
+        size: plain_size,
         rate_kbps: spec.rate_kbps,
-    }))?
+    })) catch {
+        e => {
+            s.probe_in_flight = false
+            fail move e
+        }
+    }
 
     let deadline = std.u64.saturating_add(planck.transport_core.mono_ns(), timeout_ms * 1_000_000u64)
     let noop = NoopHandler {}
     loop {
-        let _ = s.poll_media(mut noop)?
-        let _ = s.poll_control(mut noop, 2u64)?
+        let _ = s.poll_media(mut noop) catch {
+            e => {
+                s.probe_in_flight = false
+                fail move e
+            }
+        }
+        let _ = s.poll_control(mut noop, 2u64) catch {
+            e => {
+                s.probe_in_flight = false
+                fail move e
+            }
+        }
         if s.pending_probe_done is .Some(done) && done.train == train_id {
             s.pending_probe_done = .None
             // Drain any trailing in-flight probe packets briefly (5 ms)
             let tail_end = std.u64.saturating_add(planck.transport_core.mono_ns(), 5_000_000u64)
             while planck.transport_core.mono_ns() < tail_end {
-                let got = s.poll_media(mut noop)?
+                let got = s.poll_media(mut noop) catch {
+                    e => {
+                        s.probe_in_flight = false
+                        fail move e
+                    }
+                }
                 if got == 0u64 {
                     std.sys.Clock.sleep(std.time.millis(1i64))
                 }
             }
+            s.probe_in_flight = false
             return s.probe_collector.finish(done.sent, done.send_ns)
         }
         if planck.transport_core.mono_ns() >= deadline {
+            s.probe_in_flight = false
             fail .Timeout
         }
     }
@@ -1153,9 +1178,67 @@ pub fn Session.probe(
 // Media Bring-Up (`wait_media`) and Receive Loops (`poll_media`, `poll_control`, `pump`)
 // --------------------------------------------------------------------------
 
+/// Helper: pops at most one UDP datagram during `wait_media`, avoiding draining subsequent
+/// media frames into a no-op handler once `Pong` / initial `Ping` arrives.
+priv fn Session.wait_media_step(
+    mut s: Session,
+    mut one: planck.transport_core.UdpRecvBatch,
+) -> bool needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    let n = s.media_sock.recv_batch(mut one) catch { e => fail map_udp_err(move e) }
+    if n == 0u64 { return false }
+    let now_ns = planck.transport_core.mono_ns()
+    let off = one.packet_offset(0u64)
+    let plen = one.packet_len(0u64)
+    let .Some(from) = one.packet_addr(0u64) else { return true }
+    let raw = one.buf.view_range(off, off + plen)
+    s.packets_received += 1u64
+    s.bytes_received += plen
+    let dec = try s.opener.open_into_bytes(raw, mut s.rx_plain)
+    if dec is .Err(_) {
+        s.packets_bad_aead += 1u64
+        return true
+    }
+    if s.rx_plain.len() == 0u64 { return true }
+    let kind = s.rx_plain.view_range(0u64, 1u64)[0]
+    if s.role is .Host {
+        if s.remote_media is .None {
+            s.remote_media = .Some(from)
+        }
+        s.media_ready = true
+        if kind == planck.wire.KIND_PING {
+            let parsed = try planck.wire.Ping.parse(s.rx_plain.view_of())
+            if parsed is .Ok(p) {
+                let t2 = planck.transport_core.mono_ns().to_i64()
+                let pong = planck.wire.Pong { seq: p.seq, t0: p.t0, t1: now_ns.to_i64(), t2 }
+                pong.put(mut s.small_plain)
+                let _ = try s.send_datagram_now(s.small_plain[0..planck.wire.PONG_LEN])
+            }
+        }
+        return true
+    }
+    // Client side: wait for authenticated Pong (or any valid decrypted host datagram)
+    if kind == planck.wire.KIND_PONG {
+        let parsed = try planck.wire.Pong.parse(s.rx_plain.view_of())
+        if parsed is .Ok(p) {
+            let t3 = now_ns.to_i64()
+            s.clock.sample(p.t0, p.t1, p.t2, t3)
+            let rtt = (t3 - p.t0) - (p.t2 - p.t1)
+            if rtt >= 0i64 {
+                s.last_pong_seq = p.seq
+                s.last_pong_rtt_ns = rtt
+                s.has_pong = true
+            }
+            s.media_ready = true
+        }
+    }
+    true
+}
+
 /// Completes UDP media bring-up:
 /// - Client sends AEAD-sealed `Ping` every 20 ms until an authenticated `Pong` arrives.
 /// - Host waits for the first authenticated UDP packet, latches `remote_media`, and replies `Pong`.
+/// Reads strictly one datagram per step so frames transmitted immediately after bring-up remain
+/// queued in the socket buffer for the caller's `SessionHandler`.
 pub fn Session.wait_media(
     mut s: Session,
     timeout_ms: u64,
@@ -1163,7 +1246,7 @@ pub fn Session.wait_media(
     if s.media_ready { return }
     let deadline = std.u64.saturating_add(planck.transport_core.mono_ns(), timeout_ms * 1_000_000u64)
     let next_ping_ns: u64 = 0u64
-    let noop = NoopHandler {}
+    let one = planck.transport_core.UdpRecvBatch.new(1u64, 2048u64)
     loop {
         let now = planck.transport_core.mono_ns()
         if s.role is .Client {
@@ -1172,7 +1255,7 @@ pub fn Session.wait_media(
                 next_ping_ns = std.u64.saturating_add(now, WAIT_MEDIA_PING_INTERVAL_NS)
             }
         }
-        let got = s.poll_media(mut noop)?
+        let got = s.wait_media_step(mut one)?
         if s.media_ready {
             return
         }
@@ -1180,8 +1263,11 @@ pub fn Session.wait_media(
             fail .Timeout
         }
         // Pump QUIC control briefly so handshake ACKs/close frames keep flowing.
-        let _ = try s.control.drive_once(if got > 0u64 { 0u64 } else { 2u64 })
+        let _ = try s.control.drive_once(if got { 0u64 } else { 2u64 })
         if s.control.is_closed() {
+            // Check once more for an already-queued Pong before failing Closed
+            let _ = try s.wait_media_step(mut one)
+            if s.media_ready { return }
             fail .Closed
         }
     }
@@ -1257,7 +1343,8 @@ priv fn Session.handle_decrypted_datagram<H: SessionHandler>(
             let parsed = try planck.wire.ProbeHeader.parse(s.rx_plain.view_of())
             if parsed is .Ok(hdr) {
                 let wire_bytes = (plen + planck.transport_core.AEAD_OVERHEAD).to_u16()
-                s.probe_collector.record(hdr, wire_bytes, now_ns.to_i64(), s.clock)
+                let probe_ts = planck.transport_core.mono_ns().to_i64()
+                s.probe_collector.record(hdr, wire_bytes, probe_ts, s.clock)
             }
         }
         _ => ()
@@ -1462,16 +1549,16 @@ pub fn Session.poll_control<H: SessionHandler>(
     timeout_ms: u64,
 ) -> u64 needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     if s.closed { return 0u64 }
+    let closed_err: Option<Error> = .None
     let step: Result<(), Error> = try { s.control.drive_once(timeout_ms)?; .Ok(()) } catch { e => .Err(move e) }
     match move step {
         .Ok(()) => ()
         .Err(e) => {
             if e.is_closed() {
-                s.closed = true
-                s.close_reason = .Some(move e)
-                return 0u64
+                closed_err = .Some(move e)
+            } else {
+                fail move e
             }
-            fail move e
         }
     }
 
@@ -1607,6 +1694,16 @@ pub fn Session.poll_control<H: SessionHandler>(
         }
     }
 
+    if !s.closed {
+        if closed_err is .Some(ce) {
+            s.closed = true
+            s.close_reason = .Some(move ce)
+        } else if s.control.is_closed() {
+            s.closed = true
+            s.close_reason = .Some(.Closed)
+        }
+    }
+
     dispatched
 }
 
@@ -1646,7 +1743,7 @@ priv fn Session.dispatch_control_message<H: SessionHandler>(
         }
         .ProbeDone(done) => {
             s.pending_probe_done = .Some(done)
-            if s.probe_collector.is_active() && s.probe_collector.train_id() == done.train {
+            if !s.probe_in_flight && s.probe_collector.is_active() && s.probe_collector.train_id() == done.train {
                 let train = s.probe_collector.finish(done.sent, done.send_ns)
                 handler.on_probe_done(train)
             }
@@ -1685,6 +1782,7 @@ pub fn Session.close(
         let gb = try encode_control_frame(.Goodbye(planck.wire.Goodbye { reason, message: message.clone() }))
         if gb is .Ok(frame) {
             let _ = try s.control.stream_write_all(s.control_stream, frame.view_of(), true)
+            let _ = try s.control.drive_once(2u64)
         }
     }
     let Session { media_sock, sealer, opener, control, .. } = move s
