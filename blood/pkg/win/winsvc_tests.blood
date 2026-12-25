@@ -1,0 +1,414 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Tests for `planck.win` Windows Service supervisor, config migration, and
+/// upgrade-safe initialization (ports `supervisor_test.go`, `migrate_test.go`,
+/// and `install_test.go`).
+namespace planck.win
+
+priv fn test_sup_cfg() -> SupervisorConfig {
+    SupervisorConfig {
+        grace_ms: 5000u64,
+        min_backoff_ms: 1000u64,
+        max_backoff_ms: 8000u64,
+        stable_after_ms: 30000u64,
+        no_console_poll_ms: 2000u64,
+    }
+}
+
+test "supervisor restarts with exponential backoff and resets after stable run" {
+    let sup = SupervisorMachine.new(test_sup_cfg())
+    let now: u64 = 1000000u64
+    let wid: u64 = 1u64
+
+    let a0 = sup.start(now, .Some(1u32))
+    assert a0.len() == 1u64
+    assert a0[0u64] == .StartWorker { session: 1u32 }
+    sup.on_start_succeeded(wid, 1u32, now)
+
+    let wants: [u64; 5] = [1000u64, 2000u64, 4000u64, 8000u64, 8000u64]
+    for i in 0u64..5u64 {
+        let want = wants[i]
+        let ex = sup.on_worker_exited(wid, now)
+        assert ex.len() == 2u64
+        assert ex[0u64] == .CloseWorker { worker_id: wid }
+        assert ex[1u64] == .ScheduleRetry { delay_ms: want }
+
+        // Before timer expires, tick does nothing.
+        let early = sup.on_tick(now + want - 1u64, .Some(1u32))
+        assert early.is_empty()
+
+        now += want
+        let retry = sup.on_tick(now, .Some(1u32))
+        assert retry.len() == 1u64
+        assert retry[0u64] == .StartWorker { session: 1u32 }
+        wid += 1u64
+        sup.on_start_succeeded(wid, 1u32, now)
+    }
+
+    // After running for 1 minute (>= 30s stable_after), backoff resets to 1s.
+    now += 60000u64
+    let after_stable = sup.on_worker_exited(wid, now)
+    assert after_stable.len() == 2u64
+    assert after_stable[1u64] == .ScheduleRetry { delay_ms: 1000u64 }
+}
+
+test "supervisor follows console session changes and ignores same-session events" {
+    let sup = SupervisorMachine.new(test_sup_cfg())
+    let now: u64 = 1000000u64
+    let a0 = sup.start(now, .Some(1u32))
+    assert a0[0u64] == .StartWorker { session: 1u32 }
+    sup.on_start_succeeded(1u64, 1u32, now)
+
+    // Same-session event changes nothing.
+    let same = sup.on_event(.SessionChanged, now, .Some(1u32))
+    assert same.is_empty()
+    assert sup.active_worker_id() == .Some(1u64)
+
+    // Console moves to session 2: graceful stop (5s grace), close, start in session 2.
+    let moved = sup.on_event(.SessionChanged, now, .Some(2u32))
+    assert moved.len() == 3u64
+    assert moved[0u64] == .StopWorker { worker_id: 1u64, grace_ms: 5000u64 }
+    assert moved[1u64] == .CloseWorker { worker_id: 1u64 }
+    assert moved[2u64] == .StartWorker { session: 2u32 }
+    sup.on_start_succeeded(2u64, 2u32, now)
+    assert sup.active_session() == .Some(2u32)
+}
+
+test "supervisor waits for console session and starts immediately on SessionChanged" {
+    let sup = SupervisorMachine.new(test_sup_cfg())
+    let now: u64 = 1000000u64
+    let a0 = sup.start(now, .None)
+    assert a0.len() == 1u64
+    assert a0[0u64] == .ScheduleRetry { delay_ms: 2000u64 }
+
+    now += 2000u64
+    let a1 = sup.on_tick(now, .None)
+    assert a1.len() == 1u64
+    assert a1[0u64] == .ScheduleRetry { delay_ms: 2000u64 }
+
+    let connected = sup.on_event(.SessionChanged, now, .Some(3u32))
+    assert connected.len() == 1u64
+    assert connected[0u64] == .StartWorker { session: 3u32 }
+}
+
+test "supervisor retries failed start with backoff" {
+    let sup = SupervisorMachine.new(test_sup_cfg())
+    let now: u64 = 1000000u64
+    let a0 = sup.start(now, .Some(1u32))
+    assert a0[0u64] == .StartWorker { session: 1u32 }
+
+    let f1 = sup.on_start_failed(now)
+    assert f1[0u64] == .ScheduleRetry { delay_ms: 1000u64 }
+
+    now += 1000u64
+    let r1 = sup.on_tick(now, .Some(1u32))
+    assert r1[0u64] == .StartWorker { session: 1u32 }
+    let f2 = sup.on_start_failed(now)
+    assert f2[0u64] == .ScheduleRetry { delay_ms: 2000u64 }
+
+    now += 2000u64
+    let r2 = sup.on_tick(now, .Some(1u32))
+    assert r2[0u64] == .StartWorker { session: 1u32 }
+    sup.on_start_succeeded(1u64, 1u32, now)
+    assert sup.active_worker_id() == .Some(1u64)
+}
+
+test "supervisor stops worker on shutdown and closes every worker exactly once" {
+    let sup = SupervisorMachine.new(test_sup_cfg())
+    let now: u64 = 1000000u64
+    let closes: Map<u64, u64> = Map.new()
+
+    let _ = sup.start(now, .Some(1u32))
+    sup.on_start_succeeded(1u64, 1u32, now)
+    closes.insert(1u64, 0u64)
+
+    let delays: [u64; 3] = [1000u64, 2000u64, 4000u64]
+    let cur_id: u64 = 1u64
+    for i in 0u64..3u64 {
+        let ex = sup.on_worker_exited(cur_id, now)
+        for act in ex {
+            if act is .CloseWorker { worker_id } {
+                closes.insert(worker_id, (closes.lookup(worker_id) ?? 0u64) + 1u64)
+            }
+        }
+        now += delays[i]
+        let _ = sup.on_tick(now, .Some(1u32))
+        cur_id += 1u64
+        sup.on_start_succeeded(cur_id, 1u32, now)
+        closes.insert(cur_id, 0u64)
+    }
+
+    let mv = sup.on_event(.SessionChanged, now, .Some(2u32))
+    for act in mv {
+        if act is .CloseWorker { worker_id } {
+            closes.insert(worker_id, (closes.lookup(worker_id) ?? 0u64) + 1u64)
+        }
+    }
+    cur_id += 1u64
+    sup.on_start_succeeded(cur_id, 2u32, now)
+    closes.insert(cur_id, 0u64)
+
+    let sd = sup.shutdown()
+    let saw_stop = false
+    for act in sd {
+        if act is .StopWorker { worker_id, grace_ms } {
+            assert worker_id == cur_id
+            assert grace_ms == 5000u64
+            saw_stop = true
+        }
+        if act is .CloseWorker { worker_id } {
+            closes.insert(worker_id, (closes.lookup(worker_id) ?? 0u64) + 1u64)
+        }
+    }
+    assert saw_stop
+    assert sup.is_stopped()
+    assert sup.on_tick(now + 10000u64, .Some(2u32)).is_empty()
+
+    for id in 1u64..=cur_id {
+        assert (closes.lookup(id) ?? 0u64) == 1u64
+    }
+}
+
+test "winsvc UTF-16 env block and session event filter" {
+    assert is_console_session_change_event(WTS_CONSOLE_CONNECT)
+    assert is_console_session_change_event(WTS_CONSOLE_DISCONNECT)
+    assert is_console_session_change_event(WTS_SESSION_LOGON)
+    assert is_console_session_change_event(WTS_SESSION_LOGOFF)
+    assert !is_console_session_change_event(0x7u32)
+
+    let block = encode_utf16_env_block(["A=1", "B=2"])
+    // "A=1\0B=2\0\0" => 9 u16 code units
+    assert block.len() == 9u64
+    assert block[0u64] == 65u16
+    assert block[3u64] == 0u16
+    assert block[4u64] == 66u16
+    assert block[7u64] == 0u16
+    assert block[8u64] == 0u16
+}
+
+priv fn write_file_str(path: str, content: str) needs { std.sys.Fs } {
+    let parent = try { std.path.parent(path)? } catch { NotFound => "" }
+    if !parent.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+    }
+    let b: [u8] = content
+    let v: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() {
+        v.push(b[i])
+    }
+    let _ = try { std.sys.Fs.write(path, move v)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn read_file_str(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+}
+
+test "migrate_config copies host files, rewrites identity paths, preserves source (ports migrate_test.go)" {
+    provide { std.sys.MemFs, Native } {
+        let from = "/tmp/test/user/planck"
+        let to = "/tmp/test/ProgramData/Planck/host"
+        let host_json = "{\"hostID\":\"abc\",\"name\":\"bigboi\",\"controlPort\":47801,\"certPath\":\"$from/host-cert.pem\",\"keyPath\":\"$from/host-key.pem\"}"
+        write_file_str(std.path.join(from, "host.json"), host_json)
+        write_file_str(std.path.join(from, "host-cert.pem"), "CERT")
+        write_file_str(std.path.join(from, "host-key.pem"), "KEY")
+        write_file_str(std.path.join(from, "paired-clients.json"), "{\"clients\":[]}")
+        write_file_str(std.path.join(from, "client.json"), "{}")
+
+        let m = try { migrate_config_no_lock(from, to)? } catch {
+            Error { detail, .. } => {
+                assert false, "migrate failed: $detail"
+                Migration { copied: [], kept: [], missing: [] }
+            }
+        }
+        assert m.copied == host_files()
+        assert m.kept.is_empty()
+        assert m.missing.is_empty()
+
+        let moved_json = read_file_str(std.path.join(to, "host.json"))
+        let c = std.json.Cursor.new(moved_json)
+        assert (try { c.opt_str("certPath")? } catch { std.json.Bad { .. } => .None }) == .Some("$to/host-cert.pem")
+        assert (try { c.opt_str("keyPath")? } catch { std.json.Bad { .. } => .None }) == .Some("$to/host-key.pem")
+        assert (try { c.opt_str("hostID")? } catch { std.json.Bad { .. } => .None }) == .Some("abc")
+        assert (try { c.opt_str("name")? } catch { std.json.Bad { .. } => .None }) == .Some("bigboi")
+        assert (try { c.opt_u64("controlPort")? } catch { std.json.Bad { .. } => .None }) == .Some(47801u64)
+
+        assert read_file_str(std.path.join(to, "host-key.pem")) == "KEY"
+        let has_client = try { std.sys.Fs.exists(std.path.join(to, "client.json"))? } catch { std.sys.IoError { .. } => true }
+        assert !has_client
+        assert read_file_str(std.path.join(from, "host.json")) == host_json
+    }
+}
+
+test "migrate_config never overwrites existing files and handles absent source" {
+    provide { std.sys.MemFs, Native } {
+        let from = "/tmp/m2/from"
+        let to = "/tmp/m2/to"
+        write_file_str(std.path.join(from, "host-key.pem"), "OLD KEY")
+        write_file_str(std.path.join(from, "paired-clients.json"), "OLD")
+        write_file_str(std.path.join(to, "host-key.pem"), "SERVICE KEY")
+
+        let m = try { migrate_config_no_lock(from, to)? } catch {
+            Error { .. } => Migration { copied: [], kept: [], missing: [] }
+        }
+        assert m.kept == ["host-key.pem"]
+        assert m.copied == ["paired-clients.json"]
+        assert m.missing == ["host.json", "host-cert.pem"]
+        assert read_file_str(std.path.join(to, "host-key.pem")) == "SERVICE KEY"
+
+        let again = try { migrate_config_no_lock(from, to)? } catch {
+            Error { .. } => Migration { copied: [], kept: [], missing: [] }
+        }
+        assert again.copied.is_empty()
+        assert again.kept.len() == 2u64
+
+        // Absent source still creates target directory and reports all missing.
+        let to_empty = "/tmp/m3/host"
+        let m3 = try { migrate_config_no_lock("/tmp/m3/absent", to_empty)? } catch {
+            Error { .. } => Migration { copied: [], kept: [], missing: [] }
+        }
+        assert m3.missing == host_files()
+        assert m3.copied.is_empty()
+        let exists_to = try { std.sys.Fs.exists(to_empty)? } catch { std.sys.IoError { .. } => false }
+        assert exists_to
+    }
+}
+
+test "move_paths keeps outside locations and rejects malformed or relative paths" {
+    let from = "/root/home/planck"
+    let to = "/root/srv/planck"
+    let cert = "/root/elsewhere/cert.pem"
+    let key = "/root/home/planck-old/key.pem"
+    let input = "{\"certPath\":\"$cert\",\"keyPath\":\"$key\"}"
+    let res = try { move_paths(input, from, to)? } catch {
+        Error { .. } => MovePathsResult { data: [], cert_rel: "", key_rel: "", outside: [] }
+    }
+    assert std.text.from_utf8_lossy(res.data.view_of()) == input
+    assert res.cert_rel.is_empty()
+    assert res.key_rel.is_empty()
+    assert res.outside == [cert, key]
+
+    let bad_json = try {
+        let _ = move_paths("not json", from, to)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert bad_json
+
+    let rel_path = try {
+        let _ = move_paths("{\"certPath\":\"identity/cert.pem\"}", from, to)?
+        false
+    } catch {
+        Error { .. } => true
+    }
+    assert rel_path
+}
+
+test "migrate_config custom, nested, missing, and outside identity files" {
+    provide { std.sys.MemFs, Native } {
+        // Custom identity names
+        let f1 = "/tmp/c1/from"
+        let t1 = "/tmp/c1/host"
+        write_file_str(std.path.join(f1, "host.json"), "{\"hostID\":\"abc\",\"certPath\":\"$f1/custom-cert.pem\",\"keyPath\":\"$f1/custom-key.pem\"}")
+        write_file_str(std.path.join(f1, "custom-cert.pem"), "CERT")
+        write_file_str(std.path.join(f1, "custom-key.pem"), "KEY")
+        let m1 = try { migrate_config_no_lock(f1, t1)? } catch {
+            Error { .. } => Migration { copied: [], kept: [], missing: [] }
+        }
+        assert m1.copied == ["host.json", "custom-cert.pem", "custom-key.pem"]
+        assert m1.missing == ["paired-clients.json"]
+        assert read_file_str(std.path.join(t1, "custom-cert.pem")) == "CERT"
+        assert read_file_str(std.path.join(t1, "custom-key.pem")) == "KEY"
+
+        // Missing identity file leaves destination untouched
+        let f2 = "/tmp/c2/from"
+        let t2 = "/tmp/c2/host"
+        write_file_str(std.path.join(f2, "host.json"), "{\"certPath\":\"$f2/custom-cert.pem\",\"keyPath\":\"$f2/custom-key.pem\"}")
+        write_file_str(std.path.join(f2, "custom-cert.pem"), "CERT")
+        write_file_str(std.path.join(f2, "paired-clients.json"), "{}")
+        let err_msg = try {
+            let _ = migrate_config_no_lock(f2, t2)?
+            ""
+        } catch {
+            Error { detail, .. } => detail
+        }
+        assert err_msg.contains("custom-key.pem")
+        let t2_exists = try { std.sys.Fs.exists(t2)? } catch { std.sys.IoError { .. } => true }
+        assert !t2_exists
+
+        // Nested identity files
+        let f3 = "/tmp/c3/from"
+        let t3 = "/tmp/c3/host"
+        write_file_str(std.path.join(f3, "host.json"), "{\"hostID\":\"abc\",\"certPath\":\"$f3/identity/cert.pem\",\"keyPath\":\"$f3/identity/key.pem\"}")
+        write_file_str(std.path.join(f3, "identity/cert.pem"), "CERT")
+        write_file_str(std.path.join(f3, "identity/key.pem"), "KEY")
+        let m3 = try { migrate_config_no_lock(f3, t3)? } catch {
+            Error { .. } => Migration { copied: [], kept: [], missing: [] }
+        }
+        assert m3.copied == ["host.json", "identity/cert.pem", "identity/key.pem"]
+        assert read_file_str(std.path.join(t3, "identity/cert.pem")) == "CERT"
+        assert read_file_str(std.path.join(t3, "identity/key.pem")) == "KEY"
+
+        // Outside identity: missing fails with destination untouched; present keeps host.json verbatim
+        let f4 = "/tmp/c4/from"
+        let ext = "/tmp/c4/elsewhere"
+        let t4 = "/tmp/c4/host"
+        let hj4 = "{\"hostID\":\"abc\",\"certPath\":\"$ext/cert.pem\",\"keyPath\":\"$ext/key.pem\"}"
+        write_file_str(std.path.join(f4, "host.json"), hj4)
+        write_file_str(std.path.join(ext, "cert.pem"), "CERT")
+        let err4 = try {
+            let _ = migrate_config_no_lock(f4, t4)?
+            ""
+        } catch {
+            Error { detail, .. } => detail
+        }
+        assert err4.contains("key.pem")
+        let t4_exists = try { std.sys.Fs.exists(t4)? } catch { std.sys.IoError { .. } => true }
+        assert !t4_exists
+
+        write_file_str(std.path.join(ext, "key.pem"), "KEY")
+        let _ = try { migrate_config_no_lock(f4, t4)? } catch {
+            Error { .. } => {
+                assert false
+                Migration { copied: [], kept: [], missing: [] }
+            }
+        }
+        assert read_file_str(std.path.join(t4, "host.json")) == hj4
+    }
+}
+
+test "service upgrade ignores user profile when host.json exists (ports install_test.go)" {
+    provide { std.sys.MemFs, Native } {
+        let from = "/tmp/upg/from"
+        let to = "/tmp/upg/to"
+        write_file_str(std.path.join(from, "host.json"), "invalid")
+        write_file_str(std.path.join(from, "paired-clients.json"), "other user")
+        write_file_str(std.path.join(to, "host.json"), "existing")
+
+        let ok = try {
+            init_config_no_lock(from, to)?
+            true
+        } catch {
+            Error { .. } => false
+        }
+        assert ok
+        assert read_file_str(std.path.join(to, "host.json")) == "existing"
+        let has_paired = try { std.sys.Fs.exists(std.path.join(to, "paired-clients.json"))? } catch { std.sys.IoError { .. } => true }
+        assert !has_paired
+    }
+}
+
+test "query_service on non-Windows returns not installed and not running" {
+    provide { Native } {
+        if !is_windows() {
+            let st = try { query_service(SERVICE_NAME)? } catch {
+                Error { .. } => ServiceState { installed: true, running: true }
+            }
+            assert !st.installed
+            assert !st.running
+        }
+    }
+}

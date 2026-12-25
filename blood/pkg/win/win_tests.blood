@@ -1,0 +1,177 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Tests for `planck.win` core COM/DXGI/D3D11/desktop/SDR-white/thread helpers
+/// and non-Windows C11 stub contracts.
+namespace planck.win
+
+test "HResult classification and hex formatting" {
+    assert S_OK.succeeded()
+    assert !S_OK.failed()
+    assert S_FALSE.succeeded()
+    assert DXGI_ERROR_ACCESS_LOST.failed()
+    assert DXGI_ERROR_WAIT_TIMEOUT.failed()
+    assert E_ACCESSDENIED.failed()
+    assert DXGI_ERROR_ACCESS_LOST.hex() == "HRESULT 0x887a0026"
+    assert S_OK.hex() == "HRESULT 0x00000000"
+}
+
+test "Guid formatting, parsing, and mixed-endian binary round-trip" {
+    let g = IID_IDXGIFACTORY1
+    let s = g.to_braced_string()
+    assert s == "{770aae78-f26f-4dba-a829-253c83d1b387}"
+
+    let parsed = try { Guid.from_string(s)? } catch { Error { .. } => Guid.zero() }
+    assert parsed == g
+
+    let unbraced = try { Guid.from_string("770AAE78-F26F-4DBA-A829-253C83D1B387")? } catch { Error { .. } => Guid.zero() }
+    assert unbraced == g
+
+    let buf = std.bytes.Bytes.new()
+    g.encode_le(mut buf)
+    assert buf.len() == 16u64
+    let decoded = try { Guid.decode_le(buf.view_of())? } catch { Error { .. } => Guid.zero() }
+    assert decoded == g
+
+    let bad = try {
+        let _ = Guid.from_string("not-a-guid")?
+        false
+    } catch {
+        Error { kind, .. } => kind is .Malformed
+    }
+    assert bad
+}
+
+test "LuidPair round-trip including signed high part" {
+    let luid = planck.gpu.Luid.new(0xf123456789abcdefu64)
+    let pair = LuidPair.from_luid(luid)
+    assert pair.low == 0x89abcdefu32
+    assert pair.to_luid() == luid
+}
+
+test "SDR white level nits conversion" {
+    assert sdr_white_level_nits(0u32) == 80.0
+    assert sdr_white_level_nits(1000u32) == 80.0
+    assert sdr_white_level_nits(2500u32) == 200.0
+    assert sdr_white_level_nits(3000u32) == 240.0
+}
+
+test "EcoQoS power throttling opt-out state verification (ports thread_test.go)" {
+    let opted_out = PowerThrottlingState {
+        control_mask: POWER_THROTTLING_OPT_OUT,
+        state_mask: 0u32,
+    }
+    assert is_power_throttling_disabled(opted_out)
+
+    let still_throttled = PowerThrottlingState {
+        control_mask: POWER_THROTTLING_OPT_OUT,
+        state_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    }
+    assert !is_power_throttled_ok(still_throttled)
+
+    let partial_control = PowerThrottlingState {
+        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        state_mask: 0u32,
+    }
+    assert !is_power_throttling_disabled(partial_control)
+}
+
+priv fn is_power_throttled_ok(st: PowerThrottlingState) -> bool {
+    is_power_throttling_disabled(st)
+}
+
+test "animator frame RGB progression" {
+    assert animator_frame_rgb(0u32) == (0u8, 0u8, 0u8)
+    assert animator_frame_rgb(1u32) == (37u8, 91u8, 13u8)
+    assert animator_frame_rgb(10u32) == (114u8, 142u8, 130u8)
+}
+
+test "sync desktop never leaks or closes active handle (ports desktop_windows_test.go)" {
+    let tracker = DesktopSyncTracker.new()
+    let open: Map<u64, str> = Map.new()
+    let thread_cur: Map<u32, u64> = Map.new()
+    thread_cur.insert(1u32, 1000u64)
+    thread_cur.insert(2u32, 1000u64)
+    let next_handle: u64 = 0u64
+
+    for i in 0u64..40u64 {
+        let input_name = if (i % 3u64) == 1u64 { "Winlogon" } else { "Default" }
+        let tid: u32 = (1u64 + (i % 2u64)).to_u32()
+
+        next_handle += 1u64
+        let h = next_handle
+        open.insert(h, input_name.clone())
+
+        let cur = thread_cur.lookup(tid) ?? 0u64
+        let cur_name = if cur >= 1000u64 { "Default" } else { open.lookup(cur) ?? "" }
+
+        let dec = tracker.decide(tid, h, input_name.clone(), cur, cur_name)
+        match dec {
+            .CloseNew { handle } => {
+                // Must never close a handle any thread is currently on, nor double-close.
+                assert (thread_cur.lookup(1u32) ?? 0u64) != handle
+                assert (thread_cur.lookup(2u32) ?? 0u64) != handle
+                assert open.remove(handle) is .Some(_)
+            }
+            .Switched { close_old } => {
+                thread_cur.insert(tid, h)
+                if close_old is .Some(old_h) {
+                    assert (thread_cur.lookup(1u32) ?? 0u64) != old_h
+                    assert (thread_cur.lookup(2u32) ?? 0u64) != old_h
+                    assert open.remove(old_h) is .Some(_)
+                }
+            }
+        }
+
+        let after_h = thread_cur.lookup(tid) ?? 0u64
+        let after_name = if after_h >= 1000u64 { "Default" } else { open.lookup(after_h) ?? "" }
+        assert after_name == input_name
+        assert open.len() <= 2u64
+    }
+}
+
+test "non-Windows stub returns UnsupportedPlatform cleanly" {
+    provide { Native } {
+        if !is_windows() {
+            let fac_err = try {
+                let _ = create_factory()?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert fac_err
+
+            let boost_err = try {
+                let _ = boost_thread("Games")?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert boost_err
+
+            let eco_err = try {
+                disable_power_throttling()?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert eco_err
+
+            let sdr_err = try {
+                let _ = sdr_white_nits("\\\\.\\DISPLAY1")?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert sdr_err
+
+            let anim_err = try {
+                let _ = animator_start(0i32, 0i32, 96i32)?
+                false
+            } catch {
+                Error { kind, .. } => kind is .UnsupportedPlatform
+            }
+            assert anim_err
+        }
+    }
+}

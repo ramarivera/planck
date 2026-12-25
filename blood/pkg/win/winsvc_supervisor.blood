@@ -1,0 +1,367 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Windows Service (`winsvc`) supervisor state machine, SCM queries, and
+/// console-session environment encoding ported from `internal/winsvc/`.
+namespace planck.win
+
+/// Windows service name installed by Planck's Windows installer.
+pub const SERVICE_NAME: str = "PlanckHost"
+
+/// Environment variable carrying the named manual-reset stop event handle.
+pub const STOP_EVENT_ENV: str = "PLANCK_HOST_STOP_EVENT"
+
+/// SDDL granting full control to LocalSystem (SY) and Administrators (BA) only,
+/// inherited by children, protected from parent inheritance.
+pub const SERVICE_DIR_SDDL: str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+
+/// Returned by `WTSGetActiveConsoleSessionId` when no physical console session is active.
+pub const NO_CONSOLE_SESSION: u32 = 0xffffffffu32
+
+// WTS session change notification codes (`SERVICE_CONTROL_SESSIONCHANGE`).
+pub const WTS_CONSOLE_CONNECT: u32 = 0x1u32
+pub const WTS_CONSOLE_DISCONNECT: u32 = 0x2u32
+pub const WTS_SESSION_LOGON: u32 = 0x5u32
+pub const WTS_SESSION_LOGOFF: u32 = 0x6u32
+
+/// Reports whether a `SERVICE_CONTROL_SESSIONCHANGE` event type can move the
+/// physical console to another session (`service_windows.go`).
+pub fn is_console_session_change_event(event_type: u32) -> bool {
+    event_type == WTS_CONSOLE_CONNECT
+        || event_type == WTS_CONSOLE_DISCONNECT
+        || event_type == WTS_SESSION_LOGON
+        || event_type == WTS_SESSION_LOGOFF
+}
+
+/// Installation and running status of a Windows service.
+@derive(Copy, Eq, Show)
+pub struct ServiceState {
+    pub installed: bool,
+    pub running: bool,
+}
+
+/// Queries the Windows Service Control Manager for `name`.
+/// On non-Windows hosts returns `ServiceState { installed: false, running: false }`
+/// matching `service_other.go`.
+pub fn query_service(name: str) -> ServiceState needs { Native } fails { Error } {
+    if !is_windows() {
+        return ServiceState { installed: false, running: false }
+    }
+    let inst: i32 = 0i32
+    let run: i32 = 0i32
+    let we: u32 = 0u32
+    let rc = Native.svc_query(name, mut inst, mut run, mut we)
+    if rc != 0i32 {
+        fail shim_error(rc, we, "QueryService")
+    }
+    ServiceState { installed: inst != 0i32, running: run != 0i32 }
+}
+
+/// Reports whether the current process is running as a Windows service (session 0).
+pub fn is_service() -> bool needs { Native } fails { Error } {
+    if !is_windows() {
+        return false
+    }
+    let flag: i32 = 0i32
+    let we: u32 = 0u32
+    let rc = Native.svc_is_service(mut flag, mut we)
+    if rc != 0i32 {
+        fail shim_error(rc, we, "IsService")
+    }
+    flag != 0i32
+}
+
+/// Returns the active physical console session ID, or `.None` when no session is attached.
+pub fn active_console_session() -> Option<u32> needs { Native } fails { Error } {
+    let sid: u32 = NO_CONSOLE_SESSION
+    let has: i32 = 0i32
+    let rc = Native.svc_console_session(mut sid, mut has)
+    if rc != 0i32 {
+        fail shim_error(rc, 0u32, "ConsoleSession")
+    }
+    if has == 0i32 || sid == NO_CONSOLE_SESSION {
+        return .None
+    }
+    .Some(sid)
+}
+
+/// Encodes `env` (`KEY=VALUE` entries) as a Windows `CreateProcessAsUser`
+/// Unicode environment block: NUL-separated UTF-16LE code units terminated by
+/// an extra NUL. Entries containing embedded NUL bytes are skipped (`launch_windows.go`).
+pub fn encode_utf16_env_block(env: [str]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for kv in env {
+        let bytes: [u8] = kv
+        let has_nul = false
+        for i in 0u64..bytes.len() {
+            if bytes[i] == 0u8 {
+                has_nul = true
+                break
+            }
+        }
+        if has_nul {
+            continue
+        }
+        for cp in kv.chars() {
+            if cp <= 0xffffu32 {
+                out.push(cp.to_u16())
+            } else {
+                let v = cp - 0x10000u32
+                out.push((0xd800u32 | (v >> 10u32)).to_u16())
+                out.push((0xdc00u32 | (v & 0x3ffu32)).to_u16())
+            }
+        }
+        out.push(0u16)
+    }
+    out.push(0u16)
+    out
+}
+
+/// Event reported by the Windows Service Control Manager.
+@derive(Copy, Eq, Show)
+pub enum SupervisorEvent {
+    SessionChanged,
+}
+
+/// Timing configuration for `SupervisorMachine` (milliseconds, matching `winsvc.NewSupervisor`).
+@derive(Copy, Eq, Show)
+pub struct SupervisorConfig {
+    pub grace_ms: u64 = 5000u64,
+    pub min_backoff_ms: u64 = 1000u64,
+    pub max_backoff_ms: u64 = 30000u64,
+    pub stable_after_ms: u64 = 30000u64,
+    pub no_console_poll_ms: u64 = 2000u64,
+}
+
+pub fn SupervisorConfig.default() -> SupervisorConfig {
+    SupervisorConfig {}
+}
+
+/// Concrete effect requested by `SupervisorMachine` on each transition.
+@derive(Copy, Eq, Show)
+pub enum SupervisorAction {
+    /// Start a worker in Windows console session `session`.
+    StartWorker { session: u32 },
+    /// Gracefully stop worker `worker_id` with `grace_ms` timeout.
+    StopWorker { worker_id: u64, grace_ms: u64 },
+    /// Release worker `worker_id`'s OS handles (guaranteed exactly once per started worker).
+    CloseWorker { worker_id: u64 },
+    /// Arm retry/poll timer firing after `delay_ms` (at `now_ms + delay_ms`).
+    ScheduleRetry { delay_ms: u64 },
+}
+
+@derive(Copy, Eq, Show)
+priv struct ActiveWorker {
+    id: u64,
+    session: u32,
+    started_ms: u64,
+}
+
+/// Platform-neutral state machine for the Windows service worker supervisor
+/// (ported from `internal/winsvc/supervisor.go`).
+///
+/// Guarantees:
+/// - Restarts exiting or failed-to-start workers with exponential backoff
+///   doubling from `min_backoff_ms` up to `max_backoff_ms`, resetting when a
+///   worker stayed alive for at least `stable_after_ms`.
+/// - Follows the physical console session on `SessionChanged`, ignoring
+///   events that leave the console on the worker's current session.
+/// - Polls every `no_console_poll_ms` while no console session exists, and
+///   starts immediately when `SessionChanged` reports a session.
+/// - Stops any running worker gracefully on shutdown and emits `CloseWorker`
+///   exactly once for every worker ever started.
+pub struct SupervisorMachine {
+    pub cfg: SupervisorConfig,
+    priv worker: Option<ActiveWorker>,
+    priv backoff_ms: u64,
+    priv retry_at_ms: Option<u64>,
+    priv last_lost: bool,
+    priv stopped: bool,
+}
+
+pub fn SupervisorMachine.new(cfg: SupervisorConfig) -> SupervisorMachine {
+    SupervisorMachine {
+        cfg,
+        worker: .None,
+        backoff_ms: cfg.min_backoff_ms,
+        retry_at_ms: .None,
+        last_lost: false,
+        stopped: false,
+    }
+}
+
+pub fn SupervisorMachine.active_worker_id(m: SupervisorMachine) -> Option<u64> {
+    match m.worker {
+        .Some(w) => .Some(w.id)
+        .None => .None
+    }
+}
+
+pub fn SupervisorMachine.active_session(m: SupervisorMachine) -> Option<u32> {
+    match m.worker {
+        .Some(w) => .Some(w.session)
+        .None => .None
+    }
+}
+
+pub fn SupervisorMachine.retry_at(m: SupervisorMachine) -> Option<u64> {
+    m.retry_at_ms
+}
+
+pub fn SupervisorMachine.is_stopped(m: SupervisorMachine) -> bool {
+    m.stopped
+}
+
+priv fn SupervisorMachine.plan_start(
+    mut m: SupervisorMachine,
+    now_ms: u64,
+    console_session: Option<u32>,
+    mut out: Vec<SupervisorAction>,
+) {
+    m.retry_at_ms = .None
+    if m.stopped {
+        return
+    }
+    match console_session {
+        .None => {
+            m.last_lost = true
+            m.retry_at_ms = .Some(now_ms + m.cfg.no_console_poll_ms)
+            out.push(.ScheduleRetry { delay_ms: m.cfg.no_console_poll_ms })
+        }
+        .Some(sid) => {
+            m.last_lost = false
+            out.push(.StartWorker { session: sid })
+        }
+    }
+}
+
+priv fn SupervisorMachine.plan_stop_active(mut m: SupervisorMachine, mut out: Vec<SupervisorAction>) {
+    if m.worker is .Some(w) {
+        out.push(.StopWorker { worker_id: w.id, grace_ms: m.cfg.grace_ms })
+        out.push(.CloseWorker { worker_id: w.id })
+        m.worker = .None
+    }
+}
+
+/// Runs the initial supervisor start step.
+pub fn SupervisorMachine.start(
+    mut m: SupervisorMachine,
+    now_ms: u64,
+    console_session: Option<u32>,
+) -> Vec<SupervisorAction> {
+    let out: Vec<SupervisorAction> = []
+    m.plan_start(now_ms, console_session, mut out)
+    out
+}
+
+/// Records that the requested `StartWorker` succeeded with `worker_id` in `session`.
+pub fn SupervisorMachine.on_start_succeeded(
+    mut m: SupervisorMachine,
+    worker_id: u64,
+    session: u32,
+    now_ms: u64,
+) {
+    m.worker = .Some(ActiveWorker { id: worker_id, session, started_ms: now_ms })
+    m.retry_at_ms = .None
+}
+
+/// Records that the requested `StartWorker` failed, scheduling a backoff retry.
+pub fn SupervisorMachine.on_start_failed(
+    mut m: SupervisorMachine,
+    now_ms: u64,
+) -> Vec<SupervisorAction> {
+    let out: Vec<SupervisorAction> = []
+    if m.stopped {
+        return out
+    }
+    let delay = m.backoff_ms
+    m.retry_at_ms = .Some(now_ms + delay)
+    m.backoff_ms = std.num.min(m.backoff_ms * 2u64, m.cfg.max_backoff_ms)
+    out.push(.ScheduleRetry { delay_ms: delay })
+    out
+}
+
+/// Handles exit of the currently active worker.
+pub fn SupervisorMachine.on_worker_exited(
+    mut m: SupervisorMachine,
+    worker_id: u64,
+    now_ms: u64,
+) -> Vec<SupervisorAction> {
+    let out: Vec<SupervisorAction> = []
+    let w = match m.worker {
+        .Some(active) => active
+        .None => return out
+    }
+    if w.id != worker_id {
+        return out
+    }
+    let ran = if now_ms >= w.started_ms { now_ms - w.started_ms } else { 0u64 }
+    m.worker = .None
+    out.push(.CloseWorker { worker_id: w.id })
+    if m.stopped {
+        return out
+    }
+    if ran >= m.cfg.stable_after_ms {
+        m.backoff_ms = m.cfg.min_backoff_ms
+    }
+    let delay = m.backoff_ms
+    m.retry_at_ms = .Some(now_ms + delay)
+    m.backoff_ms = std.num.min(m.backoff_ms * 2u64, m.cfg.max_backoff_ms)
+    out.push(.ScheduleRetry { delay_ms: delay })
+    out
+}
+
+/// Handles an SCM event (`SessionChanged`).
+pub fn SupervisorMachine.on_event(
+    mut m: SupervisorMachine,
+    ev: SupervisorEvent,
+    now_ms: u64,
+    console_session: Option<u32>,
+) -> Vec<SupervisorAction> {
+    let out: Vec<SupervisorAction> = []
+    if m.stopped {
+        return out
+    }
+    match ev {
+        .SessionChanged => {
+            if m.worker is .Some(w) {
+                if console_session is .Some(sid) {
+                    if sid == w.session {
+                        return out
+                    }
+                }
+            }
+            m.plan_stop_active(mut out)
+            m.backoff_ms = m.cfg.min_backoff_ms
+            m.plan_start(now_ms, console_session, mut out)
+        }
+    }
+    out
+}
+
+/// Fires the pending retry/poll timer if `now_ms` has reached `retry_at_ms`.
+pub fn SupervisorMachine.on_tick(
+    mut m: SupervisorMachine,
+    now_ms: u64,
+    console_session: Option<u32>,
+) -> Vec<SupervisorAction> {
+    let out: Vec<SupervisorAction> = []
+    if m.stopped {
+        return out
+    }
+    if m.retry_at_ms is .Some(due) {
+        if now_ms >= due {
+            m.plan_start(now_ms, console_session, mut out)
+        }
+    }
+    out
+}
+
+/// Shuts down the supervisor, stopping and closing any active worker.
+pub fn SupervisorMachine.shutdown(mut m: SupervisorMachine) -> Vec<SupervisorAction> {
+    let out: Vec<SupervisorAction> = []
+    m.stopped = true
+    m.retry_at_ms = .None
+    m.plan_stop_active(mut out)
+    out
+}
