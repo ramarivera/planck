@@ -1,0 +1,752 @@
+/// JSON-lines input and cursor trace recorder (`planck.inputtrace`), ported from Go's `pkg/inputtrace`.
+///
+/// Records what the client and host do with pointer/input state, one JSON object per line.
+/// When disabled, `Tracer.on()` and `Tracer.emit(...)` perform only an atomic load with zero heap allocations.
+namespace planck.inputtrace
+
+/// Which end of the stream writes a trace.
+@derive(Copy, Eq, Hash, Show)
+pub enum Side {
+    Client,
+    Host,
+}
+
+pub fn Side.as_str(s: Side) -> str {
+    match s {
+        .Client => "client",
+        .Host => "host",
+    }
+}
+
+/// How large a trace file grows before rotating to the next one (20 MiB).
+pub const MAX_FILE_BYTES: u64 = 20u64 * 1024u64 * 1024u64
+
+/// How many trace files of one side are kept (the newest).
+pub const KEEP_FILES: u64 = 5u64
+
+/// Environment variable that turns tracing on for a run.
+pub const ENV_NAME: str = "PLANCK_INPUT_TRACE"
+
+/// Default bounded queue capacity.
+pub const QUEUE_LEN: u64 = 8192u64
+
+/// Default background writer flush cadence in milliseconds.
+pub const FLUSH_EVERY_MS: i64 = 250i64
+
+/// Maximum sequence numbers tried for one second's timestamp before giving up.
+pub const MAX_SEQ: u64 = 1000u64
+
+/// Length of the `YYYYMMDD-HHMMSS` file timestamp component.
+pub const FILE_TIME_LEN: u64 = 15u64
+
+/// Write buffer flush watermark (64 KiB, matching Go's `bufio.NewWriterSize(f, 64<<10)`).
+priv const WRITE_BUF_LIMIT: u64 = 65_536u64
+
+/// Errors reported by trace file creation, writing, rotation, or decoding.
+@derive(Eq, Show)
+pub enum Error {
+    Io { msg: str },
+    NamesTaken { base: str },
+    BadJson { msg: str },
+}
+
+/// Converts a trace toggle bool into a `planck.wire.InputTrace` message.
+@inline
+pub fn to_wire(on: bool) -> planck.wire.InputTrace {
+    planck.wire.InputTrace { on }
+}
+
+/// Reads the trace toggle state from a `planck.wire.InputTrace` message.
+@inline
+pub fn from_wire(m: planck.wire.InputTrace) -> bool {
+    m.on
+}
+
+/// Reports whether `PLANCK_INPUT_TRACE` asks for tracing (matching Go's `strconv.ParseBool`).
+pub fn env_on() -> bool needs { std.sys.Env } {
+    let val = std.sys.Env.var(ENV_NAME) ?? ""
+    val == "1" || val == "t" || val == "T" || val == "TRUE" || val == "true" || val == "True"
+}
+
+/// Where trace files go under a Planck config directory.
+pub fn dir(config_dir: str) -> str {
+    std.path.join(config_dir, "logs")
+}
+
+/// Formats a UTC `Timestamp` as `YYYYMMDD-HHMMSS` for trace filenames.
+pub fn format_file_stamp(ts: std.time.Timestamp) -> str {
+    let rfc = std.time.format_rfc3339(ts)
+    if rfc.len() < 19u64 {
+        return "19700101-000000"
+    }
+    let out = std.bytes.Bytes.with_capacity(FILE_TIME_LEN)
+    for i in 0u64..4u64 { out.push_byte(rfc.byte(i)) }
+    out.push_byte(rfc.byte(5u64))
+    out.push_byte(rfc.byte(6u64))
+    out.push_byte(rfc.byte(8u64))
+    out.push_byte(rfc.byte(9u64))
+    out.push_byte(45u8)
+    out.push_byte(rfc.byte(11u64))
+    out.push_byte(rfc.byte(12u64))
+    out.push_byte(rfc.byte(14u64))
+    out.push_byte(rfc.byte(15u64))
+    out.push_byte(rfc.byte(17u64))
+    out.push_byte(rfc.byte(18u64))
+    out.into_str_lossy()
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn digit_u32(b: u8) -> u32 {
+    (b - 48u8).to_u32()
+}
+
+/// Validates a `YYYYMMDD-HHMMSS` file stamp (calendar date + clock time).
+pub fn is_valid_file_stamp(s: str) -> bool {
+    if s.len() != FILE_TIME_LEN || s.byte(8u64) != 45u8 {
+        return false
+    }
+    for i in 0u64..FILE_TIME_LEN {
+        if i == 8u64 { continue }
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    let year: i32 = (digit_u32(s.byte(0u64)) * 1000u32
+        + digit_u32(s.byte(1u64)) * 100u32
+        + digit_u32(s.byte(2u64)) * 10u32
+        + digit_u32(s.byte(3u64))).to_i32()
+    let month: u8 = (digit_u32(s.byte(4u64)) * 10u32 + digit_u32(s.byte(5u64))).to_u8()
+    let day: u8 = (digit_u32(s.byte(6u64)) * 10u32 + digit_u32(s.byte(7u64))).to_u8()
+    let hour: u8 = (digit_u32(s.byte(9u64)) * 10u32 + digit_u32(s.byte(10u64))).to_u8()
+    let min: u8 = (digit_u32(s.byte(11u64)) * 10u32 + digit_u32(s.byte(12u64))).to_u8()
+    let sec: u8 = (digit_u32(s.byte(13u64)) * 10u32 + digit_u32(s.byte(14u64))).to_u8()
+    if month < 1u8 || month > 12u8 || day < 1u8 || day > 31u8 {
+        return false
+    }
+    let max_day = std.time.days_in_month(year, std.time.Month(month))
+    if day > max_day {
+        return false
+    }
+    hour <= 23u8 && min <= 59u8 && sec <= 59u8
+}
+
+/// One trace file of a side, ordered by when it started.
+@derive(Eq, Show)
+pub struct TraceFile {
+    pub name: str,
+    pub stamp: str,
+    pub seq: u64,
+}
+
+priv fn parse_seq_tail(tail: str) -> Option<u64> {
+    if tail.is_empty() {
+        return .Some(0u64)
+    }
+    if tail.len() < 2u64 || tail.byte(0u64) != 45u8 {
+        return .None
+    }
+    for i in 1u64..tail.len() {
+        if !is_ascii_digit(tail.byte(i)) {
+            return .None
+        }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(tail[1u64..tail.len()])
+    parsed
+}
+
+/// Lists the trace files of `side` in `dir_path`, oldest first.
+pub fn trace_files(dir_path: str, side: Side) -> Vec<TraceFile> needs { std.sys.Fs } {
+    let ents = match try std.sys.Fs.list(dir_path) {
+        .Ok(v) => v,
+        .Err(_) => return [],
+    }
+    let prefix = "input-trace-${side.as_str()}-"
+    let suffix = ".jsonl"
+    let out: Vec<TraceFile> = []
+    for e in ents.view_of() {
+        if e.kind is .Dir {
+            continue
+        }
+        let n = e.name
+        if !n.starts_with(prefix) || !n.ends_with(suffix) {
+            continue
+        }
+        let rest_end = n.len() - suffix.len()
+        if rest_end < prefix.len() + FILE_TIME_LEN {
+            continue
+        }
+        let rest = n[prefix.len()..rest_end]
+        let stamp = rest[0u64..FILE_TIME_LEN]
+        if !is_valid_file_stamp(stamp) {
+            continue
+        }
+        let tail = rest[FILE_TIME_LEN..rest.len()]
+        let .Some(seq) = parse_seq_tail(tail) else {
+            continue
+        }
+        out.push(TraceFile {
+            name: n.clone(),
+            stamp: stamp.clone(),
+            seq,
+        })
+    }
+    out.sort_by { a, b =>
+        a.stamp.cmp(b.stamp).then(a.seq.cmp(b.seq))
+    }
+    out
+}
+
+priv fn remove_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Removes all but the newest `keep` trace files of `side` in `dir_path`, never removing `cur`.
+pub fn prune(dir_path: str, side: Side, keep: u64, cur: str) needs { std.sys.Fs } {
+    let files = trace_files(dir_path, side)
+    if files.len() <= keep {
+        return
+    }
+    let drop_count = files.len() - keep
+    for i in 0u64..drop_count {
+        let p = std.path.join(dir_path, files[i].name)
+        if p != cur {
+            let _ = remove_best_effort(p)
+        }
+    }
+}
+
+/// Payload for the opening `trace_start` record.
+@derive(Eq, Show, std.Json)
+pub struct TraceStart {
+    pub pid: u32,
+    pub path: str,
+    pub max_bytes: u64,
+    pub keep: u64,
+}
+
+/// Payload for the closing `trace_stop` record.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TraceStop {
+    pub dropped: u64,
+}
+
+/// Payload for a `trace_dropped` summary record.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TraceDropped {
+    pub dropped: u64,
+    pub total: u64,
+}
+
+/// Empty JSON object payload (`{}`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct EmptyFields {}
+
+/// Appends one JSONL trace record (ending in `'\n'`) to `out`, flattening a JSON object `fields_json`.
+pub fn encode_json_line_into(
+    side: Side,
+    wall: std.time.Timestamp,
+    mono_ns: i64,
+    kind: str,
+    fields_json: str,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("{\"ts\":\"")
+    out.push_str(std.time.format_rfc3339(wall))
+    out.push_str("\",\"t_ns\":")
+    out.push_i64(mono_ns)
+    out.push_str(",\"side\":\"")
+    out.push_str(side.as_str())
+    out.push_str("\",\"kind\":")
+    out.push_str(std.json.encode<str>(kind))
+    let f = fields_json.trim()
+    if f.len() > 2u64 && f.byte(0u64) == 123u8 && f.byte(f.len() - 1u64) == 125u8 {
+        out.push_byte(44u8)
+        out.push_str(f[1u64..(f.len() - 1u64)])
+    }
+    out.push_str("}\n")
+}
+
+/// Encodes `fields` as JSON and appends one JSONL trace record to `out`.
+pub fn encode_line_into<T: std.Json>(
+    side: Side,
+    wall: std.time.Timestamp,
+    mono_ns: i64,
+    kind: str,
+    fields: T,
+    mut out: std.bytes.Bytes,
+) {
+    let js = std.json.encode<T>(fields)
+    encode_json_line_into(side, wall, mono_ns, kind, js, mut out)
+}
+
+/// Parses one JSONL trace line into a `std.json.Value`.
+pub fn parse_line(line: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(line)?
+}
+
+/// Parses all non-empty lines of a JSONL trace document.
+pub fn parse_jsonl(text: str) -> Vec<std.json.Value> fails { std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    for line in text.lines().view_of() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        out.push(parse_line(trimmed)?)
+    }
+    out
+}
+
+priv struct Entry {
+    wall: std.time.Timestamp,
+    mono_ns: i64,
+    kind: str,
+    fields_json: str,
+}
+
+priv struct TracerState {
+    active: bool,
+    dir: str,
+    path: str,
+    open_fd: Vec<std.os.Fd>,
+    buf: std.bytes.Bytes,
+    line_buf: std.bytes.Bytes,
+    file_size: u64,
+    noted_dropped: u64,
+    queue: Vec<Entry>,
+    first_err: Option<str>,
+    last_stamp: str,
+    last_seq: u64,
+    max_bytes: u64,
+    keep: u64,
+    queue_cap: u64,
+    hold: bool,
+    inject_flush_err: bool,
+}
+
+/// Writes one side's trace while enabled. Thread-safe via atomic off-path check and mutex-guarded queue/sink.
+///
+/// Structurally linear because an active tracer owns an open `std.os.Fd`; consume it with `Tracer.close(move tr)`.
+pub struct Tracer {
+    priv side: Side,
+    priv on_flag: std.sync.Atomic<bool>,
+    priv epoch_num: std.sync.Atomic<u32>,
+    priv dropped_num: std.sync.Atomic<u64>,
+    priv state: std.sync.Mutex<TracerState>,
+}
+
+/// Creates a new disabled tracer for `side` with default limits (`MAX_FILE_BYTES`, `KEEP_FILES`, `QUEUE_LEN`).
+pub fn Tracer.new(side: Side) -> Tracer {
+    Tracer.with_config(side, MAX_FILE_BYTES, KEEP_FILES, QUEUE_LEN)
+}
+
+/// Creates a new disabled tracer with custom rotation size, retention count, and bounded queue capacity.
+pub fn Tracer.with_config(side: Side, max_bytes: u64, keep: u64, queue_cap: u64) -> Tracer {
+    let qcap = if queue_cap == 0u64 { 1u64 } else { queue_cap }
+    let st = TracerState {
+        active: false,
+        dir: "",
+        path: "",
+        open_fd: std.Vec.new_linear<std.os.Fd>(),
+        buf: std.bytes.Bytes.with_capacity(WRITE_BUF_LIMIT),
+        line_buf: std.bytes.Bytes.with_capacity(512u64),
+        file_size: 0u64,
+        noted_dropped: 0u64,
+        queue: [],
+        first_err: .None,
+        last_stamp: "",
+        last_seq: 0u64,
+        max_bytes,
+        keep,
+        queue_cap: qcap,
+        hold: false,
+        inject_flush_err: false,
+    }
+    Tracer {
+        side,
+        on_flag: std.sync.Atomic.new<bool>(false),
+        epoch_num: std.sync.Atomic.new<u32>(0u32),
+        dropped_num: std.sync.Atomic.new<u64>(0u64),
+        state: std.sync.Mutex.new<TracerState>(move st),
+    }
+}
+
+/// Reports whether the tracer is currently enabled. Single atomic load, zero allocations.
+@inline
+pub fn Tracer.on(tr: Tracer) -> bool {
+    tr.on_flag.load(.Acquire)
+}
+
+/// Counts how many times tracing turned on from an off state.
+@inline
+pub fn Tracer.epoch(tr: Tracer) -> u32 {
+    tr.epoch_num.load(.Acquire)
+}
+
+/// Number of records dropped on a full queue during the current enabled stretch.
+@inline
+pub fn Tracer.dropped(tr: Tracer) -> u64 {
+    if !tr.on_flag.load(.Acquire) {
+        return 0u64
+    }
+    tr.dropped_num.load(.Acquire)
+}
+
+/// Current trace file path, or `""` while disabled.
+pub fn Tracer.path(tr: Tracer) -> str {
+    if !tr.on_flag.load(.Acquire) {
+        return ""
+    }
+    std.sync.Mutex.with(tr.state) { mut st =>
+        if st.active { st.path.clone() } else { "" }
+    }
+}
+
+/// Configures whether automatic flushing is held back (used by tests to exercise full queues and rotation failures).
+pub fn Tracer.set_hold(tr: Tracer, hold: bool) {
+    std.sync.Mutex.with(tr.state) { mut st =>
+        st.hold = hold
+    }
+}
+
+/// Test helper: injects a flush error on the next write/flush without closing an arbitrary OS fd.
+pub fn Tracer.set_inject_flush_err(tr: Tracer, inject: bool) {
+    std.sync.Mutex.with(tr.state) { mut st =>
+        st.inject_flush_err = inject
+    }
+}
+
+priv fn close_fd_best_effort(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.close(move fd) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn close_open_fd_into_err(mut st: TracerState) needs { std.sys.Fs } {
+    if st.open_fd.is_empty() {
+        return
+    }
+    match try st.open_fd.pop_linear() {
+        .Ok(fd) => {
+            match try std.sys.Fs.close(move fd) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    if st.first_err is .None {
+                        st.first_err = .Some("inputtrace: $e")
+                    }
+                },
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn flush_sink_buf(mut st: TracerState) needs { std.sys.Fs } {
+    if st.first_err is .Some(_) {
+        st.buf.clear()
+        return
+    }
+    if st.buf.is_empty() {
+        return
+    }
+    if st.inject_flush_err {
+        st.first_err = .Some("inputtrace: flush failed (closed file)")
+        st.buf.clear()
+        return
+    }
+    if st.open_fd.is_empty() {
+        st.first_err = .Some("inputtrace: no open trace file")
+        st.buf.clear()
+        return
+    }
+    let res = try std.sys.Fs.write_all(st.open_fd[0u64], st.buf.view_of())
+    st.buf.clear()
+    if res is .Err(e) {
+        if st.first_err is .None {
+            st.first_err = .Some("inputtrace: $e")
+        }
+    }
+}
+
+priv struct OpenedFile {
+    name: str,
+    fd: std.os.Fd,
+}
+
+priv fn create_trace_file(mut st: TracerState, side: Side, now: std.time.Timestamp) -> OpenedFile needs { std.sys.Fs } fails { Error } {
+    let stamp = format_file_stamp(now)
+    let seq: u64 = 0u64
+    if !st.last_stamp.is_empty() && stamp <= st.last_stamp {
+        stamp = st.last_stamp.clone()
+        seq = st.last_seq + 1u64
+    }
+    let base = std.path.join(st.dir, "input-trace-${side.as_str()}-$stamp")
+    let end = seq + MAX_SEQ
+    while seq < end {
+        let name = if seq == 0u64 {
+            "$base.jsonl"
+        } else {
+            "$base-$seq.jsonl"
+        }
+        match try std.sys.Fs.open(name, .CreateNew) {
+            .Ok(fd) => {
+                st.last_stamp = stamp.clone()
+                st.last_seq = seq
+                return OpenedFile { name, fd }
+            },
+            .Err(e) => {
+                if e.kind is .Exists {
+                    seq += 1u64
+                    continue
+                }
+                fail Error.Io { msg: "inputtrace: $e" }
+            },
+        }
+    }
+    fail Error.NamesTaken { base }
+}
+
+priv fn rotate_sink(mut st: TracerState, side: Side, now: std.time.Timestamp) needs { std.sys.Fs } {
+    flush_sink_buf(mut st)
+    if st.first_err is .Some(_) {
+        close_open_fd_into_err(mut st)
+        return
+    }
+    match try create_trace_file(mut st, side, now) {
+        .Ok(opened) => {
+            let OpenedFile { name, fd } = move opened
+            close_open_fd_into_err(mut st)
+            st.open_fd.push_linear(move fd)
+            st.path = name.clone()
+            st.file_size = 0u64
+            prune(st.dir, side, st.keep, name)
+        },
+        .Err(e) => {
+            if st.first_err is .None {
+                st.first_err = .Some("$e")
+            }
+        },
+    }
+}
+
+priv fn write_entry_locked(mut st: TracerState, side: Side, e: Entry) needs { std.sys.Fs } {
+    if st.first_err is .Some(_) {
+        return
+    }
+    st.line_buf.clear()
+    encode_json_line_into(side, e.wall, e.mono_ns, e.kind, e.fields_json, mut st.line_buf)
+    if st.file_size > 0u64 && st.file_size + st.line_buf.len() > st.max_bytes {
+        rotate_sink(mut st, side, e.wall)
+        if st.first_err is .Some(_) {
+            return
+        }
+    }
+    st.buf.push_bytes(st.line_buf.view_of())
+    st.file_size += st.line_buf.len()
+    if st.buf.len() >= WRITE_BUF_LIMIT {
+        flush_sink_buf(mut st)
+    }
+}
+
+priv fn note_drops_locked(
+    mut st: TracerState,
+    side: Side,
+    dropped_total: u64,
+    wall: std.time.Timestamp,
+    mono_ns: i64,
+) needs { std.sys.Fs } {
+    if dropped_total != st.noted_dropped {
+        let delta = dropped_total - st.noted_dropped
+        st.noted_dropped = dropped_total
+        let js = std.json.encode<TraceDropped>(TraceDropped { dropped: delta, total: dropped_total })
+        write_entry_locked(mut st, side, Entry { wall, mono_ns, kind: "trace_dropped", fields_json: js })
+    }
+}
+
+priv fn drain_queue_locked(mut st: TracerState, side: Side, dropped_total: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let pending: Vec<Entry> = std.mem.replace(mut st.queue, [])
+    for e in move pending {
+        write_entry_locked(mut st, side, e)
+    }
+    if dropped_total != st.noted_dropped {
+        note_drops_locked(mut st, side, dropped_total, std.sys.Clock.wall(), std.sys.Clock.now().to_i64())
+    }
+}
+
+/// Starts a trace file in `dir_path`, keeping the newest `keep` files of this side, and returns its path.
+/// If already enabled, returns the active path unchanged.
+pub fn Tracer.enable(tr: Tracer, dir_path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let res: Result<str, Error> = std.sync.Mutex.with(tr.state) { mut st =>
+        if st.active {
+            .Ok(st.path.clone())
+        } else {
+            try {
+                try {
+                    std.sys.Fs.make_dir_all(dir_path)?
+                } catch {
+                    e => fail Error.Io { msg: "inputtrace: $e" }
+                }
+                st.dir = dir_path.clone()
+                st.first_err = .None
+                st.noted_dropped = 0u64
+                st.buf.clear()
+                st.queue.clear()
+                st.file_size = 0u64
+                tr.dropped_num.store(0u64, .Release)
+
+                let now = std.sys.Clock.wall()
+                let opened = create_trace_file(mut st, tr.side, now)?
+                let OpenedFile { name, fd } = move opened
+                close_open_fd_into_err(mut st)
+                st.open_fd.push_linear(move fd)
+                st.path = name.clone()
+                st.file_size = 0u64
+                prune(st.dir, tr.side, st.keep, name)
+
+                st.active = true
+                let _ = tr.epoch_num.fetch_add(1u32, .AcqRel)
+                tr.on_flag.store(true, .Release)
+
+                let start_js = std.json.encode<TraceStart>(TraceStart {
+                    pid: std.os.current_pid(),
+                    path: name.clone(),
+                    max_bytes: st.max_bytes,
+                    keep: st.keep,
+                })
+                let start_entry = Entry {
+                    wall: now,
+                    mono_ns: std.sys.Clock.now().to_i64(),
+                    kind: "trace_start",
+                    fields_json: start_js,
+                }
+                if st.queue.len() < st.queue_cap {
+                    st.queue.push(move start_entry)
+                } else {
+                    let _ = tr.dropped_num.fetch_add(1u64, .AcqRel)
+                }
+                name
+            }
+        }
+    }
+    match move res {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+}
+
+/// Queues a record with JSON-serializable `fields`, unless the tracer is off.
+///
+/// Off-path fast check performs one atomic load and zero heap allocations.
+/// Never blocks on disk I/O; when the bounded queue is full, increments `dropped()`.
+pub fn Tracer.emit<T: std.Json>(tr: Tracer, kind: str, fields: T) needs { std.sys.Clock } {
+    if !tr.on_flag.load(.Acquire) {
+        return
+    }
+    let wall = std.sys.Clock.wall()
+    let mono_ns = std.sys.Clock.now().to_i64()
+    let js = std.json.encode<T>(fields)
+    tr.enqueue_entry(wall, mono_ns, kind, move js)
+}
+
+/// Queues a record with pre-encoded JSON object `fields_json`, unless the tracer is off.
+pub fn Tracer.emit_json(tr: Tracer, kind: str, fields_json: str) needs { std.sys.Clock } {
+    if !tr.on_flag.load(.Acquire) {
+        return
+    }
+    let wall = std.sys.Clock.wall()
+    let mono_ns = std.sys.Clock.now().to_i64()
+    tr.enqueue_entry(wall, mono_ns, kind, fields_json.clone())
+}
+
+priv fn Tracer.enqueue_entry(tr: Tracer, wall: std.time.Timestamp, mono_ns: i64, kind: str, move fields_json: str) {
+    std.sync.Mutex.with(tr.state) { mut st =>
+        if !st.active {
+            return
+        }
+        if st.queue.len() >= st.queue_cap {
+            let _ = tr.dropped_num.fetch_add(1u64, .AcqRel)
+            return
+        }
+        st.queue.push(Entry {
+            wall,
+            mono_ns,
+            kind: kind.clone(),
+            fields_json,
+        })
+    }
+}
+
+/// Drains queued records to disk, records any drops, and flushes the buffer (respects `set_hold`).
+pub fn Tracer.flush(tr: Tracer) needs { std.sys.Fs, std.sys.Clock } {
+    if !tr.on_flag.load(.Acquire) {
+        return
+    }
+    std.sync.Mutex.with(tr.state) { mut st =>
+        if !st.active || st.hold {
+            return
+        }
+        let dropped_total = tr.dropped_num.load(.Acquire)
+        drain_queue_locked(mut st, tr.side, dropped_total)
+        flush_sink_buf(mut st)
+    }
+}
+
+/// Background writer loop for structured `scope { fork { tr.run_writer(stop_rx, FLUSH_EVERY_MS) } }`.
+/// Periodically flushes queued records until `stop_rx` receives a signal or closes.
+pub fn Tracer.run_writer(tr: Tracer, stop_rx: std.sync.Receiver<()>, flush_every_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let wait_ns: u64 = if flush_every_ms <= 0i64 { 1_000_000u64 } else { flush_every_ms.to_u64() * 1_000_000u64 }
+    while true {
+        match stop_rx.recv_timeout(wait_ns) {
+            .Ok(_) => break,
+            .Err(.Closed) => break,
+            .Err(.Timeout) => tr.flush(),
+        }
+    }
+}
+
+/// Stops recording, drains every queued record to disk, writes `trace_stop`, closes the file,
+/// and reports the first write/flush/rotation/close error if any occurred.
+pub fn Tracer.disable(tr: Tracer) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let err_out: Option<str> = std.sync.Mutex.with(tr.state) { mut st =>
+        if !st.active {
+            return .None
+        }
+        tr.on_flag.store(false, .Release)
+        st.active = false
+
+        let dropped_total = tr.dropped_num.load(.Acquire)
+        drain_queue_locked(mut st, tr.side, dropped_total)
+        let stop_js = std.json.encode<TraceStop>(TraceStop { dropped: st.noted_dropped })
+        write_entry_locked(mut st, tr.side, Entry {
+            wall: std.sys.Clock.wall(),
+            mono_ns: std.sys.Clock.now().to_i64(),
+            kind: "trace_stop",
+            fields_json: stop_js,
+        })
+        flush_sink_buf(mut st)
+        close_open_fd_into_err(mut st)
+
+        st.path = ""
+        st.inject_flush_err = false
+        tr.dropped_num.store(0u64, .Release)
+        std.mem.replace(mut st.first_err, .None)
+    }
+    if err_out is .Some(msg) {
+        fail Error.Io { msg: msg.clone() }
+    }
+}
+
+/// Consumes `tr`, closing any open file descriptor.
+pub fn Tracer.close(move tr: Tracer) needs { std.sys.Fs } {
+    let Tracer { state, .. } = move tr
+    let st = std.sync.Mutex.into_inner<TracerState>(move state)
+    let TracerState { open_fd, .. } = move st
+    open_fd.drain_with { move fd =>
+        let _ = close_fd_best_effort(move fd)
+    }
+}
