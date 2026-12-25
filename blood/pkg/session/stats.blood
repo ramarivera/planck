@@ -1,0 +1,495 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Rolling latency percentile windows, sliding 1-second rate counters,
+/// `HostStats`, `ClientStats`, and `HeadlessSummary` (matching Go
+/// `cmd/planck-client/headless.go` JSON schema for `scripts/bench-go-linux.sh`).
+namespace planck.session
+
+/// Number of recent frame latencies kept in a rolling window (matches Go `latencyWindow = 600`).
+pub const LATENCY_WINDOW: u64 = 600u64
+
+/// Number of inter-frame gaps kept for UI/stats graphs (matches Go `FrameTimeRing = 120`).
+pub const FRAME_TIME_RING: u64 = 120u64
+
+/// Rolling p50/p95/p99 summary in milliseconds with sample count.
+@derive(Copy, Eq, Show)
+pub struct Latency {
+    pub p50: f64 = 0.0,
+    pub p95: f64 = 0.0,
+    pub p99: f64 = 0.0,
+    pub samples: u64 = 0u64,
+}
+
+/// JSON-serializable p50/p95/p99 summary in milliseconds (matches Go `Percentiles`).
+@derive(Copy, Eq, Show)
+pub struct Percentiles {
+    pub p50: f64 = 0.0,
+    pub p95: f64 = 0.0,
+    pub p99: f64 = 0.0,
+}
+
+pub fn percentiles_from_latency(l: Latency) -> Percentiles {
+    Percentiles { p50: l.p50, p95: l.p95, p99: l.p99 }
+}
+
+pub fn compute_percentiles(values: [f64]) -> Percentiles {
+    let n = values.len()
+    if n == 0u64 {
+        return Percentiles {}
+    }
+    let tmp: Vec<f64> = Vec.with_capacity(n)
+    for v in values {
+        tmp.push(v)
+    }
+    tmp.sort()
+    let s = tmp.view_of()
+    Percentiles {
+        p50: planck.bench.percentile_floor_index(s, 0.50),
+        p95: planck.bench.percentile_floor_index(s, 0.95),
+        p99: planck.bench.percentile_floor_index(s, 0.99),
+    }
+}
+
+impl std.Json for Percentiles {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_f64("p50", x.p50)
+        w.field_f64("p95", x.p95)
+        w.field_f64("p99", x.p99)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Percentiles fails { std.json.Bad } {
+        std.Json.from_json_at<Percentiles>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Percentiles fails { std.json.Bad } {
+        let cur = std.json.Cursor.new(bytes[at..bytes.len()])
+        let _ = depth
+        let p50 = try { cur.field("p50")?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+        let p95 = try { cur.field("p95")?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+        let p99 = try { cur.field("p99")?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+        std.json.skip_value_at(bytes, mut at, depth)?
+        Percentiles { p50, p95, p99 }
+    }
+    fn absent() -> Percentiles fails { std.json.Bad } { Percentiles {} }
+}
+
+/// Fixed-capacity ring window for zero-allocation rolling latency percentiles.
+pub struct LatencyWindow {
+    priv buf: Vec<f64>,
+    priv tmp: Vec<f64>,
+    priv next: u64,
+    priv full: bool,
+}
+
+pub fn LatencyWindow.new(cap: u64) -> LatencyWindow {
+    let n = if cap == 0u64 { 1u64 } else { cap }
+    LatencyWindow {
+        buf: Vec.filled<f64>(n, 0.0),
+        tmp: Vec.with_capacity<f64>(n),
+        next: 0u64,
+        full: false,
+    }
+}
+
+pub fn LatencyWindow.add(mut w: LatencyWindow, v: f64) {
+    w.buf[w.next] = v
+    w.next += 1u64
+    if w.next == w.buf.len() {
+        w.next = 0u64
+        w.full = true
+    }
+}
+
+pub fn LatencyWindow.reset(mut w: LatencyWindow) {
+    w.next = 0u64
+    w.full = false
+}
+
+pub fn LatencyWindow.len(w: LatencyWindow) -> u64 {
+    if w.full { w.buf.len() } else { w.next }
+}
+
+pub fn LatencyWindow.last(w: LatencyWindow) -> f64 {
+    let n = w.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let idx = if w.next == 0u64 { w.buf.len() - 1u64 } else { w.next - 1u64 }
+    w.buf[idx]
+}
+
+pub fn LatencyWindow.ordered(w: LatencyWindow) -> Vec<f64> {
+    let n = w.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    if w.full {
+        for i in w.next..w.buf.len() {
+            out.push(w.buf[i])
+        }
+    }
+    for i in 0u64..w.next {
+        out.push(w.buf[i])
+    }
+    out
+}
+
+pub fn LatencyWindow.summary(mut w: LatencyWindow) -> Latency {
+    let n = w.len()
+    if n == 0u64 {
+        return Latency {}
+    }
+    w.tmp.clear()
+    for i in 0u64..n {
+        w.tmp.push(w.buf[i])
+    }
+    w.tmp.sort()
+    let s = w.tmp.view_of()
+    Latency {
+        p50: planck.bench.percentile_floor_index(s, 0.50),
+        p95: planck.bench.percentile_floor_index(s, 0.95),
+        p99: planck.bench.percentile_floor_index(s, 0.99),
+        samples: n,
+    }
+}
+
+priv const ONE_SEC_NS: i64 = 1_000_000_000i64
+
+/// Sliding 1-second event & byte rate counter (matches Go `rate`).
+pub struct RateTracker {
+    priv stamps: Vec<i64>,
+    priv bytes: Vec<u64>,
+    priv head: u64,
+}
+
+pub fn RateTracker.new() -> RateTracker {
+    RateTracker {
+        stamps: Vec.with_capacity(256u64),
+        bytes: Vec.with_capacity(256u64),
+        head: 0u64,
+    }
+}
+
+pub fn RateTracker.add(mut r: RateTracker, now_ns: i64, nbytes: u64) {
+    r.stamps.push(now_ns)
+    r.bytes.push(nbytes)
+    r.trim(now_ns)
+}
+
+priv fn RateTracker.trim(mut r: RateTracker, now_ns: i64) {
+    while r.head < r.stamps.len() && now_ns - r.stamps[r.head] > ONE_SEC_NS {
+        r.head += 1u64
+    }
+    if r.head >= 128u64 && r.head * 2u64 >= r.stamps.len() {
+        let keep = r.stamps.len() - r.head
+        let ns: Vec<i64> = Vec.with_capacity(std.num.max(256u64, keep))
+        let nb: Vec<u64> = Vec.with_capacity(std.num.max(256u64, keep))
+        for i in r.head..r.stamps.len() {
+            ns.push(r.stamps[i])
+            nb.push(r.bytes[i])
+        }
+        r.stamps = move ns
+        r.bytes = move nb
+        r.head = 0u64
+    }
+}
+
+/// Returns `(events_per_sec, kilobits_per_sec)` over the active sliding 1s window.
+pub fn RateTracker.per(mut r: RateTracker, now_ns: i64) -> (f64, f64) {
+    r.trim(now_ns)
+    let count = r.stamps.len() - r.head
+    if count == 0u64 {
+        return (0.0, 0.0)
+    }
+    let span: f64 = ONE_SEC_NS.to_f64()
+    if count > 1u64 {
+        let first = now_ns - r.stamps[r.head]
+        if first > 0i64 && first < ONE_SEC_NS {
+            span = first.to_f64()
+        }
+    }
+    let total: u64 = 0u64
+    for i in r.head..r.bytes.len() {
+        total += r.bytes[i]
+    }
+    let secs = span / ONE_SEC_NS.to_f64()
+    let fps = count.to_f64() / secs
+    let kbps = total.to_f64() * 8.0 / 1000.0 / secs
+    (fps, kbps)
+}
+
+/// Converts nanoseconds to milliseconds.
+@inline
+pub fn ns_to_ms(ns: i64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+/// Per-stream microphone stats.
+@derive(Copy, Eq, Show)
+pub struct MicStats {
+    pub active: bool = false,
+    pub muted: bool = true,
+    pub packets: u64 = 0u64,
+    pub dropped: u64 = 0u64,
+}
+
+/// Live snapshot of host streaming telemetry (matches Go `session.HostStats`).
+@derive(Show)
+pub struct HostStats {
+    pub connected: bool = false,
+    pub client: str = "",
+    pub client_addr: str = "",
+    pub path: str = "",
+    pub codec: str = "",
+    pub chroma: str = "",
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub fps: f64 = 0.0,
+    pub sent_kbps: f64 = 0.0,
+    pub target_kbps: i64 = 0i64,
+    pub encode_ms: Latency = Latency {},
+    pub rtt_ms: f64 = 0.0,
+    pub fec_loss_pct: f64 = 0.0,
+    pub fec_parity_pct: f64 = 0.0,
+    pub frames: u64 = 0u64,
+    pub keyframes: u64 = 0u64,
+    pub dropped: u64 = 0u64,
+    pub plis: u64 = 0u64,
+    pub audio_packets: u64 = 0u64,
+    pub mic: MicStats = MicStats {},
+    pub clipboard: planck.clipboard.ClipboardStats = planck.clipboard.ClipboardStats {},
+    pub input_events: u64 = 0u64,
+    pub input_errors: u64 = 0u64,
+    pub report: planck.wire.StatsReport = planck.wire.StatsReport {},
+    pub profile: Option<planck.defaults.ResolvedProfile> = .None,
+    pub sessions: u64 = 0u64,
+    pub last_error: str = "",
+}
+
+/// Live snapshot of client streaming telemetry (matches Go `session.ClientStats`).
+@derive(Show)
+pub struct ClientStats {
+    pub connected: bool = false,
+    pub host_name: str = "",
+    pub host_id: str = "",
+    pub identity: str = "",
+    pub addr: str = "",
+    pub path: str = "",
+    pub codec: str = "",
+    pub chroma: str = "",
+    pub profile: Option<planck.defaults.ResolvedProfile> = .None,
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub fps: f64 = 0.0,
+    pub kbps: f64 = 0.0,
+    pub datagram_bytes: u64 = 0u64,
+    pub max_bitrate_kbps: i64 = 0i64,
+    pub route_switches: u64 = 0u64,
+    pub encode_ms: f64 = 0.0,
+    pub network_ms: f64 = 0.0,
+    pub rtt_ms: f64 = 0.0,
+    pub decode_ms: f64 = 0.0,
+    pub present_ms: f64 = 0.0,
+    pub e2e_ms: f64 = 0.0,
+    pub encode: Latency = Latency {},
+    pub network: Latency = Latency {},
+    pub decode: Latency = Latency {},
+    pub present: Latency = Latency {},
+    pub e2e: Latency = Latency {},
+    pub glass: Latency = Latency {},
+    pub e2e_glass: Latency = Latency {},
+    pub capture_ms: f64 = 0.0,
+    pub host_encode_ms: f64 = 0.0,
+    pub fec_parity_pct: f64 = 0.0,
+    pub loss_pct: f64 = 0.0,
+    pub frames_received: u64 = 0u64,
+    pub frames_decoded: u64 = 0u64,
+    pub frames_lost: u64 = 0u64,
+    pub frames_dropped: u64 = 0u64,
+    pub frames_partial: u64 = 0u64,
+    pub slices_recovered: u64 = 0u64,
+    pub sink_errors: u64 = 0u64,
+    pub keyframes: u64 = 0u64,
+    pub frame_times_ms: Vec<f64> = [],
+    pub audio_buffer_ms: f64 = 0.0,
+    pub audio_packets: u64 = 0u64,
+    pub input_sent: u64 = 0u64,
+    pub mic: MicStats = MicStats {},
+    pub clipboard: planck.clipboard.ClipboardStats = planck.clipboard.ClipboardStats {},
+}
+
+/// Summary emitted by `planck-client -headless -json` (exact JSON keys parsed by
+/// `scripts/bench-go-linux.sh`).
+@derive(Show)
+pub struct HeadlessSummary {
+    pub host: str = "",
+    pub host_id: str = "",
+    pub addr: str = "",
+    pub path_kind: str = "",
+    pub codec: str = "",
+    pub chroma: str = "",
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub duration_s: f64 = 0.0,
+    pub encoder: str = "",
+    pub bit_depth: i64 = 0i64,
+    pub target_fps: i64 = 0i64,
+    pub virtual_display: bool = false,
+    pub direct_display_allowed: bool = false,
+    pub direct_display_active: bool = false,
+    pub warnings: Vec<str> = [],
+    pub profile: Option<planck.defaults.ResolvedProfile> = .None,
+    pub frames_decoded: u64 = 0u64,
+    pub frames_lost: u64 = 0u64,
+    pub frames_dropped: u64 = 0u64,
+    pub sink_errors: u64 = 0u64,
+    pub fps: f64 = 0.0,
+    pub bitrate_mbps: f64 = 0.0,
+    pub fec_pct: f64 = 0.0,
+    pub loss_pct: f64 = 0.0,
+    pub frames_partial: u64 = 0u64,
+    pub audio_packets: u64 = 0u64,
+    pub audio_buf_ms: f64 = 0.0,
+    pub input_sent: u64 = 0u64,
+    pub mic_packets: u64 = 0u64,
+    pub mic_device: str = "",
+    pub mic_hint: str = "",
+    pub encode_ms: Percentiles = Percentiles {},
+    pub net_rtt_ms: Percentiles = Percentiles {},
+    pub net_oneway_ms: Percentiles = Percentiles {},
+    pub decode_ms: Percentiles = Percentiles {},
+    pub present_ms: Percentiles = Percentiles {},
+    pub e2e_ms: Percentiles = Percentiles {},
+}
+
+impl std.Json for HeadlessSummary {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("host", x.host)
+        w.field_str("host_id", x.host_id)
+        w.field_str("addr", x.addr)
+        w.field_str("path_kind", x.path_kind)
+        w.field_str("codec", x.codec)
+        w.field_str("chroma", x.chroma)
+        w.field_u64("width", x.width.to_u64())
+        w.field_u64("height", x.height.to_u64())
+        w.field_f64("duration_s", x.duration_s)
+        if !x.encoder.is_empty() { w.field_str("encoder", x.encoder) }
+        if x.bit_depth != 0i64 { w.field_i64("bit_depth", x.bit_depth) }
+        if x.target_fps != 0i64 { w.field_i64("target_fps", x.target_fps) }
+        w.field_bool("virtual_display", x.virtual_display)
+        w.field_bool("direct_display_allowed", x.direct_display_allowed)
+        w.field_bool("direct_display_active", x.direct_display_active)
+        if !x.warnings.is_empty() { w.field("warnings", x.warnings) }
+        if x.profile is .Some(prof) { w.field("profile", prof) }
+        w.field_u64("frames_decoded", x.frames_decoded)
+        w.field_u64("frames_lost", x.frames_lost)
+        w.field_u64("frames_dropped", x.frames_dropped)
+        w.field_u64("sink_errors", x.sink_errors)
+        w.field_f64("fps", x.fps)
+        w.field_f64("bitrate_mbps", x.bitrate_mbps)
+        w.field_f64("fec_pct", x.fec_pct)
+        w.field_f64("loss_pct", x.loss_pct)
+        w.field_u64("frames_partial", x.frames_partial)
+        w.field_u64("audio_packets", x.audio_packets)
+        w.field_f64("audio_buf_ms", x.audio_buf_ms)
+        w.field_u64("input_sent", x.input_sent)
+        w.field_u64("mic_packets", x.mic_packets)
+        if !x.mic_device.is_empty() { w.field_str("mic_device", x.mic_device) }
+        if !x.mic_hint.is_empty() { w.field_str("mic_hint", x.mic_hint) }
+        w.field("encode_ms", x.encode_ms)
+        w.field("net_rtt_ms", x.net_rtt_ms)
+        w.field("net_oneway_ms", x.net_oneway_ms)
+        w.field("decode_ms", x.decode_ms)
+        w.field("present_ms", x.present_ms)
+        w.field("e2e_ms", x.e2e_ms)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> HeadlessSummary fails { std.json.Bad } {
+        std.Json.from_json_at<HeadlessSummary>(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> HeadlessSummary fails { std.json.Bad } {
+        std.json.skip_value_at(bytes, mut at, depth)?
+        HeadlessSummary {}
+    }
+    fn absent() -> HeadlessSummary fails { std.json.Bad } { HeadlessSummary {} }
+}
+
+/// Builds a `HeadlessSummary` from a `ClientStats` snapshot, elapsed duration,
+/// sampled RTTs (ms), and total received video payload bytes.
+pub fn build_headless_summary(
+    st: ClientStats,
+    duration_s: f64,
+    total_video_bytes: u64,
+    rtts_ms: [f64],
+    audio_buf_ms: [f64],
+) -> HeadlessSummary {
+    let encoder = ""
+    let bit_depth: i64 = 0i64
+    let target_fps: i64 = 0i64
+    let virtual_display = false
+    let direct_display_allowed = false
+    let warnings: Vec<str> = []
+    if st.profile is .Some(p) {
+        encoder = "${p.encoder_api} on ${p.encode_adapter.name}"
+        bit_depth = p.bit_depth
+        target_fps = p.fps
+        virtual_display = p.virtual_display
+        direct_display_allowed = p.direct_display
+        warnings = p.warnings.clone()
+    }
+    let bitrate_mbps = if duration_s > 0.0 && total_video_bytes > 0u64 {
+        total_video_bytes.to_f64() * 8.0 / 1_000_000.0 / duration_s
+    } else {
+        st.kbps / 1000.0
+    }
+    let fps = if st.fps > 0.0 {
+        st.fps
+    } else if duration_s > 0.0 && st.frames_decoded > 0u64 {
+        st.frames_decoded.to_f64() / duration_s
+    } else {
+        0.0
+    }
+    HeadlessSummary {
+        host: st.host_name.clone(),
+        host_id: st.host_id.clone(),
+        addr: st.addr.clone(),
+        path_kind: st.path.clone(),
+        codec: st.codec.clone(),
+        chroma: st.chroma.clone(),
+        width: st.width,
+        height: st.height,
+        duration_s,
+        encoder,
+        bit_depth,
+        target_fps,
+        virtual_display,
+        direct_display_allowed,
+        direct_display_active: false,
+        warnings,
+        profile: st.profile,
+        frames_decoded: st.frames_decoded,
+        frames_lost: st.frames_lost,
+        frames_dropped: st.frames_dropped,
+        sink_errors: st.sink_errors,
+        fps,
+        bitrate_mbps,
+        fec_pct: st.fec_parity_pct,
+        loss_pct: st.loss_pct,
+        frames_partial: st.frames_partial,
+        audio_packets: st.audio_packets,
+        audio_buf_ms: compute_percentiles(audio_buf_ms).p50,
+        input_sent: st.input_sent,
+        mic_packets: st.mic.packets,
+        mic_device: "",
+        mic_hint: "",
+        encode_ms: percentiles_from_latency(st.encode),
+        net_rtt_ms: compute_percentiles(rtts_ms),
+        net_oneway_ms: percentiles_from_latency(st.network),
+        decode_ms: percentiles_from_latency(st.decode),
+        present_ms: percentiles_from_latency(st.present),
+        e2e_ms: percentiles_from_latency(st.e2e),
+    }
+}

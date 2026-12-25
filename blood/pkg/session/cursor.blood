@@ -1,0 +1,348 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Host/client cursor state machine: hide-flicker debounce (`CursorReport`),
+/// LRU cursor shape cache (`ShapeCache`), game pointer-warp capture detector
+/// (`WarpCapture`), and display-clamping helpers. Port of Go `internal/session/cursor.go`.
+namespace planck.session
+
+/// Cursor polling interval on the host (16 ms, ~60 Hz).
+pub const CURSOR_POLL_NS: u64 = 16_000_000u64
+
+/// Number of polls to keep re-checking display input area after a layout change.
+pub const AREA_SETTLE_POLLS: u32 = 60u32
+
+/// Bounds for `WarpCapture` in normalized `0..=65535` display coordinates.
+pub const WARP_FAR: i32 = 65535i32 / 50i32
+pub const WARP_NEAR: i32 = 65535i32 / 100i32
+pub const WARP_POLLS: i32 = 3i32
+pub const WARP_SWEEP: i32 = WARP_NEAR / 2i32
+pub const WARP_STALL_POLLS: i32 = 16i32
+
+/// Outcome decided by `CursorReport.decide` on each cursor poll.
+@derive(Copy, Eq, Show)
+pub enum ReportAction {
+    Same,
+    Emit,
+    HoldHide,
+    DropFlicker,
+    SendFailed,
+}
+
+/// Decides which cursor polls are sent to the client: the first poll, and each
+/// poll that shows, hides, captures, or releases the cursor. A lone hide waits
+/// one poll to filter single-frame cursor-shape-swap flickers.
+@derive(Copy, Eq, Show)
+pub struct CursorReport {
+    pub last: planck.wire.CursorState = planck.wire.CursorState {},
+    pub started: bool = false,
+    pub held: bool = false,
+}
+
+pub fn CursorReport.new() -> CursorReport {
+    CursorReport {}
+}
+
+pub fn CursorReport.decide(mut r: CursorReport, m: planck.wire.CursorState) -> ReportAction {
+    if r.started && m.visible == r.last.visible && m.captured == r.last.captured {
+        let was_held = r.held
+        r.held = false
+        if was_held {
+            return .DropFlicker
+        }
+        return .Same
+    }
+    if r.started && r.last.visible && !m.visible && m.captured == r.last.captured && !r.held {
+        r.held = true
+        return .HoldHide
+    }
+    .Emit
+}
+
+pub fn CursorReport.due(mut r: CursorReport, m: planck.wire.CursorState) -> bool {
+    r.decide(m) is .Emit
+}
+
+pub fn CursorReport.sent(mut r: CursorReport, m: planck.wire.CursorState) {
+    r.last = m
+    r.started = true
+    r.held = false
+}
+
+/// LRU cache of the last `wire.CURSOR_CACHE_SIZE` cursor shapes, most recent first.
+/// Kept in lockstep on host and client.
+pub struct ShapeCache {
+    priv shapes: Vec<planck.wire.CursorShape>,
+}
+
+pub fn ShapeCache.new() -> ShapeCache {
+    ShapeCache { shapes: Vec.with_capacity(planck.wire.CURSOR_CACHE_SIZE) }
+}
+
+pub fn ShapeCache.len(c: ShapeCache) -> u64 { c.shapes.len() }
+
+pub fn ShapeCache.has(c: ShapeCache, id: u64) -> bool {
+    for s in c.shapes {
+        if s.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds the `wire.CursorShape` message to send for `sh` with content hash `id`:
+/// a lightweight reference when already cached, else the full RGBA shape halved
+/// until it fits inside `wire.MAX_CONTROL_LEN`.
+pub fn ShapeCache.prepare_message(
+    c: ShapeCache,
+    move sh: planck.capture_linux.CursorShape,
+    id: u64,
+) -> planck.wire.CursorShape fails { planck.wire.Error } {
+    if c.has(id) {
+        return planck.wire.CursorShape { id }
+    }
+    let cur = move sh
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let dpi_clamped = std.num.clamp(cur.dpi, 1i32, 65535i32).to_u16()
+        let m = planck.wire.CursorShape {
+            id,
+            width: std.num.max(cur.w, 0i32).to_u16(),
+            height: std.num.max(cur.h, 0i32).to_u16(),
+            hot_x: std.num.max(cur.hot_x, 0i32).to_u16(),
+            hot_y: std.num.max(cur.hot_y, 0i32).to_u16(),
+            dpi: dpi_clamped,
+            rgba: cur.rgba.clone(),
+        }
+        scratch.clear()
+        let enc_res = try planck.wire.append_message(mut scratch, .CursorShape(m.clone()))
+        match enc_res {
+            .Ok(()) => return m,
+            .Err(e) => {
+                let side = std.num.max(cur.w, cur.h)
+                if !(e is .TooLarge) || side <= 1i32 {
+                    fail e
+                }
+                cur = planck.capture_linux.fit(move cur, side / 2i32)
+            }
+        }
+    }
+}
+
+/// Resolves an incoming (or just-sent) `wire.CursorShape` against the cache:
+/// returns `.Some(full_shape)` and promotes it to MRU, or `.None` on a cache miss
+/// for a reference message.
+pub fn ShapeCache.resolve(
+    mut c: ShapeCache,
+    m: planck.wire.CursorShape,
+) -> Option<planck.wire.CursorShape> {
+    if m.is_ref() {
+        return c.use_id(m.id)
+    }
+    c.add(m.clone())
+    .Some(m)
+}
+
+priv fn ShapeCache.use_id(mut c: ShapeCache, id: u64) -> Option<planck.wire.CursorShape> {
+    let idx: i64 = -1i64
+    for i in 0u64..c.shapes.len() {
+        if c.shapes[i].id == id {
+            idx = i.to_i64()
+            break
+        }
+    }
+    if idx < 0i64 {
+        return .None
+    }
+    let found = c.shapes[idx.to_u64()].clone()
+    let k = idx.to_u64()
+    while k > 0u64 {
+        c.shapes[k] = c.shapes[k - 1u64].clone()
+        k -= 1u64
+    }
+    c.shapes[0u64] = found.clone()
+    .Some(found)
+}
+
+priv fn ShapeCache.add(mut c: ShapeCache, m: planck.wire.CursorShape) {
+    let next: Vec<planck.wire.CursorShape> = Vec.with_capacity(planck.wire.CURSOR_CACHE_SIZE)
+    next.push(m)
+    let limit = planck.wire.CURSOR_CACHE_SIZE - 1u64
+    let i: u64 = 0u64
+    while i < c.shapes.len() && i < limit {
+        next.push(c.shapes[i].clone())
+        i += 1u64
+    }
+    c.shapes = move next
+}
+
+/// Converts a platform cursor state onto a display rectangle for the client.
+pub fn cursor_message(
+    s: planck.capture_linux.CursorState,
+    display: planck.capture_linux.CursorRect,
+) -> planck.wire.CursorState {
+    match planck.capture_linux.normalize_cursor(s.x, s.y, display) {
+        .Some((x, y)) => planck.wire.CursorState {
+            visible: s.visible,
+            captured: s.captured,
+            has_pos: true,
+            x,
+            y,
+        },
+        .None => planck.wire.CursorState {
+            visible: s.visible,
+            captured: s.captured,
+            has_pos: false,
+            x: 0u16,
+            y: 0u16,
+        },
+    }
+}
+
+/// Clamps `s`'s position onto the nearest point inside `display` and normalizes it.
+pub fn clamp_onto(
+    s: planck.capture_linux.CursorState,
+    display: planck.capture_linux.CursorRect,
+) -> Option<(u16, u16)> {
+    if display.w <= 0i32 || display.h <= 0i32 {
+        return .None
+    }
+    let cx = std.num.clamp(s.x, display.x, display.x + display.w - 1i32)
+    let cy = std.num.clamp(s.y, display.y, display.y + display.h - 1i32)
+    planck.capture_linux.normalize_cursor(cx, cy, display)
+}
+
+/// Computes the display rect and total desktop bounding rect for absolute input mapping.
+pub fn input_area(
+    d: planck.capture.Display,
+    all: [planck.capture.Display],
+) -> (planck.input.Rect, planck.input.Rect) {
+    let disp = planck.input.Rect { x: d.x, y: d.y, w: d.width.to_i32(), h: d.height.to_i32() }
+    let x0 = d.x
+    let y0 = d.y
+    let x1 = d.x + d.width.to_i32()
+    let y1 = d.y + d.height.to_i32()
+    for o in all {
+        if o.id == d.id {
+            continue
+        }
+        x0 = std.num.min(x0, o.x)
+        y0 = std.num.min(y0, o.y)
+        x1 = std.num.max(x1, o.x + o.width.to_i32())
+        y1 = std.num.max(y1, o.y + o.height.to_i32())
+    }
+    (disp, planck.input.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// Detects games that hold the mouse by repeatedly warping a hidden cursor back
+/// to a single anchor point without confining it. Exact port of Go `warpCapture`.
+@derive(Copy, Eq, Show)
+pub struct WarpCapture {
+    pub started: bool = false,
+    pub abs_count: u32 = 0u32,
+    pub streak: i32 = 0i32,
+    pub ax: u16 = 0u16,
+    pub ay: u16 = 0u16,
+    pub span: [u16; 4] = [0u16; 4],
+    pub at: [u16; 4] = [0u16; 4],
+    pub held: bool = false,
+    pub followed: bool = false,
+    pub fx: u16 = 0u16,
+    pub fy: u16 = 0u16,
+}
+
+pub fn WarpCapture.new() -> WarpCapture { WarpCapture {} }
+
+priv fn abs_i32(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+priv fn near_pt(ax: u16, ay: u16, bx: u16, by: u16, d: i32) -> bool {
+    abs_i32(ax.to_i32() - bx.to_i32()) < d && abs_i32(ay.to_i32() - by.to_i32()) < d
+}
+
+priv fn inside_margin(v: u16, margin: i32) -> bool {
+    let vi = v.to_i32()
+    vi >= margin && vi <= 65535i32 - margin
+}
+
+priv fn grow_box(b: [u16; 4], x: u16, y: u16) -> [u16; 4] {
+    [
+        std.num.min(b[0u64], x),
+        std.num.min(b[1u64], y),
+        std.num.max(b[2u64], x),
+        std.num.max(b[3u64], y),
+    ]
+}
+
+priv fn spreads_axis(t0: u16, t1: u16, c0: u16, c1: u16) -> bool {
+    let t = t1.to_i32() - t0.to_i32()
+    let c = c1.to_i32() - c0.to_i32()
+    t >= WARP_FAR || (t >= WARP_SWEEP && c * 4i32 <= t)
+}
+
+pub fn WarpCapture.observe(
+    mut w: WarpCapture,
+    m: planck.wire.CursorState,
+    abs_count: u32,
+    tx: u16,
+    ty: u16,
+) -> bool {
+    let moved = w.started && abs_count != w.abs_count
+    w.started = true
+    w.abs_count = abs_count
+    if m.visible || m.captured || !m.has_pos {
+        w.held = false
+        w.streak = 0i32
+        w.followed = false
+        return false
+    }
+    if !moved {
+        return w.held
+    }
+    if w.held {
+        if near_pt(m.x, m.y, tx, ty, WARP_NEAR) {
+            w.streak += 1i32
+        } else {
+            w.streak = 0i32
+        }
+        if w.streak >= WARP_POLLS {
+            w.held = false
+            w.streak = 0i32
+        }
+        return w.held
+    }
+    if near_pt(m.x, m.y, tx, ty, WARP_FAR) {
+        w.streak = 0i32
+        w.followed = true
+        w.fx = m.x
+        w.fy = m.y
+        return false
+    }
+    if !inside_margin(m.x, WARP_NEAR) || !inside_margin(m.y, WARP_NEAR) {
+        w.streak = 0i32
+        return false
+    }
+    if w.streak == 0i32 || !near_pt(m.x, m.y, w.ax, w.ay, WARP_NEAR) {
+        w.streak = 0i32
+        w.ax = m.x
+        w.ay = m.y
+        w.span = [tx, ty, tx, ty]
+        w.at = [m.x, m.y, m.x, m.y]
+    }
+    w.streak += 1i32
+    w.span = grow_box(w.span, tx, ty)
+    w.at = grow_box(w.at, m.x, m.y)
+    let need = if w.followed && near_pt(w.ax, w.ay, w.fx, w.fy, WARP_NEAR) {
+        WARP_STALL_POLLS
+    } else {
+        WARP_POLLS
+    }
+    if w.streak >= need
+        && (spreads_axis(w.span[0u64], w.span[2u64], w.at[0u64], w.at[2u64])
+            || spreads_axis(w.span[1u64], w.span[3u64], w.at[1u64], w.at[3u64]))
+    {
+        w.held = true
+        w.streak = 0i32
+    }
+    w.held
+}
