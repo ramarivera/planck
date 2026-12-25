@@ -1,0 +1,523 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Command `planck-vdd` inspects and exercises the SudoVDA virtual display
+/// driver on Windows (ports Go `cmd/planck-vdd`).
+///
+///     planck-vdd info
+///     planck-vdd create [-w 1920] [-h 1080] [-hz 120] [-gpu 4080] [-hdr] [-primary] [-seed planck-vdd] [-hold 3s]
+///     planck-vdd remove [-seed planck-vdd | -id {guid}]
+namespace planck.vdd_cli
+
+/// CLI parsing or execution failure.
+@derive(Eq, Show)
+pub struct CliError {
+    pub exit_code: u8,
+    pub message: str,
+}
+
+/// Parsed flags for `planck-vdd create`.
+@derive(Eq, Show)
+pub struct CreateConfig {
+    pub width: u32 = 1920u32,
+    pub height: u32 = 1080u32,
+    pub refresh_mhz: u32 = 120000u32,
+    pub gpu: str = "",
+    pub hdr: bool = false,
+    pub primary: bool = false,
+    pub seed: str = "planck-vdd",
+    pub hold_ms: u64 = 3000u64,
+}
+
+/// Parsed flags for `planck-vdd remove`.
+@derive(Eq, Show)
+pub struct RemoveConfig {
+    pub seed: str = "planck-vdd",
+    pub id_text: str = "",
+}
+
+/// Parsed subcommand for `planck-vdd`.
+@derive(Eq, Show)
+pub enum Command {
+    Info,
+    Create { cfg: CreateConfig },
+    Remove { cfg: RemoveConfig },
+    Help,
+}
+
+pub fn usage_text() -> str {
+    "usage: planck-vdd info|create|remove [flags]"
+}
+
+/// Parses a Go-style duration string (`ms`, `s`, `m`) into milliseconds.
+pub fn parse_duration_ms(raw: str) -> u64 fails { CliError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail CliError { exit_code: 2u8, message: "invalid duration \"$raw\"" }
+    }
+    let (num_str, mult): (str, u64) = if s.ends_with("ms") {
+        let b: [u8] = s
+        (std.text.from_utf8_lossy(b[0u64..(b.len() - 2u64)]), 1u64)
+    } else if s.ends_with("s") {
+        let b: [u8] = s
+        (std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)]), 1000u64)
+    } else if s.ends_with("m") {
+        let b: [u8] = s
+        (std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)]), 60000u64)
+    } else {
+        fail CliError { exit_code: 2u8, message: "invalid duration \"$raw\" (want e.g. 500ms, 3s, 1m)" }
+    }
+    let v = try { std.num.parse_u64(num_str)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail CliError { exit_code: 2u8, message: "invalid duration \"$raw\"" }
+        }
+    }
+    v * mult
+}
+
+/// Parses a positive decimal refresh rate in Hz (e.g. `"120"` or `"59.94"`) into milliHz.
+pub fn parse_hz_to_mhz(raw: str) -> u32 fails { CliError } {
+    let s = raw.trim()
+    let f = try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => {
+            fail CliError { exit_code: 2u8, message: "invalid -hz value \"$raw\"" }
+        }
+    }
+    if !(f > 0.0) || f > 10000.0 {
+        fail CliError { exit_code: 2u8, message: "invalid -hz value \"$raw\"" }
+    }
+    let mhz = (f * 1000.0 + 0.5).to_i64()
+    if mhz <= 0i64 {
+        fail CliError { exit_code: 2u8, message: "invalid -hz value \"$raw\"" }
+    }
+    mhz.to_u32()
+}
+
+priv fn split_flag_token(tok: str) -> (str, Option<str>) {
+    let start: u64 = if tok.starts_with("--") { 2u64 } else { 1u64 }
+    let body: view str = tok[start..tok.len()]
+    let eq_opt: Option<u64> = try { .Some(body.find("=")? ) } catch { NotFound => .None }
+    match eq_opt {
+        .Some(eq) => {
+            let name: view str = body[0u64..eq]
+            let val: view str = body[(eq + 1u64)..body.len()]
+            (name.to_owned(), .Some(val.to_owned()))
+        }
+        .None => (body.to_owned(), .None)
+    }
+}
+
+priv fn parse_bool_val(flag_name: str, v: str) -> bool fails { CliError } {
+    let lo = v.lower()
+    if lo == "1" || lo == "t" || lo == "true" {
+        return true
+    }
+    if lo == "0" || lo == "f" || lo == "false" {
+        return false
+    }
+    fail CliError { exit_code: 2u8, message: "invalid boolean value \"$v\" for -$flag_name" }
+}
+
+priv fn parse_u32_val(flag_name: str, v: str) -> u32 fails { CliError } {
+    let n = try { std.num.parse_u64(v)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail CliError { exit_code: 2u8, message: "invalid integer value \"$v\" for -$flag_name" }
+        }
+    }
+    if n > std.u32.MAX.to_u64() {
+        fail CliError { exit_code: 2u8, message: "value \"$v\" out of range for -$flag_name" }
+    }
+    n.to_u32()
+}
+
+/// Parses `planck-vdd` subcommand and flags (matching Go `cmd/planck-vdd`).
+pub fn parse_args(args: [str]) -> Command fails { CliError } {
+    if args.is_empty() {
+        fail CliError { exit_code: 2u8, message: usage_text() }
+    }
+    let sub = args[0u64]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        return .Help
+    }
+    if sub == "info" {
+        return .Info
+    }
+    if sub == "create" {
+        return .Create { cfg: parse_create_flags(args[1u64..args.len()])? }
+    }
+    if sub == "remove" {
+        return .Remove { cfg: parse_remove_flags(args[1u64..args.len()])? }
+    }
+    fail CliError { exit_code: 1u8, message: "unknown command \"$sub\"" }
+}
+
+priv fn parse_create_flags(args: [str]) -> CreateConfig fails { CliError } {
+    let cfg = CreateConfig {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--" {
+            break
+        }
+        if !tok.starts_with("-") || tok == "-" {
+            fail CliError { exit_code: 2u8, message: "unexpected argument \"$tok\"" }
+        }
+        let (name, inline_val) = split_flag_token(tok)
+        if name == "hdr" {
+            cfg.hdr = match move inline_val {
+                .Some(v) => parse_bool_val("hdr", v)?
+                .None => true
+            }
+            i += 1u64
+            continue
+        }
+        if name == "primary" {
+            cfg.primary = match move inline_val {
+                .Some(v) => parse_bool_val("primary", v)?
+                .None => true
+            }
+            i += 1u64
+            continue
+        }
+        let known = name == "w" || name == "h" || name == "hz" || name == "gpu" || name == "seed" || name == "hold"
+        if !known {
+            fail CliError { exit_code: 2u8, message: "flag provided but not defined: -$name" }
+        }
+        let val = match move inline_val {
+            .Some(v) => move v
+            .None => {
+                if i + 1u64 >= args.len() {
+                    fail CliError { exit_code: 2u8, message: "flag needs an argument: -$name" }
+                }
+                i += 1u64
+                args[i].clone()
+            }
+        }
+        if name == "w" {
+            cfg.width = parse_u32_val("w", val)?
+        } else if name == "h" {
+            cfg.height = parse_u32_val("h", val)?
+        } else if name == "hz" {
+            cfg.refresh_mhz = parse_hz_to_mhz(val)?
+        } else if name == "gpu" {
+            cfg.gpu = move val
+        } else if name == "seed" {
+            cfg.seed = move val
+        } else if name == "hold" {
+            cfg.hold_ms = parse_duration_ms(val)?
+        }
+        i += 1u64
+    }
+    cfg
+}
+
+priv fn parse_remove_flags(args: [str]) -> RemoveConfig fails { CliError } {
+    let cfg = RemoveConfig {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--" {
+            break
+        }
+        if !tok.starts_with("-") || tok == "-" {
+            fail CliError { exit_code: 2u8, message: "unexpected argument \"$tok\"" }
+        }
+        let (name, inline_val) = split_flag_token(tok)
+        if name != "seed" && name != "id" {
+            fail CliError { exit_code: 2u8, message: "flag provided but not defined: -$name" }
+        }
+        let val = match move inline_val {
+            .Some(v) => move v
+            .None => {
+                if i + 1u64 >= args.len() {
+                    fail CliError { exit_code: 2u8, message: "flag needs an argument: -$name" }
+                }
+                i += 1u64
+                args[i].clone()
+            }
+        }
+        if name == "seed" {
+            cfg.seed = move val
+        } else {
+            cfg.id_text = move val
+        }
+        i += 1u64
+    }
+    cfg
+}
+
+/// Resolves the target monitor GUID for `remove` (`-id` overrides `-seed`).
+pub fn resolve_remove_id(cfg: RemoveConfig) -> planck.win.Guid fails { CliError } {
+    if !cfg.id_text.is_empty() {
+        return try { planck.win.Guid.from_string(cfg.id_text)? } catch {
+            planck.win.Error { detail, .. } => fail CliError { exit_code: 1u8, message: detail }
+        }
+    }
+    planck.vdd.monitor_id(std.bytes.of_str(cfg.seed))
+}
+
+priv fn println_out(line: str) needs { std.sys.Stdio } {
+    let full = "$line\n"
+    let _ok = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(full))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn cmd_info() needs { std.sys.Stdio, planck.vdd.Native, planck.win.Native } fails { CliError } {
+    let info = try { planck.vdd.driver_info()? } catch {
+        planck.vdd.Error { detail, .. } => fail CliError { exit_code: 1u8, message: detail }
+    }
+    println_out("device:       ${info.device_path}")
+    println_out("registry gpu: \"${info.registry_gpu_name}\"")
+    println_out("max monitors: ${info.max_monitors}")
+    println_out("protocol:     ${info.protocol.format()}")
+    println_out("watchdog:     ${info.watchdog_sec}s")
+
+    let adapters = try { planck.capture_win.adapters()? } catch {
+        planck.capture_win.Error { detail, .. } => fail CliError { exit_code: 1u8, message: detail }
+    }
+    for a in adapters {
+        println_out("adapter:      luid=${a.luid.raw} ${a.name}")
+    }
+    print_monitors()?
+}
+
+priv fn print_monitors() needs { std.sys.Stdio, planck.vdd.Native } fails { CliError } {
+    let ms = try { planck.vdd.monitors()? } catch {
+        planck.vdd.Error { detail, .. } => fail CliError { exit_code: 1u8, message: detail }
+    }
+    println_out("sudovda monitors on the desktop: ${ms.len()}")
+    for m in ms {
+        println_out("  ${m.gdi_name} target ${m.target_id} idd ${m.idd_adapter.raw}")
+    }
+}
+
+priv fn cmd_create(
+    cfg: CreateConfig,
+) needs { std.sys.Stdio, std.sys.Clock, planck.vdd.Native, planck.win.Native, planck.capture_win.Native } fails { CliError } {
+    let spec = planck.vdd.DisplaySpec {
+        width: cfg.width,
+        height: cfg.height,
+        refresh_mhz: cfg.refresh_mhz,
+        id: planck.vdd.monitor_id(std.bytes.of_str(cfg.seed)),
+        name: "",
+        serial: "",
+        render_adapter: planck.gpu.Luid.zero(),
+        hdr: cfg.hdr,
+        scale_pct: 0u32,
+        primary: cfg.primary,
+        attach_timeout_ms: 0u64,
+    }
+    let adapter_name = ""
+    if !cfg.gpu.is_empty() {
+        let a = try { planck.capture_win.find_adapter(cfg.gpu)? } catch {
+            planck.capture_win.Error { detail, .. } => fail CliError { exit_code: 1u8, message: detail }
+        }
+        spec.render_adapter = a.luid
+        adapter_name = a.name
+    }
+    let drv = try { planck.vdd.Driver.open()? } catch {
+        planck.vdd.Error { detail, .. } => fail CliError { exit_code: 1u8, message: detail }
+    }
+    let start_ns = std.sys.Clock.now()
+    let vd_res: Result<planck.vdd.VirtualDisplay, planck.vdd.Error> = try {
+        .Ok(drv.create_display(spec)?)
+    } catch {
+        e => .Err(move e)
+    }
+    let vd = match move vd_res {
+        .Ok(v) => move v
+        .Err(err) => {
+            if err.kind is .AccessDenied && !adapter_name.is_empty() {
+                let ps = planck.vdd.elevated_gpu_name_command(adapter_name)
+                std.sys.Stdio.eprintln("run once from an elevated PowerShell to render SudoVDA on $adapter_name:\n  $ps")
+            }
+            let _closed = try { drv.close()?; true } catch { planck.vdd.Error { .. } => false }
+            fail CliError { exit_code: 1u8, message: err.detail }
+        }
+    }
+    let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1000000u64
+    println_out(
+        "created ${vd.id.to_braced_string()} in ${elapsed_ms}ms: ${vd.gdi_name} target ${vd.target_id} ${vd.width}x${vd.height} hdr=${vd.hdr}",
+    )
+    if spec.render_adapter.raw != 0u64 {
+        let matched = vd.render_adapter == spec.render_adapter
+        println_out("render adapter matches $adapter_name: $matched")
+    }
+    capture_frames_best_effort(vd.gdi_name)
+
+    // Hold for requested duration while sending periodic watchdog pings.
+    let hold_end_ns = std.sys.Clock.now() + cfg.hold_ms * 1000000u64
+    let ping_step_ms = drv.watchdog.ping_interval_ms
+    while std.sys.Clock.now() < hold_end_ns {
+        let rem_ms = (hold_end_ns - std.sys.Clock.now()) / 1000000u64
+        let sleep_for = if rem_ms < ping_step_ms { rem_ms } else { ping_step_ms }
+        if sleep_for > 0u64 {
+            planck.clock.sleep_ms(sleep_for.to_i64())
+        }
+        let ping_err: Option<str> = try {
+            let _ = drv.ping_once()?
+            .None
+        } catch {
+            planck.vdd.Error { detail, .. } => .Some(move detail)
+        }
+        if ping_err is .Some(msg) {
+            println_out("driver: $msg")
+            break
+        }
+    }
+
+    try { drv.close()? } catch {
+        planck.vdd.Error { detail, .. } => fail CliError { exit_code: 1u8, message: detail }
+    }
+    verify_gone(vd.idd_adapter, vd.target_id)?
+}
+
+priv fn capture_frames_best_effort(
+    gdi_name: str,
+) needs { std.sys.Stdio, std.sys.Clock, planck.win.Native, planck.capture_win.Native } {
+    let cap_err: Option<str> = try {
+        let src = planck.capture_win.Source.open_display(
+            gdi_name,
+            planck.capture_win.Options { max_dirty_rects: 64u32 },
+        )?
+        let frames: u32 = 0u32
+        let recovers: u32 = 0u32
+        for _i in 0u64..30u64 {
+            let next_res: Result<planck.capture.Frame, planck.capture_win.Error> = try {
+                .Ok(src.next(50u64)?)
+            } catch {
+                e => .Err(move e)
+            }
+            match move next_res {
+                .Ok(_f) => {
+                    frames += 1u32
+                    let _rel = try { src.release()?; true } catch { planck.capture_win.Error { .. } => false }
+                }
+                .Err(e) => {
+                    if e.kind is .Timeout {
+                        continue
+                    }
+                    if e.kind is .AccessLost && recovers < 3u32 {
+                        recovers += 1u32
+                        let rec_ok = try {
+                            src.recover(2000u64, 50u64)?
+                            true
+                        } catch {
+                            planck.capture_win.Error { .. } => false
+                        }
+                        if rec_ok {
+                            continue
+                        }
+                    }
+                    src.close()
+                    fail e
+                }
+            }
+        }
+        let (w, h) = src.size()
+        let adapter_name = src.adapter().name
+        let fmt_label = src.format().label()
+        src.close()
+        println_out(
+            "capture: $frames frames from $gdi_name on $adapter_name, ${w}x${h} $fmt_label ($recovers access-lost recoveries)",
+        )
+        .None
+    } catch {
+        planck.capture_win.Error { detail, .. } => .Some(move detail)
+    }
+    if cap_err is .Some(msg) {
+        println_out("capture: $msg")
+    }
+}
+
+priv fn verify_gone(
+    idd_adapter: planck.gpu.Luid,
+    target_id: u32,
+) needs { std.sys.Stdio, std.sys.Clock, planck.vdd.Native } fails { CliError } {
+    let deadline_ns = std.sys.Clock.now() + 4000000000u64
+    loop {
+        let ms = try { planck.vdd.monitors()? } catch {
+            planck.vdd.Error { detail, .. } => fail CliError { exit_code: 1u8, message: detail }
+        }
+        let left = for m in ms {
+            if m.idd_adapter == idd_adapter && m.target_id == target_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !left {
+            println_out("removed: target $target_id gone; ${ms.len()} sudovda monitors left on the desktop")
+            print_monitors()?
+            return
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail CliError { exit_code: 1u8, message: "target $target_id still on the desktop 4s after close" }
+        }
+        planck.clock.sleep_ms(50i64)
+    }
+}
+
+priv fn cmd_remove(cfg: RemoveConfig) needs { std.sys.Stdio, planck.vdd.Native } fails { CliError } {
+    let id = resolve_remove_id(cfg)?
+    let drv = try { planck.vdd.Driver.open()? } catch {
+        planck.vdd.Error { detail, .. } => fail CliError { exit_code: 1u8, message: detail }
+    }
+    let rm_res: Option<str> = try {
+        drv.remove(id)?
+        .None
+    } catch {
+        planck.vdd.Error { detail, .. } => .Some(move detail)
+    }
+    let _closed = try { drv.close()?; true } catch { planck.vdd.Error { .. } => false }
+    if rm_res is .Some(detail) {
+        fail CliError { exit_code: 1u8, message: move detail }
+    }
+    println_out("removed ${id.to_braced_string()}")
+}
+
+/// Runs `planck-vdd` with explicit arguments and injected services.
+pub fn run_with_args(
+    args: [str],
+) -> u8 needs { std.sys.Stdio, std.sys.Clock, planck.vdd.Native, planck.win.Native, planck.capture_win.Native } {
+    if !planck.vdd.is_windows() {
+        std.sys.Stdio.eprintln("planck-vdd: SudoVDA is Windows only")
+        return 1u8
+    }
+    let cmd = try { parse_args(args)? } catch {
+        CliError { exit_code, message } => {
+            std.sys.Stdio.eprintln("planck-vdd: $message")
+            return exit_code
+        }
+    }
+    let exec_err: Option<CliError> = try {
+        match move cmd {
+            .Help => println_out(usage_text())
+            .Info => cmd_info()?
+            .Create { cfg } => cmd_create(cfg)?
+            .Remove { cfg } => cmd_remove(cfg)?
+        }
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    match move exec_err {
+        .None => 0u8
+        .Some(CliError { exit_code, message }) => {
+            std.sys.Stdio.eprintln("planck-vdd: $message")
+            exit_code
+        }
+    }
+}
+
+/// Production entry point for the `planck-vdd` binary.
+pub fn main() -> u8 {
+    provide { std.sys.Host, planck.win.Native, planck.vdd.Native, planck.capture_win.Native } {
+        let args = std.os.args()
+        run_with_args(args.view_of())
+    }
+}
