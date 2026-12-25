@@ -1,0 +1,122 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// TLS 1.3 exporter media key derivation (`EXPORTER-planck-media-v1` / `v0`) and pairing PIN
+/// proofs (`EXPORTER-planck-pair-v1` + HMAC-SHA256).
+///
+/// Wire-identical to Planck's Go `pkg/transport/keys.go`, `pkg/transport/identity.go`, and
+/// `pkg/wire/control.go` (`RoleHost = 1`, `RoleClient = 2`).
+namespace planck.transport_core
+
+/// Production control QUIC ALPN (`"planck-v1"`).
+pub const CONTROL_ALPN: str = "planck-v1"
+
+/// Production RFC 8446 §7.5 exporter label for media AEAD keys.
+pub const MEDIA_EXPORTER_LABEL_V1: str = "EXPORTER-planck-media-v1"
+
+/// Legacy spike RFC 8446 §7.5 exporter label for media AEAD keys.
+pub const MEDIA_EXPORTER_LABEL_V0: str = "EXPORTER-planck-media-v0"
+
+/// RFC 8446 §7.5 exporter label for pairing PIN session binding (no context, 32 bytes).
+pub const PAIR_EXPORTER_LABEL: str = "EXPORTER-planck-pair-v1"
+
+/// Byte length exported under `PAIR_EXPORTER_LABEL`.
+pub const PAIR_EXPORTER_LEN: u64 = 32u64
+
+/// Prover role bound into `pin_proof` (wire values match Go `pkg/wire/control.go`).
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Host,
+    Client,
+}
+
+/// Wire byte encoding of `r` (`Host = 1`, `Client = 2`).
+pub fn Role.to_wire(r: Role) -> u8 {
+    match r {
+        .Host => 1u8,
+        .Client => 2u8,
+    }
+}
+
+/// Decodes a wire role byte (`1` => `Host`, `2` => `Client`).
+pub fn Role.from_wire(b: u8) -> Option<Role> {
+    if b == 1u8 { return .Some(.Host) }
+    if b == 2u8 { return .Some(.Client) }
+    .None
+}
+
+/// Bidirectional media AEAD keys derived from the control QUIC connection's TLS 1.3 exporter.
+pub struct MediaKeys {
+    pub client_to_server: DirectionKey,
+    pub server_to_client: DirectionKey,
+}
+
+/// Volatile-zeroes both directional keys and IVs in place.
+pub fn MediaKeys.wipe(mut k: MediaKeys) {
+    k.client_to_server.wipe()
+    k.server_to_client.wipe()
+}
+
+/// Required TLS 1.3 exporter output length in bytes for `suite`: `2 * (suite.key_len() + 12)`.
+/// (`56` bytes for AES-128-GCM, `88` bytes for ChaCha20-Poly1305).
+pub fn media_exporter_len(suite: Suite) -> u64 {
+    2u64 * (suite.key_len() + AEAD_IV_LEN)
+}
+
+/// Single-byte exporter context binding the chosen AEAD suite (`[suite.to_wire()]`).
+pub fn media_exporter_context(suite: Suite) -> [u8; 1] {
+    [suite.to_wire()]
+}
+
+priv fn split_direction_key(suite: Suite, half: [u8]) -> DirectionKey fails { AeadError } {
+    let kl = suite.key_len()
+    let iv: [u8; 12] = [0u8; 12]
+    let _ = std.slice.copy_bytes(mut iv, half[kl..kl + AEAD_IV_LEN])
+    DirectionKey.new(suite, half[0..kl], iv)?
+}
+
+/// Splits raw TLS 1.3 exporter output (`ekm`, obtained with label `MEDIA_EXPORTER_LABEL_V1` or
+/// `MEDIA_EXPORTER_LABEL_V0`, context `[suite.to_wire()]`, length `media_exporter_len(suite)`)
+/// into `ClientToServer` and `ServerToClient` directional AEAD keys.
+pub fn derive_media_keys_for_suite(suite: Suite, ekm: [u8]) -> MediaKeys fails { AeadError } {
+    let need = media_exporter_len(suite)
+    if ekm.len() != need {
+        fail AeadError.InvalidExporterLength { expected: need, got: ekm.len() }
+    }
+    let half = suite.key_len() + AEAD_IV_LEN
+    let c2s = split_direction_key(suite, ekm[0..half])?
+    let s2c = split_direction_key(suite, ekm[half..need])?
+    MediaKeys { client_to_server: c2s, server_to_client: s2c }
+}
+
+/// Production v1 helper: derives AES-128-GCM directional media keys from 56 bytes exported under
+/// `MEDIA_EXPORTER_LABEL_V1` with context `[1u8]`.
+pub fn derive_media_keys_v1(ekm: [u8]) -> MediaKeys fails { AeadError } {
+    derive_media_keys_for_suite(.Aes128Gcm, ekm)?
+}
+
+/// Computes Planck's pairing PIN proof binding `pin` to the TLS 1.3 session (`pair_ekm`, 32 bytes
+/// exported under `PAIR_EXPORTER_LABEL` with no context) and the prover's `role`:
+/// `HMAC-SHA256(key = UTF8(pin), msg = role_u8 || pair_ekm[0..32])`.
+pub fn pin_proof(pair_ekm: [u8], pin: str, role: Role) -> [u8; 32] fails { AeadError } {
+    if pair_ekm.len() != PAIR_EXPORTER_LEN {
+        fail AeadError.InvalidExporterLength { expected: PAIR_EXPORTER_LEN, got: pair_ekm.len() }
+    }
+    let pin_bytes = std.bytes.Bytes.with_capacity(pin.len())
+    pin_bytes.push_str(pin)
+    let mac = std.crypto.HmacSha256.new(pin_bytes.view_of())
+    let role_byte: [u8; 1] = [role.to_wire()]
+    mac.update(role_byte)
+    mac.update(pair_ekm)
+    let tag = mac.finish()
+    mac.wipe()
+    let plen = pin_bytes.len()
+    if plen > 0u64 {
+        wipe_byte_slice(mut pin_bytes.slice_mut(0, plen))
+    }
+    tag
+}
+
+/// Constant-time comparison of two 32-byte pairing PIN proofs.
+pub fn proof_equal(a: [u8; 32], b: [u8; 32]) -> bool {
+    std.crypto.ct_eq_fixed(a, b)
+}

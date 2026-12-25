@@ -1,0 +1,472 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Pure-Blood AEAD media packet framing (`0x50 || seq_u64_be || ciphertext || tag_16B`) with
+/// AES-128-GCM and ChaCha20-Poly1305, 96-bit IV XOR seq nonce construction, 64-packet sliding
+/// replay window, and zero-allocation hot paths.
+///
+/// Wire-identical to Planck's Go `pkg/transport/aead.go`.
+namespace planck.transport_core
+
+/// AEAD IV and nonce length (96 bits).
+pub const AEAD_IV_LEN: u64 = 12u64
+
+/// Cleartext prefix length of every sealed media packet: 1-byte marker (`0x50`) + 8-byte BE seq.
+pub const AEAD_HEADER_LEN: u64 = 9u64
+
+/// AEAD authentication tag length (128 bits).
+pub const AEAD_TAG_LEN: u64 = 16u64
+
+/// Total per-packet byte overhead added by AEAD framing (`AEAD_HEADER_LEN + AEAD_TAG_LEN = 25`).
+pub const AEAD_OVERHEAD: u64 = 25u64
+
+/// Leading marker byte (`'P'`, `0x50`) identifying a Planck AEAD media packet.
+pub const PACKET_MARKER: u8 = 0x50u8
+
+/// Media AEAD cipher suite (wire IDs match Planck Go `transport.Suite`).
+@derive(Copy, Eq, Show)
+pub enum Suite {
+    Aes128Gcm,
+    ChaCha20Poly1305,
+}
+
+/// Returns the 1-byte wire identifier of `s` (`1` = AES-128-GCM, `2` = ChaCha20-Poly1305).
+pub fn Suite.to_wire(s: Suite) -> u8 {
+    match s {
+        .Aes128Gcm => 1u8,
+        .ChaCha20Poly1305 => 2u8,
+    }
+}
+
+/// Decodes a 1-byte wire suite identifier.
+pub fn Suite.from_wire(raw: u8) -> Suite fails { AeadError } {
+    if raw == 1u8 { return .Aes128Gcm }
+    if raw == 2u8 { return .ChaCha20Poly1305 }
+    fail AeadError.UnsupportedSuite { raw }
+}
+
+/// Canonical string name of `s` (`"aes128gcm"` or `"chacha20poly1305"`).
+pub fn Suite.name(s: Suite) -> str {
+    match s {
+        .Aes128Gcm => "aes128gcm",
+        .ChaCha20Poly1305 => "chacha20poly1305",
+    }
+}
+
+/// Key length in bytes for `s` (`16` for AES-128-GCM, `32` for ChaCha20-Poly1305).
+pub fn Suite.key_len(s: Suite) -> u64 {
+    match s {
+        .Aes128Gcm => 16u64,
+        .ChaCha20Poly1305 => 32u64,
+    }
+}
+
+/// Parses a Planck AEAD suite name (`"aes128gcm"`, `"aes"`, `"chacha20poly1305"`, `"chacha"`).
+pub fn parse_suite(name: str) -> Suite fails { AeadError } {
+    if name == "aes128gcm" || name == "aes" { return .Aes128Gcm }
+    if name == "chacha20poly1305" || name == "chacha" { return .ChaCha20Poly1305 }
+    fail AeadError.UnknownSuiteName { name: name.clone() }
+}
+
+/// Error returned by AEAD framing, replay protection, and key derivation.
+@derive(Eq, Show)
+pub enum AeadError {
+    UnsupportedSuite { raw: u8 },
+    UnknownSuiteName { name: str },
+    InvalidKeyLength { expected: u64, got: u64 },
+    ShortPacket { len: u64 },
+    BadMarker { got: u8 },
+    Replay { seq: u64 },
+    AuthFailed,
+    BufferTooSmall { needed: u64, got: u64 },
+    SequenceExhausted,
+    InvalidExporterLength { expected: u64, got: u64 },
+    Wiped,
+}
+
+/// Key material for one direction of a Planck media session (fixed-size, zero heap allocations).
+/// Active key bytes live in `key[0..key_len]`.
+@derive(Copy)
+pub struct DirectionKey {
+    pub suite: Suite,
+    pub key: [u8; 32],
+    pub key_len: u64,
+    pub iv: [u8; 12],
+}
+
+/// Constructs a validated `DirectionKey` from raw `key_bytes` and a 12-byte `iv`.
+pub fn DirectionKey.new(suite: Suite, key_bytes: [u8], iv: [u8; 12]) -> DirectionKey fails { AeadError } {
+    let want = suite.key_len()
+    if key_bytes.len() != want {
+        fail AeadError.InvalidKeyLength { expected: want, got: key_bytes.len() }
+    }
+    let key: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut key[0..want], key_bytes)
+    DirectionKey { suite, key, key_len: want, iv }
+}
+
+/// Volatile-zeroes `k`'s key and IV bytes in place.
+pub fn DirectionKey.wipe(mut k: DirectionKey) {
+    std.mem.volatile_zero(mut k.key)
+    std.mem.volatile_zero(mut k.iv)
+    k.key_len = 0u64
+}
+
+/// Computes the 96-bit per-packet nonce: `iv` XORed with big-endian `seq` in bytes `4..12`.
+@inline
+pub fn make_nonce(iv: [u8; 12], seq: u64) -> [u8; 12] {
+    let nonce = iv
+    nonce[4] = nonce[4] ^ ((seq >> 56u64) & 0xffu64).to_u8()
+    nonce[5] = nonce[5] ^ ((seq >> 48u64) & 0xffu64).to_u8()
+    nonce[6] = nonce[6] ^ ((seq >> 40u64) & 0xffu64).to_u8()
+    nonce[7] = nonce[7] ^ ((seq >> 32u64) & 0xffu64).to_u8()
+    nonce[8] = nonce[8] ^ ((seq >> 24u64) & 0xffu64).to_u8()
+    nonce[9] = nonce[9] ^ ((seq >> 16u64) & 0xffu64).to_u8()
+    nonce[10] = nonce[10] ^ ((seq >> 8u64) & 0xffu64).to_u8()
+    nonce[11] = nonce[11] ^ (seq & 0xffu64).to_u8()
+    nonce
+}
+
+/// 64-packet sliding replay window tracking the highest accepted sequence number and a bitmap
+/// of the 64 sequence numbers below it. Sequence number `0` is never valid.
+@derive(Copy, Eq, Show)
+pub struct ReplayWindow {
+    priv top: u64,
+    priv bitmap: u64,
+}
+
+/// Creates a fresh empty `ReplayWindow`.
+pub fn ReplayWindow.new() -> ReplayWindow {
+    ReplayWindow { top: 0u64, bitmap: 0u64 }
+}
+
+/// Returns the highest accepted sequence number (or `0` if no packet has been accepted yet).
+pub fn ReplayWindow.top(w: ReplayWindow) -> u64 { w.top }
+
+/// Returns `true` if `seq` is non-zero and has not already been accepted or fallen behind the
+/// 64-packet window. Call `accept(seq)` only after AEAD authentication succeeds.
+@inline
+pub fn ReplayWindow.check(w: ReplayWindow, seq: u64) -> bool {
+    if seq == 0u64 { return false }
+    if seq > w.top { return true }
+    let diff = w.top - seq
+    if diff >= 64u64 { return false }
+    (w.bitmap & (1u64 << diff)) == 0u64
+}
+
+/// Records `seq` as accepted. Must only be called after AEAD authentication succeeds.
+@inline
+pub fn ReplayWindow.accept(mut w: ReplayWindow, seq: u64) {
+    if seq > w.top {
+        let shift = seq - w.top
+        if shift >= 64u64 {
+            w.bitmap = 0u64
+        } else {
+            w.bitmap = w.bitmap << shift
+        }
+        w.bitmap = w.bitmap | 1u64
+        w.top = seq
+        return
+    }
+    let diff = w.top - seq
+    if diff < 64u64 {
+        w.bitmap = w.bitmap | (1u64 << diff)
+    }
+}
+
+priv fn dummy_aes_key() -> std.crypto.AesGcmKey fails { AeadError } {
+    let zeros: [u8; 16] = [0u8; 16]
+    std.crypto.AesGcmKey.new(zeros) catch {
+        _ => fail AeadError.InvalidKeyLength { expected: 16u64, got: 16u64 }
+    }
+}
+
+/// Encrypts outgoing Planck media packets with monotonically increasing sequence numbers.
+/// Single-threaded; zero heap allocations on `seal_into` / `seal_into_bytes`.
+pub struct Sealer {
+    priv suite: Suite,
+    priv aes_key: std.crypto.AesGcmKey,
+    priv chacha_key: [u8; 32],
+    priv iv: [u8; 12],
+    priv seq: u64,
+    priv wiped: bool,
+}
+
+/// Creates a `Sealer` for directional media key `k`.
+pub fn Sealer.new(k: DirectionKey) -> Sealer fails { AeadError } {
+    let want = k.suite.key_len()
+    if k.key_len != want {
+        fail AeadError.InvalidKeyLength { expected: want, got: k.key_len }
+    }
+    match k.suite {
+        .Aes128Gcm => {
+            let aes_key = std.crypto.AesGcmKey.new(k.key[0..16]) catch {
+                _ => fail AeadError.InvalidKeyLength { expected: 16u64, got: k.key_len }
+            }
+            Sealer {
+                suite: .Aes128Gcm,
+                aes_key: move aes_key,
+                chacha_key: [0u8; 32],
+                iv: k.iv,
+                seq: 0u64,
+                wiped: false,
+            }
+        }
+        .ChaCha20Poly1305 => {
+            let dummy = dummy_aes_key()?
+            dummy.wipe()
+            Sealer {
+                suite: .ChaCha20Poly1305,
+                aes_key: move dummy,
+                chacha_key: k.key,
+                iv: k.iv,
+                seq: 0u64,
+                wiped: false,
+            }
+        }
+    }
+}
+
+/// Returns the AEAD suite configured on `s`.
+pub fn Sealer.suite(s: Sealer) -> Suite { s.suite }
+
+/// Returns the most recently emitted sequence number (`0` before the first packet).
+pub fn Sealer.seq(s: Sealer) -> u64 { s.seq }
+
+/// Volatile-zeroes `s`'s key schedule, raw key bytes, and IV. Subsequent calls fail with `Wiped`.
+pub fn Sealer.wipe(mut s: Sealer) {
+    s.aes_key.wipe()
+    std.mem.volatile_zero(mut s.chacha_key)
+    std.mem.volatile_zero(mut s.iv)
+    s.wiped = true
+}
+
+/// Seals `plain` into `out[0..plain.len() + AEAD_OVERHEAD]` with zero heap allocations.
+/// Format: `0x50 || seq_u64_be || ciphertext || tag_16B` with the 9-byte header as AAD.
+/// Returns the total sealed packet length (`plain.len() + AEAD_OVERHEAD`).
+pub fn Sealer.seal_into(mut s: Sealer, plain: [u8], mut out: [u8]) -> u64 fails { AeadError } {
+    if s.wiped { fail .Wiped }
+    if s.seq == std.u64.MAX { fail .SequenceExhausted }
+    let total = plain.len() + AEAD_OVERHEAD
+    if out.len() < total {
+        fail AeadError.BufferTooSmall { needed: total, got: out.len() }
+    }
+    let next_seq = s.seq + 1u64
+    let hdr: [u8; 9] = [0u8; 9]
+    hdr[0] = PACKET_MARKER
+    std.bytes.store_u64_be_slice(mut hdr, 1u64, next_seq)
+    let _ = std.slice.copy_bytes(mut out[0..AEAD_HEADER_LEN], hdr)
+
+    let nonce = make_nonce(s.iv, next_seq)
+    let ct_end = AEAD_HEADER_LEN + plain.len() + AEAD_TAG_LEN
+    match s.suite {
+        .Aes128Gcm => {
+            if s.aes_key.rounds() != 10u8 && s.aes_key.rounds() != 14u8 {
+                fail .Wiped
+            }
+            s.aes_key.seal_into(nonce, hdr, plain, mut out[AEAD_HEADER_LEN..ct_end]) catch {
+                _ => fail .AuthFailed
+            }
+        }
+        .ChaCha20Poly1305 => {
+            std.crypto.chacha20_poly1305_seal_into(
+                s.chacha_key,
+                nonce,
+                hdr,
+                plain,
+                mut out[AEAD_HEADER_LEN..ct_end],
+            ) catch {
+                _ => fail .AuthFailed
+            }
+        }
+    }
+    s.seq = next_seq
+    total
+}
+
+/// Clears `out`, writes the sealed packet into `out`, and returns its byte length.
+/// Zero heap allocations when `out` already has capacity >= `plain.len() + AEAD_OVERHEAD`.
+pub fn Sealer.seal_into_bytes(
+    mut s: Sealer,
+    plain: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { AeadError } {
+    let total = plain.len() + AEAD_OVERHEAD
+    out.clear()
+    out.resize(total, 0u8)
+    let n = s.seal_into(plain, mut out.slice_mut(0, total))?
+    out.truncate(n)
+    n
+}
+
+/// Authenticates and decrypts incoming Planck media packets with 64-packet sliding replay
+/// protection. Forged packets never advance the replay window.
+/// Single-threaded; zero heap allocations on `open_into` / `open_into_bytes`.
+pub struct Opener {
+    priv suite: Suite,
+    priv aes_key: std.crypto.AesGcmKey,
+    priv chacha_key: [u8; 32],
+    priv iv: [u8; 12],
+    priv replay: ReplayWindow,
+    priv aes_scratch: std.bytes.Bytes,
+    priv wiped: bool,
+}
+
+/// Creates an `Opener` for directional media key `k`.
+pub fn Opener.new(k: DirectionKey) -> Opener fails { AeadError } {
+    let want = k.suite.key_len()
+    if k.key_len != want {
+        fail AeadError.InvalidKeyLength { expected: want, got: k.key_len }
+    }
+    match k.suite {
+        .Aes128Gcm => {
+            let aes_key = std.crypto.AesGcmKey.new(k.key[0..16]) catch {
+                _ => fail AeadError.InvalidKeyLength { expected: 16u64, got: k.key_len }
+            }
+            Opener {
+                suite: .Aes128Gcm,
+                aes_key: move aes_key,
+                chacha_key: [0u8; 32],
+                iv: k.iv,
+                replay: ReplayWindow.new(),
+                aes_scratch: std.bytes.Bytes.with_capacity(2048u64),
+                wiped: false,
+            }
+        }
+        .ChaCha20Poly1305 => {
+            let dummy = dummy_aes_key()?
+            dummy.wipe()
+            Opener {
+                suite: .ChaCha20Poly1305,
+                aes_key: move dummy,
+                chacha_key: k.key,
+                iv: k.iv,
+                replay: ReplayWindow.new(),
+                aes_scratch: std.bytes.Bytes.new(),
+                wiped: false,
+            }
+        }
+    }
+}
+
+/// Returns the AEAD suite configured on `o`.
+pub fn Opener.suite(o: Opener) -> Suite { o.suite }
+
+/// Returns the highest sequence number accepted so far.
+pub fn Opener.replay_top(o: Opener) -> u64 { o.replay.top() }
+
+priv fn wipe_byte_slice(mut b: [u8]) {
+    std.mem.volatile_zero(mut b)
+}
+
+/// Volatile-zeroes `o`'s key schedule, raw key bytes, IV, and scratch buffer.
+pub fn Opener.wipe(mut o: Opener) {
+    o.aes_key.wipe()
+    std.mem.volatile_zero(mut o.chacha_key)
+    std.mem.volatile_zero(mut o.iv)
+    let slen = o.aes_scratch.len()
+    if slen > 0u64 {
+        wipe_byte_slice(mut o.aes_scratch.slice_mut(0, slen))
+    }
+    o.aes_scratch.clear()
+    o.wiped = true
+}
+
+/// Authenticates and decrypts `packet` into `out[0..packet.len() - AEAD_OVERHEAD]`.
+/// Returns the plaintext byte length. Zero heap allocations for packets with plaintext <= 2048 B
+/// (and always zero allocations for ChaCha20-Poly1305).
+pub fn Opener.open_into(mut o: Opener, packet: [u8], mut out: [u8]) -> u64 fails { AeadError } {
+    if o.wiped { fail .Wiped }
+    if packet.len() < AEAD_OVERHEAD {
+        fail AeadError.ShortPacket { len: packet.len() }
+    }
+    if packet[0] != PACKET_MARKER {
+        fail AeadError.BadMarker { got: packet[0] }
+    }
+    let seq = std.bytes.load_u64_be(packet, 1u64)
+    if !o.replay.check(seq) {
+        fail AeadError.Replay { seq }
+    }
+    let plain_len = packet.len() - AEAD_OVERHEAD
+    if out.len() < plain_len {
+        fail AeadError.BufferTooSmall { needed: plain_len, got: out.len() }
+    }
+    let nonce = make_nonce(o.iv, seq)
+    let hdr = packet[0..AEAD_HEADER_LEN]
+    let body = packet[AEAD_HEADER_LEN..packet.len()]
+
+    match o.suite {
+        .Aes128Gcm => {
+            o.aes_scratch.clear()
+            o.aes_key.open(nonce, hdr, body, mut o.aes_scratch) catch {
+                _ => fail .AuthFailed
+            }
+            if plain_len > 0u64 {
+                let _ = std.slice.copy_bytes(mut out[0..plain_len], o.aes_scratch.view_of()[0..plain_len])
+            }
+        }
+        .ChaCha20Poly1305 => {
+            std.crypto.chacha20_poly1305_open_into(
+                o.chacha_key,
+                nonce,
+                hdr,
+                body,
+                mut out[0..plain_len],
+            ) catch {
+                _ => fail .AuthFailed
+            }
+        }
+    }
+    o.replay.accept(seq)
+    plain_len
+}
+
+/// Clears `out`, authenticates and decrypts `packet` directly into `out`, and returns the
+/// plaintext length. Zero heap allocations when `out` has capacity >= `packet.len() - AEAD_OVERHEAD`,
+/// and avoids an intermediate copy for AES-128-GCM.
+pub fn Opener.open_into_bytes(
+    mut o: Opener,
+    packet: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { AeadError } {
+    if o.wiped { fail .Wiped }
+    if packet.len() < AEAD_OVERHEAD {
+        fail AeadError.ShortPacket { len: packet.len() }
+    }
+    if packet[0] != PACKET_MARKER {
+        fail AeadError.BadMarker { got: packet[0] }
+    }
+    let seq = std.bytes.load_u64_be(packet, 1u64)
+    if !o.replay.check(seq) {
+        fail AeadError.Replay { seq }
+    }
+    let plain_len = packet.len() - AEAD_OVERHEAD
+    let nonce = make_nonce(o.iv, seq)
+    let hdr = packet[0..AEAD_HEADER_LEN]
+    let body = packet[AEAD_HEADER_LEN..packet.len()]
+
+    out.clear()
+    match o.suite {
+        .Aes128Gcm => {
+            o.aes_key.open(nonce, hdr, body, mut out) catch {
+                _ => fail .AuthFailed
+            }
+        }
+        .ChaCha20Poly1305 => {
+            out.resize(plain_len, 0u8)
+            std.crypto.chacha20_poly1305_open_into(
+                o.chacha_key,
+                nonce,
+                hdr,
+                body,
+                mut out.slice_mut(0, plain_len),
+            ) catch {
+                _ => {
+                    out.clear()
+                    fail .AuthFailed
+                }
+            }
+        }
+    }
+    o.replay.accept(seq)
+    plain_len
+}

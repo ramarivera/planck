@@ -1,0 +1,327 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+// Portions adapted from anomalyco/blood pkg/quic, Copyright (c) 2026 Anomaly (MIT License).
+
+/// Tuned raw-UDP media socket with `8/6/4/2/1 MiB` step-down socket buffer sizing + readback,
+/// `SO_RCVTIMEO` blocking receive, and batched UDP transmission/reception (`sendmmsg`/`recvmmsg`
+/// on Linux, `sendmsg_x`/`recvmsg_x` on macOS).
+namespace planck.transport_core
+
+priv const PU_OK: i32 = 0i32
+priv const PU_ERR_INVALID_ARG: i32 = -1i32
+priv const PU_ERR_IO: i32 = -2i32
+priv const PU_ERR_TIMEOUT: i32 = -3i32
+priv const PU_ERR_WOULD_BLOCK: i32 = -4i32
+
+/// Maximum datagrams processed in a single batched UDP syscall.
+pub const UDP_BATCH_MAX: u64 = 64u64
+
+/// Media socket buffer sizes requested largest-first (`8, 6, 4, 2, 1 MiB`), matching Go
+/// `pkg/transport/sockbuf.go`.
+pub const SOCKET_BUFFER_STEPS: [u64; 5] = [
+    8u64 << 20,
+    6u64 << 20,
+    4u64 << 20,
+    2u64 << 20,
+    1u64 << 20,
+]
+
+/// Granted `SO_RCVBUF` and `SO_SNDBUF` sizes read back via `getsockopt`.
+@derive(Copy, Eq, Show)
+pub struct SocketBuffers {
+    pub recv: u64,
+    pub send: u64,
+}
+
+/// Errors produced by `MediaUdpSocket`.
+@derive(Eq, Show)
+pub enum UdpError {
+    Io { detail: str },
+    InvalidArgument { detail: str },
+    Timeout,
+    WouldBlock,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct RawUdpAddr {
+    ip: [u8; 16],
+    scope_id: u32,
+    port: u16,
+    family: u8,
+    pad: u8,
+}
+
+priv fn raw_udp_addr_zero() -> RawUdpAddr {
+    RawUdpAddr { ip: [0u8; 16], scope_id: 0u32, port: 0u16, family: 0u8, pad: 0u8 }
+}
+
+priv fn raw_udp_addr_of(addr: std.sys.SocketAddr) -> RawUdpAddr {
+    match addr {
+        .V4 { ip, port } => {
+            let octs = ip.octets()
+            let buf: [u8; 16] = [0u8; 16]
+            for i in 0..4u64 { buf[i] = octs[i] }
+            RawUdpAddr { ip: buf, scope_id: 0u32, port, family: 4u8, pad: 0u8 }
+        }
+        .V6 { ip, port, scope_id, .. } => {
+            RawUdpAddr { ip: ip.octets(), scope_id, port, family: 6u8, pad: 0u8 }
+        }
+    }
+}
+
+priv fn socket_addr_of_raw_udp(raw: RawUdpAddr) -> Option<std.sys.SocketAddr> {
+    if raw.family == 4u8 {
+        let octs: [u8; 4] = [raw.ip[0], raw.ip[1], raw.ip[2], raw.ip[3]]
+        return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octs), raw.port))
+    }
+    if raw.family == 6u8 {
+        return .Some(std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(raw.ip), raw.port, raw.scope_id))
+    }
+    .None
+}
+
+/// Narrow `extern service` binding the `planck_udp_*` symbols from `udp_media_shim.c`.
+/// Wire `provide { planck.transport_core.Native }` at a program root or test.
+pub shareable extern service Native {
+    priv fn size_buffers(
+        fd: i32,
+        mut recv_out: u32,
+        mut send_out: u32,
+    ) -> i32 = "planck_udp_size_buffers"
+
+    priv fn read_buffers(
+        fd: i32,
+        mut recv_out: u32,
+        mut send_out: u32,
+    ) -> i32 = "planck_udp_read_buffers"
+
+    priv fn set_recv_timeout_ms(
+        fd: i32,
+        timeout_ms: u32,
+    ) -> i32 = "planck_udp_set_recv_timeout_ms"
+
+    priv fn send_batch(
+        fd: i32,
+        mut remote: RawUdpAddr,
+        buf: [u8],
+        @ptr lens: [u32],
+        count: std.ffi.CSize,
+        mut sent_out: std.ffi.CSize,
+    ) -> i32 = "planck_udp_send_batch"
+
+    priv fn recv_batch(
+        fd: i32,
+        mut buf: [u8],
+        slot_stride: std.ffi.CSize,
+        @ptr mut lens_out: [u32],
+        @ptr mut addrs_out: [RawUdpAddr],
+        max_pkts: std.ffi.CSize,
+        mut recv_out: std.ffi.CSize,
+    ) -> i32 = "planck_udp_recv_batch"
+
+    priv fn recv_blocking(
+        fd: i32,
+        mut buf: [u8],
+        mut from_out: RawUdpAddr,
+        mut len_out: std.ffi.CSize,
+    ) -> i32 = "planck_udp_recv_blocking"
+}
+
+priv fn map_udp_rc(rc: i32) -> UdpError {
+    if rc == PU_ERR_INVALID_ARG { return .InvalidArgument { detail: "invalid UDP socket argument" } }
+    if rc == PU_ERR_TIMEOUT { return .Timeout }
+    if rc == PU_ERR_WOULD_BLOCK { return .WouldBlock }
+    .Io { detail: "UDP socket syscall failed ($rc)" }
+}
+
+/// Pure step-down helper invoking `try_set` on each size in `SOCKET_BUFFER_STEPS` (`8/6/4/2/1 MiB`)
+/// until one succeeds. Mirrors Go `pkg/transport/sockbuf.go:stepDown`.
+pub fn step_down_socket_buffer(try_set: (u64) -> bool) -> Option<u64> {
+    for i in 0..5u64 {
+        let n = SOCKET_BUFFER_STEPS[i]
+        if try_set(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+/// Reusable receive-batch buffer avoiding per-call heap allocations in the media receive loop.
+pub struct UdpRecvBatch {
+    pub buf: std.bytes.Bytes,
+    pub stride: u64,
+    pub lens: Vec<u32>,
+    priv raw_addrs: Vec<RawUdpAddr>,
+    pub count: u64,
+}
+
+/// Allocates a reusable `UdpRecvBatch` for up to `max_pkts` (clamped to `UDP_BATCH_MAX`) datagrams
+/// of at most `stride` bytes each.
+pub fn UdpRecvBatch.new(max_pkts: u64, stride: u64) -> UdpRecvBatch {
+    let cap = if max_pkts == 0u64 { 1u64 } else if max_pkts > UDP_BATCH_MAX { UDP_BATCH_MAX } else { max_pkts }
+    let s = if stride == 0u64 { 2048u64 } else { stride }
+    let lens: Vec<u32> = Vec.with_capacity(cap)
+    let raw_addrs: Vec<RawUdpAddr> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        lens.push(0u32)
+        raw_addrs.push(raw_udp_addr_zero())
+    }
+    UdpRecvBatch {
+        buf: std.bytes.Bytes.zeroed(cap * s),
+        stride: s,
+        lens: move lens,
+        raw_addrs: move raw_addrs,
+        count: 0u64,
+    }
+}
+
+/// Returns the payload slice for received packet `idx` (`idx < batch.count`).
+pub fn UdpRecvBatch.packet_len(b: UdpRecvBatch, idx: u64) -> u64 {
+    b.lens[idx].to_u64()
+}
+
+/// Returns the byte offset into `b.buf` where packet `idx` starts.
+pub fn UdpRecvBatch.packet_offset(b: UdpRecvBatch, idx: u64) -> u64 {
+    idx * b.stride
+}
+
+/// Returns the sender `SocketAddr` for received packet `idx` (`idx < batch.count`).
+pub fn UdpRecvBatch.packet_addr(b: UdpRecvBatch, idx: u64) -> Option<std.sys.SocketAddr> {
+    socket_addr_of_raw_udp(b.raw_addrs[idx])
+}
+
+/// Linear handle to a tuned raw-UDP media socket.
+pub linear struct MediaUdpSocket {
+    priv sock: std.os.Fd,
+    priv local: std.sys.SocketAddr,
+    priv buffers: SocketBuffers,
+}
+
+/// Binds a raw-UDP media socket on `local` (pass port `0` for an ephemeral port) and tunes
+/// `SO_RCVBUF`/`SO_SNDBUF` using `8/6/4/2/1 MiB` step-down with `getsockopt` readback.
+pub fn MediaUdpSocket.bind(
+    local: std.sys.SocketAddr,
+) -> MediaUdpSocket needs { Native, std.sys.Net } fails { UdpError } {
+    let sock = std.sys.bind_udp(local) catch {
+        e => fail UdpError.Io { detail: "UDP bind failed (${e.kind})" }
+    }
+    errdefer std.sys.Net.close_quiet(move sock)
+
+    let port = std.sys.Net.local_port(sock) catch {
+        e => fail UdpError.Io { detail: "local_port failed (${e.kind})" }
+    }
+    let bound = local.with_port(port)
+
+    let rcv: u32 = 0u32
+    let snd: u32 = 0u32
+    if std.sys.Net.native_fd(sock) is .Some(_) {
+        let _ = Native.size_buffers(sock.borrow().raw_fd(), mut rcv, mut snd)
+    }
+    MediaUdpSocket {
+        sock: move sock,
+        local: bound,
+        buffers: SocketBuffers { recv: rcv.to_u64(), send: snd.to_u64() },
+    }
+}
+
+/// Returns the local bound UDP address.
+pub fn MediaUdpSocket.local_addr(s: MediaUdpSocket) -> std.sys.SocketAddr { s.local }
+
+/// Returns the granted socket buffers recorded when the socket was bound/sized.
+pub fn MediaUdpSocket.socket_buffers(s: MediaUdpSocket) -> SocketBuffers { s.buffers }
+
+/// Re-reads the kernel's actual `SO_RCVBUF` and `SO_SNDBUF` via `getsockopt`.
+pub fn MediaUdpSocket.read_buffers(s: MediaUdpSocket) -> SocketBuffers needs { Native } fails { UdpError } {
+    let rcv: u32 = 0u32
+    let snd: u32 = 0u32
+    let rc = Native.read_buffers(s.sock.borrow().raw_fd(), mut rcv, mut snd)
+    if rc != PU_OK { fail map_udp_rc(rc) }
+    SocketBuffers { recv: rcv.to_u64(), send: snd.to_u64() }
+}
+
+/// Configures `SO_RCVTIMEO` (in milliseconds) for `recv_blocking`.
+pub fn MediaUdpSocket.set_recv_timeout_ms(
+    s: MediaUdpSocket,
+    timeout_ms: u32,
+) needs { Native } fails { UdpError } {
+    let rc = Native.set_recv_timeout_ms(s.sock.borrow().raw_fd(), timeout_ms)
+    if rc != PU_OK { fail map_udp_rc(rc) }
+}
+
+/// Sends a single UDP datagram to `remote`.
+pub fn MediaUdpSocket.send_to(
+    s: MediaUdpSocket,
+    remote: std.sys.SocketAddr,
+    data: [u8],
+) -> u64 needs { std.sys.Net } fails { UdpError } {
+    std.sys.Net.send_to(s.sock, remote, data) catch {
+        e => fail UdpError.Io { detail: "UDP send_to failed (${e.kind})" }
+    }
+}
+
+/// Sends up to `min(lens.len(), UDP_BATCH_MAX)` contiguous datagrams packed in `buf` to `remote`
+/// in a single batched syscall (`sendmmsg` / `sendmsg_x`). Returns the number of datagrams sent.
+pub fn MediaUdpSocket.send_batch(
+    s: MediaUdpSocket,
+    remote: std.sys.SocketAddr,
+    buf: [u8],
+    lens: [u32],
+) -> u64 needs { Native } fails { UdpError } {
+    if lens.len() == 0u64 { return 0u64 }
+    let raddr = raw_udp_addr_of(remote)
+    let sent = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.send_batch(
+        s.sock.borrow().raw_fd(),
+        mut raddr,
+        buf,
+        lens,
+        std.ffi.CSize.from_u64(lens.len()),
+        mut sent,
+    )
+    if rc != PU_OK { fail map_udp_rc(rc) }
+    sent.to_u64()
+}
+
+/// Non-blocking batched receive (`recvmmsg` / `recvmsg_x`) into reusable `batch`.
+/// Sets `batch.count` and returns the number of datagrams received (`0` if none queued).
+pub fn MediaUdpSocket.recv_batch(
+    s: MediaUdpSocket,
+    mut batch: UdpRecvBatch,
+) -> u64 needs { Native } fails { UdpError } {
+    let cap = batch.lens.len()
+    let got = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.recv_batch(
+        s.sock.borrow().raw_fd(),
+        mut batch.buf.slice_mut(0, cap * batch.stride),
+        std.ffi.CSize.from_u64(batch.stride),
+        mut batch.lens.slice_mut(0, cap),
+        mut batch.raw_addrs.slice_mut(0, cap),
+        std.ffi.CSize.from_u64(cap),
+        mut got,
+    )
+    if rc != PU_OK { fail map_udp_rc(rc) }
+    batch.count = got.to_u64()
+    batch.count
+}
+
+/// Blocking single-datagram receive honoring `SO_RCVTIMEO`. Fails with `UdpError.Timeout` when
+/// the receive timeout expires.
+pub fn MediaUdpSocket.recv_blocking(
+    s: MediaUdpSocket,
+    mut buf: [u8],
+) -> (u64, std.sys.SocketAddr) needs { Native } fails { UdpError } {
+    let from = raw_udp_addr_zero()
+    let n = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.recv_blocking(s.sock.borrow().raw_fd(), mut buf, mut from, mut n)
+    if rc != PU_OK { fail map_udp_rc(rc) }
+    let .Some(addr) = socket_addr_of_raw_udp(from) else {
+        fail UdpError.Io { detail: "unsupported sender address family" }
+    }
+    (n.to_u64(), addr)
+}
+
+/// Closes the underlying UDP socket and consumes the linear handle.
+pub fn MediaUdpSocket.close(move s: MediaUdpSocket) needs { std.sys.Net } {
+    let MediaUdpSocket { sock, .. } = move s
+    std.sys.Net.close_quiet(move sock)
+}

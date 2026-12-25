@@ -1,0 +1,437 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Unit, zero-allocation, deterministic pacing, and live loopback UDP tests for
+/// `planck.transport_core`.
+namespace planck.transport_core
+
+priv fn make_test_key(suite: Suite, seed: u8) -> DirectionKey fails { AeadError } {
+    let kl = suite.key_len()
+    let raw = std.bytes.Bytes.with_capacity(kl)
+    for i in 0..kl {
+        raw.push_byte(((i.to_u8().wrapping_mul(17u8)).wrapping_add(seed)) ^ 0x5au8)
+    }
+    let iv: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 {
+        iv[i] = ((i.to_u8().wrapping_mul(31u8)).wrapping_add(seed)) ^ 0xa5u8
+    }
+    DirectionKey.new(suite, raw.view_of(), iv)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_seal_open_slice(
+    mut sealer: Sealer,
+    mut opener: Opener,
+    plain: [u8],
+    mut wire: [u8],
+    mut out: [u8],
+) -> u64 fails { AeadError } {
+    let n = sealer.seal_into(plain, mut wire)?
+    opener.open_into(wire[0..n], mut out)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_seal_open_bytes(
+    mut sealer: Sealer,
+    mut opener: Opener,
+    plain: [u8],
+    mut wire: std.bytes.Bytes,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { AeadError } {
+    let n = sealer.seal_into_bytes(plain, mut wire)?
+    opener.open_into_bytes(wire.view_of()[0..n], mut out)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_pacer_reserve_loop(mut pacer: Pacer) -> u64 {
+    let acc: u64 = 0u64
+    let t: u64 = 1_000_000_000u64
+    for _ in 0..256u64 {
+        let u = pacer.reserve_at(1452u64, t)
+        acc = acc.wrapping_add(u)
+        t += 10_000u64
+    }
+    acc
+}
+
+test "aead round trip both suites and wire header layout" {
+    for suite in [Suite.Aes128Gcm, Suite.ChaCha20Poly1305] {
+        let k = make_test_key(suite, 1u8)?
+        let s = Sealer.new(k)?
+        let o = Opener.new(k)?
+
+        let wire = std.bytes.Bytes.zeroed(1200u64 + AEAD_OVERHEAD)
+        let plain_out = std.bytes.Bytes.zeroed(1200u64)
+
+        for i in 1u64..4u64 {
+            let msg = std.bytes.Bytes.with_capacity(1200u64)
+            for _ in 0..1200u64 { msg.push_byte(i.to_u8()) }
+
+            let n = s.seal_into(msg.view_of(), mut wire.slice_mut(0, 1200u64 + AEAD_OVERHEAD))?
+            assert n == 1200u64 + AEAD_OVERHEAD
+            assert wire.view_of()[0] == PACKET_MARKER
+            assert std.bytes.load_u64_be(wire.view_of(), 1u64) == i
+            // Plaintext must not appear verbatim in ciphertext
+            assert !wire.view_of()[AEAD_HEADER_LEN..AEAD_HEADER_LEN + 32u64].eq(msg.view_of()[0..32u64])
+
+            let pn = o.open_into(wire.view_of()[0..n], mut plain_out.slice_mut(0, 1200u64))?
+            assert pn == 1200u64
+            assert plain_out.view_of()[0..pn].eq(msg.view_of())
+        }
+
+        // Empty plaintext (0 bytes) must round-trip cleanly too
+        let empty_n = s.seal_into(b"", mut wire.slice_mut(0, AEAD_OVERHEAD))?
+        assert empty_n == AEAD_OVERHEAD
+        let empty_pn = o.open_into(wire.view_of()[0..empty_n], mut plain_out.slice_mut(0, 16u64))?
+        assert empty_pn == 0u64
+
+        s.wipe()
+        o.wipe()
+        assert (try s.seal_into(b"x", mut wire.slice_mut(0, 64u64))) is .Err(.Wiped)
+        assert (try o.open_into(wire.view_of()[0..AEAD_OVERHEAD], mut plain_out.slice_mut(0, 16u64))) is .Err(.Wiped)
+    }
+}
+
+priv fn flip_byte(mut b: [u8], idx: u64, mask: u8) {
+    b[idx] = b[idx] ^ mask
+}
+
+priv fn set_byte(mut b: [u8], idx: u64, val: u8) {
+    b[idx] = val
+}
+
+test "aead rejects tamper bad marker wrong key and short packet" {
+    let k = make_test_key(.Aes128Gcm, 7u8)?
+    let other = make_test_key(.Aes128Gcm, 9u8)?
+    let s = Sealer.new(k)?
+    let msg = b"frame slice payload"
+    let pkt_len = msg.len() + AEAD_OVERHEAD
+
+    for idx in [1u64, AEAD_HEADER_LEN, AEAD_HEADER_LEN + msg.len() + 3u64] {
+        let o = Opener.new(k)?
+        let wire = std.bytes.Bytes.zeroed(pkt_len)
+        let n = s.seal_into(msg, mut wire.slice_mut(0, pkt_len))?
+        flip_byte(mut wire.slice_mut(0, n), idx, 0x80u8)
+        let out = std.bytes.Bytes.zeroed(msg.len())
+        assert (try o.open_into(wire.view_of()[0..n], mut out.slice_mut(0, msg.len()))) is .Err(.AuthFailed)
+    }
+
+    // Bad marker rejected before auth
+    let o_marker = Opener.new(k)?
+    let wire_m = std.bytes.Bytes.zeroed(pkt_len)
+    let nm = s.seal_into(msg, mut wire_m.slice_mut(0, pkt_len))?
+    set_byte(mut wire_m.slice_mut(0, nm), 0u64, 0x51u8)
+    let out_m = std.bytes.Bytes.zeroed(msg.len())
+    assert (try o_marker.open_into(wire_m.view_of()[0..nm], mut out_m.slice_mut(0, msg.len()))) is .Err(.BadMarker { got: 0x51u8 })
+
+    // Wrong key
+    let o_other = Opener.new(other)?
+    let wire_o = std.bytes.Bytes.zeroed(pkt_len)
+    let no = s.seal_into(msg, mut wire_o.slice_mut(0, pkt_len))?
+    let out_o = std.bytes.Bytes.zeroed(msg.len())
+    assert (try o_other.open_into(wire_o.view_of()[0..no], mut out_o.slice_mut(0, msg.len()))) is .Err(.AuthFailed)
+
+    // Short packet
+    let short_buf = std.bytes.Bytes.zeroed(AEAD_OVERHEAD - 1u64)
+    assert (try o_other.open_into(short_buf.view_of(), mut out_o.slice_mut(0, msg.len()))) is .Err(.ShortPacket { .. })
+}
+
+test "aead replay window and forged packet isolation" {
+    let k = make_test_key(.ChaCha20Poly1305, 13u8)?
+    let s = Sealer.new(k)?
+    let o = Opener.new(k)?
+    let pkts: Vec<std.bytes.Bytes> = []
+    for i in 0..70u64 {
+        let p = std.bytes.Bytes.new()
+        let _ = s.seal_into_bytes([i.to_u8()], mut p)?
+        pkts.push(move p)
+    }
+    let out = std.bytes.Bytes.zeroed(16u64)
+
+    // Accept packet 5 (seq 6)
+    let _ = o.open_into(pkts[5].view_of(), mut out.slice_mut(0, 16u64))?
+    // Duplicate rejected
+    assert (try o.open_into(pkts[5].view_of(), mut out.slice_mut(0, 16u64))) is .Err(.Replay { .. })
+    // Reordered within window accepted
+    let _ = o.open_into(pkts[2].view_of(), mut out.slice_mut(0, 16u64))?
+    // Jump ahead to packet 69 (seq 70)
+    let _ = o.open_into(pkts[69].view_of(), mut out.slice_mut(0, 16u64))?
+    // Packet 3 (seq 4, diff = 66 >= 64) rejected as stale
+    assert (try o.open_into(pkts[3].view_of(), mut out.slice_mut(0, 16u64))) is .Err(.Replay { .. })
+    // Packet 10 (seq 11, diff = 59 < 64) accepted
+    let _ = o.open_into(pkts[10].view_of(), mut out.slice_mut(0, 16u64))?
+
+    // Forged high-seq packet must NOT advance window
+    let o2 = Opener.new(k)?
+    let good = pkts[0].clone()
+    let forged = good.clone()
+    let flen = forged.len()
+    set_byte(mut forged.slice_mut(0, flen), 1u64, 0xffu8)
+    assert (try o2.open_into(forged.view_of(), mut out.slice_mut(0, 16u64))) is .Err(.AuthFailed)
+    assert o2.replay_top() == 0u64
+    let _ = o2.open_into(good.view_of(), mut out.slice_mut(0, 16u64))?
+    assert o2.replay_top() == 1u64
+}
+
+test "aead and pacer hot paths perform zero heap allocations" {
+    let plain = std.bytes.Bytes.zeroed(1200u64)
+    for suite in [Suite.Aes128Gcm, Suite.ChaCha20Poly1305] {
+        let k = make_test_key(suite, 42u8)?
+        let s = Sealer.new(k)?
+        let o = Opener.new(k)?
+        let wire = std.bytes.Bytes.zeroed(1200u64 + AEAD_OVERHEAD)
+        let out = std.bytes.Bytes.zeroed(1200u64)
+
+        // Warm up once, then enforce @budget(max_heap_allocs: 0)
+        let _ = zero_alloc_seal_open_slice(mut s, mut o, plain.view_of(), mut wire.slice_mut(0, 1200u64 + AEAD_OVERHEAD), mut out.slice_mut(0, 1200u64))?
+        let before = std.perf.heap_allocs()
+        for _ in 0..100u64 {
+            let pn = zero_alloc_seal_open_slice(mut s, mut o, plain.view_of(), mut wire.slice_mut(0, 1200u64 + AEAD_OVERHEAD), mut out.slice_mut(0, 1200u64))?
+            assert pn == 1200u64
+        }
+        assert std.perf.heap_allocs() == before
+
+        let wire_b = std.bytes.Bytes.with_capacity(1200u64 + AEAD_OVERHEAD)
+        let out_b = std.bytes.Bytes.with_capacity(1200u64)
+        let _ = zero_alloc_seal_open_bytes(mut s, mut o, plain.view_of(), mut wire_b, mut out_b)?
+        let before_b = std.perf.heap_allocs()
+        for _ in 0..100u64 {
+            let pn = zero_alloc_seal_open_bytes(mut s, mut o, plain.view_of(), mut wire_b, mut out_b)?
+            assert pn == 1200u64
+        }
+        assert std.perf.heap_allocs() == before_b
+    }
+
+    let p = Pacer.new(250_000_000.0)
+    p.set_rate(250_000_000.0, 16u64 * 1452u64)
+    let before_p = std.perf.heap_allocs()
+    let acc = zero_alloc_pacer_reserve_loop(mut p)
+    assert std.perf.heap_allocs() == before_p
+    let _ = acc.black_box()
+}
+
+test "exporter key derivation and pin proof properties" {
+    assert parse_suite("aes128gcm")? == .Aes128Gcm
+    assert parse_suite("aes")? == .Aes128Gcm
+    assert parse_suite("chacha20poly1305")? == .ChaCha20Poly1305
+    assert parse_suite("chacha")? == .ChaCha20Poly1305
+    assert (try parse_suite("bogus")) is .Err(.UnknownSuiteName { .. })
+
+    assert Suite.Aes128Gcm.to_wire() == 1u8
+    assert Suite.ChaCha20Poly1305.to_wire() == 2u8
+    assert media_exporter_len(.Aes128Gcm) == 56u64
+    assert media_exporter_len(.ChaCha20Poly1305) == 88u64
+
+    // Distinct directional keys and exact byte slicing
+    let ekm56 = std.bytes.Bytes.with_capacity(56u64)
+    for i in 0..56u64 { ekm56.push_byte((i + 1u64).to_u8()) }
+    let mk = derive_media_keys_v1(ekm56.view_of())?
+    assert mk.client_to_server.key_len == 16u64
+    assert mk.server_to_client.key_len == 16u64
+    assert mk.client_to_server.key[0] == 1u8
+    assert mk.client_to_server.iv[0] == 17u8
+    assert mk.server_to_client.key[0] == 29u8
+    assert mk.server_to_client.iv[0] == 45u8
+
+    // Wrong EKM length rejected
+    assert (try derive_media_keys_v1(ekm56.view_of()[0..55])) is .Err(.InvalidExporterLength { expected: 56u64, got: 55u64 })
+
+    // PIN proof binds role, PIN, and session EKM
+    let pair_ekm: [u8; 32] = [0x42u8; 32]
+    let p_host = pin_proof(pair_ekm, "123456", .Host)?
+    let p_host2 = pin_proof(pair_ekm, "123456", .Host)?
+    let p_client = pin_proof(pair_ekm, "123456", .Client)?
+    let p_wrong_pin = pin_proof(pair_ekm, "123457", .Host)?
+    assert proof_equal(p_host, p_host2)
+    assert !proof_equal(p_host, p_client)
+    assert !proof_equal(p_host, p_wrong_pin)
+    assert Role.Host.to_wire() == 1u8
+    assert Role.Client.to_wire() == 2u8
+}
+
+test "pacing policy formulas match go transport" {
+    // Unpaced without fps or zero Pacing
+    assert default_pacing().rate(200_000u64, false, 0u64, 100_000u64) == 0.0
+    assert unpaced_pacing().rate(200_000u64, false, 120u64, 100_000u64) == 0.0
+
+    // Small frame hits MinRate floor
+    let small = default_pacing().rate(1000u64, false, 120u64, 100_000u64)
+    let floor = 1.5 * 100_000.0 * 1000.0 / 8.0
+    assert small == floor
+
+    // LAN pacing follows 80% of slowest link (0 defaults to 1000 Mbps)
+    let r2500 = lan_pacing(2500u64).rate(50_000u64, false, 120u64, 48_000u64) * 8.0 / 1_000_000.0
+    assert r2500 >= 1980.0 && r2500 <= 2020.0
+    let r1000 = lan_pacing(1000u64).rate(50_000u64, false, 120u64, 48_000u64) * 8.0 / 1_000_000.0
+    assert r1000 >= 792.0 && r1000 <= 808.0
+    let r0 = lan_pacing(0u64).rate(50_000u64, false, 120u64, 48_000u64) * 8.0 / 1_000_000.0
+    assert r0 >= 792.0 && r0 <= 808.0
+
+    // Receive queue clamps frames bigger than queue while leaving smaller frames at LAN rate
+    let lan = lan_pacing(2500u64)
+    let mac = lan
+    mac.queue = mac_receive_queue()
+    assert lan.rate(140_000u64, false, 120u64, 212_000u64) == mac.rate(140_000u64, false, 120u64, 212_000u64)
+    for size in [240_000u64, 300_000u64, 700_000u64] {
+        let r = mac.rate(size, true, 120u64, 212_000u64)
+        let lan_r = lan.rate(size, true, 120u64, 212_000u64)
+        assert r < lan_r
+        let wire = size.to_f64() * 1.1
+        let excess = wire - mac_receive_queue().bytes.to_f64()
+        let drain = mac_receive_queue().drain_mbps.to_f64() * 1_000_000.0 / 8.0
+        assert (wire / r) >= (excess / drain) * 0.999
+    }
+}
+
+test "pacer deterministic deadlines burst and late wake behavior" {
+    // 1400B at 400 Mbps (50 MB/s) = exactly 28,000 ns per packet
+    let pkt: u64 = 1400u64
+    let rate: f64 = 400_000_000.0 / 8.0
+    let gap: u64 = 28_000u64
+    let t0: u64 = 1_000_000_000u64
+
+    // Zero burst: packet i leaves at exactly t0 + i * gap regardless of sender work < gap
+    for cost in [0u64, 5_000u64, gap - 1u64] {
+        let p = Pacer.new(rate)
+        let now = t0
+        let sleeps: u64 = 0u64
+        for i in 0..500u64 {
+            let until = p.reserve_at(pkt, now)
+            if until > 0u64 {
+                assert until > now
+                now = until
+                sleeps += 1u64
+            }
+            assert now == t0 + i * gap
+            now += cost
+        }
+        assert sleeps == 499u64
+    }
+
+    // With 16-packet burst: first 16 leave at t0, every packet within burst ahead of ideal
+    let burst_pkts: u64 = 16u64
+    let burst_bytes = burst_pkts * pkt
+    let burst_ns = burst_pkts * gap
+    let pb = Pacer.new(rate)
+    pb.set_rate(rate, burst_bytes)
+    let now_b = t0
+    for i in 0..500u64 {
+        let until = pb.reserve_at(pkt, now_b)
+        if until > 0u64 {
+            now_b = until
+        }
+        let due = t0 + i * gap
+        assert now_b <= due && now_b + burst_ns >= due
+        if i == 15u64 {
+            assert now_b == t0
+        }
+    }
+
+    // Late wake (1 ms late on sleep #99 / packet 100): does NOT burst-catch-up 35 packets
+    let pl = Pacer.new(rate)
+    let now_l = t0
+    let sleeps_l: u64 = 0u64
+    let late_by: u64 = 1_000_000u64
+    let wake = t0 + 100u64 * gap + late_by
+    for i in 0..200u64 {
+        let until = pl.reserve_at(pkt, now_l)
+        if until > 0u64 {
+            now_l = until
+            if sleeps_l == 99u64 {
+                now_l += late_by
+            }
+            sleeps_l += 1u64
+        }
+        let want = if i < 100u64 {
+            t0 + i * gap
+        } else if i == 100u64 {
+            wake
+        } else {
+            wake + (i - 101u64) * gap
+        }
+        assert now_l == want
+    }
+}
+
+test "monotonic clock is monotonic and zero alloc" {
+    let prev = mono_ns()
+    let before = std.perf.heap_allocs()
+    for _ in 0..10_000u64 {
+        let cur = mono_ns()
+        assert cur >= prev
+        prev = cur
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "socket buffer step down helper and live loopback udp media socket" {
+    // Pure step-down logic test (mirrors Go TestSocketBufferStepDown)
+    let asked: Vec<u64> = []
+    let limit = 6u64 << 20
+    let got = step_down_socket_buffer() { n =>
+        asked.push(n)
+        n <= limit
+    }
+    assert got == .Some(limit)
+    assert asked.len() == 2u64
+
+    let none_got = step_down_socket_buffer() { _ => false }
+    assert none_got is .None
+
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live } {
+        let rx = MediaUdpSocket.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer rx.close()
+        let tx = MediaUdpSocket.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer tx.close()
+
+        let bufs = rx.read_buffers()?
+        assert bufs.recv > 0u64 && bufs.send > 0u64
+        assert rx.socket_buffers() == bufs
+
+        // Blocking recv timeout then live blocking receive
+        rx.set_recv_timeout_ms(20u32)?
+        let single_buf = std.bytes.Bytes.zeroed(2048u64)
+        assert (try rx.recv_blocking(mut single_buf.slice_mut(0, 2048u64))) is .Err(.Timeout)
+
+        let sent_one = tx.send_to(rx.local_addr(), b"ping-blocking")?
+        assert sent_one == 13u64
+        let (got_one, from_addr) = rx.recv_blocking(mut single_buf.slice_mut(0, 2048u64))?
+        assert got_one == 13u64
+        assert single_buf.view_of()[0..got_one].eq(b"ping-blocking")
+        assert from_addr.port() == tx.local_addr().port()
+
+        // Send a batch of 8 AEAD-sealed packets and receive via recvmmsg/recvmsg_x
+        let k = make_test_key(.Aes128Gcm, 99u8)?
+        let sealer = Sealer.new(k)?
+        let opener = Opener.new(k)?
+
+        let payload_len: u64 = 1200u64
+        let pkt_len = payload_len + AEAD_OVERHEAD
+        let batch_tx = std.bytes.Bytes.zeroed(8u64 * pkt_len)
+        let lens: Vec<u32> = []
+        for i in 0..8u64 {
+            let msg = std.bytes.Bytes.with_capacity(payload_len)
+            for _ in 0..payload_len { msg.push_byte((i + 10u64).to_u8()) }
+            let off = i * pkt_len
+            let n = sealer.seal_into(msg.view_of(), mut batch_tx.slice_mut(off, off + pkt_len))?
+            lens.push(n.to_u32())
+        }
+        let sent = tx.send_batch(rx.local_addr(), batch_tx.view_of(), lens.view_of())?
+        assert sent == 8u64
+
+        let rx_batch = UdpRecvBatch.new(16u64, 2048u64)
+        let received: u64 = 0u64
+        let plain_out = std.bytes.Bytes.zeroed(payload_len)
+        let deadline = mono_ns() + 2_000_000_000u64
+        while received < 8u64 && mono_ns() < deadline {
+            let got_n = rx.recv_batch(mut rx_batch)?
+            for i in 0..got_n {
+                let off = rx_batch.packet_offset(i)
+                let plen = rx_batch.packet_len(i)
+                let pn = opener.open_into(rx_batch.buf.view_of()[off..off + plen], mut plain_out.slice_mut(0, payload_len))?
+                assert pn == payload_len
+                received += 1u64
+            }
+        }
+        assert received == 8u64
+    }
+}

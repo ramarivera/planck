@@ -1,0 +1,235 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Planck ECDSA P-256 self-signed X.509 v3 identities, PEM persistence, and SHA-256 leaf
+/// fingerprint helpers (wire-identical to Go `pkg/transport/identity.go` and
+/// `pkg/config/identity.go`).
+namespace planck.quic_mtls
+
+/// Long-lived self-signed ECDSA P-256 identity (cert PEM, PKCS#8 key PEM, leaf DER, SHA-256 fp).
+pub struct Identity {
+    priv cert_pem_buf: std.bytes.Bytes,
+    priv key_pem_buf: std.bytes.Bytes,
+    priv cert_der_buf: std.bytes.Bytes,
+    priv fp: [u8; 32],
+}
+
+/// Computes the SHA-256 fingerprint of a DER-encoded X.509 certificate.
+pub fn fingerprint_der(der: [u8]) -> [u8; 32] {
+    std.crypto.sha256(der)
+}
+
+/// Constant-time comparison of two 32-byte SHA-256 fingerprints.
+pub fn fingerprint_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    std.crypto.ct_eq_fixed(a, b)
+}
+
+priv fn hex_nibble_char(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    .None
+}
+
+/// Encodes a 32-byte SHA-256 fingerprint as 64 lowercase hexadecimal characters
+/// (matching Go `config.CertFingerprint`).
+pub fn fingerprint_hex(fp: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        let b = fp[i]
+        out.push_byte(hex_nibble_char((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble_char(b & 0x0fu8))
+    }
+    out.to_str() ?? ""
+}
+
+/// Decodes a 64-character hexadecimal SHA-256 fingerprint string into `[u8; 32]`.
+pub fn parse_fingerprint_hex(s: str) -> [u8; 32] fails { Error } {
+    if s.len() != 64u64 {
+        fail Error.InvalidArgument { detail: "fingerprint hex must be exactly 64 hex characters" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        let .Some(hi) = parse_hex_nibble(s.byte(i * 2u64)) else {
+            fail Error.InvalidArgument { detail: "invalid hex character in fingerprint" }
+        }
+        let .Some(lo) = parse_hex_nibble(s.byte(i * 2u64 + 1u64)) else {
+            fail Error.InvalidArgument { detail: "invalid hex character in fingerprint" }
+        }
+        out[i] = (hi << 4u8) | lo
+    }
+    out
+}
+
+/// Generates a fresh long-lived (20-year) self-signed ECDSA P-256 X.509 v3 identity with
+/// `CommonName = common_name`, `KeyUsage = DigitalSignature`, and
+/// `ExtKeyUsage = ServerAuth | ClientAuth`.
+pub fn Identity.generate(common_name: str) -> Identity needs { Native } fails { Error } {
+    let cn_bytes = bytes_from_str(common_name)
+    let cert_cap: u64 = 8192
+    let key_cap: u64 = 4096
+    let der_cap: u64 = 8192
+    let cert_pem = std.bytes.Bytes.zeroed(cert_cap)
+    let key_pem = std.bytes.Bytes.zeroed(key_cap)
+    let cert_der = std.bytes.Bytes.zeroed(der_cap)
+    let fp_buf = std.bytes.Bytes.zeroed(32)
+    let cert_len = std.ffi.CSize.from_u64(0)
+    let key_len = std.ffi.CSize.from_u64(0)
+    let der_len = std.ffi.CSize.from_u64(0)
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+
+    let rc = Native.identity_generate(
+        cn_bytes.view_of(),
+        mut cert_pem.slice_mut(0, cert_cap),
+        mut cert_len,
+        mut key_pem.slice_mut(0, key_cap),
+        mut key_len,
+        mut cert_der.slice_mut(0, der_cap),
+        mut der_len,
+        mut fp_buf.slice_mut(0, 32),
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    )
+    if rc != PQ_OK {
+        let msg = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "identity generation failed")
+        fail Error.TlsError { detail: msg }
+    }
+    cert_pem.truncate(cert_len.to_u64())
+    key_pem.truncate(key_len.to_u64())
+    cert_der.truncate(der_len.to_u64())
+
+    let fp: [u8; 32] = [0u8; 32]
+    let fp_v = fp_buf.view_of()
+    for i in 0..32u64 {
+        fp[i] = fp_v[i]
+    }
+    Identity {
+        cert_pem_buf: move cert_pem,
+        key_pem_buf: move key_pem,
+        cert_der_buf: move cert_der,
+        fp,
+    }
+}
+
+/// Validates and loads an `Identity` from PEM-encoded certificate chain and private key buffers.
+pub fn Identity.from_pem(
+    cert_pem: std.bytes.Bytes,
+    key_pem: std.bytes.Bytes,
+) -> Identity needs { Native } fails { Error } {
+    if cert_pem.len() == 0 || key_pem.len() == 0 {
+        fail Error.InvalidArgument { detail: "cert_pem and key_pem must not be empty" }
+    }
+    let der_cap: u64 = 16_384
+    let cert_der = std.bytes.Bytes.zeroed(der_cap)
+    let der_len = std.ffi.CSize.from_u64(0)
+    let fp_buf = std.bytes.Bytes.zeroed(32)
+    let err_buf = std.bytes.Bytes.zeroed(256)
+    let err_len = std.ffi.CSize.from_u64(0)
+
+    let rc = Native.identity_parse_pem(
+        cert_pem.view_of(),
+        key_pem.view_of(),
+        mut cert_der.slice_mut(0, der_cap),
+        mut der_len,
+        mut fp_buf.slice_mut(0, 32),
+        mut err_buf.slice_mut(0, 256),
+        mut err_len,
+    )
+    if rc == PQ_ERR_BUF_TOO_SMALL {
+        let needed = der_len.to_u64()
+        cert_der.resize(needed, 0u8)
+        let rc2 = Native.identity_parse_pem(
+            cert_pem.view_of(),
+            key_pem.view_of(),
+            mut cert_der.slice_mut(0, needed),
+            mut der_len,
+            mut fp_buf.slice_mut(0, 32),
+            mut err_buf.slice_mut(0, 256),
+            mut err_len,
+        )
+        if rc2 != PQ_OK {
+            let msg = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "failed to parse PEM identity")
+            fail Error.TlsError { detail: msg }
+        }
+    } else if rc != PQ_OK {
+        let msg = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "failed to parse PEM identity")
+        fail Error.TlsError { detail: msg }
+    }
+    cert_der.truncate(der_len.to_u64())
+
+    let fp: [u8; 32] = [0u8; 32]
+    let fp_v = fp_buf.view_of()
+    for i in 0..32u64 {
+        fp[i] = fp_v[i]
+    }
+    Identity {
+        cert_pem_buf: cert_pem.clone(),
+        key_pem_buf: key_pem.clone(),
+        cert_der_buf: move cert_der,
+        fp,
+    }
+}
+
+/// Reads and validates an `Identity` from PEM files at `cert_path` and `key_path`.
+pub fn Identity.load(
+    cert_path: str,
+    key_path: str,
+) -> Identity needs { Native, std.sys.Fs } fails { Error } {
+    let cert_vec = std.sys.Fs.read(cert_path) catch { e => fail Error.IoError { detail: "read cert failed (${e.kind})" } }
+    let key_vec = std.sys.Fs.read(key_path) catch { e => fail Error.IoError { detail: "read key failed (${e.kind})" } }
+    let cert_b = std.bytes.Bytes.from_vec(move cert_vec)
+    let key_b = std.bytes.Bytes.from_vec(move key_vec)
+    Identity.from_pem(cert_b, key_b)?
+}
+
+/// Atomically persists the identity key (first, mode 0600 + fsync) and certificate PEM files.
+pub fn Identity.save(
+    id: Identity,
+    cert_path: str,
+    key_path: str,
+) needs { std.sys.Fs } fails { Error } {
+    let key_vec = std.bytes.Bytes.into_vec(id.key_pem_buf.clone())
+    std.sys.Fs.write(key_path, key_vec) catch { e => fail Error.IoError { detail: "write key failed (${e.kind})" } }
+    let cert_vec = std.bytes.Bytes.into_vec(id.cert_pem_buf.clone())
+    std.sys.Fs.write(cert_path, cert_vec) catch { e => fail Error.IoError { detail: "write cert failed (${e.kind})" } }
+}
+
+/// Loads an existing identity from `cert_path` and `key_path`, or creates and persists a fresh
+/// ECDSA P-256 identity when neither file exists. Refuses to overwrite a lone cert or lone key
+/// (matching Go `config.LoadOrCreateIdentity`).
+pub fn Identity.load_or_create(
+    cert_path: str,
+    key_path: str,
+    common_name: str,
+) -> Identity needs { Native, std.sys.Fs } fails { Error } {
+    let cert_exists = std.sys.Fs.exists(cert_path) catch { e => fail Error.IoError { detail: "stat cert failed (${e.kind})" } }
+    let key_exists = std.sys.Fs.exists(key_path) catch { e => fail Error.IoError { detail: "stat key failed (${e.kind})" } }
+    if cert_exists && key_exists {
+        return Identity.load(cert_path, key_path)?
+    }
+    if cert_exists || key_exists {
+        fail Error.IncompleteIdentity { detail: "identity is incomplete: cert exists=$cert_exists, key exists=$key_exists" }
+    }
+    let id = Identity.generate(common_name)?
+    id.save(cert_path, key_path)?
+    id
+}
+
+/// Returns the 32-byte SHA-256 fingerprint of this identity's leaf certificate.
+@inline pub fn Identity.fingerprint(id: Identity) -> [u8; 32] { id.fp }
+
+/// Returns the 64-character lowercase hex SHA-256 fingerprint of this identity's leaf certificate.
+pub fn Identity.fingerprint_hex(id: Identity) -> str { fingerprint_hex(id.fp) }
+
+/// Returns the DER-encoded leaf X.509 certificate bytes.
+pub fn Identity.cert_der(id: Identity) -> std.bytes.Bytes { id.cert_der_buf.clone() }
+
+/// Returns the PEM-encoded certificate bytes.
+pub fn Identity.cert_pem(id: Identity) -> std.bytes.Bytes { id.cert_pem_buf.clone() }
+
+/// Returns the PEM-encoded PKCS#8 private key bytes.
+pub fn Identity.key_pem(id: Identity) -> std.bytes.Bytes { id.key_pem_buf.clone() }

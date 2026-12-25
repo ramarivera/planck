@@ -1,0 +1,278 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Unit and live-UDP integration tests for `planck.quic_mtls`.
+namespace planck.quic_mtls
+
+test "varint and packet header codecs" {
+    for v in [0u64, 63u64, 64u64, 16_383u64, 16_384u64, 1_073_741_823u64, 1_073_741_824u64, MAX_VARINT] {
+        let buf = std.bytes.Bytes.new()
+        let written = encode_varint(v, mut buf)?
+        assert written == varint_len(v)? && buf.len() == written
+        let dec = decode_varint(buf.view_of(), 0u64)?
+        assert dec.value == v && dec.len == buf.len()
+    }
+    let overflow_buf = std.bytes.Bytes.new()
+    assert (try encode_varint(MAX_VARINT + 1u64, mut overflow_buf)) is .Err(.InvalidArgument { .. })
+
+    // Short header parse
+    let short_pkt: [u8; 9] = [0x43u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let sh = parse_packet_header(short_pkt, 8u64)?
+    assert sh.kind is .Short && sh.fixed_bit && sh.dcid.len() == 8u64
+}
+
+test "identity lifecycle generate pem reload and load_or_create" {
+    provide { Native, std.sys.SystemEnv, std.sys.SystemFs } {
+        let id = Identity.generate("planck-test-host")?
+        let der = id.cert_der()
+        assert der.len() > 200u64
+
+        let pure_fp = fingerprint_der(der.view_of())
+        assert fingerprint_eq(id.fingerprint(), pure_fp)
+
+        let hex = id.fingerprint_hex()
+        assert hex.len() == 64u64
+        let parsed = parse_fingerprint_hex(hex)?
+        assert fingerprint_eq(parsed, id.fingerprint())
+
+        // PEM round-trip must preserve exact DER and fingerprint
+        let reloaded = Identity.from_pem(id.cert_pem(), id.key_pem())?
+        assert fingerprint_eq(reloaded.fingerprint(), id.fingerprint())
+        assert reloaded.cert_der().view_of().eq(der.view_of())
+
+        // Mismatched cert/key must fail closed
+        let other = Identity.generate("other")?
+        let bad_pair = try Identity.from_pem(id.cert_pem(), other.key_pem())
+        assert bad_pair is .Err(_)
+
+        // load_or_create on disk + reload + incomplete pair rejection
+        let td = std.r#test.TempDir.with_prefix("planck-id-")?
+        defer { let _ = try td.close() }
+        let cert_path = std.path.join(td.path(), "cert.pem")
+        let key_path = std.path.join(td.path(), "key.pem")
+
+        let created = Identity.load_or_create(cert_path, key_path, "planck-disk")?
+        let loaded = Identity.load_or_create(cert_path, key_path, "planck-disk")?
+        assert fingerprint_eq(created.fingerprint(), loaded.fingerprint())
+
+        // Remove key only -> must refuse to overwrite lone cert
+        std.sys.Fs.remove(key_path)?
+        let incomplete = try Identity.load_or_create(cert_path, key_path, "planck-disk")
+        assert incomplete is .Err(.IncompleteIdentity { .. })
+    }
+}
+
+priv fn run_mtls_server_session(
+    mut server: Server,
+    client_fp: [u8; 32],
+) -> bool needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let conn_id = server.accept_conn(5_000u64)?
+    let got_client_fp = server.peer_cert_fingerprint(conn_id)?
+    if !fingerprint_eq(got_client_fp, client_fp) { return false }
+    let got_client_der = server.peer_cert_der(conn_id)?
+    if !fingerprint_eq(fingerprint_der(got_client_der.view_of()), client_fp) { return false }
+    if server.negotiated_alpn(conn_id)? != .Some(CONTROL_ALPN) { return false }
+
+    let s_media_ekm = server.export_keying_material(conn_id, "EXPORTER-planck-media-v1", .Some([1u8]), 56u64)?
+    let s_pair_ekm = server.export_keying_material(conn_id, "EXPORTER-planck-pair-v1", .None, 32u64)?
+
+    let sid = server.accept_stream(conn_id, 5_000u64)?
+    let req = std.bytes.Bytes.new()
+    let _ = server.stream_read_to_end(conn_id, sid, mut req, 4096u64, 5_000u64)?
+    if !req.view_of().eq(b"hello-planck-v1") { return false }
+
+    let resp = std.bytes.Bytes.with_capacity(88u64)
+    resp.push_bytes(s_media_ekm.view_of())
+    resp.push_bytes(s_pair_ekm.view_of())
+    server.stream_write_all(conn_id, sid, resp.view_of(), true)?
+
+    let srv_sid = server.open_bidi_stream(conn_id)?
+    server.stream_write_all(conn_id, srv_sid, b"server-push", true)?
+    let ack = std.bytes.Bytes.new()
+    let _ = server.stream_read_to_end(conn_id, srv_sid, mut ack, 1024u64, 5_000u64)?
+    ack.view_of().eq(b"client-ack")
+}
+
+test "live udp mtls handshake ekm and streams" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let server_id = Identity.generate("planck-host")?
+        let client_id = Identity.generate("planck-client")?
+        let server_fp = server_id.fingerprint()
+        let client_fp = client_id.fingerprint()
+
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+
+        let srv_res: Result<bool, Error> = scope {
+            let server_task = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+                let bind_res = try Server.bind(
+                    std.sys.SocketAddr.localhost(0u16),
+                    ServerConfig { identity: server_id.clone() },
+                )
+                let out: Result<bool, Error> = match move bind_res {
+                    .Err(e) => {
+                        let _ = port_tx.send(std.u64.MAX)
+                        .Err(e)
+                    }
+                    .Ok(server) => {
+                        defer server.close()
+                        let _ = port_tx.send(server.local_addr().port().to_u64())
+                        try {
+                            .Ok(run_mtls_server_session(mut server, client_fp)?)
+                        } catch { e => .Err(e) }
+                    }
+                }
+                out
+            }
+
+            errdefer { let _ = server_task.join_ok() }
+            let srv_port = port_ch.recv()?
+            assert srv_port != std.u64.MAX
+            let srv_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            let cli_cfg = ClientConfig {
+                identity: client_id.clone(),
+                host_policy: HostPolicy.pinned(server_fp),
+            }
+            let client = Client.connect(srv_addr, cli_cfg)?
+            errdefer client.destroy()
+
+            assert client.negotiated_alpn() == .Some(CONTROL_ALPN)
+            let got_server_fp = client.peer_cert_fingerprint()?
+            assert fingerprint_eq(got_server_fp, server_fp)
+            let got_server_der = client.peer_cert_der()?
+            assert fingerprint_eq(fingerprint_der(got_server_der.view_of()), server_fp)
+
+            let c_media_ekm = client.export_keying_material("EXPORTER-planck-media-v1", .Some([1u8]), 56u64)?
+            let c_pair_ekm = client.export_keying_material("EXPORTER-planck-pair-v1", .None, 32u64)?
+
+            let sid = client.open_bidi_stream()?
+            client.stream_write_all(sid, b"hello-planck-v1", true)?
+            let resp = std.bytes.Bytes.new()
+            let n = client.stream_read_to_end(sid, mut resp, 4096u64, 5_000u64)?
+            assert n == 88u64
+            assert resp.view_of()[0..56].eq(c_media_ekm.view_of())
+            assert resp.view_of()[56..88].eq(c_pair_ekm.view_of())
+
+            // Different suite context must yield distinct EKM
+            let c_media_chacha = client.export_keying_material("EXPORTER-planck-media-v1", .Some([2u8]), 88u64)?
+            assert !c_media_chacha.view_of()[0..56].eq(c_media_ekm.view_of())
+
+            let push_sid = client.accept_stream(5_000u64)?
+            let push_buf = std.bytes.Bytes.new()
+            let _ = client.stream_read_to_end(push_sid, mut push_buf, 1024u64, 5_000u64)?
+            assert push_buf.view_of().eq(b"server-push")
+            client.stream_write_all(push_sid, b"client-ack", true)?
+
+            let res = server_task.join_ok()
+            client.close(ERR_NO_ERROR, "done")
+            res
+        }
+        let srv_ok = srv_res?
+        assert srv_ok
+    }
+}
+
+test "wrong pinned host fingerprint rejected" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let server_id = Identity.generate("real-host")?
+        let wrong_id = Identity.generate("wrong-host")?
+        let client_id = Identity.generate("client")?
+
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+        let done = std.sync.Atomic.new(0u64)
+
+        scope {
+            let server_task = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+                match move (try Server.bind(std.sys.SocketAddr.localhost(0u16), ServerConfig { identity: server_id.clone() })) {
+                    .Err(_) => {
+                        let _ = port_tx.send(std.u64.MAX)
+                        ()
+                    }
+                    .Ok(server) => {
+                        defer server.close()
+                        let _ = port_tx.send(server.local_addr().port().to_u64())
+                        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+                        while done.load(.Acquire) == 0u64 && std.sys.Clock.now() < deadline {
+                            let _ = try server.drive_once(5)
+                            let _ = try server.flush_all()
+                        }
+                    }
+                }
+            }
+
+            errdefer { done.store(1u64, .Release); let _ = server_task.join_ok() }
+            let srv_port = port_ch.recv()?
+            assert srv_port != std.u64.MAX
+            let srv_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            let cli_cfg = ClientConfig {
+                identity: client_id.clone(),
+                host_policy: HostPolicy.pinned(wrong_id.fingerprint()),
+                transport: TransportConfig { handshake_timeout_ms: 2_000u64 },
+            }
+            let res = try Client.connect(srv_addr, cli_cfg)
+            match move res {
+                .Ok(c) => {
+                    c.destroy()
+                    assert false
+                }
+                .Err(e) => {
+                    assert e is .HostNotTrusted
+                }
+            }
+            done.store(1u64, .Release)
+            let _ = server_task.join_ok()
+        }
+    }
+}
+
+test "server rejects client without certificate" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let server_id = Identity.generate("mtls-server")?
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+
+        scope {
+            let server_task = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+                match move (try Server.bind(
+                    std.sys.SocketAddr.localhost(0u16),
+                    ServerConfig { identity: server_id.clone(), require_client_cert: true },
+                )) {
+                    .Err(_) => {
+                        let _ = port_tx.send(std.u64.MAX)
+                        false
+                    }
+                    .Ok(server) => {
+                        defer server.close()
+                        let _ = port_tx.send(server.local_addr().port().to_u64())
+                        let acc = try server.accept_conn(1_000u64)
+                        acc is .Err(.Timeout)
+                    }
+                }
+            }
+
+            errdefer { let _ = server_task.join_ok() }
+            let srv_port = port_ch.recv()?
+            assert srv_port != std.u64.MAX
+            let srv_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            let res = try client_connect_without_cert(srv_addr, [CONTROL_ALPN], TransportConfig { handshake_timeout_ms: 2_000u64 })
+            match move res {
+                .Ok(c) => {
+                    c.destroy()
+                    assert false
+                }
+                .Err(_) => ()
+            }
+            let srv_rejected = server_task.join_ok()
+            assert srv_rejected
+        }
+    }
+}
