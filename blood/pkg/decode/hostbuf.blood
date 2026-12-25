@@ -1,0 +1,271 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Linux memfd host-memory picture buffer pool, ported from
+/// `pkg/decode/internal/hostbuf/hostbuf_linux.go`.
+///
+/// Decoders that cannot export GPU DMA-BUFs accepted by the presenting sink
+/// (or when `Target.dmabuf_accept` is `.None`) land pictures into `HostBufPool`
+/// slots backed by `memfd_create("planck-picture", MFD_CLOEXEC)` + `MAP_SHARED`
+/// with 256-byte row alignment and `DmaBuf.memory = true`.
+namespace planck.decode
+
+/// Native Linux memfd host-buffer FFI service backed by `hostbuf_shim.c`.
+pub shareable extern service HostBufNative {
+    fn alloc(
+        fourcc: u32,
+        width: u32,
+        height: u32,
+        mut out_fd: i32,
+        mut out_pitch: u32,
+        mut out_chroma_offset: u32,
+        mut out_serial: u64,
+    ) -> u64 = "planck_hostbuf_alloc"
+
+    fn free(handle: u64) = "planck_hostbuf_free"
+
+    fn cpu_ptrs(
+        handle: u64,
+        mut out_luma: u64,
+        mut out_chroma: u64,
+    ) -> i32 = "planck_hostbuf_cpu_ptrs"
+
+    fn write(
+        handle: u64,
+        plane: u32,
+        row_stride: u32,
+        src: [u8],
+    ) -> i32 = "planck_hostbuf_write"
+
+    fn read_yuv(
+        handle: u64,
+        mut dst: [u8],
+    ) -> i32 = "planck_hostbuf_read_yuv"
+}
+
+/// Computes the 256-byte aligned row pitch used by `HostBufPool` for `fourcc`
+/// (`FOURCC_NV12` or `FOURCC_P010`) and `width`.
+pub fn hostbuf_pitch(fourcc: u32, width: u32) -> u32 {
+    let bps: u32 = if fourcc == planck.capture.FOURCC_P010 { 2u32 } else { 1u32 }
+    ((width * bps) + 255u32) & 0xffffff00u32
+}
+
+/// Computes total mapped byte size (`pitch * (height + ceil(height / 2))`) for
+/// one `HostBuf` slot.
+pub fn hostbuf_size(fourcc: u32, width: u32, height: u32) -> u64 {
+    let pitch = hostbuf_pitch(fourcc, width).to_u64()
+    let ch = (height.to_u64() + 1u64) / 2u64
+    pitch * (height.to_u64() + ch)
+}
+
+/// One memfd-backed picture slot owned by `HostBufPool`.
+pub struct HostBuf {
+    priv handle: u64,
+    pub dmabuf: planck.capture.DmaBuf,
+    pub pitch: u32,
+    pub chroma_offset: u32,
+    pub luma_ptr: u64,
+    pub chroma_ptr: u64,
+    pub index: u32,
+    pub busy: bool,
+}
+
+/// Pool of up to `most` memfd-backed picture buffers of one `(fourcc, width,
+/// height)` layout.
+pub struct HostBufPool {
+    priv bufs: Vec<HostBuf>,
+    priv fourcc: u32,
+    priv width: u32,
+    priv height: u32,
+    priv most: u32,
+}
+
+/// Creates a pool holding up to `most` pictures of `width x height` in `fourcc`
+/// (`FOURCC_NV12` or `FOURCC_P010`).
+pub fn HostBufPool.new(fourcc: u32, width: u32, height: u32, most: u32) -> HostBufPool {
+    HostBufPool {
+        bufs: Vec.with_capacity(most.to_u64()),
+        fourcc,
+        width,
+        height,
+        most,
+    }
+}
+
+/// Reports whether `p` holds pictures of this exact layout.
+pub fn HostBufPool.matches(p: HostBufPool, fourcc: u32, width: u32, height: u32) -> bool {
+    p.fourcc == fourcc && p.width == width && p.height == height
+}
+
+/// Acquires a free buffer slot, allocating a new memfd mapping if none is free
+/// and fewer than `most` slots have been allocated. Fails with
+/// `Error.Kind.PoolExhausted` when every slot is busy.
+pub fn HostBufPool.get(mut p: HostBufPool) -> u32 needs { HostBufNative } fails { Error } {
+    for i in 0u64..p.bufs.len() {
+        if !p.bufs[i].busy {
+            p.bufs[i].busy = true
+            return p.bufs[i].index
+        }
+    }
+    if p.bufs.len() >= p.most.to_u64() {
+        fail Error { kind: .PoolExhausted, detail: "hostbuf: every picture buffer is in use" }
+    }
+    let idx = p.bufs.len().to_u32()
+    let fd: i32 = -1i32
+    let pitch: u32 = 0u32
+    let chroma_offset: u32 = 0u32
+    let serial: u64 = 0u64
+    let handle = HostBufNative.alloc(
+        p.fourcc,
+        p.width,
+        p.height,
+        mut fd,
+        mut pitch,
+        mut chroma_offset,
+        mut serial,
+    )
+    if handle == 0u64 {
+        fail Error {
+            kind: .Io,
+            detail: "hostbuf: failed to allocate ${p.width}x${p.height} memfd buffer",
+        }
+    }
+    let luma_ptr: u64 = 0u64
+    let chroma_ptr: u64 = 0u64
+    let _ = HostBufNative.cpu_ptrs(handle, mut luma_ptr, mut chroma_ptr)
+    let dmabuf = planck.capture.DmaBuf {
+        fourcc: p.fourcc,
+        modifier: planck.capture.MODIFIER_LINEAR,
+        width: p.width,
+        height: p.height,
+        planes: 2u32,
+        fds: [fd, fd, -1i32, -1i32],
+        offsets: [0u32, chroma_offset, 0u32, 0u32],
+        pitches: [pitch, pitch, 0u32, 0u32],
+        memory: true,
+        serial,
+    }
+    p.bufs.push(HostBuf {
+        handle,
+        dmabuf,
+        pitch,
+        chroma_offset,
+        luma_ptr,
+        chroma_ptr,
+        index: idx,
+        busy: true,
+    })
+    idx
+}
+
+/// Returns buffer slot `index` back to the pool.
+pub fn HostBufPool.put(mut p: HostBufPool, index: u32) {
+    let i = index.to_u64()
+    if i < p.bufs.len() {
+        p.bufs[i].busy = false
+    }
+}
+
+/// Returns a copy of the `DmaBuf` descriptor for slot `index`.
+pub fn HostBufPool.dmabuf_at(p: HostBufPool, index: u32) -> Option<planck.capture.DmaBuf> {
+    let i = index.to_u64()
+    if i >= p.bufs.len() {
+        return .None
+    }
+    let d = p.bufs[i].dmabuf
+    .Some(planck.capture.DmaBuf {
+        fourcc: d.fourcc,
+        modifier: d.modifier,
+        width: d.width,
+        height: d.height,
+        planes: d.planes,
+        fds: d.fds,
+        offsets: d.offsets,
+        pitches: d.pitches,
+        memory: d.memory,
+        serial: d.serial,
+    })
+}
+
+/// Returns the aligned row pitch (in bytes) of slot `index`, or 0 if out of bounds.
+pub fn HostBufPool.pitch_at(p: HostBufPool, index: u32) -> u32 {
+    let i = index.to_u64()
+    if i >= p.bufs.len() {
+        return 0u32
+    }
+    p.bufs[i].pitch
+}
+
+/// Returns `(luma_ptr, chroma_ptr)` CPU addresses for slot `index`.
+pub fn HostBufPool.cpu_ptrs_at(p: HostBufPool, index: u32) -> Option<(u64, u64)> {
+    let i = index.to_u64()
+    if i >= p.bufs.len() {
+        return .None
+    }
+    .Some((p.bufs[i].luma_ptr, p.bufs[i].chroma_ptr))
+}
+
+/// Copies plane rows (`plane == 0` luma, `plane == 1` chroma) into slot `index`.
+/// Pass `row_stride == 0` for tightly packed rows.
+pub fn HostBufPool.write_plane(
+    mut p: HostBufPool,
+    index: u32,
+    plane: u32,
+    row_stride: u32,
+    src: [u8],
+) needs { HostBufNative } fails { Error } {
+    let i = index.to_u64()
+    if i >= p.bufs.len() || p.bufs[i].handle == 0u64 {
+        fail Error { kind: .InvalidConfig, detail: "hostbuf: invalid slot index ${index}" }
+    }
+    let rc = HostBufNative.write(p.bufs[i].handle, plane, row_stride, src)
+    if rc != 0i32 {
+        fail Error { kind: .InvalidConfig, detail: "hostbuf: plane write failed (rc=${rc})" }
+    }
+}
+
+/// Reads tightly packed visible Y + UV bytes out of slot `index` into `out`.
+pub fn HostBufPool.read_yuv_into(p: HostBufPool, index: u32, mut out: std.bytes.Bytes) needs { HostBufNative } fails { Error } {
+    let i = index.to_u64()
+    if i >= p.bufs.len() || p.bufs[i].handle == 0u64 {
+        fail Error { kind: .InvalidConfig, detail: "hostbuf: invalid slot index ${index}" }
+    }
+    let bps: u64 = if p.fourcc == planck.capture.FOURCC_P010 { 2u64 } else { 1u64 }
+    let row_y = p.width.to_u64() * bps
+    let row_c = ((p.width.to_u64() + 1u64) / 2u64) * 2u64 * bps
+    let rows_c = (p.height.to_u64() + 1u64) / 2u64
+    let need = row_y * p.height.to_u64() + row_c * rows_c
+    out.resize(need, 0u8)
+    let rc = HostBufNative.read_yuv(p.bufs[i].handle, mut out.slice_mut(0u64, need))
+    if rc != 0i32 {
+        fail Error { kind: .Io, detail: "hostbuf: read_yuv failed (rc=${rc})" }
+    }
+}
+
+/// Number of memfd slots allocated so far.
+pub fn HostBufPool.allocated(p: HostBufPool) -> u64 {
+    p.bufs.len()
+}
+
+/// Number of currently checked-out (busy) slots.
+pub fn HostBufPool.in_use(p: HostBufPool) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..p.bufs.len() {
+        if p.bufs[i].busy {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Unmaps and closes every memfd buffer in the pool.
+pub fn HostBufPool.close(mut p: HostBufPool) needs { HostBufNative } {
+    for i in 0u64..p.bufs.len() {
+        if p.bufs[i].handle != 0u64 {
+            HostBufNative.free(p.bufs[i].handle)
+            p.bufs[i].handle = 0u64
+            p.bufs[i].busy = false
+        }
+    }
+    p.bufs.clear()
+}

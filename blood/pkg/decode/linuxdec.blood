@@ -1,0 +1,198 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Linux hardware decoder auto-selector (`VA-API` vs `NVDEC`) and codec probe,
+/// ported from `pkg/decode/linuxdec/linuxdec_linux.go`.
+namespace planck.decode
+
+/// Reports whether a VA-API vendor string identifies NVIDIA's VA-API-over-NVDEC
+/// shim (`nvidia-vaapi-driver`), which incurs an extra copy compared to using
+/// NVDEC directly.
+pub fn is_nvidia_vaapi_shim(vendor: str) -> bool {
+    let lower = ascii_lower(vendor)
+    lower.contains("nvdec") || lower.contains("nvidia")
+}
+
+/// Pure backend preference order matching `pkg/decode/linuxdec/linuxdec_linux.go`:
+/// - `AV1`: NVDEC only.
+/// - `HEVC` with no DMA-BUF sink (`!has_dmabuf_sink`): NVDEC first, then VA-API
+///   (NVDEC's host copy is cheaper when pictures go to memory anyway).
+/// - `HEVC` with a DMA-BUF sink (`has_dmabuf_sink`): VA-API first (zero-copy
+///   DMA-BUF), falling back to NVDEC on error or NVIDIA's VA-API shim.
+/// - `H264`: VA-API.
+/// - `PyroWave`: unsupported by hardware video decoders.
+pub fn linux_backend_order(codec: planck.encode.Codec, has_dmabuf_sink: bool) -> Vec<BackendKind> {
+    match codec {
+        .Av1 => [.Nvdec]
+        .Hevc => if !has_dmabuf_sink { [.Nvdec, .Vaapi] } else { [.Vaapi, .Nvdec] }
+        .H264 => [.Vaapi]
+        .PyroWave => []
+    }
+}
+
+/// Opens a Linux VA-API decoder directly for `cfg.codec` (`Hevc` or `H264`).
+pub fn open_vaapi(t: Target, cfg: Config) -> Decoder needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+} fails { Error } {
+    let vcodec: planck.decode_vaapi.Codec = match cfg.codec {
+        .Hevc => .Hevc
+        .H264 => .H264
+        .Av1 | .PyroWave => fail Error {
+            kind: .Unsupported,
+            detail: "decode: VA-API does not support ${cfg.codec.label()}",
+        }
+    }
+    let v = try {
+        planck.decode_vaapi.Decoder.open(t.adapter, planck.decode_vaapi.Config { codec: vcodec })?
+    } catch {
+        err => fail error_from_vaapi(err)
+    }
+    .Vaapi(move v)
+}
+
+/// Opens a Linux NVDEC decoder directly for `cfg.codec` (`Hevc` or `Av1`).
+pub fn open_nvdec(cfg: Config) -> Decoder needs { planck.decode_nvdec.Native } fails { Error } {
+    let ncodec: planck.decode_nvdec.Codec = match cfg.codec {
+        .Hevc => .Hevc
+        .Av1 => .Av1
+        .H264 | .PyroWave => fail Error {
+            kind: .Unsupported,
+            detail: "decode: NVDEC does not support ${cfg.codec.label()}",
+        }
+    }
+    let n = try {
+        planck.decode_nvdec.Decoder.open(planck.decode_nvdec.Config {
+            codec: ncodec,
+            width: cfg.width,
+            height: cfg.height,
+        })?
+    } catch {
+        err => fail error_from_nvdec(err)
+    }
+    .Nvdec(move n)
+}
+
+/// Opens the best Linux hardware decoder for `cfg` on `t`, preserving the
+/// preference order of `pkg/decode/linuxdec/linuxdec_linux.go`.
+pub fn open_linux(t: Target, cfg: Config) -> Decoder needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+} fails { Error } {
+    let errs: Vec<str> = []
+    match cfg.codec {
+        .Av1 => {
+            let res = try open_nvdec(cfg)
+            match res {
+                .Ok(d) => return d
+                .Err(e) => errs.push(e.detail)
+            }
+        }
+        .Hevc => {
+            let has_sink = t.dmabuf_accept.has_dmabuf_sink()
+            if !has_sink {
+                let res_nv = try open_nvdec(cfg)
+                match res_nv {
+                    .Ok(d) => return d
+                    .Err(e) => errs.push(e.detail)
+                }
+            }
+            let res_va = try planck.decode_vaapi.Decoder.open(
+                t.adapter,
+                planck.decode_vaapi.Config { codec: .Hevc },
+            )
+            match res_va {
+                .Ok(v) => {
+                    if !is_nvidia_vaapi_shim(v.vendor()) || !has_sink {
+                        return .Vaapi(move v)
+                    }
+                    let res_nv = try open_nvdec(cfg)
+                    match res_nv {
+                        .Ok(d) => {
+                            v.close()
+                            return d
+                        }
+                        .Err(e) => {
+                            errs.push(e.detail)
+                            return .Vaapi(move v)
+                        }
+                    }
+                }
+                .Err(e) => errs.push(e.detail)
+            }
+            if has_sink {
+                let res_nv = try open_nvdec(cfg)
+                match res_nv {
+                    .Ok(d) => return d
+                    .Err(e) => errs.push(e.detail)
+                }
+            }
+        }
+        .H264 => {
+            let res_va = try open_vaapi(t, cfg)
+            match res_va {
+                .Ok(d) => return d
+                .Err(e) => errs.push(e.detail)
+            }
+        }
+        .PyroWave => fail Error {
+            kind: .Unsupported,
+            detail: "decode: unsupported codec PyroWave",
+        }
+    }
+    let joined = std.text.join(errs, "; ")
+    fail Error {
+        kind: .Unsupported,
+        detail: "decode: no hardware ${cfg.codec.label()} decoder (${joined})",
+    }
+}
+
+/// Probes the codecs that `open_linux` can hardware-decode on this machine,
+/// returning `planck.defaults.CodecCap` entries matching
+/// `pkg/decode/linuxdec/linuxdec_linux.go`.
+pub fn linux_codecs() -> Vec<planck.defaults.CodecCap> needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+} {
+    let caps: Vec<planck.defaults.CodecCap> = []
+    let nv = planck.decode_nvdec.is_available()
+    let hevc = nv
+    let hevc10 = nv
+    let h264 = false
+    if !nv {
+        let res = try planck.decode_vaapi.probe(planck.gpu.Adapter.empty())
+        if res is .Ok(va) {
+            hevc = va.supports_hevc_main
+            hevc10 = va.supports_hevc_main10
+            h264 = va.supports_h264
+        }
+    }
+    if hevc {
+        caps.push(planck.defaults.CodecCap { codec: .HEVC, ten_bit: hevc10 })
+    }
+    if nv {
+        caps.push(planck.defaults.CodecCap { codec: .AV1, ten_bit: true })
+    }
+    if h264 {
+        caps.push(planck.defaults.CodecCap { codec: .H264, ten_bit: false })
+    }
+    caps
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}

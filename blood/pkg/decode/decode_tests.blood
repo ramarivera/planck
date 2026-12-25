@@ -1,0 +1,391 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests (port of `pkg/decode/decode_test.go`, `hostbuf`, `Finisher`,
+/// `linuxdec`) plus live Linux Radeon 8060S end-to-end encode -> decode
+/// roundtrip through the unified `planck.encode` + `planck.decode` APIs.
+namespace planck.decode
+
+priv fn u8_abs_diff(a: u8, b: u8) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn bgra_mae(a: [u8], b: [u8]) -> f64 {
+    assert a.len() == b.len() && a.len() > 0u64
+    let sum: u64 = 0u64
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 3u64 < a.len() {
+        sum += u8_abs_diff(a[i], b[i])
+        sum += u8_abs_diff(a[i + 1u64], b[i + 1u64])
+        sum += u8_abs_diff(a[i + 2u64], b[i + 2u64])
+        count += 3u64
+        i += 4u64
+    }
+    sum.to_f64() / count.to_f64()
+}
+
+test "TestOpenRegistered: registry lookup, Target forwarding, and unregister" {
+    provide { std.sys.Host, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native } {
+        let reg = Registry.new()
+
+        let missing = try reg.open(Target {}, Config { codec: .Av1 })
+        match missing {
+            .Err(e) => assert e.kind is .Unsupported
+            .Ok(_) => assert false
+        }
+
+        reg.register(Backend { name: "fake", codec: .PyroWave, kind: .Fake { id: 1u32 } })
+        let d = reg.open(Target { device: 7u64, queue: 9u64 }, Config { codec: .PyroWave, chunk_len: 1391u32 })?
+        assert d.backend_name() == "fake"
+        assert d.fake_target_device() == 7u64
+        assert d.fake_target_queue() == 9u64
+
+        // Default fake decoder behaves like Go's fakeDecoder: returns .None (ErrNoFrame).
+        let pkt: Vec<u8> = [0u8, 0u8, 0u8, 1u8]
+        assert d.decode(pkt.view_of(), 100i64)?.is_none()
+        d.close()
+
+        assert reg.unregister(.PyroWave)
+        assert !reg.unregister(.PyroWave)
+        let after = try reg.open(Target {}, Config { codec: .PyroWave })
+        match after {
+            .Err(e) => assert e.kind is .Unsupported
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "Finisher contract and FakeDecoder frame lifecycle" {
+    provide { std.sys.Host, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native } {
+        let reg = Registry.new()
+        reg.register(Backend { name: "fake-fin", codec: .Hevc, kind: .Fake { id: 7u32 } })
+        let d = reg.open(
+            Target { device: 1u64, queue: 2u64 },
+            Config { codec: .Hevc, width: 1280u32, height: 720u32, hdr10: true },
+        )?
+        d.set_fake_emit_frames(true)
+
+        let au: Vec<u8> = [0u8, 0u8, 0u8, 1u8, 0x26u8]
+        let .Some(f) = d.decode(au.view_of(), 42i64)? else {
+            assert false
+            return
+        }
+        assert f.width == 1280u32 && f.height == 720u32
+        assert f.format is .P010
+        assert f.pts == 42i64
+        assert !f.finished
+        let lat_before = f.latency_ns
+
+        finish_frame(mut d, mut f)
+        assert f.finished
+        assert f.latency_ns > lat_before
+
+        d.release(f)
+        let (dec_n, rel_n, fin_n) = d.fake_stats()
+        assert dec_n == 1u64 && rel_n == 1u64 && fin_n == 1u64
+        d.close()
+    }
+}
+
+test "DmaBufAccept predicates match Go Target.Accepts semantics" {
+    assert !DmaBufAccept.None.has_dmabuf_sink()
+    assert !DmaBufAccept.None.accepts(planck.capture.FOURCC_NV12, planck.capture.MODIFIER_LINEAR)
+
+    assert DmaBufAccept.Any.has_dmabuf_sink()
+    assert DmaBufAccept.Any.accepts(planck.capture.FOURCC_NV12, 0x1234u64)
+    assert DmaBufAccept.Any.accepts(planck.capture.FOURCC_P010, planck.capture.MODIFIER_LINEAR)
+
+    assert DmaBufAccept.LinearOnly.has_dmabuf_sink()
+    assert DmaBufAccept.LinearOnly.accepts(planck.capture.FOURCC_NV12, planck.capture.MODIFIER_LINEAR)
+    assert !DmaBufAccept.LinearOnly.accepts(planck.capture.FOURCC_NV12, 1u64)
+
+    let nv12_only = DmaBufAccept.Fourcc { nv12: true, p010: false, linear_only: true }
+    assert nv12_only.has_dmabuf_sink()
+    assert nv12_only.accepts(planck.capture.FOURCC_NV12, planck.capture.MODIFIER_LINEAR)
+    assert !nv12_only.accepts(planck.capture.FOURCC_NV12, 5u64)
+    assert !nv12_only.accepts(planck.capture.FOURCC_P010, planck.capture.MODIFIER_LINEAR)
+}
+
+test "HostBufPool memfd alignment, pooling, exhaustion, and NV12/P010 plane roundtrip" {
+    provide { HostBufNative } {
+        // 256-byte row alignment check (matching hostbuf_linux.go).
+        assert hostbuf_pitch(planck.capture.FOURCC_NV12, 320u32) == 512u32
+        assert hostbuf_pitch(planck.capture.FOURCC_NV12, 1920u32) == 2048u32
+        assert hostbuf_pitch(planck.capture.FOURCC_P010, 320u32) == 768u32
+        assert hostbuf_size(planck.capture.FOURCC_NV12, 320u32, 180u32) == 512u64 * 270u64
+
+        // NV12 pool of capacity 2 with non-256-aligned width 320x180.
+        let w: u32 = 320u32
+        let h: u32 = 180u32
+        let pool = HostBufPool.new(planck.capture.FOURCC_NV12, w, h, 2u32)
+        defer pool.close()
+
+        assert pool.matches(planck.capture.FOURCC_NV12, w, h)
+        assert !pool.matches(planck.capture.FOURCC_P010, w, h)
+        assert !pool.matches(planck.capture.FOURCC_NV12, w + 2u32, h)
+
+        let idx0 = pool.get()?
+        let idx1 = pool.get()?
+        assert idx0 == 0u32 && idx1 == 1u32
+        assert pool.allocated() == 2u64 && pool.in_use() == 2u64
+
+        // Third get hits PoolExhausted.
+        let ex = try pool.get()
+        match ex {
+            .Err(e) => assert e.kind is .PoolExhausted
+            .Ok(_) => assert false
+        }
+
+        let .Some(dm0) = pool.dmabuf_at(idx0) else { assert false; return }
+        let .Some(dm1) = pool.dmabuf_at(idx1) else { assert false; return }
+        assert dm0.memory && dm1.memory
+        assert dm0.fourcc == planck.capture.FOURCC_NV12
+        assert dm0.modifier == planck.capture.MODIFIER_LINEAR
+        assert dm0.planes == 2u32
+        assert dm0.fds[0u64] >= 0i32 && dm0.fds[0u64] == dm0.fds[1u64]
+        assert dm0.pitches[0u64] == 512u32 && dm0.pitches[1u64] == 512u32
+        assert dm0.offsets[0u64] == 0u32 && dm0.offsets[1u64] == 512u32 * h
+        assert dm0.serial > 0u64 && dm1.serial > dm0.serial
+
+        let .Some((luma_p, chroma_p)) = pool.cpu_ptrs_at(idx0) else { assert false; return }
+        assert luma_p != 0u64 && chroma_p == luma_p + (512u64 * h.to_u64())
+
+        // Write distinct NV12 luma + chroma planes and verify bit-exact readback.
+        let y_bytes = w.to_u64() * h.to_u64()
+        let uv_bytes = w.to_u64() * (h.to_u64() / 2u64)
+        let y_src = std.bytes.Bytes.with_capacity(y_bytes)
+        let uv_src = std.bytes.Bytes.with_capacity(uv_bytes)
+        for i in 0u64..y_bytes {
+            y_src.push_byte(((i * 7u64 + 13u64) & 255u64).to_u8())
+        }
+        for i in 0u64..uv_bytes {
+            uv_src.push_byte(((i * 11u64 + 5u64) & 255u64).to_u8())
+        }
+        pool.write_plane(idx0, 0u32, w, y_src.view_of())?
+        pool.write_plane(idx0, 1u32, w, uv_src.view_of())?
+
+        let out = std.bytes.Bytes.new()
+        pool.read_yuv_into(idx0, mut out)?
+        assert out.len() == y_bytes + uv_bytes
+        assert out.view_range(0u64, y_bytes) == y_src.view_of()
+        assert out.view_range(y_bytes, y_bytes + uv_bytes) == uv_src.view_of()
+
+        // Put returns slot 0 and next get reuses it without growing allocated().
+        pool.put(idx0)
+        assert pool.in_use() == 1u64
+        let reused = pool.get()?
+        assert reused == 0u32 && pool.allocated() == 2u64 && pool.in_use() == 2u64
+        pool.put(reused)
+        pool.put(idx1)
+        assert pool.in_use() == 0u64
+
+        // P010 pool check (2 bytes per sample).
+        let p10 = HostBufPool.new(planck.capture.FOURCC_P010, 160u32, 90u32, 1u32)
+        defer p10.close()
+        let p_idx = p10.get()?
+        assert p10.pitch_at(p_idx) == 512u32
+        let p_y_len: u64 = 160u64 * 2u64 * 90u64
+        let p_uv_len: u64 = 160u64 * 2u64 * 45u64
+        let p_y = std.bytes.Bytes.with_capacity(p_y_len)
+        let p_uv = std.bytes.Bytes.with_capacity(p_uv_len)
+        for i in 0u64..p_y_len {
+            p_y.push_byte(((i * 3u64 + 1u64) & 255u64).to_u8())
+        }
+        for i in 0u64..p_uv_len {
+            p_uv.push_byte(((i * 5u64 + 9u64) & 255u64).to_u8())
+        }
+        p10.write_plane(p_idx, 0u32, 320u32, p_y.view_of())?
+        p10.write_plane(p_idx, 1u32, 320u32, p_uv.view_of())?
+        let p_out = std.bytes.Bytes.new()
+        p10.read_yuv_into(p_idx, mut p_out)?
+        assert p_out.view_range(0u64, p_y.len()) == p_y.view_of()
+        assert p_out.view_range(p_y.len(), p_y.len() + p_uv.len()) == p_uv.view_of()
+        p10.put(p_idx)
+    }
+}
+
+test "linuxdec vendor shim detection, preference order, and codec probing" {
+    assert is_nvidia_vaapi_shim("VA-API NVDEC driver [direct backend]")
+    assert is_nvidia_vaapi_shim("NVIDIA VDPAU/NVDEC")
+    assert !is_nvidia_vaapi_shim("Mesa Gallium driver 25.0 for AMD Radeon Graphics")
+    assert !is_nvidia_vaapi_shim("Intel iHD driver for Intel(R) Gen Graphics")
+    assert !is_nvidia_vaapi_shim("")
+
+    assert linux_backend_order(.Av1, true) == [.Nvdec]
+    assert linux_backend_order(.Av1, false) == [.Nvdec]
+    assert linux_backend_order(.Hevc, true) == [.Vaapi, .Nvdec]
+    assert linux_backend_order(.Hevc, false) == [.Nvdec, .Vaapi]
+    assert linux_backend_order(.H264, true) == [.Vaapi]
+    assert linux_backend_order(.PyroWave, true).is_empty()
+
+    provide { std.sys.Host, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native } {
+        let caps = linux_codecs()
+        assert !caps.is_empty()
+        let has_hevc = false
+        for c in caps {
+            if c.codec == .HEVC {
+                has_hevc = true
+            }
+        }
+        assert has_hevc
+
+        // PyroWave is never handled by hardware video decoders.
+        let pw = try open_linux(Target {}, Config { codec: .PyroWave })
+        match pw {
+            .Err(e) => assert e.kind is .Unsupported
+            .Ok(_) => assert false
+        }
+
+        // On non-NVIDIA hosts, AV1 fails cleanly with Unsupported (NVDEC unavailable).
+        if !planck.decode_nvdec.is_available() {
+            let av1 = try open_linux(Target {}, Config { codec: .Av1 })
+            match av1 {
+                .Err(e) => assert e.kind is .Unsupported
+                .Ok(_) => assert false
+            }
+        }
+    }
+}
+
+test "live Radeon encode -> decode roundtrip via unified planck.encode + planck.decode" {
+    provide {
+        std.sys.Host,
+        planck.gpu.Native,
+        planck.encode_vaapi.Native,
+        planck.encode_nvenc.Native,
+        planck.decode_vaapi.Native,
+        planck.decode_nvdec.Native,
+    } {
+        let devs = planck.encode.linux_devices()
+        assert !devs.is_empty()
+        let adapter = devs[0u64].adapter
+
+        let w: u32 = 640u32
+        let h: u32 = 360u32
+        let stride: u32 = w * 4u32
+        let bgra_in = std.bytes.Bytes.zeroed(w.to_u64() * h.to_u64() * 4u64)
+        let pkt_buf = std.bytes.Bytes.with_capacity(262144u64)
+        let yuv_out = std.bytes.Bytes.new()
+        let bgra_out = std.bytes.Bytes.new()
+
+        let reg = Registry.linux()
+
+        // 1. HEVC NV12 encode -> decode roundtrip with DMA-BUF sink preference (.Any).
+        let hevc_enc = planck.encode.open(
+            planck.encode.Config {
+                codec: .Hevc,
+                chroma: .Nv12,
+                source: .Some(.Bgra8),
+                width: w,
+                height: h,
+                fps: 60u32,
+                bitrate_kbps: 12000u32,
+                slices: 1i32,
+            },
+            devs.view_of(),
+        )?
+        defer hevc_enc.close()
+
+        let hevc_dec = reg.open(
+            Target { adapter: planck.gpu.Adapter {
+                luid: adapter.luid,
+                vendor: adapter.vendor,
+                device_id: adapter.device_id,
+                name: adapter.name.clone(),
+                vram_bytes: adapter.vram_bytes,
+                software: adapter.software,
+            }, dmabuf_accept: .Any },
+            Config { codec: .Hevc, width: w, height: h, fps: 60u32 },
+        )?
+        defer hevc_dec.close()
+        assert hevc_dec.backend_name() == "VA-API"
+        assert !hevc_dec.vendor().is_empty()
+
+        for i in 0u32..4u32 {
+            planck.synth.bgra(mut bgra_in.slice_mut(0u64, bgra_in.len()), w.to_u64(), h.to_u64(), (i * 12u32).to_u64())
+            let meta = hevc_enc.encode_bgra_into(bgra_in.view_of(), stride, w, h, i == 0u32, mut pkt_buf)?
+            assert meta.bytes_written > 0u64
+
+            let .Some(frame) = hevc_dec.decode(pkt_buf.view_of(), i.to_i64())? else {
+                assert false
+                return
+            }
+            finish_frame(mut hevc_dec, mut frame)
+            assert frame.finished
+            assert frame.width == w && frame.height == h
+            assert frame.format is .Nv12
+            assert frame.pts == i.to_i64()
+
+            let dm = hevc_dec.export_dmabuf(frame)?
+            assert dm.fourcc == planck.capture.FOURCC_NV12
+            assert dm.width == w && dm.height == h
+            assert dm.planes >= 1u32 && dm.fds[0u64] >= 0i32
+
+            hevc_dec.readback_yuv(frame, mut yuv_out)?
+            assert yuv_out.len() == w.to_u64() * h.to_u64() * 3u64 / 2u64
+
+            hevc_dec.readback_bgra(frame, mut bgra_out)?
+            let mae = bgra_mae(bgra_in.view_of(), bgra_out.view_of())
+            assert mae < 18.0f64
+
+            hevc_dec.release(frame)
+        }
+
+        // 2. HEVC with dmabuf_accept == .None (tries NVDEC first, falls back to VA-API on AMD).
+        let hevc_mem_dec = reg.open(
+            Target { dmabuf_accept: .None },
+            Config { codec: .Hevc, width: w, height: h, fps: 60u32 },
+        )?
+        defer hevc_mem_dec.close()
+        let key_meta = hevc_enc.encode_bgra_into(bgra_in.view_of(), stride, w, h, true, mut pkt_buf)?
+        assert key_meta.keyframe
+        let .Some(mem_frame) = hevc_mem_dec.decode(pkt_buf.view_of(), 99i64)? else {
+            assert false
+            return
+        }
+        assert mem_frame.width == w && mem_frame.height == h
+        hevc_mem_dec.release(mem_frame)
+
+        // 3. H.264 NV12 encode -> decode roundtrip through unified registry.
+        let h264_enc = planck.encode.open(
+            planck.encode.Config {
+                codec: .H264,
+                chroma: .Nv12,
+                source: .Some(.Bgra8),
+                width: w,
+                height: h,
+                fps: 60u32,
+                bitrate_kbps: 12000u32,
+                slices: 1i32,
+            },
+            devs.view_of(),
+        )?
+        defer h264_enc.close()
+
+        let h264_dec = reg.open(
+            Target { dmabuf_accept: .Any },
+            Config { codec: .H264, width: w, height: h, fps: 60u32 },
+        )?
+        defer h264_dec.close()
+        assert h264_dec.backend_name() == "VA-API"
+
+        for i in 0u32..3u32 {
+            planck.synth.bgra(mut bgra_in.slice_mut(0u64, bgra_in.len()), w.to_u64(), h.to_u64(), (i * 16u32).to_u64())
+            let meta = h264_enc.encode_bgra_into(bgra_in.view_of(), stride, w, h, i == 0u32, mut pkt_buf)?
+            assert meta.bytes_written > 0u64
+
+            let .Some(frame) = h264_dec.decode(pkt_buf.view_of(), i.to_i64())? else {
+                assert false
+                return
+            }
+            assert frame.width == w && frame.height == h
+            assert frame.format is .Nv12
+
+            h264_dec.readback_bgra(frame, mut bgra_out)?
+            let mae = bgra_mae(bgra_in.view_of(), bgra_out.view_of())
+            assert mae < 18.0f64
+            h264_dec.release(frame)
+        }
+    }
+}
