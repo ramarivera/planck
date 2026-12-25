@@ -1,0 +1,389 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood Annex B <-> AVCC (H.264) / HVCC (HEVC) bitstream converters,
+/// parameter-set extractors, and ISO/IEC 14496-15 `avcC`/`hvcC` configuration
+/// record builders for VideoToolbox encoding.
+namespace planck.encode_vt
+
+/// H.264 NAL unit types (ITU-T H.264 Table 7-1).
+pub const H264_NAL_SLICE: u8 = 1u8
+pub const H264_NAL_IDR: u8 = 5u8
+pub const H264_NAL_SEI: u8 = 6u8
+pub const H264_NAL_SPS: u8 = 7u8
+pub const H264_NAL_PPS: u8 = 8u8
+pub const H264_NAL_AUD: u8 = 9u8
+
+/// Extracts the 5-bit H.264 `nal_unit_type`.
+pub fn h264_nal_type(nal: [u8]) -> u8 {
+    if nal.len() == 0u64 {
+        return 0u8
+    }
+    nal[0u64] & 0x1fu8
+}
+
+/// Reports whether an H.264 NAL unit is an IDR picture slice.
+pub fn is_h264_idr(nal: [u8]) -> bool {
+    h264_nal_type(nal) == H264_NAL_IDR
+}
+
+/// Reports whether an H.264 NAL unit is an SPS or PPS parameter set.
+pub fn is_h264_param_set(nal: [u8]) -> bool {
+    let t = h264_nal_type(nal)
+    t == H264_NAL_SPS || t == H264_NAL_PPS
+}
+
+/// Reports whether an HEVC NAL unit is a VPS, SPS, or PPS parameter set.
+pub fn is_hevc_param_set(nal: [u8]) -> bool {
+    if nal.len() < 2u64 {
+        return false
+    }
+    let t = planck.codec_hevc.nal_type(nal)
+    t == planck.codec_hevc.NAL_VPS
+        || t == planck.codec_hevc.NAL_SPS
+        || t == planck.codec_hevc.NAL_PPS
+}
+
+/// Reads an N-byte big-endian unsigned integer (`nal_len_size` in 1, 2, 4).
+priv fn read_len_be(b: [u8], at: u64, nal_len_size: u64) -> u64 {
+    if nal_len_size == 4u64 {
+        ((b[at].to_u64() << 24u64)
+            | (b[at + 1u64].to_u64() << 16u64)
+            | (b[at + 2u64].to_u64() << 8u64)
+            | b[at + 3u64].to_u64())
+    } else if nal_len_size == 2u64 {
+        (b[at].to_u64() << 8u64) | b[at + 1u64].to_u64()
+    } else {
+        b[at].to_u64()
+    }
+}
+
+priv fn push_start_code(mut out: std.bytes.Bytes) {
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+}
+
+/// Appends length-prefixed AVCC/HVCC NAL units (`nal_len_size` = 1, 2, or 4)
+/// as 4-byte start-code Annex B into `out` without clearing `out`.
+pub fn append_length_prefixed_as_annex_b(
+    src: [u8],
+    nal_len_size: u32,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    let nls = nal_len_size.to_u64()
+    if nls != 1u64 && nls != 2u64 && nls != 4u64 {
+        fail Error {
+            kind: .Bitstream,
+            status: 0i32,
+            detail: "vt-enc: invalid NAL length prefix size $nal_len_size (expected 1, 2, or 4)",
+        }
+    }
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < src.len() {
+        if pos + nls > src.len() {
+            fail Error {
+                kind: .Bitstream,
+                status: 0i32,
+                detail: "vt-enc: truncated NAL length prefix at offset $pos",
+            }
+        }
+        let nal_len = read_len_be(src, pos, nls)
+        pos += nls
+        if nal_len == 0u64 || pos + nal_len > src.len() {
+            fail Error {
+                kind: .Bitstream,
+                status: 0i32,
+                detail: "vt-enc: invalid NAL length $nal_len at offset $pos (remaining ${src.len() - pos})",
+            }
+        }
+        push_start_code(mut out)
+        out.push_bytes(src[pos..pos + nal_len])
+        pos += nal_len
+        count += 1u64
+    }
+    count
+}
+
+/// Converts a 4-byte length-prefixed AVCC/HVCC sample (VideoToolbox output)
+/// into Annex B (`00 00 00 01` start codes), clearing `out` first.
+pub fn length_prefixed_to_annex_b_into(
+    src: [u8],
+    nal_len_size: u32,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    out.clear()
+    append_length_prefixed_as_annex_b(src, nal_len_size, mut out)?
+}
+
+/// Converts a 4-byte length-prefixed AVCC/HVCC sample into an owned Annex B byte vector.
+pub fn length_prefixed_to_annex_b(src: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 16u64)
+    let _ = length_prefixed_to_annex_b_into(src, 4u32, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Prepends 4-byte length-prefixed parameter sets (when non-empty, e.g. on a
+/// keyframe) followed by the 4-byte length-prefixed coded sample into `out`
+/// as one contiguous Annex B access unit.
+pub fn assemble_annex_b_access_unit(
+    length_prefixed_ps: [u8],
+    length_prefixed_sample: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    out.clear()
+    let total: u64 = 0u64
+    if length_prefixed_ps.len() > 0u64 {
+        total += append_length_prefixed_as_annex_b(length_prefixed_ps, 4u32, mut out)?
+    }
+    if length_prefixed_sample.len() > 0u64 {
+        total += append_length_prefixed_as_annex_b(length_prefixed_sample, 4u32, mut out)?
+    }
+    total
+}
+
+/// Converts an Annex B access unit (3- or 4-byte start codes) into 4-byte
+/// big-endian length-prefixed AVCC/HVCC format into `out` (clears `out` first).
+pub fn annex_b_to_length_prefixed_into(au: [u8], mut out: std.bytes.Bytes) -> u64 fails { Error } {
+    out.clear()
+    let spans = planck.codec_hevc.nal_spans(au)
+    let count: u64 = 0u64
+    for sp in spans {
+        let n = sp.end - sp.start
+        if n == 0u64 {
+            continue
+        }
+        if n > 0xffffffffu64 {
+            fail Error {
+                kind: .Bitstream,
+                status: 0i32,
+                detail: "vt-enc: NAL unit exceeds 32-bit AVCC/HVCC length",
+            }
+        }
+        out.push_u32_be(n.to_u32())
+        out.push_bytes(au[sp.start..sp.end])
+        count += 1u64
+    }
+    count
+}
+
+/// Converts an Annex B access unit into an owned 4-byte length-prefixed byte vector.
+pub fn annex_b_to_length_prefixed(au: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(au.len() + 16u64)
+    let _ = annex_b_to_length_prefixed_into(au, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Extracted H.264 SPS and PPS NAL units in stream order.
+@derive(Eq, Show)
+pub struct AvccParams {
+    pub sps: Vec<Vec<u8>>,
+    pub pps: Vec<Vec<u8>>,
+}
+
+/// Reports whether both SPS and PPS are present.
+pub fn AvccParams.is_complete(p: AvccParams) -> bool {
+    !p.sps.is_empty() && !p.pps.is_empty()
+}
+
+/// Splits an H.264 Annex B access unit into `(AvccParams, 4-byte length-prefixed VCL sample)`.
+pub fn annex_b_to_avcc_sample(au: [u8], mut out: std.bytes.Bytes) -> AvccParams fails { Error } {
+    out.clear()
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    for sp in planck.codec_hevc.nal_spans(au) {
+        let nal = au[sp.start..sp.end]
+        if nal.len() == 0u64 {
+            continue
+        }
+        let t = h264_nal_type(nal)
+        if t == H264_NAL_SPS {
+            sps.push(nal.to_vec())
+        } else if t == H264_NAL_PPS {
+            pps.push(nal.to_vec())
+        } else {
+            out.push_u32_be(nal.len().to_u32())
+            out.push_bytes(nal)
+        }
+    }
+    if out.is_empty() {
+        fail Error {
+            kind: .Bitstream,
+            status: 0i32,
+            detail: "vt-enc: H.264 access unit has no picture data",
+        }
+    }
+    AvccParams { sps, pps }
+}
+
+/// Builds an ISO/IEC 14496-15 `AVCDecoderConfigurationRecord` (`avcC` box payload)
+/// from `AvccParams`.
+pub fn build_avcc_config(params: AvccParams) -> Vec<u8> fails { Error } {
+    if !params.is_complete() {
+        fail Error {
+            kind: .Bitstream,
+            status: 0i32,
+            detail: "vt-enc: avcC requires at least one SPS and one PPS",
+        }
+    }
+    if params.sps[0u64].len() < 4u64 {
+        fail Error {
+            kind: .Bitstream,
+            status: 0i32,
+            detail: "vt-enc: H.264 SPS too short for avcC header",
+        }
+    }
+    if params.sps.len() > 31u64 || params.pps.len() > 255u64 {
+        fail Error {
+            kind: .Bitstream,
+            status: 0i32,
+            detail: "vt-enc: too many H.264 parameter sets for avcC",
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // configurationVersion
+    out.push_byte(params.sps[0u64][1u64]) // AVCProfileIndication
+    out.push_byte(params.sps[0u64][2u64]) // profile_compatibility
+    out.push_byte(params.sps[0u64][3u64]) // AVCLevelIndication
+    out.push_byte(0xffu8) // 6 reserved 1-bits + lengthSizeMinusOne (3 => 4-byte NAL lengths)
+    out.push_byte((0xe0u8 | params.sps.len().to_u8()))
+    for s in params.sps {
+        out.push_u16_be(s.len().to_u16())
+        out.push_bytes(s.view_of())
+    }
+    out.push_byte(params.pps.len().to_u8())
+    for p in params.pps {
+        out.push_u16_be(p.len().to_u16())
+        out.push_bytes(p.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Extracted HEVC VPS, SPS, and PPS NAL units in stream order.
+@derive(Eq, Show)
+pub struct HvccParams {
+    pub vps: Vec<Vec<u8>>,
+    pub sps: Vec<Vec<u8>>,
+    pub pps: Vec<Vec<u8>>,
+}
+
+/// Reports whether at least one VPS, SPS, and PPS are present.
+pub fn HvccParams.is_complete(p: HvccParams) -> bool {
+    !p.vps.is_empty() && !p.sps.is_empty() && !p.pps.is_empty()
+}
+
+/// Reports whether the first SPS indicates HEVC Main 10 (`general_profile_idc == 2`).
+pub fn HvccParams.is_ten_bit(p: HvccParams) -> bool {
+    !p.sps.is_empty() && p.sps[0u64].len() > 3u64 && (p.sps[0u64][3u64] & 0x1fu8) == 2u8
+}
+
+/// Splits an HEVC Annex B access unit into `(HvccParams, 4-byte length-prefixed VCL sample)`.
+pub fn annex_b_to_hvcc_sample(au: [u8], mut out: std.bytes.Bytes) -> HvccParams fails { Error } {
+    out.clear()
+    let vps: Vec<Vec<u8>> = []
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    for sp in planck.codec_hevc.nal_spans(au) {
+        let nal = au[sp.start..sp.end]
+        if nal.len() < 2u64 {
+            continue
+        }
+        let t = planck.codec_hevc.nal_type(nal)
+        if t == planck.codec_hevc.NAL_VPS {
+            vps.push(nal.to_vec())
+        } else if t == planck.codec_hevc.NAL_SPS {
+            sps.push(nal.to_vec())
+        } else if t == planck.codec_hevc.NAL_PPS {
+            pps.push(nal.to_vec())
+        } else {
+            out.push_u32_be(nal.len().to_u32())
+            out.push_bytes(nal)
+        }
+    }
+    if out.is_empty() {
+        fail Error {
+            kind: .Bitstream,
+            status: 0i32,
+            detail: "vt-enc: HEVC access unit has no picture data",
+        }
+    }
+    HvccParams { vps, sps, pps }
+}
+
+/// Builds an ISO/IEC 14496-15 `HEVCDecoderConfigurationRecord` (`hvcC` box payload)
+/// from `HvccParams` (preserving all PPSs such as VideoToolbox Main 10's four PPSs).
+pub fn build_hvcc_config(params: HvccParams) -> Vec<u8> fails { Error } {
+    if !params.is_complete() {
+        fail Error {
+            kind: .Bitstream,
+            status: 0i32,
+            detail: "vt-enc: hvcC requires VPS, SPS, and PPS",
+        }
+    }
+    let sps0 = params.sps[0u64].view_of()
+    let ptl_byte0: u8 = if sps0.len() > 3u64 { sps0[3u64] } else { 1u8 }
+    let level_idc: u8 = if sps0.len() > 14u64 { sps0[14u64] } else { 120u8 }
+    let ten_bit = params.is_ten_bit()
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1u8) // configurationVersion
+    out.push_byte(ptl_byte0) // general_profile_space(2) | tier(1) | profile_idc(5)
+    // general_profile_compatibility_flags (4 bytes)
+    if sps0.len() > 7u64 {
+        out.push_bytes(sps0[4u64..8u64])
+    } else {
+        out.push_u32_be(0u32)
+    }
+    // general_constraint_indicator_flags (6 bytes)
+    if sps0.len() > 13u64 {
+        out.push_bytes(sps0[8u64..14u64])
+    } else {
+        out.push_u32_be(0u32)
+        out.push_u16_be(0u16)
+    }
+    out.push_byte(level_idc) // general_level_idc
+    out.push_u16_be(0xf000u16) // min_spatial_segmentation_idc = 0
+    out.push_byte(0xfcu8) // parallelismType = 0
+    out.push_byte(0xfdu8) // chromaFormat = 1 (4:2:0)
+    out.push_byte(if ten_bit { 0xfau8 } else { 0xf8u8 }) // bitDepthLumaMinus8 (2 or 0)
+    out.push_byte(if ten_bit { 0xfau8 } else { 0xf8u8 }) // bitDepthChromaMinus8 (2 or 0)
+    out.push_u16_be(0u16) // avgFrameRate = 0 (unspecified)
+    out.push_byte(0x0fu8) // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3
+    out.push_byte(3u8) // numOfArrays: VPS, SPS, PPS
+
+    push_hvcc_array(mut out, planck.codec_hevc.NAL_VPS, params.vps)
+    push_hvcc_array(mut out, planck.codec_hevc.NAL_SPS, params.sps)
+    push_hvcc_array(mut out, planck.codec_hevc.NAL_PPS, params.pps)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_hvcc_array(mut out: std.bytes.Bytes, nal_type: u8, nals: Vec<Vec<u8>>) {
+    out.push_byte(0x80u8 | (nal_type & 0x3fu8)) // array_completeness=1 | nal_unit_type
+    out.push_u16_be(nals.len().to_u16())
+    for n in nals {
+        out.push_u16_be(n.len().to_u16())
+        out.push_bytes(n.view_of())
+    }
+}
+
+/// Reports whether an Annex B access unit contains an IDR/IRAP keyframe NAL.
+pub fn access_unit_is_keyframe(codec: Codec, annex_b: [u8]) -> bool {
+    for sp in planck.codec_hevc.nal_spans(annex_b) {
+        let nal = annex_b[sp.start..sp.end]
+        match codec {
+            .H264 => {
+                if is_h264_idr(nal) {
+                    return true
+                }
+            }
+            .Hevc => {
+                if nal.len() >= 2u64 && planck.codec_hevc.is_irap(planck.codec_hevc.nal_type(nal)) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
