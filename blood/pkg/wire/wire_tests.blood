@@ -1,0 +1,1152 @@
+/// Comprehensive unit, golden-fixture, forward-compatibility, malformed-input,
+/// and zero-allocation budget tests for `planck.wire`.
+namespace planck.wire
+
+// --- Helper builders matching Go's pkg/wire/wire_test.go ---
+
+priv fn make_pin_proof(first: [u8], last: u8) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0..first.len() {
+        out[i] = first[i]
+    }
+    out[31] = last
+    out
+}
+
+priv fn golden_session_config() -> SessionConfig {
+    SessionConfig {
+        codec: .Hevc,
+        chroma: .Yuv444,
+        width: 2560u16,
+        height: 1440u16,
+        fps: 240u16,
+        bitrate_kbps: 150_000u32,
+        slices: 4u8,
+        sub_frame: true,
+        audio_sample_rate: 48_000u32,
+        audio_channels: 2u8,
+    }
+}
+
+priv fn golden_cases() -> Vec<(str, Message)> {
+    let cfg = golden_session_config()
+    let cap_json = std.bytes.of_str("{\"v\":1,\"client\":{\"os\":\"darwin\"},\"route\":{\"kind\":1},\"overrides\":{\"codec\":\"pyrowave\"}}")
+    let prof_json = std.bytes.of_str("{\"route\":1,\"maxDatagram\":1452,\"codec\":4}")
+    let stream_json = std.bytes.of_str("{\"route\":1,\"codec\":2,\"width\":5120,\"height\":1440}")
+    let cursor_rgba: Vec<u8> = [0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 128u8]
+    [
+        (
+            "01_hello",
+            .Hello(Hello { version: VERSION, role: .Client, name: "mac", features: 0xdeadbeefu32 }),
+        ),
+        (
+            "02_authrequest",
+            .AuthRequest(AuthRequest {
+                method: .Pin,
+                device_name: "Chris's MacBook",
+                pin_proof: make_pin_proof([1u8, 2u8, 3u8], 9u8),
+            }),
+        ),
+        (
+            "03_authresponse",
+            .AuthResponse(AuthResponse {
+                status: .Ok,
+                identity: "watzon@github",
+                pin_proof: make_pin_proof([7u8], 8u8),
+                message: "welcome",
+            }),
+        ),
+        ("04_sessionconfig", .SessionConfig(cfg)),
+        (
+            "05_sessionready",
+            .SessionReady(SessionReady {
+                session_id: 0x0102030405060708u64,
+                media_port: 47998u16,
+                shard_size: 1091u16,
+                config: cfg,
+            }),
+        ),
+        ("06_pli", .Pli),
+        ("07_refinvalidate", .RefInvalidate(RefInvalidate { frame_id: 123456u32 })),
+        (
+            "08_statsreport",
+            .StatsReport(StatsReport {
+                rtt_micros: 300u32,
+                jitter_micros: 50u32,
+                loss_permille: 20u16,
+                frames_received: 1000u32,
+                frames_dropped: 2u32,
+                frames_recovered: 15u32,
+                decode_micros: 900u32,
+                received_kbps: 98000u32,
+            }),
+        ),
+        ("09_goodbye", .Goodbye(Goodbye { reason: .Normal, message: "bye" })),
+        ("10_capabilities", .Capabilities(Capabilities { role: .Client, json: cap_json })),
+        ("11_profile", .Profile(Profile { json: prof_json })),
+        ("12_resize", .Resize(Resize { width: 2560u16, height: 1440u16 })),
+        ("16_hoststats", .HostStats(HostStats { capture_micros: 2900u32, encode_micros: 1410u32 })),
+        (
+            "17_cursorstate",
+            .CursorState(CursorState {
+                visible: true,
+                captured: true,
+                has_pos: true,
+                x: 32768u16,
+                y: 65535u16,
+            }),
+        ),
+        ("18_stream", .Stream(Stream { epoch: 3u8, profile: stream_json })),
+        (
+            "19_cursorshape",
+            .CursorShape(CursorShape {
+                id: 0x0123456789abcdefu64,
+                width: 2u16,
+                height: 1u16,
+                hot_x: 1u16,
+                hot_y: 0u16,
+                dpi: 144u16,
+                rgba: .Some(cursor_rgba),
+            }),
+        ),
+        ("20_switchdisplay", .SwitchDisplay(SwitchDisplay { display_id: r"\\.\DISPLAY2" })),
+        (
+            "21_displayphase",
+            .DisplayPhase(DisplayPhase {
+                valid: true,
+                locked: true,
+                direct: true,
+                composited: false,
+                period_ns: 8333246u32,
+                error_ns: -412000i32,
+                slack_ns: 1188000u32,
+                target_ns: 1600000u32,
+                jitter_ns: 210000u32,
+                late_permille: 8u16,
+                composited_permille: 17u16,
+                oldest: 4000u32,
+                newest: 4031u32,
+            }),
+        ),
+    ]
+}
+
+// --- 1. Golden fixture parity tests (all 18 hex files in pkg/wire/testdata/golden/) ---
+
+test "all 18 Go golden hex fixtures match encode and decode byte-for-byte" {
+    provide { std.sys.SystemFs } {
+        let dir = "pkg/wire/testdata/golden"
+        let entries = std.sys.Fs.list(dir)?
+        let hex_count: u64 = 0u64
+        for entry in entries {
+            if entry.name.ends_with(".hex") {
+                hex_count += 1u64
+            }
+        }
+        let cases = golden_cases()
+        assert hex_count == 18u64
+        assert cases.len() == hex_count
+
+        for pair in cases {
+            let name = pair.0
+            let want_msg = pair.1
+            let path = "$dir/$name.hex"
+            let raw_hex = std.sys.Fs.read_text(path)?.trim()
+            let want_bytes = std.enc.hex_decode_vec(raw_hex)?
+
+            // Decode via decode_frame (with 4-byte length prefix)
+            let frame = decode_frame(want_bytes.view_of())?
+            let .Some(fd) = frame else { assert false }
+            assert fd.consumed == want_bytes.len()
+            assert fd.message == want_msg
+
+            // Decode body directly via decode_message
+            let decoded = decode_message(want_bytes.view_of()[4..want_bytes.len()])?
+            assert decoded == want_msg
+
+            // Encode back and compare against Go golden hex.
+            // 17/18 fixtures are deterministic byte-for-byte; 19_cursorshape embeds an
+            // RFC 1950 zlib payload where Go's compress/flate emits a 17-byte 2-block stream
+            // while Blood's std.compress.deflate (like C zlib) emits a 14-byte single-block
+            // stream — so we verify exact header bytes, Adler-32 trailer, length framing,
+            // and full round-trip decode parity for 19_cursorshape.
+            let encoded = encode_message(want_msg)?
+            if name == "19_cursorshape" {
+                let enc_v = encoded.view_of()
+                let want_v = want_bytes.view_of()
+                // Exact 21-byte CursorShape header (type + id + flags + w/h/hx/hy/dpi + enc)
+                assert enc_v[4..25] == want_v[4..25]
+                let zlen = std.bytes.load_u32_be(enc_v, 25u64).to_u64()
+                assert enc_v.len() == 29u64 + zlen
+                assert std.bytes.load_u32_be(enc_v, 0u64).to_u64() == enc_v.len() - 4u64
+                // RFC 1950 level-9 header (78 da) and identical Adler-32 trailer (0e 7a 04 7d)
+                assert enc_v[29] == 0x78u8 && enc_v[30] == 0xdau8
+                assert enc_v[enc_v.len() - 4u64..enc_v.len()] == want_v[want_v.len() - 4u64..want_v.len()]
+                // Blood's encoded bytes decode cleanly back to exact want_msg
+                let rt = decode_frame(enc_v)?
+                let .Some(rt_fd) = rt else { assert false }
+                assert rt_fd.consumed == enc_v.len() && rt_fd.message == want_msg
+            } else {
+                let got_hex = std.enc.hex_str(encoded.view_of())
+                std.test.assert_eq(name, got_hex, raw_hex)
+            }
+        }
+    }
+}
+
+// --- 2. Full control stream round-trip (all 27 message types + streaming prefixes) ---
+
+test "control round-trip across all 27 message types and streaming framing" {
+    let stream = std.bytes.Bytes.new()
+    let msgs: Vec<Message> = []
+    for pair in move golden_cases() {
+        msgs.push(pair.1)
+    }
+    msgs.push(.PeerState(PeerState {
+        clipboard_send: true,
+        clipboard_recv: true,
+        mic_device: "Speakers (Steam Streaming Microphone)",
+        mic_hint: "Virtual mic ready",
+    }))
+    msgs.push(.ProbeRequest(ProbeRequest { train: 7u32, count: 512u32, size: 1452u16, rate_kbps: 900_000u32 }))
+    msgs.push(.ProbeDone(ProbeDone { train: 7u32, sent: 512u32, send_ns: 2_300_000u64 }))
+    msgs.push(.InputTrace(InputTrace { on: true }))
+    msgs.push(.InputState(InputState { seq: 123u32, keys: [4u16, 0xe1u16], buttons: 6u8, detached: 0x8000u16 }))
+    msgs.push(.FileOffer(FileOffer {
+        transfer_id: 1u64,
+        files: [FileOfferEntry { path: "a/b", size: 3u64 }],
+        total_bytes: 3u64,
+    }))
+    msgs.push(.FileDecision(FileDecision {
+        transfer_id: 1u64,
+        accepted: true,
+        destination: "Downloads/Planck",
+        reason: "",
+    }))
+    msgs.push(.FileProgress(FileProgress {
+        transfer_id: 1u64,
+        bytes_received: 3u64,
+        files_completed: 1u32,
+        done: true,
+        error: "",
+    }))
+    msgs.push(.FileCancel(FileCancel { transfer_id: 1u64, reason: "cancel" }))
+
+    assert msgs.len() == 27u64
+
+    for m in msgs {
+        let start = stream.len()
+        append_message(mut stream, m)?
+        let frame_slice = stream.view_range(start, stream.len())
+        // Every proper prefix returns .None from decode_frame
+        for p in 0..frame_slice.len() {
+            assert decode_frame(frame_slice[0..p])? is .None
+        }
+    }
+
+    let r = std.bytes.Reader.new(stream.view_of())
+    for want in msgs {
+        let .Some(got) = read_message(mut r)? else { assert false }
+        assert got == want
+    }
+    assert read_message(mut r)? is .None
+}
+
+// --- 3. Feature bitflags, message types, and legacy compatibility ---
+
+test "feature flags and message types are unique and match Go constants" {
+    let features: Vec<u32> = [
+        FEATURE_LAN_DATAGRAM,
+        FEATURE_INPUT_DEDUP,
+        FEATURE_CAPABILITIES,
+        FEATURE_RESIZE,
+        FEATURE_PEER_STATE,
+        FEATURE_MIC,
+        FEATURE_CLIPBOARD,
+        FEATURE_HOST_STATS,
+        FEATURE_CURSOR_STATE,
+        FEATURE_STREAM_SWITCH,
+        FEATURE_RESIZE_DISPLAY,
+        FEATURE_CURSOR_SHAPE,
+        FEATURE_SWITCH_DISPLAY,
+        FEATURE_REF_INVALIDATE,
+        FEATURE_REF_INVALIDATE_THROUGH,
+        FEATURE_DISPLAY_PHASE,
+        FEATURE_CALIBRATION,
+        FEATURE_INPUT_TRACE,
+        FEATURE_INPUT_SYNC,
+        FEATURE_FILE_TRANSFER,
+        FEATURE_FILES_DISABLED,
+    ]
+    let seen_bits: u32 = 0u32
+    for f in features {
+        assert f != 0u32
+        assert (f & (f - 1u32)) == 0u32
+        assert (seen_bits & f) == 0u32
+        seen_bits |= f
+    }
+    assert FEATURE_LAN_DATAGRAM == (1u32 << 0u32)
+    assert FEATURE_FILES_DISABLED == (1u32 << 21u32)
+    assert MSG_GOODBYE == 9u8
+    assert MSG_CAPABILITIES == 10u8
+    assert MSG_PROFILE == 11u8
+    assert MSG_PEER_STATE == 13u8
+    assert MSG_HOST_STATS == 16u8
+    assert MSG_DISPLAY_PHASE == 21u8
+    assert MSG_PROBE_REQUEST == 22u8
+    assert MSG_PROBE_DONE == 23u8
+    assert MSG_INPUT_TRACE == 24u8
+    assert MSG_INPUT_STATE == 25u8
+    assert MSG_FILE_OFFER == 26u8
+    assert MSG_FILE_CANCEL == 29u8
+
+    // Codec wire values match pkg/defaults
+    assert Codec.H264.to_u8() == 1u8
+    assert Codec.Hevc.to_u8() == 2u8
+    assert Codec.Av1.to_u8() == 3u8
+    assert Codec.PyroWave.to_u8() == 4u8
+
+    // Media datagram kinds are unique
+    let kinds: Vec<u8> = [
+        KIND_VIDEO, KIND_AUDIO, KIND_INPUT, KIND_RUMBLE,
+        KIND_PING, KIND_PONG, KIND_FEEDBACK, KIND_PROBE,
+    ]
+    for i in 0..kinds.len() {
+        for j in (i + 1u64)..kinds.len() {
+            assert kinds[i] != kinds[j]
+        }
+    }
+
+    // Legacy Hello without FeatureCapabilities
+    let old_hello = Message.Hello(Hello {
+        version: VERSION,
+        role: .Host,
+        name: "old",
+        features: FEATURE_LAN_DATAGRAM | FEATURE_INPUT_DEDUP,
+    })
+    let enc = encode_message(old_hello)?
+    let dec = decode_message(enc.view_of()[4..enc.len()])?
+    let .Hello(h) = dec else { assert false }
+    assert (h.features & FEATURE_CAPABILITIES) == 0u32
+}
+
+// --- 4. Capabilities / Profile / Stream limits ---
+
+test "capabilities, profile, and stream enforce MAX_CAPS_JSON" {
+    let over_vec = Vec.with_capacity<u8>(MAX_CAPS_JSON + 1u64)
+    for _ in 0..(MAX_CAPS_JSON + 1u64) { over_vec.push(0u8) }
+    let r1 = try encode_message(.Capabilities(Capabilities { role: .Host, json: over_vec.clone() }))
+    assert r1 == .Err(.TooLarge)
+    let r2 = try encode_message(.Profile(Profile { json: over_vec.clone() }))
+    assert r2 == .Err(.TooLarge)
+    let r3 = try encode_message(.Stream(Stream { epoch: 1u8, profile: over_vec }))
+    assert r3 == .Err(.TooLarge)
+
+    // Decode length MAX_CAPS_JSON + 1 (0x0000c001)
+    let dec_over_cap = try decode_message([MSG_CAPABILITIES, Role.Host.to_u8(), 0u8, 0u8, 0xc0u8, 1u8])
+    assert dec_over_cap == .Err(.TooLarge)
+    let dec_over_4g = try decode_message([MSG_PROFILE, 0xffu8, 0xffu8, 0xffu8, 0xffu8])
+    assert dec_over_4g == .Err(.TooLarge)
+    let dec_short = try decode_message([MSG_PROFILE, 0u8, 0u8, 0u8, 5u8, 123u8, 125u8])
+    assert dec_short == .Err(.Malformed)
+
+    let empty_prof = decode_message([MSG_PROFILE, 0u8, 0u8, 0u8, 0u8])?
+    assert empty_prof == .Profile(Profile { json: [] })
+
+    // Exactly MAX_CAPS_JSON succeeds
+    let exact = Vec.with_capacity<u8>(MAX_CAPS_JSON)
+    for _ in 0..MAX_CAPS_JSON { exact.push(0u8) }
+    let enc_exact = encode_message(.Capabilities(Capabilities { role: .Host, json: exact }))?
+    assert enc_exact.len() == 4u64 + 1u64 + 1u64 + 4u64 + MAX_CAPS_JSON
+}
+
+// --- 5. Control malformed & edge-case tests ---
+
+test "control decoder rejects malformed, truncated, trailing, unknown, and oversized frames" {
+    let good = encode_message(.RefInvalidate(RefInvalidate { frame_id: 1u32 }))?
+    let body = good.view_of()[4..good.len()]
+
+    assert (try decode_message([])) == .Err(.Malformed)
+    assert (try decode_message([0xeeu8])) == .Err(.UnknownMessage { kind: 0xeeu8 })
+    assert (try decode_message(body[0..body.len() - 1u64])) == .Err(.Malformed)
+
+    let trailing = body.to_vec()
+    trailing.push(0u8)
+    assert (try decode_message(trailing.view_of())) == .Err(.Malformed)
+
+    // String length 0xffff > MAX_STRING
+    assert (try decode_message([MSG_GOODBYE, 1u8, 0xffu8, 0xffu8])) == .Err(.Malformed)
+
+    // Invalid boolean value 2 in PeerState
+    assert (try decode_message([MSG_PEER_STATE, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8])) == .Err(.Malformed)
+
+    // Invalid UTF-8 in Goodbye message
+    assert (try decode_message([MSG_GOODBYE, 1u8, 0u8, 2u8, 0xffu8, 0xfeu8])) == .Err(.Malformed)
+
+    // Zero-length frame header and oversized frame header
+    let zero_hdr: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert (try decode_frame(zero_hdr)) == .Err(.Malformed)
+    let huge_hdr: [u8; 4] = [0x7fu8, 0xffu8, 0xffu8, 0xffu8]
+    assert (try decode_frame(huge_hdr)) == .Err(.TooLarge)
+    let r = std.bytes.Reader.new(huge_hdr)
+    assert (try read_message(mut r)) == .Err(.TooLarge)
+
+    // Append restores buffer length on TooLarge
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes([1u8, 2u8, 3u8])
+    let over: Vec<u8> = Vec.with_capacity<u8>(MAX_CAPS_JSON + 1u64)
+    for _ in 0..(MAX_CAPS_JSON + 1u64) { over.push(0u8) }
+    let res = try append_message(mut buf, .Profile(Profile { json: over }))
+    assert res is .Err(.TooLarge)
+    assert buf.len() == 3u64
+}
+
+// --- 6. Forward-compat unknown flag tests ---
+
+test "cursor state flags, display phase flags, and input trace ignore unknown high bits" {
+    // CursorState
+    let cs_cases: Vec<CursorState> = [
+        CursorState {},
+        CursorState { visible: true },
+        CursorState { captured: true },
+        CursorState { has_pos: true, x: 1u16, y: 2u16 },
+    ]
+    for want in cs_cases {
+        let b = encode_message(.CursorState(want))?
+        assert decode_message(b.view_of()[4..b.len()])? == .CursorState(want)
+    }
+    let cs_unknown = decode_message([MSG_CURSOR_STATE, 0xf8u8 | 0x02u8, 0u8, 0u8, 0u8, 0u8])?
+    assert cs_unknown == .CursorState(CursorState { captured: true })
+    assert (try decode_message([MSG_CURSOR_STATE, 1u8, 0u8, 0u8])) == .Err(.Malformed)
+
+    // DisplayPhase
+    let dp = DisplayPhase { valid: true, period_ns: 8333333u32 }
+    let dp_enc = encode_message(.DisplayPhase(dp))?
+    let dp_body = dp_enc.view_of()[4..dp_enc.len()].to_vec()
+    dp_body[1] |= 0xf0u8
+    assert decode_message(dp_body.view_of())? == .DisplayPhase(dp)
+    assert (try decode_message(dp_body.view_of()[0..dp_body.len() - 1u64])) == .Err(.Malformed)
+    dp_body.push(0u8)
+    assert (try decode_message(dp_body.view_of())) == .Err(.Malformed)
+
+    // InputTrace
+    let it_off = encode_message(.InputTrace(InputTrace { on: false }))?
+    assert it_off.len() == 6u64
+    assert decode_message(it_off.view_of()[4..it_off.len()])? == .InputTrace(InputTrace { on: false })
+    let it_on = encode_message(.InputTrace(InputTrace { on: true }))?
+    assert it_on.len() == 6u64
+    assert decode_message(it_on.view_of()[4..it_on.len()])? == .InputTrace(InputTrace { on: true })
+    assert decode_message([MSG_INPUT_TRACE, 0xfeu8])? == .InputTrace(InputTrace { on: false })
+    assert decode_message([MSG_INPUT_TRACE, 0xffu8])? == .InputTrace(InputTrace { on: true })
+    assert (try decode_message([MSG_INPUT_TRACE])) == .Err(.Malformed)
+    assert (try decode_message([MSG_INPUT_TRACE, 1u8, 0u8])) == .Err(.Malformed)
+}
+
+// --- 7. ResizeDisplay, SwitchDisplay, RefInvalidate Through ---
+
+test "resize display pinned encoding, switch display validation, and ref invalidate through" {
+    let want_resize = Resize {
+        width: 3440u16,
+        height: 1440u16,
+        display: ResizeDisplay {
+            width: 3440u16,
+            height: 1440u16,
+            scale_milli: 1000u16,
+            max_hz: 75u16,
+            min_hz: 24u16,
+            hdr: true,
+        },
+    }
+    let rb = encode_message(.Resize(want_resize))?
+    assert std.enc.hex_str(rb.view_of()) == "000000100c0d7005a00d7005a003e8004b001801"
+    assert decode_message(rb.view_of()[4..rb.len()])? == .Resize(want_resize)
+
+    // Zero-width display rejected
+    let rb_short = encode_message(.Resize(Resize { width: 2560u16, height: 1440u16 }))?
+    let bad_resize = rb_short.view_of()[4..rb_short.len()].to_vec()
+    for _ in 0..11u64 { bad_resize.push(0u8) }
+    assert (try decode_message(bad_resize.view_of())) == .Err(.Malformed)
+
+    // Empty SwitchDisplay ID rejected
+    assert (try decode_message([MSG_SWITCH_DISPLAY, 0u8, 0u8])) == .Err(.Malformed)
+
+    // RefInvalidate legacy high ID with Through unset
+    let high_id: u32 = 0x80000001u32
+    let ri_hi = encode_message(.RefInvalidate(RefInvalidate { frame_id: high_id }))?
+    assert std.enc.hex_str(ri_hi.view_of()) == "000000050780000001"
+    let .RefInvalidate(got_hi) = decode_message(ri_hi.view_of()[4..ri_hi.len()])? else { assert false }
+    assert got_hi.last() == high_id
+
+    // Explicit Through == 0 rejected
+    assert (try decode_message([MSG_REF_INVALIDATE, 0x80u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8])) == .Err(.Malformed)
+
+    // Wrapped gap past 0xffffffff
+    let wrapped = RefInvalidate { frame_id: 0xfffffffeu32, through: 1u32 }
+    let ri_wrap = encode_message(.RefInvalidate(wrapped))?
+    let .RefInvalidate(got_wrap) = decode_message(ri_wrap.view_of()[4..ri_wrap.len()])? else { assert false }
+    assert got_wrap == wrapped && got_wrap.last() == 1u32
+
+    // One-frame gap stays 4 bytes; range 18..20 uses 8 bytes; Through < FrameID rejected
+    let ri_one = encode_message(.RefInvalidate(RefInvalidate { frame_id: 18u32, through: 18u32 }))?
+    assert std.enc.hex_str(ri_one.view_of()) == "000000050700000012"
+    let ri_span = encode_message(.RefInvalidate(RefInvalidate { frame_id: 18u32, through: 20u32 }))?
+    assert std.enc.hex_str(ri_span.view_of()) == "00000009070000001200000014"
+    let .RefInvalidate(got_span) = decode_message(ri_span.view_of()[4..ri_span.len()])? else { assert false }
+    assert got_span.last() == 20u32
+    assert (try decode_message([MSG_REF_INVALIDATE, 0u8, 0u8, 0u8, 18u8, 0u8, 0u8, 0u8, 17u8])) == .Err(.Malformed)
+}
+
+// --- 8. CursorShape size, ref, and invalid input rejection ---
+
+priv fn make_arrow_cursor() -> CursorShape {
+    let n: u64 = 32u64
+    let px: Vec<u8> = Vec.with_capacity<u8>(n * n * 4u64)
+    for _ in 0..(n * n * 4u64) { px.push(0u8) }
+    for y in 0..21u64 {
+        let x: u64 = 0u64
+        while x <= y && x < 12u64 {
+            let c: u8 = if x == 0u64 || x == y || y == 20u64 { 0u8 } else { 255u8 }
+            let i = (y * n + x) * 4u64
+            px[i] = c
+            px[i + 1u64] = c
+            px[i + 2u64] = c
+            px[i + 3u64] = 255u8
+            x += 1u64
+        }
+    }
+    CursorShape { id: 1u64, width: 32u16, height: 32u16, dpi: 96u16, rgba: .Some(px) }
+}
+
+priv fn make_cursor_body(id: u64, flags: u8, w: u16, h: u16, hx: u16, hy: u16, dpi: u16, enc: u8, z: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(MSG_CURSOR_SHAPE)
+    b.push_u64_be(id)
+    b.push_byte(flags)
+    b.push_u16_be(w)
+    b.push_u16_be(h)
+    b.push_u16_be(hx)
+    b.push_u16_be(hy)
+    b.push_u16_be(dpi)
+    b.push_byte(enc)
+    b.push_u32_be(z.len().to_u32())
+    b.push_bytes(z)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn zero_vec(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n { v.push(0u8) }
+    v
+}
+
+test "cursor shape size, reference encoding, and malformed rejection" {
+    let arrow = make_arrow_cursor()
+    let b = encode_message(.CursorShape(arrow.clone()))?
+    assert b.len() <= 800u64
+    let decoded_arrow = decode_message(b.view_of()[4..b.len()])?
+    assert decoded_arrow == .CursorShape(arrow)
+
+    // Reference shape
+    let ref_shape = CursorShape { id: 0xfedcba9876543210u64 }
+    assert ref_shape.is_ref()
+    let rb = encode_message(.CursorShape(ref_shape.clone()))?
+    assert rb.len() == 14u64
+    let .CursorShape(got_ref) = decode_message(rb.view_of()[4..rb.len()])? else { assert false }
+    assert got_ref == ref_shape && got_ref.is_ref()
+
+    // Valid 2x2 shape
+    let px16 = zero_vec(16u64)
+    let ok_z = std.compress.deflate.deflate_zlib(px16.view_of())
+    let valid_body = make_cursor_body(7u64, 1u8, 2u16, 2u16, 1u16, 1u16, 96u16, 1u8, ok_z.view_of())
+    let valid_msg = decode_message(valid_body.view_of())?
+    assert valid_msg == .CursorShape(CursorShape {
+        id: 7u64, width: 2u16, height: 2u16, hot_x: 1u16, hot_y: 1u16, dpi: 96u16, rgba: .Some(px16),
+    })
+
+    // Invalid shapes rejected
+    let big_z = std.compress.deflate.deflate_zlib(zero_vec(257u64 * 4u64).view_of())
+    let few_z = std.compress.deflate.deflate_zlib(zero_vec(15u64).view_of())
+    let many_z = std.compress.deflate.deflate_zlib(zero_vec(1024u64 * 1024u64).view_of())
+    let not_z = std.bytes.of_str("not zlib at all")
+    let trailing_body = valid_body.clone()
+    trailing_body.push(0u8)
+
+    let bad_bodies: Vec<Vec<u8>> = [
+        make_cursor_body(7u64, 1u8, 0u16, 2u16, 0u16, 0u16, 96u16, 1u8, ok_z.view_of()),
+        make_cursor_body(7u64, 1u8, 257u16, 1u16, 0u16, 0u16, 96u16, 1u8, big_z.view_of()),
+        make_cursor_body(7u64, 1u8, 2u16, 2u16, 2u16, 0u16, 96u16, 1u8, ok_z.view_of()),
+        make_cursor_body(7u64, 1u8, 2u16, 2u16, 0u16, 0u16, 0u16, 1u8, ok_z.view_of()),
+        make_cursor_body(7u64, 1u8, 2u16, 2u16, 0u16, 0u16, 96u16, 2u8, ok_z.view_of()),
+        make_cursor_body(7u64, 1u8, 2u16, 2u16, 0u16, 0u16, 96u16, 1u8, few_z.view_of()),
+        make_cursor_body(7u64, 1u8, 2u16, 2u16, 0u16, 0u16, 96u16, 1u8, many_z.view_of()),
+        make_cursor_body(7u64, 1u8, 2u16, 2u16, 0u16, 0u16, 96u16, 1u8, not_z.view_of()),
+        valid_body.view_of()[0..30].to_vec(),
+        trailing_body,
+        [MSG_CURSOR_SHAPE, 0u8, 0u8, 0u8],
+        [MSG_CURSOR_SHAPE, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 7u8, 0u8, 1u8],
+    ]
+    for bad in bad_bodies {
+        assert (try decode_message(bad.view_of())).is_err()
+    }
+
+    // 300-wide shape refused with TooLarge on encode
+    let over_shape = CursorShape { width: 300u16, height: 1u16, rgba: .Some(zero_vec(1200u64)) }
+    assert (try encode_message(.CursorShape(over_shape))) == .Err(.TooLarge)
+}
+
+// --- 9. InputState and FileTransfer validation ---
+
+test "input state and file transfer messages validate limits and fields" {
+    let valid_is = InputState { seq: 123u32, keys: [4u16, 0xe1u16], buttons: 6u8, detached: 0x8000u16 }
+    let b = encode_message(.InputState(valid_is.clone()))?
+    let r = std.bytes.Reader.new(b.view_of())
+    assert read_message(mut r)? == .Some(.InputState(valid_is))
+
+    // Invalid snapshots rejected on decode
+    let bad_is: Vec<InputState> = [
+        InputState { keys: [0u16] },
+        InputState { keys: [256u16] },
+        InputState { keys: [1u16, 1u16] },
+        InputState { buttons: 1u8 },
+        InputState { buttons: 0x40u8 },
+        InputState { buttons: 0x80u8 },
+    ]
+    for bad in move bad_is {
+        let enc = encode_message(.InputState(bad))?
+        assert (try decode_message(enc.view_of()[4..enc.len()])) == .Err(.Malformed)
+    }
+
+    // Oversized FileOffer rejected on encode (500 * 150 bytes > 65536)
+    let long_path = std.bytes.Bytes.with_capacity(140u64)
+    for _ in 0..140u64 { long_path.push_byte('x') }
+    let path_str = long_path.to_str()?
+    let files: Vec<FileOfferEntry> = Vec.with_capacity<FileOfferEntry>(MAX_FILES)
+    for _ in 0..MAX_FILES {
+        files.push(FileOfferEntry { path: path_str.clone(), size: 0u64 })
+    }
+    assert (try encode_message(.FileOffer(FileOffer { files }))) == .Err(.TooLarge)
+
+    // FileOffer with > MAX_FILES entries rejected on encode and decode
+    let too_many: Vec<FileOfferEntry> = Vec.with_capacity<FileOfferEntry>(MAX_FILES + 1u64)
+    for _ in 0..(MAX_FILES + 1u64) {
+        too_many.push(FileOfferEntry { path: "a", size: 1u64 })
+    }
+    assert (try encode_message(.FileOffer(FileOffer { files: too_many }))) == .Err(.TooLarge)
+    let bad_offer_count = std.bytes.Bytes.new()
+    bad_offer_count.push_byte(MSG_FILE_OFFER)
+    bad_offer_count.push_u64_be(1u64)
+    bad_offer_count.push_u64_be(0u64)
+    bad_offer_count.push_u16_be((MAX_FILES + 1u64).to_u16())
+    assert (try decode_message(bad_offer_count.view_of())) == .Err(.TooLarge)
+
+    // FileOffer entry path > MAX_FILE_PATH rejected on encode
+    let over_path_b = std.bytes.Bytes.with_capacity(MAX_FILE_PATH + 1u64)
+    for _ in 0..(MAX_FILE_PATH + 1u64) { over_path_b.push_byte('p') }
+    let over_path = over_path_b.to_str()?
+    assert (try encode_message(.FileOffer(FileOffer { files: [FileOfferEntry { path: over_path, size: 1u64 }] }))) == .Err(.TooLarge)
+
+    // ProbeRequest & ProbeDone round-trip + short body rejection
+    let probe_msgs: Vec<Message> = [
+        .ProbeRequest(ProbeRequest { train: 7u32, count: 512u32, size: 1452u16, rate_kbps: 900_000u32 }),
+        .ProbeRequest(ProbeRequest { train: 1u32, count: 1u32, size: PROBE_HEADER_LEN.to_u16() }),
+        .ProbeDone(ProbeDone { train: 7u32, sent: 512u32, send_ns: 2_300_000u64 }),
+        .ProbeDone(ProbeDone { train: 9u32 }),
+    ]
+    for pm in move probe_msgs {
+        let pb = encode_message(pm)?
+        let pbody = pb.view_of()[4..pb.len()]
+        assert decode_message(pbody)? == pm
+        assert (try decode_message(pbody[0..pbody.len() - 1u64])) == .Err(.Malformed)
+    }
+
+    // Unknown wire enum codes preserve raw byte on round-trip
+    let unk_hello = Message.Hello(Hello { version: 2u16, role: .Unknown(77u8), name: "future", features: 0u32 })
+    let uh_enc = encode_message(unk_hello)?
+    assert decode_message(uh_enc.view_of()[4..uh_enc.len()])? == unk_hello
+    let unk_cfg = Message.SessionConfig(SessionConfig { codec: .Unknown(99u8), chroma: .Unknown(55u8) })
+    let uc_enc = encode_message(unk_cfg)?
+    assert decode_message(uc_enc.view_of()[4..uc_enc.len()])? == unk_cfg
+
+    // FileHeader 20B and 21B stream prefix round-trip
+    let fh = FileHeader { transfer_id: 0x0102030405060708u64, file_index: 42u32, declared_size: 987654321u64 }
+    let fh_buf = [0u8; 20]
+    fh.put(mut fh_buf)
+    assert FileHeader.parse(fh_buf)? == fh
+    assert (try FileHeader.parse(fh_buf[0..19])) == .Err(.Malformed)
+
+    let fs_buf = std.bytes.Bytes.new()
+    append_file_stream_header(mut fs_buf, fh)
+    assert fs_buf.len() == FILE_STREAM_PREFIX_LEN
+    assert fs_buf.view_of()[0] == STREAM_FILE_TRANSFER
+    assert parse_file_stream_header(fs_buf.view_of())? == fh
+    let bad_stream = fs_buf.view_of().to_vec()
+    bad_stream[0] = STREAM_CLIPBOARD
+    assert (try parse_file_stream_header(bad_stream.view_of())) == .Err(.Malformed)
+}
+
+// --- 10. Media datagrams & ProbeHeader round-trips and validation ---
+
+test "video header round-trip, epoch legacy compat, and bad-mutation rejection" {
+    let h = VideoHeader {
+        info: VideoInfo {
+            frame_id: 42u32,
+            keyframe: true,
+            capture_ts: 1_000_000_000i64,
+            encode_ts: 1_002_000_000i64,
+            slice_count: 4u8,
+            recovery: true,
+            epoch: 200u8,
+        },
+        slice_index: 3u8,
+        block_index: 1u8,
+        block_count: 2u8,
+        shard_index: 5u8,
+        data_shards: 4u8,
+        parity_shards: 2u8,
+        shard_len: 100u16,
+        block_len: 350u32,
+    }
+    let pkt = [0u8; 136]
+    h.put(mut pkt)
+    assert VideoHeader.parse(pkt)? == h
+
+    // Legacy host leaves byte 9 zero -> epoch 0; unknown flag bits ignored
+    pkt[9] = 0u8
+    pkt[1] |= 0xfcu8
+    let legacy = VideoHeader.parse(pkt)?
+    assert legacy.info.epoch == 0u8 && legacy.info.keyframe && legacy.info.recovery
+
+    // All 8 Go bad mutations + short packet + wrong kind
+    let bad_headers: Vec<VideoHeader> = [
+        VideoHeader { slice_index: h.info.slice_count, ..h },
+        VideoHeader { info: VideoInfo { slice_count: MAX_SLICES + 1u8, ..h.info }, slice_index: 0u8, ..h },
+        VideoHeader { block_index: h.block_count, ..h },
+        VideoHeader { shard_index: h.data_shards + h.parity_shards, ..h },
+        VideoHeader { data_shards: 0u8, ..h },
+        VideoHeader { block_len: 401u32, ..h },
+        VideoHeader { block_len: 300u32, ..h },
+        VideoHeader { shard_len: 99u16, ..h },
+    ]
+    for bad in bad_headers {
+        bad.put(mut pkt)
+        assert (try VideoHeader.parse(pkt)) == .Err(.BadDatagram)
+    }
+    h.put(mut pkt)
+    assert (try VideoHeader.parse(pkt[0..35])) == .Err(.BadDatagram)
+    pkt[0] = KIND_AUDIO
+    assert (try VideoHeader.parse(pkt)) == .Err(.BadDatagram)
+}
+
+test "all media datagrams and probe header round-trip and reject invalid packets" {
+    let buf = [0u8; 64]
+
+    // Inputs (all 6 types)
+    let inputs: Vec<Input> = [
+        Input { kind: .Key, seq: 1u32, timestamp: 5i64, code: 0x04u16, mods: 0x02u16, down: true },
+        Input { kind: .MouseRel, seq: 2u32, timestamp: 6i64, x: -12i32, y: 40i32 },
+        Input { kind: .MouseAbs, seq: 3u32, timestamp: 7i64, x: 65535i32, y: 0i32 },
+        Input { kind: .MouseButton, seq: 4u32, timestamp: 8i64, button: 3u8, down: true },
+        Input { kind: .Scroll, seq: 5u32, timestamp: 9i64, y: -120i32 },
+        Input {
+            kind: .Gamepad,
+            seq: 6u32,
+            timestamp: 10i64,
+            pad: 1u8,
+            buttons: 0x8001u32,
+            lt: 200u8,
+            rt: 1u8,
+            lx: -32768i16,
+            ly: 32767i16,
+            rx: 5i16,
+            ry: -5i16,
+        },
+    ]
+    for inp in inputs {
+        inp.put(mut buf)
+        assert Input.parse(buf[0..INPUT_LEN])? == inp
+    }
+    // Unknown input type rejected
+    buf[1] = 99u8
+    assert (try Input.parse(buf[0..INPUT_LEN])) == .Err(.BadDatagram)
+
+    // Rumble
+    let r = Rumble { pad: 2u8, seq: 9u32, low: 100u16, high: 65535u16, duration_ms: 250u16 }
+    r.put(mut buf)
+    assert Rumble.parse(buf[0..RUMBLE_LEN])? == r
+
+    // Ping & Pong
+    let ping = Ping { seq: 77u32, t0: -5i64 }
+    ping.put(mut buf)
+    assert Ping.parse(buf[0..PING_LEN])? == ping
+    let pong = Pong { seq: 77u32, t0: 1i64, t1: 2i64, t2: 3i64 }
+    pong.put(mut buf)
+    assert Pong.parse(buf[0..PONG_LEN])? == pong
+
+    // Feedback (and cross-kind rejection)
+    let fb = Feedback {
+        frame_id: 10u32,
+        arrival_ts: 123456789i64,
+        bytes: 40000u32,
+        has_final: true,
+        final_ok: false,
+        final_frame_id: 2u32,
+        final_recv: 30u16,
+        final_sent: 33u16,
+    }
+    fb.put(mut buf)
+    assert Feedback.parse(buf[0..FEEDBACK_LEN])? == fb
+    // Unknown feedback flag bits ignored
+    buf[1] |= 0xfcu8
+    assert Feedback.parse(buf[0..FEEDBACK_LEN])? == fb
+    assert (try Ping.parse(buf[0..FEEDBACK_LEN])) == .Err(.BadDatagram)
+
+    // AudioHeader (flow/codec + legacy zeros)
+    let ah = AudioHeader { flow: .Mic, codec: .Pcm16, frame_quarter_ms: 20u8, seq: 7u32, timestamp: -5i64 }
+    let apkt = [0u8; 19]
+    ah.put(mut apkt)
+    apkt[16] = 'a'; apkt[17] = 'b'; apkt[18] = 'c'
+    let (gah, payload) = parse_audio(apkt)?
+    assert gah == ah && std.text.from_utf8_slice(payload)? == "abc"
+
+    let legacy_audio: [u8; 16] = [KIND_AUDIO, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let (lah, lpay) = parse_audio(legacy_audio)?
+    assert lah.flow == .Desktop && lah.codec == .Opus && lah.frame_quarter_ms == 0u8 && lah.seq == 9u32 && lah.timestamp == 1i64 && lpay.len() == 0u64
+
+    // ProbeHeader
+    let probe = ProbeHeader { train: 3u32, index: 99u32, count: 100u32, sent_ts: -5i64 }
+    let pbuf = [0u8; 1452]
+    probe.put(mut pbuf)
+    assert ProbeHeader.parse(pbuf)? == probe
+    let bad_probes: Vec<ProbeHeader> = [
+        ProbeHeader { train: 1u32, index: 4u32, count: 4u32 },
+        ProbeHeader { train: 1u32 },
+        ProbeHeader { train: 1u32, count: MAX_PROBE_COUNT + 1u32 },
+    ]
+    for bp in bad_probes {
+        bp.put(mut pbuf)
+        assert (try ProbeHeader.parse(pbuf)) == .Err(.BadProbe)
+    }
+    probe.put(mut pbuf)
+    assert (try ProbeHeader.parse(pbuf[0..PROBE_HEADER_LEN - 1u64])) == .Err(.BadProbe)
+    pbuf[0] = KIND_VIDEO
+    assert (try ProbeHeader.parse(pbuf)) == .Err(.BadProbe)
+}
+
+// --- 11. Clipboard framing tests ---
+
+test "clipboard stream round-trip, limit discard, hash rejection, and refusal without partial writes" {
+    let origin = [0u8; 16]
+    origin[0] = 1u8; origin[1] = 2u8; origin[2] = 3u8
+
+    let text_clip = Clip.new(.Text, origin, std.bytes.of_str("h\u{00e9}llo"))
+    let png_data: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0..4096u64 { png_data.push(0x89u8) }
+    let png_clip = Clip.new(.Png, origin, move png_data)
+
+    let big_data: Vec<u8> = Vec.with_capacity<u8>(2000u64)
+    for _ in 0..2000u64 { big_data.push('x') }
+    let big_clip = Clip.new(.Text, origin, move big_data)
+
+    let tampered = Clip.new(.Text, origin, std.bytes.of_str("one"))
+    tampered.data = std.bytes.of_str("two")
+
+    let after_clip = Clip.new(.Text, origin, std.bytes.of_str("after"))
+
+    let stream = std.bytes.Bytes.new()
+    append_clip(mut stream, text_clip)?
+    append_clip(mut stream, png_clip)?
+    append_clip(mut stream, big_clip)?
+    append_clip(mut stream, tampered)?
+    // Manually frame an unknown format (9) item with 4-byte payload to verify skip & recovery
+    let unk_hdr = ClipHeader { format: .Unknown(9u8), origin, hash: [0u8; 32], len: 4u32 }
+    let unk_raw = [0u8; 53]
+    unk_hdr.put(mut unk_raw)
+    stream.push_bytes(unk_raw)
+    stream.push_bytes([1u8, 2u8, 3u8, 4u8])
+    append_clip(mut stream, after_clip)?
+
+    let r = std.bytes.Reader.new(stream.view_of())
+    assert read_clip(mut r, 1024u64 * 1024u64)? == .Some(text_clip)
+    assert read_clip(mut r, 1024u64 * 1024u64)? == .Some(png_clip)
+    assert (try read_clip(mut r, 1000u64)) == .Err(.ClipTooLarge)
+    assert (try read_clip(mut r, 0u64)) == .Err(.ClipHash)
+    assert (try read_clip(mut r, 0u64)) == .Err(.ClipFormat { format: 9u8 })
+    assert read_clip(mut r, 0u64)? == .Some(after_clip)
+    assert read_clip(mut r, 0u64)? is .None
+
+    // Refused writes emit zero bytes (unknown format and MAX_CLIP + 1 oversize)
+    let w = std.bytes.Bytes.new()
+    assert (try append_clip(mut w, Clip { format: .Unknown(9u8) })) is .Err(.ClipFormat { format: 9u8 })
+    let over_clip = Clip { format: .Png, data: zero_vec(MAX_CLIP + 1u64) }
+    assert (try append_clip(mut w, over_clip)) is .Err(.ClipTooLarge)
+    assert w.len() == 0u64
+}
+
+// --- 12. Zero-allocation @budget(max_heap_allocs: 0) proofs for media hot paths ---
+
+@budget(max_heap_allocs: 0)
+priv fn budget_video_header_put_parse(h: VideoHeader, mut pkt: [u8]) -> VideoHeader fails { Error } {
+    h.put(mut pkt)
+    VideoHeader.parse(pkt)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_audio_put_parse(h: AudioHeader, mut pkt: [u8]) -> (AudioHeader, u64) fails { Error } {
+    h.put(mut pkt)
+    let (got, pay) = parse_audio(pkt)?
+    (got, pay.len())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_input_put_parse(inp: Input, mut buf: [u8]) -> Input fails { Error } {
+    inp.put(mut buf)
+    Input.parse(buf[0..INPUT_LEN])?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_rumble_put_parse(r: Rumble, mut buf: [u8]) -> Rumble fails { Error } {
+    r.put(mut buf)
+    Rumble.parse(buf[0..RUMBLE_LEN])?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_ping_pong_put_parse(ping: Ping, pong: Pong, mut buf: [u8]) -> (Ping, Pong) fails { Error } {
+    ping.put(mut buf)
+    let gp = Ping.parse(buf[0..PING_LEN])?
+    pong.put(mut buf)
+    let gpo = Pong.parse(buf[0..PONG_LEN])?
+    (gp, gpo)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_feedback_put_parse(fb: Feedback, mut buf: [u8]) -> Feedback fails { Error } {
+    fb.put(mut buf)
+    Feedback.parse(buf[0..FEEDBACK_LEN])?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_probe_put_parse(ph: ProbeHeader, mut buf: [u8]) -> ProbeHeader fails { Error } {
+    ph.put(mut buf)
+    ProbeHeader.parse(buf)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_file_header_put_parse(fh: FileHeader, mut buf: [u8]) -> FileHeader fails { Error } {
+    fh.put(mut buf)
+    FileHeader.parse(buf)?
+}
+
+test "media datagram and header hot paths perform zero heap allocations" {
+    let vpkt = [0u8; 100]
+    let vh = VideoHeader {
+        info: VideoInfo { frame_id: 1u32, keyframe: true, slice_count: 1u8, epoch: 2u8 },
+        block_count: 1u8,
+        data_shards: 1u8,
+        shard_len: 64u16,
+        block_len: 64u32,
+    }
+    assert budget_video_header_put_parse(vh, mut vpkt)? == vh
+
+    let apkt = [0u8; 32]
+    let ah = AudioHeader { flow: .Desktop, codec: .Opus, seq: 9u32, timestamp: 12345i64 }
+    let (gah, alen) = budget_audio_put_parse(ah, mut apkt)?
+    assert gah == ah && alen == 16u64
+
+    let buf = [0u8; 64]
+    let inp = Input { kind: .Gamepad, seq: 7u32, pad: 1u8, lx: 3i16, ry: -9i16 }
+    assert budget_input_put_parse(inp, mut buf)? == inp
+
+    let r = Rumble { pad: 1u8, seq: 2u32, low: 3u16, high: 4u16, duration_ms: 50u16 }
+    assert budget_rumble_put_parse(r, mut buf)? == r
+
+    let ping = Ping { seq: 11u32, t0: 100i64 }
+    let pong = Pong { seq: 11u32, t0: 100i64, t1: 105i64, t2: 106i64 }
+    let (gp, gpo) = budget_ping_pong_put_parse(ping, pong, mut buf)?
+    assert gp == ping && gpo == pong
+
+    let fb = Feedback { frame_id: 8u32, arrival_ts: 999i64, bytes: 1200u32, has_final: true, final_ok: true }
+    assert budget_feedback_put_parse(fb, mut buf)? == fb
+
+    let ph = ProbeHeader { train: 1u32, index: 0u32, count: 16u32, sent_ts: 42i64 }
+    assert budget_probe_put_parse(ph, mut buf)? == ph
+
+    let fh = FileHeader { transfer_id: 99u64, file_index: 3u32, declared_size: 4096u64 }
+    assert budget_file_header_put_parse(fh, mut buf)? == fh
+}
+
+// --- 13. Pinned Go wire-format vectors for all remaining 9 control messages,
+//         all 13 media datagram codecs, clipboard frame, and file-transfer header ---
+
+test "Go-generated wire hex parity for remaining 9 control messages, all media datagrams, and stream headers" {
+    let extra_controls: Vec<(str, Message, str)> = [
+        (
+            "13_peerstate",
+            .PeerState(PeerState {
+                clipboard_send: true,
+                clipboard_recv: true,
+                mic_device: "Speakers (Steam Streaming Microphone)",
+                mic_hint: "Virtual mic ready",
+            }),
+            "0000003d0d01010025537065616b6572732028537465616d2053747265616d696e67204d6963726f70686f6e652900115669727475616c206d6963207265616479",
+        ),
+        (
+            "22_proberequest",
+            .ProbeRequest(ProbeRequest { train: 7u32, count: 512u32, size: 1452u16, rate_kbps: 900_000u32 }),
+            "0000000f16000000070000020005ac000dbba0",
+        ),
+        (
+            "23_probedone",
+            .ProbeDone(ProbeDone { train: 7u32, sent: 512u32, send_ns: 2_300_000u64 }),
+            "000000111700000007000002000000000000231860",
+        ),
+        ("24_inputtrace", .InputTrace(InputTrace { on: true }), "000000021801"),
+        (
+            "25_inputstate",
+            .InputState(InputState { seq: 123u32, keys: [4u16, 0xe1u16], buttons: 6u8, detached: 0x8000u16 }),
+            "0000000d190000007b06800002000400e1",
+        ),
+        (
+            "26_fileoffer",
+            .FileOffer(FileOffer {
+                transfer_id: 1u64,
+                files: [FileOfferEntry { path: "a/b", size: 3u64 }],
+                total_bytes: 3u64,
+            }),
+            "000000201a0000000000000001000000000000000300010003612f620000000000000003",
+        ),
+        (
+            "27_filedecision",
+            .FileDecision(FileDecision { transfer_id: 1u64, accepted: true, destination: "Downloads/Planck", reason: "" }),
+            "0000001e1b0000000000000001010010446f776e6c6f6164732f506c616e636b0000",
+        ),
+        (
+            "28_fileprogress",
+            .FileProgress(FileProgress { transfer_id: 1u64, bytes_received: 3u64, files_completed: 1u32, done: true, error: "" }),
+            "000000181c0000000000000001000000000000000300000001010000",
+        ),
+        (
+            "29_filecancel",
+            .FileCancel(FileCancel { transfer_id: 1u64, reason: "cancel" }),
+            "000000111d0000000000000001000663616e63656c",
+        ),
+    ]
+    for tc in move extra_controls {
+        let name = tc.0
+        let msg = tc.1
+        let want_hex = tc.2
+        let enc = encode_message(msg)?
+        std.test.assert_eq(name, std.enc.hex_str(enc.view_of()), want_hex)
+        let want_bytes = std.enc.hex_decode_vec(want_hex)?
+        let .Some(fd) = decode_frame(want_bytes.view_of())? else { assert false }
+        assert fd.consumed == want_bytes.len() && fd.message == msg
+    }
+
+    // VideoHeader (36B)
+    let vh = VideoHeader {
+        info: VideoInfo {
+            frame_id: 42u32, keyframe: true, capture_ts: 1_000_000_000i64, encode_ts: 1_002_000_000i64,
+            slice_count: 4u8, recovery: true, epoch: 200u8,
+        },
+        slice_index: 3u8, block_index: 1u8, block_count: 2u8, shard_index: 5u8,
+        data_shards: 4u8, parity_shards: 2u8, shard_len: 100u16, block_len: 350u32,
+    }
+    let vbuf = [0u8; 36]
+    vh.put(mut vbuf)
+    std.test.assert_eq("video_header", std.enc.hex_str(vbuf), "110303040102050402c800640000002a0000015e000000003b9aca00000000003bb94e80")
+
+    // AudioHeader (16B)
+    let ah = AudioHeader { flow: .Mic, codec: .Pcm16, frame_quarter_ms: 20u8, seq: 7u32, timestamp: -5i64 }
+    let abuf = [0u8; 16]
+    ah.put(mut abuf)
+    std.test.assert_eq("audio_header", std.enc.hex_str(abuf), "1201011400000007fffffffffffffffb")
+
+    // All 6 Input variants (32B each)
+    let input_vecs: Vec<(str, Input, str)> = [
+        (
+            "input_key",
+            Input { kind: .Key, seq: 1u32, timestamp: 5i64, code: 0x04u16, mods: 0x02u16, down: true },
+            "1301000100000001000000000000000500040002000000000000000000000000",
+        ),
+        (
+            "input_mrel",
+            Input { kind: .MouseRel, seq: 2u32, timestamp: 6i64, x: -12i32, y: 40i32 },
+            "13020000000000020000000000000006fffffff4000000280000000000000000",
+        ),
+        (
+            "input_mabs",
+            Input { kind: .MouseAbs, seq: 3u32, timestamp: 7i64, x: 65535i32, y: 0i32 },
+            "130300000000000300000000000000070000ffff000000000000000000000000",
+        ),
+        (
+            "input_mbtn",
+            Input { kind: .MouseButton, seq: 4u32, timestamp: 8i64, button: 3u8, down: true },
+            "1304030100000004000000000000000800000000000000000000000000000000",
+        ),
+        (
+            "input_scroll",
+            Input { kind: .Scroll, seq: 5u32, timestamp: 9i64, y: -120i32 },
+            "1305000000000005000000000000000900000000ffffff880000000000000000",
+        ),
+        (
+            "input_gamepad",
+            Input {
+                kind: .Gamepad, seq: 6u32, timestamp: 10i64, pad: 1u8, buttons: 0x8001u32,
+                lt: 200u8, rt: 1u8, lx: -32768i16, ly: 32767i16, rx: 5i16, ry: -5i16,
+            },
+            "1306010000000006000000000000000a00008001c80180007fff0005fffb0000",
+        ),
+    ]
+    let ibuf = [0u8; 32]
+    for tc in input_vecs {
+        tc.1.put(mut ibuf)
+        std.test.assert_eq(tc.0, std.enc.hex_str(ibuf), tc.2)
+        assert Input.parse(std.enc.hex_decode_vec(tc.2)?.view_of())? == tc.1
+    }
+
+    // Rumble, Ping, Pong, Feedback, ProbeHeader
+    let rbuf = [0u8; 12]
+    let r = Rumble { pad: 2u8, seq: 9u32, low: 100u16, high: 65535u16, duration_ms: 250u16 }
+    r.put(mut rbuf)
+    std.test.assert_eq("rumble", std.enc.hex_str(rbuf), "14020064ffff00fa00000009")
+
+    let pbuf = [0u8; 16]
+    let ping = Ping { seq: 77u32, t0: -5i64 }
+    ping.put(mut pbuf)
+    std.test.assert_eq("ping", std.enc.hex_str(pbuf), "150000000000004dfffffffffffffffb")
+
+    let pobuf = [0u8; 32]
+    let pong = Pong { seq: 77u32, t0: 1i64, t1: 2i64, t2: 3i64 }
+    pong.put(mut pobuf)
+    std.test.assert_eq("pong", std.enc.hex_str(pobuf), "160000000000004d000000000000000100000000000000020000000000000003")
+
+    let fbbuf = [0u8; 28]
+    let fb = Feedback {
+        frame_id: 10u32, arrival_ts: 123456789i64, bytes: 40000u32,
+        has_final: true, final_ok: false, final_frame_id: 2u32, final_recv: 30u16, final_sent: 33u16,
+    }
+    fb.put(mut fbbuf)
+    std.test.assert_eq("feedback", std.enc.hex_str(fbbuf), "170100000000000a00000000075bcd1500009c4000000002001e0021")
+
+    let prbuf = [0u8; 24]
+    let pr = ProbeHeader { train: 3u32, index: 99u32, count: 100u32, sent_ts: -5i64 }
+    pr.put(mut prbuf)
+    std.test.assert_eq("probe_header", std.enc.hex_str(prbuf), "18000000000000030000006300000064fffffffffffffffb")
+
+    // Clipboard item (SHA-256 + UTF-8 "héllo")
+    let origin = [0u8; 16]
+    origin[0] = 1u8; origin[1] = 2u8; origin[2] = 3u8
+    let clip = Clip.new(.Text, origin, std.bytes.of_str("h\u{00e9}llo"))
+    let cb = std.bytes.Bytes.new()
+    append_clip(mut cb, clip)?
+    std.test.assert_eq(
+        "clip_text",
+        std.enc.hex_str(cb.view_of()),
+        "01010203000000000000000000000000003c48591d8d098a4538f5e013dfcf406e948eac4d3277b10bf614e295d60681790000000668c3a96c6c6f",
+    )
+
+    // File transfer stream prefix (0x02 + 20B big-endian FileHeader)
+    let fh = FileHeader { transfer_id: 0x0102030405060708u64, file_index: 42u32, declared_size: 987654321u64 }
+    let fhb = std.bytes.Bytes.new()
+    append_file_stream_header(mut fhb, fh)
+    std.test.assert_eq("file_stream_header", std.enc.hex_str(fhb.view_of()), "0201020304050607080000002a000000003ade68b1")
+}

@@ -1,0 +1,192 @@
+/// File transfer control messages and unidirectional QUIC stream header framing.
+namespace planck.wire
+
+pub const MSG_FILE_OFFER: u8 = 26u8
+pub const MSG_FILE_DECISION: u8 = 27u8
+pub const MSG_FILE_PROGRESS: u8 = 28u8
+pub const MSG_FILE_CANCEL: u8 = 29u8
+
+/// First byte of a unidirectional QUIC stream carrying one transferred file.
+pub const STREAM_FILE_TRANSFER: u8 = 0x02u8
+
+/// Big-endian FileHeader byte size on a file-transfer QUIC stream (after STREAM_FILE_TRANSFER).
+pub const FILE_HEADER_LEN: u64 = 20u64
+
+/// Total prefix byte length on a file-transfer QUIC stream (1-byte stream kind + 20-byte FileHeader).
+pub const FILE_STREAM_PREFIX_LEN: u64 = 21u64
+
+pub const MAX_FILES: u64 = 500u64
+pub const MAX_FILE_BYTES: u64 = 2_147_483_648u64
+pub const MAX_BATCH_BYTES: u64 = 4_294_967_296u64
+pub const MAX_FILE_PATH: u64 = MAX_STRING
+
+/// Fixed 20-byte big-endian header following `STREAM_FILE_TRANSFER` on a file stream.
+@derive(Copy, Eq, Show)
+pub struct FileHeader {
+    pub transfer_id: u64 = 0u64,
+    pub file_index: u32 = 0u32,
+    pub declared_size: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct FileOfferEntry {
+    pub path: str = "",
+    pub size: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct FileOffer {
+    pub transfer_id: u64 = 0u64,
+    pub files: Vec<FileOfferEntry> = [],
+    pub total_bytes: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct FileDecision {
+    pub transfer_id: u64 = 0u64,
+    pub accepted: bool = false,
+    pub destination: str = "",
+    pub reason: str = "",
+}
+
+@derive(Eq, Show)
+pub struct FileProgress {
+    pub transfer_id: u64 = 0u64,
+    pub bytes_received: u64 = 0u64,
+    pub files_completed: u32 = 0u32,
+    pub done: bool = false,
+    pub error: str = "",
+}
+
+@derive(Eq, Show)
+pub struct FileCancel {
+    pub transfer_id: u64 = 0u64,
+    pub reason: str = "",
+}
+
+/// Writes a 20-byte big-endian FileHeader into `b`.
+@inline
+pub fn FileHeader.put(h: FileHeader, mut b: [u8]) requires b.len >= FILE_HEADER_LEN {
+    std.bytes.store_u64_be_slice(mut b, 0u64, h.transfer_id)
+    std.bytes.store_u32_be_slice(mut b, 8u64, h.file_index)
+    std.bytes.store_u64_be_slice(mut b, 12u64, h.declared_size)
+}
+
+/// Parses a 20-byte big-endian FileHeader from `b`.
+@inline
+pub fn FileHeader.parse(b: [u8]) -> FileHeader fails { Error } {
+    if b.len() < FILE_HEADER_LEN {
+        fail Error.Malformed
+    }
+    FileHeader {
+        transfer_id: std.bytes.load_u64_be(b, 0u64),
+        file_index: std.bytes.load_u32_be(b, 8u64),
+        declared_size: std.bytes.load_u64_be(b, 12u64),
+    }
+}
+
+/// Appends the 21-byte file-transfer stream prefix (`STREAM_FILE_TRANSFER` + big-endian `FileHeader`).
+pub fn append_file_stream_header(mut out: std.bytes.Bytes, h: FileHeader) {
+    out.push_byte(STREAM_FILE_TRANSFER)
+    out.push_u64_be(h.transfer_id)
+    out.push_u32_be(h.file_index)
+    out.push_u64_be(h.declared_size)
+}
+
+/// Parses the 21-byte file-transfer stream prefix (`STREAM_FILE_TRANSFER` + big-endian `FileHeader`).
+pub fn parse_file_stream_header(b: [u8]) -> FileHeader fails { Error } {
+    if b.len() < FILE_STREAM_PREFIX_LEN || b[0] != STREAM_FILE_TRANSFER {
+        fail Error.Malformed
+    }
+    FileHeader.parse(b[1..FILE_STREAM_PREFIX_LEN])?
+}
+
+priv fn file_offer_too_large(m: FileOffer) -> bool {
+    if m.files.len() > MAX_FILES {
+        return true
+    }
+    let n: u64 = 23u64
+    for f in m.files {
+        if f.path.len() > MAX_FILE_PATH {
+            return true
+        }
+        n += 10u64 + f.path.len()
+    }
+    n >= MAX_CONTROL_LEN
+}
+
+priv fn append_file_offer_body(mut out: std.bytes.Bytes, m: FileOffer) {
+    out.push_u64_be(m.transfer_id)
+    out.push_u64_be(m.total_bytes)
+    out.push_u16_be(m.files.len().to_u16())
+    for f in m.files {
+        push_string(mut out, f.path)
+        out.push_u64_be(f.size)
+    }
+}
+
+priv fn decode_file_offer_body(body: [u8], mut st: DecodeState) -> FileOffer {
+    let transfer_id = dec_u64(body, mut st)
+    let total_bytes = dec_u64(body, mut st)
+    let n = dec_u16(body, mut st).to_u64()
+    if dec_is_bad(st) {
+        return FileOffer { transfer_id, total_bytes }
+    }
+    if n > MAX_FILES || dec_remaining(body, st) + 23u64 >= MAX_CONTROL_LEN {
+        dec_mark_too_large(mut st)
+        return FileOffer { transfer_id, total_bytes }
+    }
+    let files: Vec<FileOfferEntry> = Vec.with_capacity<FileOfferEntry>(n)
+    for _ in 0..n {
+        if dec_is_bad(st) {
+            break
+        }
+        let path = dec_str(body, mut st)
+        let size = dec_u64(body, mut st)
+        files.push(FileOfferEntry { path, size })
+    }
+    FileOffer { transfer_id, files, total_bytes }
+}
+
+priv fn append_file_decision_body(mut out: std.bytes.Bytes, m: FileDecision) {
+    out.push_u64_be(m.transfer_id)
+    out.push_byte(bool_byte(m.accepted))
+    push_string(mut out, m.destination)
+    push_string(mut out, m.reason)
+}
+
+priv fn decode_file_decision_body(body: [u8], mut st: DecodeState) -> FileDecision {
+    let transfer_id = dec_u64(body, mut st)
+    let accepted = dec_bool(body, mut st)
+    let destination = dec_str(body, mut st)
+    let reason = dec_str(body, mut st)
+    FileDecision { transfer_id, accepted, destination, reason }
+}
+
+priv fn append_file_progress_body(mut out: std.bytes.Bytes, m: FileProgress) {
+    out.push_u64_be(m.transfer_id)
+    out.push_u64_be(m.bytes_received)
+    out.push_u32_be(m.files_completed)
+    out.push_byte(bool_byte(m.done))
+    push_string(mut out, m.error)
+}
+
+priv fn decode_file_progress_body(body: [u8], mut st: DecodeState) -> FileProgress {
+    let transfer_id = dec_u64(body, mut st)
+    let bytes_received = dec_u64(body, mut st)
+    let files_completed = dec_u32(body, mut st)
+    let done = dec_bool(body, mut st)
+    let error = dec_str(body, mut st)
+    FileProgress { transfer_id, bytes_received, files_completed, done, error }
+}
+
+priv fn append_file_cancel_body(mut out: std.bytes.Bytes, m: FileCancel) {
+    out.push_u64_be(m.transfer_id)
+    push_string(mut out, m.reason)
+}
+
+priv fn decode_file_cancel_body(body: [u8], mut st: DecodeState) -> FileCancel {
+    let transfer_id = dec_u64(body, mut st)
+    let reason = dec_str(body, mut st)
+    FileCancel { transfer_id, reason }
+}
