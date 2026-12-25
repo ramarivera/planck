@@ -12,10 +12,10 @@ Tracked toolkit, host-ABI, and workspace gaps encountered while porting Planck's
 | Headless deterministic UI & allocation tests (`ui.Window.headless`, `ui.OutlineText`, `ui.Scene`) | **Native** (zero GUI window / no focus steal) | `pkg/ui/window/shell.blood`, `pkg/ui/step.blood` | Exercised in `blood/pkg/ui_app/ui_app_tests.blood` |
 | Native subview slot placement (`View.surface(key, slot_id, w, h)`) | **Native layout placement** (`Scene.surface(slot_id)` returns logical `Rect`) | `pkg/ui/view.blood`, `pkg/ui/window/surface.blood` | `stream_overlay.blood` reserves the video slot via `v.surface` |
 | Right / Middle / X1 / X2 mouse buttons & horizontal scroll | **Gap (left button + vertical scroll only on all 3 OS hosts)** | `pkg/ui/view.blood` (`MouseButton` doc), `linux/wayland_linux.c:574-586`, `linux/x11_linux.c:1221-1226`, `mac/shell_mac.m:1389-1406`, `win/shell_win.c:1234-1244` | `WindowBridgeCaps.secondary_mouse_buttons` + native input capture bridge |
-| Raw relative mouse / pointer lock & confinement for gaming | **Gap (no lock/confine/warp/relative-delta API in `ui.Window`)** | `pkg/ui/window/shell.blood` (`set_cursor` only) | `WindowBridgeCaps.raw_relative_pointer` + `CursorLockMode` in `backend.blood` |
-| Zero-copy external video textures (DMA-BUF / IOSurface / D3D11) | **Partial gap (macOS Metal IOSurface/CVPixelBuffer yes; Win32 CPU-upload only; Linux stubbed `0`)** | `mac/shell_mac.m:3582-3606`, `win/shell_win.c:3386-3397`, `linux/shell_linux.c:2255-2263,2644-2652` | `VideoSurfaceBridge` (`slot_id`, `external_tex_slot`, `zero_copy_import`) |
-| OS file drag-and-drop into window (`UI_CAP_FILE_DROP`) | **Gap (`CapState.Reserved`, unwired in host ABI)** | `pkg/ui/window/caps.blood:26,162,167` | `WindowBridgeCaps.os_file_drop` + `Msg.DragEnter` / `Msg.DropFile` |
-| Full system-key interception (`Alt+Tab`, `Cmd+Tab`, Win/Super key) | **Gap (macOS Carbon `CAP_HOTKEYS` registers individual chords only; no full grab/passthrough)** | `pkg/ui/mac/shell_mac.m:4`, `pkg/ui/linux/AGENTS.md` | `WindowBridgeCaps.system_key_grab` + host-side key-hook bridge |
+| Raw relative mouse / pointer lock & confinement for gaming | **Gap (no lock/confine/warp/relative-delta API in `ui.Window`)** | `pkg/ui/window/shell.blood` (`set_cursor` only) | `WindowBridgeCaps.raw_relative_pointer_lock` + `CursorLockMode` in `backend.blood` |
+| Zero-copy external video textures (DMA-BUF / IOSurface / D3D11) | **Partial gap (macOS Metal IOSurface/CVPixelBuffer yes; Win32 CPU-upload only; Linux stubbed `0`)** | `mac/shell_mac.m:3582-3606`, `win/shell_win.c:3386-3397`, `linux/shell_linux.c:2255-2263,2644-2652` | `VideoSurfaceBridge` (`slot_id`, `external_bound`, `frame_width`, `frame_height`) |
+| OS file drag-and-drop into window (`UI_CAP_FILE_DROP`) | **Gap (`CapState.Reserved`, unwired in host ABI)** | `pkg/ui/window/caps.blood:26,162,167` | `WindowBridgeCaps.os_file_drop` + `Msg.FileDragEnter` / `Msg.FileDrop` |
+| Full system-key interception (`Alt+Tab`, `Cmd+Tab`, Win/Super key) | **Gap (macOS Carbon `CAP_HOTKEYS` registers individual chords only; no full grab/passthrough)** | `pkg/ui/mac/shell_mac.m:4`, `pkg/ui/linux/AGENTS.md` | `WindowBridgeCaps.system_key_capture` + host-side key-hook bridge |
 | Linux `ui.desktop` (file dialogs, open URL, notifications, file/PNG clipboard) | **Gap (Linux compiles `desktop_stub.c`, returning `BLOOD_DESKTOP_ERR_UNSUPPORTED`)** | `pkg/ui/desktop/package.blood:22-24`, `pkg/ui/desktop/desktop_stub.c:11-118` | Abstracted behind `UiBackend` (`copy_text`, clipboard, diagnostics) |
 | Linux GPU host build deps & Wayland IME / modifier remapping | **Environment & host gap (`wgpu-native` v29 in `/usr/local`, no `text-input-v3`, `Ctrl`->`Cmd` bit 0)** | `pkg/ui/package.blood:27-44`, `pkg/ui/linux/AGENTS.md` | Headless tests run with zero GPU/display libs; live desktop build notes below |
 | Per-canvas vector primitive budget (`CTX_STROKES = 256`, `CTX_TRIS = 128`) | **Hard limit** (overflow drops primitives and flags `LayoutRule.CanvasOverflow`) | `pkg/ui/canvas.blood` | Telemetry charts downsample to `<= 96` points before drawing |
@@ -77,8 +77,8 @@ Blood `0.0.22` `pkg/ui/window/shell.blood` exposes `Window.set_cursor(PointerCur
 
 ### Bridge Design in `planck.ui_app`
 
-- `CursorLockMode` (`Unlocked`, `RelativeLocked`, `AbsoluteConfined`) and `WindowBridgeCaps.raw_relative_pointer` live in `blood/pkg/ui_app/backend.blood`.
-- `UiBackend.set_cursor_lock(locked: bool)` lets `planck.ui_app` drive lock/unlock transitions from the stream menu, hotkey (`Ctrl+Alt+M` / `Shift+Ctrl+Alt`), and cursor-lock pill indicator while delegating OS pointer capture to the client runtime shell.
+- `CursorLockMode` (`Released`, `Confined`, `RelativeRaw`) and `WindowBridgeCaps.raw_relative_pointer_lock` live in `blood/pkg/ui_app/backend.blood`.
+- `DesktopBridgeState.cursor_lock` and `Msg.ToggleCursorLock` let `planck.ui_app` drive lock/unlock transitions from the stream menu, hotkey (`Ctrl+Alt+G`), and cursor-lock pill indicator while delegating OS pointer capture to the client runtime shell.
 
 ---
 
@@ -104,8 +104,8 @@ Blood `0.0.22` provides two distinct mechanisms for embedding video:
 
 ### Bridge Design in `planck.ui_app`
 
-- `VideoSurfaceBridge` (`blood/pkg/ui_app/backend.blood`) carries `slot_id: u32` (always laid out via `v.surface("video_surface", s.bridge.video.slot_id, .Fill, .Fill)` in `stream_overlay.blood`), optional `external_tex_slot: u32`, `zero_copy_import: bool`, and `frame_w`/`frame_h`.
-- On macOS, the runtime can bind a decoded `IOSurface`/`CVPixelBuffer` directly to `external_tex_slot` or host a `CAMetalLayer` at `scene.surface(slot_id)`; on Linux/Windows, the runtime attaches a VA-API/Vulkan or D3D11/DXGI child swapchain to the resolved `scene.surface(slot_id)` rect, while Planck's floating button, stream menu, metrics HUD, file-drop overlay, and toasts composite directly above it in `pkg/ui`.
+- `VideoSurfaceBridge` (`blood/pkg/ui_app/backend.blood`) carries `slot_id: u32` (always laid out via `v.surface_styled("video_surface", s.bridge.video.slot_id, .Fill, .Fill, surf_st)` in `stream_overlay.blood`), `external_bound: bool`, and `frame_width`/`frame_height`.
+- On macOS, the runtime can bind a decoded `IOSurface`/`CVPixelBuffer` directly to `slot_id` (`blood_mac_set_external_texture`) or host a `CAMetalLayer` at `scene.surface(slot_id)`; on Linux/Windows, the runtime attaches a VA-API/Vulkan or D3D11/DXGI child swapchain to the resolved `scene.surface(slot_id)` rect, while Planck's floating button, stream menu, metrics HUD, file-drop overlay, and toasts composite directly above it in `pkg/ui`.
 
 ---
 
@@ -121,7 +121,7 @@ No OS drag-enter, drag-leave, or dropped-file-path event is emitted by `shell_li
 ### Bridge Design in `planck.ui_app`
 
 - `WindowBridgeCaps.os_file_drop: bool` reflects whether the embedding shell hooks `wl_data_device` / `Xdnd` / `NSDraggingDestination` / `WM_DROPFILES`.
-- `planck.ui_app` implements the complete MVU drag-overlay and transfer-pill state machine (`Msg.DragEnter`, `Msg.DragLeave`, `Msg.DropFile`, `Msg.CancelTransfer`, `Msg.DismissTransfer`) in `file_transfer.blood`, verified end-to-end in headless tests.
+- `planck.ui_app` implements the complete MVU drag-overlay and transfer-pill state machine (`Msg.FileDragEnter`, `Msg.FileDragLeave`, `Msg.FileDrop`, `Msg.CancelFileTransfer`, `Msg.DismissFileTransfer`) in `file_transfer.blood`, verified end-to-end in headless tests.
 
 ---
 

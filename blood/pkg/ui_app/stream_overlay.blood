@@ -1,0 +1,321 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+// Port of internal/ui/stream_overlay.go, stream_hud.go, stream_menu.go, and overlay_rest.go.
+namespace planck.ui_app
+
+/// Compute current resting overlay state so a native streaming window shell knows whether
+/// the transparent overlay pass can become click-through.
+pub fn compute_overlay_rest(s: AppState) -> OverlayRest {
+    let has_button = s.screen == .Stream && !s.stream_btn_hidden
+    let btn_pt = resolve_placement(s.client_settings.overlay.button, 148.0, 34.0, s.viewport_w, s.viewport_h, 16.0)
+    let has_hud = s.screen == .Stream && !(s.metrics_mode is .Off)
+    let hud_w: f32 = if s.metrics_mode is .Compact { 280.0 } else { 344.0 }
+    let hud_h: f32 = if s.metrics_mode is .Compact { 36.0 } else { 220.0 }
+    let hud_pt = resolve_placement(s.client_settings.overlay.hud, hud_w, hud_h, s.viewport_w, s.viewport_h, 16.0)
+    let has_pill = !(s.file_status.phase is .Idle)
+    OverlayRest {
+        has_button
+        button_rect: if has_button { RectF { x: btn_pt.x, y: btn_pt.y, w: 148.0, h: 34.0 } } else { RectF {} }
+        has_hud
+        hud_rect: if has_hud { RectF { x: hud_pt.x, y: hud_pt.y, w: hud_w, h: hud_h } } else { RectF {} }
+        menu_open: s.stream_menu_open || s.calibration.open
+        dragging: false
+        drop_active: s.drop_active
+        has_pill
+        pill_rect: if has_pill { RectF { x: s.viewport_w - 356.0, y: s.viewport_h - 104.0, w: 340.0, h: 88.0 } } else { RectF {} }
+    }
+}
+
+/// Complete active Stream view: remote video `View.surface`, status/cursor-lock pills,
+/// floating/docked stream button, floating Stream Menu (with submenus), and Metrics HUD.
+pub fn draw_stream_view(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme) {
+    v.stack("stream_root", ui.Box.fill(), |mut v| {
+        // 1. Remote video native surface slot (resolved via Scene.surface(slot_id))
+        let surf_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(8u8, 8u8, 10u8, 1.0)) })
+        v.surface_styled("video_surface", s.bridge.video.slot_id, .Fill, .Fill, surf_st)
+
+        // 2. Connecting / reconnecting centered status card when stream is establishing
+        if s.telemetry.connecting || s.telemetry.reconnecting || !s.telemetry.connected {
+            let scrim_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)) })
+            v.col("stream_connecting", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }, |mut v| {
+                let box_st = v.style(ui.Style {
+                    bg: .Some(t.hud_glass)
+                    border: .Some(t.hud_edge)
+                    border_w: t.border_hair
+                    radius: t.radius_md
+                    pad: ui.Insets.all(t.space_5)
+                })
+                v.col("conn_card", ui.Box { w: .Fixed { pt: 340.0 }, h: .Hug, align: .Center, gap: t.space_3, style: box_st }, |mut v| {
+                    let h_st = v.style(ui.Style { font: font_display(t.text_title), color: .Some(t.text) })
+                    let p_st = v.style(ui.Style { font: font_ui(t.text_caption, ui.FACE_REGULAR), color: .Some(t.text_2) })
+                    let msg = if s.telemetry.reconnecting {
+                        "Reconnecting to ${s.telemetry.host_name}…"
+                    } else {
+                        "Connecting to ${s.telemetry.host_name}…"
+                    }
+                    v.text("h", msg, h_st)
+                    v.text("p", "Waiting for video keyframe…", p_st)
+                    planck_button(mut v, t, "cancel_conn", "Disconnect", .Secondary, false, .Disconnect)
+                })
+            })
+        }
+
+        // 3. Top overlay chrome bar: Metrics HUD (top-left), Cursor lock indicator (top-center),
+        //    Floating / docked Planck stream button (top-right).
+        v.col("stream_chrome", ui.Box { w: .Fill, h: .Fill, gap: t.space_3, style: v.style(ui.Style { pad: ui.Insets.all(t.space_4) }) }, |mut v| {
+            v.row("chrome_top", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: t.space_3 }, |mut v| {
+                // Metrics HUD drawer (top-left)
+                draw_stream_metrics_hud(mut v, s, t)
+
+                v.spacer("sp_l", .Fill, .Fixed { pt: 1.0 })
+
+                // Cursor / input lock indicator pill
+                if !(s.bridge.cursor_lock is .Released) {
+                    let lock_lbl = match s.bridge.cursor_lock {
+                        .Released => ""
+                        .Confined => "Cursor locked · Ctrl+Alt+G to release"
+                        .RelativeRaw => "Relative mouse locked · Ctrl+Alt+G to release"
+                    }
+                    let lk_st = v.style(ui.Style {
+                        bg: .Some(t.hud_glass)
+                        border: .Some(t.accent.with_alpha(0.65))
+                        border_w: t.border_hair
+                        corners: .Capsule
+                        pad: ui.Insets.xy(t.space_3, t.space_1)
+                        font: font_mono(t.text_mini)
+                        color: .Some(t.text)
+                    })
+                    v.button_box("cursor_lock_pill", lock_lbl, .Hug, .Fixed { pt: 28.0 }, lk_st, .ToggleCursorLock)
+                }
+
+                v.spacer("sp_r", .Fill, .Fixed { pt: 1.0 })
+
+                // Floating or docked Planck stream button (unless hidden)
+                if !s.stream_btn_hidden {
+                    draw_stream_button(mut v, s, t)
+                }
+            })
+
+            // Floating Stream Menu anchored below top-right button when open
+            if s.stream_menu_open {
+                v.row("menu_row", ui.Box { w: .Fill, h: .Hug, justify: .End }, |mut v| {
+                    draw_stream_menu(mut v, s, t)
+                })
+            }
+        })
+    })
+}
+
+priv fn draw_stream_button(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme) {
+    let docked = !(s.client_settings.overlay.dock_edge is .None)
+    let lbl = if docked && !s.stream_dock_revealed {
+        "P"
+    } else {
+        "Planck · ${format_ms(s.telemetry.glass_ms)}"
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(if s.stream_menu_open { t.accent } else { t.hud_glass })
+        hover_bg: .Some(if s.stream_menu_open { t.accent_hover } else { t.hud_row_hover })
+        border: .Some(if s.stream_menu_open { t.accent } else { t.hud_edge_lit })
+        border_w: t.border_hair
+        corners: .Capsule
+        pad: ui.Insets.xy(t.space_3, t.space_2)
+        font: font_mono(t.text_caption)
+        color: .Some(if s.stream_menu_open { t.on_accent } else { t.text })
+        shadow_blur: 10.0
+        shadow_dy: 2.0
+        shadow_alpha: 0.35
+    })
+    v.button_box("stream_btn", lbl, .Hug, .Fixed { pt: 34.0 }, st, .ToggleStreamMenu)
+}
+
+/// Floating glass Stream Menu with Main controls and Displays / Resolution / Codec / Color / FPS / Bitrate submenus.
+pub fn draw_stream_menu(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme) {
+    let menu_st = v.style(ui.Style {
+        bg: .Some(t.hud_glass)
+        border: .Some(t.hud_edge_lit)
+        border_w: t.border_hair
+        radius: t.radius_md
+        pad: ui.Insets.all(t.space_3)
+        shadow_blur: 20.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.5
+    })
+    v.col("stream_menu", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: t.space_2, style: menu_st }, |mut v| {
+        match s.stream_menu_sub {
+            .Main => draw_stream_menu_main(mut v, s, t)
+            .Displays => draw_stream_menu_displays(mut v, s, t)
+            .Resolution => draw_stream_menu_resolution(mut v, s, t)
+            .Codec => draw_stream_menu_codec(mut v, s, t)
+            .Color => draw_stream_menu_color(mut v, s, t)
+            .Fps => draw_stream_menu_fps(mut v, s, t)
+            .Bitrate => draw_stream_menu_bitrate(mut v, s, t)
+        }
+    })
+}
+
+priv fn draw_stream_menu_main(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme) {
+    let tel = s.telemetry
+    // Header: host name + live latency + close
+    v.row("sm_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: t.space_2 }, |mut v| {
+        status_dot(mut v, "dot", 7.0, t.latency_color(tel.glass_ms))
+        let h_st = v.style(ui.Style { font: font_display(t.text_body), color: .Some(t.text) })
+        v.text_box("host", tel.host_name, .Fill, .Hug, h_st)
+        planck_chip_button(mut v, t, "sm_close", "×", false, .CloseStreamMenu)
+    })
+
+    h_divider(mut v, t, "sd0")
+
+    // Quick video submenus
+    let ov = s.client_settings.defaults
+    menu_nav_row(mut v, t, "sub_disp", "Displays", "${s.displays.len()} available ›", .SetStreamMenuSub(.Displays))
+    menu_nav_row(mut v, t, "sub_res", "Resolution", knob_effective(ov, .Resolution), .SetStreamMenuSub(.Resolution))
+    menu_nav_row(mut v, t, "sub_codec", "Codec", codec_label(tel.codec), .SetStreamMenuSub(.Codec))
+    menu_nav_row(mut v, t, "sub_color", "Color", "${tel.bit_depth}-bit ${chroma_label(tel.chroma)}", .SetStreamMenuSub(.Color))
+    menu_nav_row(mut v, t, "sub_fps", "Frame rate", "${format_fixed(tel.target_fps, 0u64)} fps", .SetStreamMenuSub(.Fps))
+    menu_nav_row(mut v, t, "sub_br", "Bitrate", if ov.bitrate_mbps <= 0 { "Auto" } else { "${ov.bitrate_mbps} Mbps" }, .SetStreamMenuSub(.Bitrate))
+
+    h_divider(mut v, t, "sd1")
+
+    // Window & capture switches
+    menu_toggle_row(mut v, t, "tog_fs", "Fullscreen", s.bridge.fullscreen, .ToggleFullscreenNow)
+    menu_toggle_row(mut v, t, "tog_lock", "Cursor lock", !(s.bridge.cursor_lock is .Released), .ToggleCursorLock)
+    menu_toggle_row(mut v, t, "tog_imm", "Immersive mode", s.stream_immersive, .ToggleStreamImmersive)
+
+    h_divider(mut v, t, "sd2")
+
+    // Audio & Mic quick controls
+    menu_toggle_row(mut v, t, "tog_mute", "Mute stream audio", s.client_settings.muted, .ToggleMute)
+    menu_toggle_row(mut v, t, "tog_mic", "Microphone", s.client_settings.mic_enabled, .ToggleMic)
+
+    h_divider(mut v, t, "sd3")
+
+    // Overlay & system actions
+    menu_toggle_row(mut v, t, "tog_hud", "Metrics HUD", !(s.metrics_mode is .Off), .ToggleMetricsHud)
+    menu_action_row(mut v, t, "act_hide", "Hide floating button", .ToggleStreamButtonHidden)
+    menu_action_row(mut v, t, "act_cad", "Send Ctrl+Alt+Del", .SendCtrlAltDel)
+    menu_action_row(mut v, t, "act_kf", "Request keyframe", .RequestKeyframe)
+    menu_action_row(mut v, t, "act_stats", "Open Statistics", .Nav(.Statistics))
+    menu_action_row(mut v, t, "act_hosts", "Back to Hosts (keep stream)", .Nav(.Hosts))
+
+    h_divider(mut v, t, "sd4")
+    planck_button(mut v, t, "sm_disc", "Disconnect", .Destructive, false, .Disconnect)
+}
+
+priv fn draw_stream_menu_sub_header(mut v: ui.View<Msg>, t: PlanckTheme, title: str) {
+    v.row("sub_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: t.space_2 }, |mut v| {
+        planck_chip_button(mut v, t, "back", "‹ Back", false, .SetStreamMenuSub(.Main))
+        let h_st = v.style(ui.Style { font: font_display(t.text_body), color: .Some(t.text) })
+        v.text_box("t", title, .Fill, .Hug, h_st)
+    })
+    h_divider(mut v, t, "sub_div")
+}
+
+priv fn draw_stream_menu_displays(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme) {
+    draw_stream_menu_sub_header(mut v, t, "Displays")
+    for d in s.displays {
+        let active = s.active_display_id == d.id || (s.active_display_id == "" && d.primary)
+        let lbl = "${d.name} (${d.width}×${d.height} @ ${d.refresh_hz}Hz)"
+        menu_choice_row(mut v, t, "sd_${d.id}", lbl, active, .SelectStreamDisplay(d.id.clone()))
+    }
+}
+
+priv fn draw_stream_menu_resolution(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme) {
+    draw_stream_menu_sub_header(mut v, t, "Resolution")
+    let cur = knob_effective(s.client_settings.defaults, .Resolution)
+    menu_choice_row(mut v, t, "r_auto", "Auto (Match window)", cur == "auto", .SetVideoKnob { knob: .Resolution, value: "auto" })
+    menu_choice_row(mut v, t, "r_1080", "1920×1080 (1080p)", cur == "1080p", .SetVideoKnob { knob: .Resolution, value: "1080p" })
+    menu_choice_row(mut v, t, "r_1440", "2560×1440 (1440p)", cur == "1440p", .SetVideoKnob { knob: .Resolution, value: "1440p" })
+    menu_choice_row(mut v, t, "r_4k", "3840×2160 (4K)", cur == "4k", .SetVideoKnob { knob: .Resolution, value: "4k" })
+}
+
+priv fn draw_stream_menu_codec(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme) {
+    draw_stream_menu_sub_header(mut v, t, "Codec")
+    let cur = knob_effective(s.client_settings.defaults, .Codec)
+    menu_choice_row(mut v, t, "c_auto", "Auto", cur == "auto", .SetVideoKnob { knob: .Codec, value: "auto" })
+    menu_choice_row(mut v, t, "c_av1", "AV1", cur == "av1", .SetVideoKnob { knob: .Codec, value: "av1" })
+    menu_choice_row(mut v, t, "c_hevc", "HEVC (H.265)", cur == "hevc", .SetVideoKnob { knob: .Codec, value: "hevc" })
+    menu_choice_row(mut v, t, "c_h264", "H.264", cur == "h264", .SetVideoKnob { knob: .Codec, value: "h264" })
+    menu_choice_row(mut v, t, "c_pyro", "PyroWave (LAN)", cur == "pyrowave", .SetVideoKnob { knob: .Codec, value: "pyrowave" })
+}
+
+priv fn draw_stream_menu_color(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme) {
+    draw_stream_menu_sub_header(mut v, t, "Color & Bit Depth")
+    let ch = knob_effective(s.client_settings.defaults, .Chroma)
+    let bd = knob_effective(s.client_settings.defaults, .BitDepth)
+    menu_choice_row(mut v, t, "ch_420", "4:2:0 Chroma", ch == "420", .SetVideoKnob { knob: .Chroma, value: "420" })
+    menu_choice_row(mut v, t, "ch_444", "4:4:4 Chroma", ch == "444", .SetVideoKnob { knob: .Chroma, value: "444" })
+    h_divider(mut v, t, "cd_div")
+    menu_choice_row(mut v, t, "bd_8", "8-bit", bd == "8", .SetVideoKnob { knob: .BitDepth, value: "8" })
+    menu_choice_row(mut v, t, "bd_10", "10-bit", bd == "10", .SetVideoKnob { knob: .BitDepth, value: "10" })
+}
+
+priv fn draw_stream_menu_fps(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme) {
+    draw_stream_menu_sub_header(mut v, t, "Frame Rate")
+    let cur = knob_effective(s.client_settings.defaults, .Fps)
+    menu_choice_row(mut v, t, "f_auto", "Auto", cur == "auto", .SetVideoKnob { knob: .Fps, value: "auto" })
+    menu_choice_row(mut v, t, "f_60", "60 fps", cur == "60", .SetVideoKnob { knob: .Fps, value: "60" })
+    menu_choice_row(mut v, t, "f_120", "120 fps", cur == "120", .SetVideoKnob { knob: .Fps, value: "120" })
+    menu_choice_row(mut v, t, "f_144", "144 fps", cur == "144", .SetVideoKnob { knob: .Fps, value: "144" })
+    menu_choice_row(mut v, t, "f_240", "240 fps", cur == "240", .SetVideoKnob { knob: .Fps, value: "240" })
+}
+
+priv fn draw_stream_menu_bitrate(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme) {
+    draw_stream_menu_sub_header(mut v, t, "Bitrate")
+    let br = s.client_settings.defaults.bitrate_mbps
+    menu_choice_row(mut v, t, "b_auto", "Auto (Adaptive)", br <= 0, .SetBitrateAuto)
+    menu_choice_row(mut v, t, "b_25", "25 Mbps", br == 25, .BitrateChanged(25.0))
+    menu_choice_row(mut v, t, "b_50", "50 Mbps", br == 50, .BitrateChanged(50.0))
+    menu_choice_row(mut v, t, "b_100", "100 Mbps", br == 100, .BitrateChanged(100.0))
+    menu_choice_row(mut v, t, "b_200", "200 Mbps", br == 200, .BitrateChanged(200.0))
+}
+
+priv fn menu_nav_row(mut v: ui.View<Msg>, t: PlanckTheme, key: str, label: str, detail: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.hud_row_hover)
+        radius: t.radius_xs
+        pad: ui.Insets.xy(t.space_2, t.space_1)
+        font: font_ui(t.text_caption, ui.FACE_MEDIUM)
+        color: .Some(t.text)
+    })
+    v.button_box(key, "${label}   ${detail}", .Fill, .Fixed { pt: 30.0 }, st, move msg)
+}
+
+priv fn menu_toggle_row(mut v: ui.View<Msg>, t: PlanckTheme, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { t.accent.with_alpha(0.18) } else { ui.Color.clear() })
+        hover_bg: .Some(t.hud_row_hover)
+        radius: t.radius_xs
+        pad: ui.Insets.xy(t.space_2, t.space_1)
+        font: font_ui(t.text_caption, ui.FACE_MEDIUM)
+        color: .Some(if on { t.accent } else { t.text })
+    })
+    let suffix = if on { "ON" } else { "OFF" }
+    v.button_box(key, "${label} · ${suffix}", .Fill, .Fixed { pt: 30.0 }, st, move msg)
+    v.describe_switch(on)
+}
+
+priv fn menu_action_row(mut v: ui.View<Msg>, t: PlanckTheme, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.hud_row_hover)
+        radius: t.radius_xs
+        pad: ui.Insets.xy(t.space_2, t.space_1)
+        font: font_ui(t.text_caption, ui.FACE_REGULAR)
+        color: .Some(t.text_2)
+    })
+    v.button_box(key, label, .Fill, .Fixed { pt: 28.0 }, st, move msg)
+}
+
+priv fn menu_choice_row(mut v: ui.View<Msg>, t: PlanckTheme, key: str, label: str, active: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { t.accent.with_alpha(0.20) } else { ui.Color.clear() })
+        hover_bg: .Some(t.hud_row_hover)
+        radius: t.radius_xs
+        pad: ui.Insets.xy(t.space_2, t.space_1)
+        font: font_ui(t.text_caption, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        color: .Some(if active { t.accent } else { t.text })
+    })
+    let text = if active { "✓ ${label}" } else { label }
+    v.button_box(key, text, .Fill, .Fixed { pt: 30.0 }, st, move msg)
+}
