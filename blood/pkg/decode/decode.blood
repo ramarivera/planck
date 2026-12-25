@@ -1,0 +1,623 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unified hardware video decoder contract, `Finisher`, and backend registry,
+/// ported from `pkg/decode/decode.go`.
+namespace planck.decode
+
+/// Structured decoder error kinds.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// Access unit produced no displayable picture yet (not a fatal failure).
+    NoFrame,
+    /// No hardware decoder accepts this codec or format.
+    Unsupported,
+    /// Every surface or host-memory picture buffer is currently checked out.
+    PoolExhausted,
+    /// Required native driver/library is absent on this host.
+    NotAvailable,
+    /// Invalid decoder configuration or arguments.
+    InvalidConfig,
+    /// Underlying hardware decoder (VA-API / NVDEC) error.
+    Backend,
+    /// OS / DRM / memfd I/O error.
+    Io,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub detail: str,
+}
+
+/// One decoded picture owned by a `Decoder` until `Decoder.release(frame)`.
+@derive(Copy, Eq, Show)
+pub struct DecodedFrame {
+    /// Backend surface identifier (VA surface ID, NVDEC surface ID, or native handle).
+    pub surface: u64,
+    /// Texture array slice index (0 on Linux).
+    pub slice: u32,
+    /// NVDEC hostbuf pool index (0 on VA-API).
+    pub pool_idx: u32,
+    /// Decoder surface/buffer pool slot index.
+    pub slot: u32,
+    /// Pixel layout (`Nv12`, `P010`, or `Bgra8`).
+    pub format: planck.capture.Format,
+    /// Visible picture width in pixels.
+    pub width: u32,
+    /// Visible picture height in pixels.
+    pub height: u32,
+    /// Presentation timestamp passed to `decode`.
+    pub pts: i64,
+    /// Decode latency in nanoseconds from `decode` call to picture readiness.
+    pub latency_ns: u64,
+    /// Opaque backend keepalive token (`Frame.Ref` in Go).
+    pub ref_id: u64,
+    /// Set to `true` once `Finisher.finish` has confirmed the picture is written.
+    pub finished: bool,
+}
+
+/// Stream configuration hints provided before the first access unit.
+/// Width and height are hints; the bitstream's own coded/visible size wins.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub codec: planck.encode.Codec = .Hevc,
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub fps: u32 = 0u32,
+    pub chroma: planck.encode.Chroma = .Nv12,
+    pub chunk_len: u32 = 0u32,
+    pub hdr10: bool = false,
+}
+
+/// Value representation of Go's `Target.Accepts func(fourcc uint32, modifier uint64) bool`
+/// (Blood 0.0.22 disallows storing closures in struct fields).
+@derive(Copy, Eq, Show)
+pub enum DmaBufAccept {
+    /// No DMA-BUF presentation sink (`Accepts == nil`): pictures go to host memory anyway.
+    None,
+    /// Presentation sink accepts any DRM fourcc and modifier directly.
+    Any,
+    /// Presentation sink accepts only `MODIFIER_LINEAR` DMA-BUFs.
+    LinearOnly,
+    /// Presentation sink accepts selected YUV fourccs with optional linear-only constraint.
+    Fourcc { nv12: bool, p010: bool, linear_only: bool },
+}
+
+/// Reports whether a DMA-BUF presentation sink is present (`Accepts != nil` in Go).
+pub fn DmaBufAccept.has_dmabuf_sink(a: DmaBufAccept) -> bool {
+    !(a is .None)
+}
+
+/// Reports whether the sink accepts a DMA-BUF with `fourcc` and `modifier`.
+pub fn DmaBufAccept.accepts(a: DmaBufAccept, fourcc: u32, modifier: u64) -> bool {
+    match a {
+        .None => false
+        .Any => true
+        .LinearOnly => modifier == planck.capture.MODIFIER_LINEAR
+        .Fourcc { nv12, p010, linear_only } => {
+            if linear_only && modifier != planck.capture.MODIFIER_LINEAR {
+                return false
+            }
+            if fourcc == planck.capture.FOURCC_NV12 {
+                return nv12
+            }
+            if fourcc == planck.capture.FOURCC_P010 {
+                return p010
+            }
+            false
+        }
+    }
+}
+
+/// Presentation target GPU that a decoder writes decoded pictures onto.
+@derive(Show)
+pub struct Target {
+    pub device: u64 = 0u64,
+    pub queue: u64 = 0u64,
+    pub adapter: planck.gpu.Adapter = planck.gpu.Adapter.empty(),
+    pub dmabuf_accept: DmaBufAccept = .None,
+}
+
+/// Contract for decoders whose `decode` may return before the GPU finishes
+/// writing the picture; `finish` blocks until ready and updates `frame.latency_ns`.
+pub trait Finisher {
+    fn finish(mut d: Self, mut frame: DecodedFrame)
+}
+
+/// Backend dispatch discriminator for `Registry` entries (Blood 0.0.22
+/// disallows storing closures in struct fields).
+@derive(Copy, Eq, Show)
+pub enum BackendKind {
+    Vaapi,
+    Nvdec,
+    LinuxAuto,
+    Fake { id: u32 },
+}
+
+/// Registered decoder backend for one codec.
+@derive(Eq, Show)
+pub struct Backend {
+    pub name: str,
+    pub codec: planck.encode.Codec,
+    pub kind: BackendKind,
+}
+
+/// Deterministic in-memory decoder used by registry/finisher unit tests.
+pub struct FakeDecoder {
+    pub target_device: u64,
+    pub target_queue: u64,
+    pub backend_name: str,
+    pub backend_id: u32,
+    pub cfg: Config,
+    pub decoded_count: u64,
+    pub released_count: u64,
+    pub finish_calls: u64,
+    pub emit_frames: bool,
+    pub closed: bool,
+}
+
+/// Unified hardware video decoder wrapping Linux VA-API, Linux NVDEC, and test
+/// backends behind one value type.
+pub enum Decoder {
+    Vaapi(planck.decode_vaapi.Decoder),
+    Nvdec(planck.decode_nvdec.Decoder),
+    Fake(FakeDecoder),
+    Closed,
+}
+
+pub fn Decoder.backend_name(d: Decoder) -> str {
+    match d {
+        .Vaapi(_) => "VA-API"
+        .Nvdec(_) => "NVDEC"
+        .Fake(f) => f.backend_name.clone()
+        .Closed => "closed"
+    }
+}
+
+pub fn Decoder.vendor(d: Decoder) -> str {
+    match d {
+        .Vaapi(v) => v.vendor()
+        .Nvdec(n) => n.vendor()
+        .Fake(f) => f.backend_name.clone()
+        .Closed => ""
+    }
+}
+
+/// Returns the `Target.device` captured when a `Fake` decoder was opened (0 otherwise).
+pub fn Decoder.fake_target_device(d: Decoder) -> u64 {
+    match d {
+        .Fake(f) => f.target_device
+        .Vaapi(_) | .Nvdec(_) | .Closed => 0u64
+    }
+}
+
+/// Returns the `Target.queue` captured when a `Fake` decoder was opened (0 otherwise).
+pub fn Decoder.fake_target_queue(d: Decoder) -> u64 {
+    match d {
+        .Fake(f) => f.target_queue
+        .Vaapi(_) | .Nvdec(_) | .Closed => 0u64
+    }
+}
+
+/// Configures whether a `Fake` decoder emits synthetic frames (true) or returns
+/// `.None` (false, matching Go's `TestOpenRegistered` `fakeDecoder`).
+pub fn Decoder.set_fake_emit_frames(mut d: Decoder, emit: bool) {
+    let prev = std.mem.replace(mut d, .Closed)
+    match move prev {
+        .Fake(f) => {
+            f.emit_frames = emit
+            d = .Fake(move f)
+        }
+        .Vaapi(v) => { d = .Vaapi(move v) }
+        .Nvdec(n) => { d = .Nvdec(move n) }
+        .Closed => {}
+    }
+}
+
+/// Returns `(decoded_count, released_count, finish_calls)` for a `Fake` decoder.
+pub fn Decoder.fake_stats(d: Decoder) -> (u64, u64, u64) {
+    match d {
+        .Fake(f) => (f.decoded_count, f.released_count, f.finish_calls)
+        .Vaapi(_) | .Nvdec(_) | .Closed => (0u64, 0u64, 0u64)
+    }
+}
+
+/// Decodes one access unit (Annex B for HEVC/H.264, temporal unit of OBUs for AV1).
+/// Returns `.None` when the access unit produced no displayable picture yet.
+pub fn Decoder.decode(
+    mut d: Decoder,
+    au: [u8],
+    pts: i64,
+) -> Option<DecodedFrame> needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native } fails { Error } {
+    let prev = std.mem.replace(mut d, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            let res = try v.decode(au, pts)
+            d = .Vaapi(move v)
+            match res {
+                .Ok(opt) => match opt {
+                    .Some(f) => .Some(DecodedFrame {
+                        surface: f.surface_id.to_u64(),
+                        slice: 0u32,
+                        pool_idx: 0u32,
+                        slot: f.slot,
+                        format: f.format,
+                        width: f.width,
+                        height: f.height,
+                        pts: f.pts,
+                        latency_ns: f.latency_ns,
+                        ref_id: f.surface_id.to_u64(),
+                        finished: false,
+                    })
+                    .None => .None
+                }
+                .Err(err) => fail error_from_vaapi(err)
+            }
+        }
+        .Nvdec(n) => {
+            let res = try n.decode(au, pts)
+            d = .Nvdec(move n)
+            match res {
+                .Ok(opt) => match opt {
+                    .Some(f) => .Some(DecodedFrame {
+                        surface: f.surface_id,
+                        slice: 0u32,
+                        pool_idx: f.pool_idx,
+                        slot: f.slot,
+                        format: f.format,
+                        width: f.width,
+                        height: f.height,
+                        pts: f.pts,
+                        latency_ns: f.latency_ns,
+                        ref_id: f.surface_id,
+                        finished: false,
+                    })
+                    .None => .None
+                }
+                .Err(err) => fail error_from_nvdec(err)
+            }
+        }
+        .Fake(f) => {
+            let res = try fake_decode(mut f, au, pts)
+            d = .Fake(move f)
+            res?
+        }
+        .Closed => fail Error { kind: .Backend, detail: "decode: decoder is closed" }
+    }
+}
+
+/// Ensures GPU work for `frame` is complete and marks `frame.finished = true`.
+pub fn Decoder.finish(mut d: Decoder, mut frame: DecodedFrame) {
+    let prev = std.mem.replace(mut d, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            // `planck.decode_vaapi.Decoder.decode` synchronizes on picture submit/readback.
+            frame.finished = true
+            d = .Vaapi(move v)
+        }
+        .Nvdec(n) => {
+            // `planck.decode_nvdec.Decoder.decode` completes CUVID copy into hostbuf.
+            frame.finished = true
+            d = .Nvdec(move n)
+        }
+        .Fake(f) => {
+            f.finish_calls += 1u64
+            if !frame.finished {
+                frame.latency_ns += 1000u64
+                frame.finished = true
+            }
+            d = .Fake(move f)
+        }
+        .Closed => {}
+    }
+}
+
+impl Finisher for Decoder {
+    fn finish(mut d: Decoder, mut frame: DecodedFrame) {
+        d.finish(mut frame)
+    }
+}
+
+/// Exports the decoded picture as a Linux `DmaBuf` descriptor.
+pub fn Decoder.export_dmabuf(
+    mut d: Decoder,
+    f: DecodedFrame,
+) -> planck.capture.DmaBuf needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native } fails { Error } {
+    let prev = std.mem.replace(mut d, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            let vf = vaapi_frame(f)
+            let res = try v.export_dmabuf(vf)
+            d = .Vaapi(move v)
+            match res {
+                .Ok(dm) => dm
+                .Err(err) => fail error_from_vaapi(err)
+            }
+        }
+        .Nvdec(n) => {
+            let nf = nvdec_frame(f)
+            let res = try n.export_dmabuf(nf)
+            d = .Nvdec(move n)
+            match res {
+                .Ok(dm) => dm
+                .Err(err) => fail error_from_nvdec(err)
+            }
+        }
+        .Fake(fk) => {
+            d = .Fake(move fk)
+            fail Error { kind: .Unsupported, detail: "decode: fake decoder does not export DMA-BUF" }
+        }
+        .Closed => fail Error { kind: .Backend, detail: "decode: decoder is closed" }
+    }
+}
+
+/// Copies the decoded picture's visible tightly packed YUV planes into `out`.
+pub fn Decoder.readback_yuv(
+    mut d: Decoder,
+    f: DecodedFrame,
+    mut out: std.bytes.Bytes,
+) needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native } fails { Error } {
+    let prev = std.mem.replace(mut d, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            let vf = vaapi_frame(f)
+            let res = try v.readback_yuv(vf, mut out)
+            d = .Vaapi(move v)
+            match res {
+                .Ok(_) => {}
+                .Err(err) => fail error_from_vaapi(err)
+            }
+        }
+        .Nvdec(n) => {
+            let nf = nvdec_frame(f)
+            let res = try n.readback_yuv(nf, mut out)
+            d = .Nvdec(move n)
+            match res {
+                .Ok(_) => {}
+                .Err(err) => fail error_from_nvdec(err)
+            }
+        }
+        .Fake(fk) => {
+            d = .Fake(move fk)
+            fail Error { kind: .Unsupported, detail: "decode: fake decoder does not support readback" }
+        }
+        .Closed => fail Error { kind: .Backend, detail: "decode: decoder is closed" }
+    }
+}
+
+/// Converts and copies the decoded picture to BGRA8 into `out`.
+pub fn Decoder.readback_bgra(
+    mut d: Decoder,
+    f: DecodedFrame,
+    mut out: std.bytes.Bytes,
+) needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native } fails { Error } {
+    let prev = std.mem.replace(mut d, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            let vf = vaapi_frame(f)
+            let res = try v.readback_bgra(vf, mut out)
+            d = .Vaapi(move v)
+            match res {
+                .Ok(_) => {}
+                .Err(err) => fail error_from_vaapi(err)
+            }
+        }
+        .Nvdec(n) => {
+            let nf = nvdec_frame(f)
+            let res = try n.readback_bgra(nf, mut out)
+            d = .Nvdec(move n)
+            match res {
+                .Ok(_) => {}
+                .Err(err) => fail error_from_nvdec(err)
+            }
+        }
+        .Fake(fk) => {
+            d = .Fake(move fk)
+            fail Error { kind: .Unsupported, detail: "decode: fake decoder does not support readback" }
+        }
+        .Closed => fail Error { kind: .Backend, detail: "decode: decoder is closed" }
+    }
+}
+
+/// Returns a decoded picture's surface/buffer slot back to the decoder pool.
+pub fn Decoder.release(mut d: Decoder, f: DecodedFrame) needs { planck.decode_nvdec.Native } {
+    let prev = std.mem.replace(mut d, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            v.release(vaapi_frame(f))
+            d = .Vaapi(move v)
+        }
+        .Nvdec(n) => {
+            n.release(nvdec_frame(f))
+            d = .Nvdec(move n)
+        }
+        .Fake(fk) => {
+            fk.released_count += 1u64
+            d = .Fake(move fk)
+        }
+        .Closed => {}
+    }
+}
+
+/// Releases all native backend resources held by `d`.
+pub fn Decoder.close(mut d: Decoder) needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native } {
+    let prev = std.mem.replace(mut d, .Closed)
+    match move prev {
+        .Vaapi(v) => v.close()
+        .Nvdec(n) => n.close()
+        .Fake(fk) => { fk.closed = true }
+        .Closed => {}
+    }
+}
+
+/// Codec-keyed decoder registry, ported from `pkg/decode/decode.go`.
+pub struct Registry {
+    priv backends: Vec<Backend>,
+}
+
+/// Creates an empty decoder registry (matches Go's package state before
+/// backends register themselves).
+pub fn Registry.new() -> Registry {
+    Registry { backends: [] }
+}
+
+/// Creates the default Linux decoder registry wiring `linuxdec` auto-selection
+/// for HEVC, AV1, and H.264.
+pub fn Registry.linux() -> Registry {
+    let reg = Registry.new()
+    reg.register(Backend { name: "linuxdec", codec: .Hevc, kind: .LinuxAuto })
+    reg.register(Backend { name: "linuxdec", codec: .Av1, kind: .LinuxAuto })
+    reg.register(Backend { name: "linuxdec", codec: .H264, kind: .LinuxAuto })
+    reg
+}
+
+/// Registers `b` as the decoder for `b.codec`, replacing any previous registration.
+pub fn Registry.register(mut r: Registry, move b: Backend) {
+    for i in 0u64..r.backends.len() {
+        if r.backends[i].codec == b.codec {
+            r.backends[i] = move b
+            return
+        }
+    }
+    r.backends.push(move b)
+}
+
+/// Removes any backend registered for `codec`. Returns true if one was removed.
+pub fn Registry.unregister(mut r: Registry, codec: planck.encode.Codec) -> bool {
+    let kept: Vec<Backend> = Vec.with_capacity(r.backends.len())
+    let removed = false
+    for b in r.backends {
+        if b.codec == codec {
+            removed = true
+        } else {
+            kept.push(Backend { name: b.name.clone(), codec: b.codec, kind: b.kind })
+        }
+    }
+    r.backends = move kept
+    removed
+}
+
+/// Looks up the backend registered for `codec`.
+pub fn Registry.backend_for(r: Registry, codec: planck.encode.Codec) -> Option<Backend> {
+    for b in r.backends {
+        if b.codec == codec {
+            return .Some(Backend { name: b.name.clone(), codec: b.codec, kind: b.kind })
+        }
+    }
+    .None
+}
+
+/// Opens the decoder registered for `cfg.codec` on `t`.
+pub fn Registry.open(
+    r: Registry,
+    t: Target,
+    cfg: Config,
+) -> Decoder needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+} fails { Error } {
+    let .Some(b) = r.backend_for(cfg.codec) else {
+        fail Error {
+            kind: .Unsupported,
+            detail: "decode: no decoder registered for ${cfg.codec.label()}",
+        }
+    }
+    match b.kind {
+        .Vaapi => open_vaapi(t, cfg)?
+        .Nvdec => open_nvdec(cfg)?
+        .LinuxAuto => open_linux(t, cfg)?
+        .Fake { id } => .Fake(FakeDecoder {
+            target_device: t.device,
+            target_queue: t.queue,
+            backend_name: b.name,
+            backend_id: id,
+            cfg,
+            decoded_count: 0u64,
+            released_count: 0u64,
+            finish_calls: 0u64,
+            emit_frames: false,
+            closed: false,
+        })
+    }
+}
+
+/// Convenience helper invoking `Finisher.finish` generically.
+pub fn finish_frame<T: Finisher>(mut d: T, mut frame: DecodedFrame) {
+    Finisher.finish(mut d, mut frame)
+}
+
+priv fn fake_decode(mut f: FakeDecoder, au: [u8], pts: i64) -> Option<DecodedFrame> fails { Error } {
+    if f.closed {
+        fail Error { kind: .Backend, detail: "decode: fake decoder is closed" }
+    }
+    if !f.emit_frames || au.len() == 0u64 {
+        return .None
+    }
+    let idx = f.decoded_count
+    f.decoded_count += 1u64
+    let fmt: planck.capture.Format = if f.cfg.hdr10 || f.cfg.chroma.is_ten_bit() { .P010 } else { .Nv12 }
+    .Some(DecodedFrame {
+        surface: idx + 1u64,
+        slice: 0u32,
+        pool_idx: 0u32,
+        slot: (idx % 8u64).to_u32(),
+        format: fmt,
+        width: if f.cfg.width > 0u32 { f.cfg.width } else { 1920u32 },
+        height: if f.cfg.height > 0u32 { f.cfg.height } else { 1080u32 },
+        pts,
+        latency_ns: 250u64,
+        ref_id: idx + 1u64,
+        finished: false,
+    })
+}
+
+priv fn vaapi_frame(f: DecodedFrame) -> planck.decode_vaapi.DecodedFrame {
+    planck.decode_vaapi.DecodedFrame {
+        surface_id: f.surface.to_u32(),
+        slot: f.slot,
+        format: f.format,
+        width: f.width,
+        height: f.height,
+        pts: f.pts,
+        latency_ns: f.latency_ns,
+    }
+}
+
+priv fn nvdec_frame(f: DecodedFrame) -> planck.decode_nvdec.DecodedFrame {
+    planck.decode_nvdec.DecodedFrame {
+        surface_id: f.surface,
+        pool_idx: f.pool_idx,
+        slot: f.slot,
+        format: f.format,
+        width: f.width,
+        height: f.height,
+        pts: f.pts,
+        latency_ns: f.latency_ns,
+    }
+}
+
+priv fn error_from_vaapi(err: planck.decode_vaapi.Error) -> Error {
+    let kind: Error.Kind = match err.kind {
+        .InvalidConfig => .InvalidConfig
+        .Unsupported => .Unsupported
+        .PoolExhausted => .PoolExhausted
+        .Syntax | .Vaapi => .Backend
+        .Io => .Io
+    }
+    Error { kind, detail: err.detail.clone() }
+}
+
+priv fn error_from_nvdec(err: planck.decode_nvdec.Error) -> Error {
+    let kind: Error.Kind = match err.kind {
+        .NotAvailable => .NotAvailable
+        .Unsupported => .Unsupported
+        .InvalidConfig => .InvalidConfig
+        .PoolExhausted => .PoolExhausted
+        .Nvdec => .Backend
+        .Io => .Io
+    }
+    Error { kind, detail: err.detail.clone() }
+}

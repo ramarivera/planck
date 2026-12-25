@@ -1,0 +1,887 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unified hardware video encoder contract shared across vendor backends
+/// (port of `pkg/encode/encode.go`).
+namespace planck.encode
+
+/// Coded video codec.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+    /// Intra-only wavelet codec for LAN links.
+    PyroWave,
+}
+
+pub fn Codec.label(c: Codec) -> str {
+    match c {
+        .H264 => "H.264"
+        .Hevc => "HEVC"
+        .Av1 => "AV1"
+        .PyroWave => "PyroWave"
+    }
+}
+
+pub fn Codec.to_u8(c: Codec) -> u8 {
+    match c {
+        .H264 => 1u8
+        .Hevc => 2u8
+        .Av1 => 3u8
+        .PyroWave => 4u8
+    }
+}
+
+pub fn Codec.from_u8(v: u8) -> Option<Codec> {
+    if v == 1u8 { return .Some(.H264) }
+    if v == 2u8 { return .Some(.Hevc) }
+    if v == 3u8 { return .Some(.Av1) }
+    if v == 4u8 { return .Some(.PyroWave) }
+    .None
+}
+
+/// Coded sample layout of the bitstream, independent of the capture surface.
+@derive(Copy, Eq, Show)
+pub enum Chroma {
+    /// 8-bit 4:2:0.
+    Nv12,
+    /// 10-bit 4:2:0 (HDR10 capable).
+    P010,
+    /// 8-bit 4:4:4.
+    Yuv444,
+    /// 10-bit 4:4:4.
+    Yuv444P10,
+}
+
+pub fn Chroma.label(c: Chroma) -> str {
+    match c {
+        .Nv12 => "NV12"
+        .P010 => "P010"
+        .Yuv444 => "YUV444"
+        .Yuv444P10 => "YUV444P10"
+    }
+}
+
+pub fn Chroma.is_ten_bit(c: Chroma) -> bool {
+    c is .P010 | .Yuv444P10
+}
+
+pub fn Chroma.is_full(c: Chroma) -> bool {
+    c is .Yuv444 | .Yuv444P10
+}
+
+/// Bitstream colour signalling as ITU-T H.273 code points (HEVC VUI and AV1
+/// sequence headers use the same values).
+@derive(Copy, Eq, Show)
+pub struct ColorDescription {
+    pub primaries: u8,
+    pub transfer: u8,
+    pub matrix: u8,
+}
+
+/// BT.2020 primaries (9), SMPTE ST 2084 PQ transfer (16), and BT.2020
+/// non-constant luminance matrix (9).
+pub fn hdr10_color() -> ColorDescription {
+    ColorDescription {
+        primaries: 9u8,
+        transfer: 16u8,
+        matrix: 9u8,
+    }
+}
+
+/// Choice of split-frame encode across multiple GPU encode engines.
+@derive(Copy, Eq, Show)
+pub enum Split {
+    /// Splits where it pays (see `Config.split_frame`).
+    Auto,
+    On,
+    Off,
+}
+
+pub fn Split.label(s: Split) -> str {
+    match s {
+        .Auto => "auto"
+        .On => "on"
+        .Off => "off"
+    }
+}
+
+/// Structured encoder errors.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// Hardware or backend does not support this codec, chroma, or feature.
+    Unsupported,
+    /// Encoder dropped the frame to stay real time; session remains usable.
+    Dropped,
+    InvalidConfig,
+    NoDevice,
+    AdapterNotFound,
+    NotAvailable,
+    Backend,
+    Io,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub detail: str,
+}
+
+/// Caller-requested hardware encoder configuration.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub codec: Codec = .Hevc,
+    pub chroma: Chroma = .Nv12,
+    pub source: Option<planck.capture.Format> = .None,
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+    pub fps: u32 = 0u32,
+    pub bitrate_kbps: u32 = 0u32,
+    pub intra_refresh_period: i32 = 0i32,
+    pub slices: i32 = 0i32,
+    pub sub_frame: bool = false,
+    pub adapter: planck.gpu.Luid = planck.gpu.Luid { raw: 0u64 },
+    pub split: Split = .Auto,
+    pub chunk_len: u32 = 0u32,
+    pub hdr10: bool = false,
+}
+
+/// Reports whether the encoder should split each picture across multiple
+/// encode engines (exact match to Go `Config.SplitFrame`).
+pub fn Config.split_frame(c: Config) -> bool {
+    match c.split {
+        .On => true
+        .Off => false
+        .Auto => c.slices <= 1i32 && (c.height >= 1440u32 || (c.height >= 1080u32 && c.fps >= 200u32))
+    }
+}
+
+/// Validates `c` against Planck's cross-backend invariants (exact match to Go
+/// `Config.Validate`).
+pub fn Config.validate(c: Config) fails { Error } {
+    let .Some(src) = c.source else {
+        fail Error { kind: .InvalidConfig, detail: "encode: source format is required" }
+    }
+    if !c.chroma.is_ten_bit() && (src is .P010) {
+        fail Error { kind: .InvalidConfig, detail: "encode: ${src.label()} source cannot feed an 8-bit ${c.chroma.label()} encode" }
+    }
+    if c.width == 0u32 || c.height == 0u32 || (c.width % 2u32) != 0u32 || (c.height % 2u32) != 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "encode: size ${c.width}x${c.height} must be positive and even" }
+    }
+    if c.fps == 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "encode: fps ${c.fps} must be positive" }
+    }
+    if c.bitrate_kbps == 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "encode: bitrate ${c.bitrate_kbps} must be positive" }
+    }
+    if c.slices < 0i32 || c.intra_refresh_period < 0i32 {
+        fail Error { kind: .InvalidConfig, detail: "encode: slices and intra refresh period must not be negative" }
+    }
+    if c.sub_frame && c.slices < 2i32 {
+        fail Error { kind: .InvalidConfig, detail: "encode: sub-frame output needs at least 2 slices" }
+    }
+    if c.hdr10 && (!c.chroma.is_ten_bit() || (c.codec is .H264) || (c.codec is .PyroWave)) {
+        fail Error { kind: .InvalidConfig, detail: "encode: HDR10 needs 10-bit HEVC or AV1, not ${c.codec.label()} ${c.chroma.label()}" }
+    }
+    if c.codec is .PyroWave {
+        c.validate_pyrowave(src)?
+    }
+}
+
+priv fn Config.validate_pyrowave(c: Config, src: planck.capture.Format) fails { Error } {
+    if !(src is .Bgra8) && !(src is .Rgb10A2) {
+        fail Error { kind: .InvalidConfig, detail: "encode: PyroWave takes BGRA8 or RGB10A2 surfaces, not ${src.label()}" }
+    }
+    if c.slices > 1i32 || c.sub_frame || c.intra_refresh_period > 0i32 {
+        fail Error { kind: .InvalidConfig, detail: "encode: PyroWave has no codec slices, sub-frame output or intra refresh" }
+    }
+    if c.chunk_len < 256u32 {
+        fail Error { kind: .InvalidConfig, detail: "encode: PyroWave chunk length ${c.chunk_len} below 256" }
+    }
+}
+
+/// One encoded picture.
+@derive(Eq, Show)
+pub struct Packet {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub slice_ends: Vec<u64>,
+    pub pts: i64,
+    pub critical: u32,
+}
+
+/// Metadata for one encoded picture written into a reusable `Bytes` buffer.
+@derive(Eq, Show)
+pub struct PacketMeta {
+    pub bytes_written: u64,
+    pub keyframe: bool,
+    pub slice_ends: Vec<u64>,
+    pub pts: i64,
+    pub critical: u32,
+}
+
+/// One slice emitted from a multi-slice / sub-frame encoded picture.
+@derive(Eq, Show)
+pub struct SlicePacket {
+    pub index: u32,
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub pts: i64,
+    pub is_last: bool,
+}
+
+/// Splits an encoded picture `data` along `slice_ends` into ordered
+/// `SlicePacket`s. When `slice_ends` is empty, returns a single slice holding
+/// the entire picture.
+pub fn split_packet_slices(data: [u8], slice_ends: [u64], keyframe: bool, pts: i64) -> Vec<SlicePacket> {
+    if slice_ends.len() == 0u64 {
+        return [
+            SlicePacket {
+                index: 0u32,
+                data: data.to_vec(),
+                keyframe,
+                pts,
+                is_last: true,
+            },
+        ]
+    }
+    let out: Vec<SlicePacket> = Vec.with_capacity(slice_ends.len())
+    let start: u64 = 0u64
+    let n = slice_ends.len()
+    for i in 0u64..n {
+        let end = slice_ends[i]
+        let clamped_end = if end > data.len() { data.len() } else { end }
+        let slice_data = if clamped_end > start {
+            data[start..clamped_end].to_vec()
+        } else {
+            []
+        }
+        out.push(SlicePacket {
+            index: i.to_u32(),
+            data: move slice_data,
+            keyframe,
+            pts,
+            is_last: i + 1u64 == n,
+        })
+        start = clamped_end
+    }
+    out
+}
+
+/// Per-codec supported chroma formats reported in `Caps`.
+@derive(Eq, Show)
+pub struct CodecChroma {
+    pub codec: Codec,
+    pub chromas: Vec<Chroma>,
+}
+
+/// Capabilities reported by an opened hardware encoder device.
+@derive(Eq, Show)
+pub struct Caps {
+    pub adapter: planck.gpu.Adapter,
+    pub codecs: Vec<Codec>,
+    pub chroma: Vec<CodecChroma>,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub intra_refresh: bool,
+    pub sub_frame: bool,
+    pub ref_invalidation: bool,
+    pub engines: u32,
+}
+
+pub fn Caps.supports_codec(caps: Caps, codec: Codec) -> bool {
+    for c in caps.codecs {
+        if c == codec {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Caps.supports_chroma(caps: Caps, codec: Codec, chroma: Chroma) -> bool {
+    for cc in caps.chroma {
+        if cc.codec == codec {
+            for ch in cc.chromas {
+                if ch == chroma {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Deterministic in-memory encoder used by registry/factory unit tests.
+pub struct FakeEncoder {
+    pub device: planck.gpu.Device,
+    pub backend_name: str,
+    pub backend_id: u32,
+    pub cfg: Config,
+    pub bitrate_kbps: u32,
+    pub frame_count: i64,
+    pub force_next_key: bool,
+    pub invalidated_pts: Vec<i64>,
+    pub closed: bool,
+}
+
+/// Unified hardware video encoder wrapping Linux VA-API, Linux NVENC, and test
+/// backends behind one value type.
+pub enum Encoder {
+    Vaapi(planck.encode_vaapi.Encoder),
+    Nvenc(planck.encode_nvenc.Encoder),
+    Fake(FakeEncoder),
+    Closed,
+}
+
+pub fn Encoder.backend_name(e: Encoder) -> str {
+    match e {
+        .Vaapi(_) => "VA-API"
+        .Nvenc(_) => "NVENC"
+        .Fake(f) => f.backend_name.clone()
+        .Closed => "closed"
+    }
+}
+
+pub fn Encoder.caps(e: Encoder) -> Caps {
+    match e {
+        .Vaapi(v) => caps_from_vaapi(v.caps())
+        .Nvenc(n) => caps_from_nvenc(n.caps())
+        .Fake(f) => Caps {
+            adapter: clone_adapter(f.device.adapter),
+            codecs: [f.cfg.codec],
+            chroma: [CodecChroma { codec: f.cfg.codec, chromas: [f.cfg.chroma] }],
+            max_width: 8192u32,
+            max_height: 4320u32,
+            intra_refresh: true,
+            sub_frame: f.cfg.sub_frame,
+            ref_invalidation: true,
+            engines: 1u32,
+        }
+        .Closed => Caps {
+            adapter: planck.gpu.Adapter.empty(),
+            codecs: [],
+            chroma: [],
+            max_width: 0u32,
+            max_height: 0u32,
+            intra_refresh: false,
+            sub_frame: false,
+            ref_invalidation: false,
+            engines: 0u32,
+        }
+    }
+}
+
+pub fn Encoder.encode_bgra_into(
+    mut e: Encoder,
+    bgra: [u8],
+    stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { planck.encode_vaapi.Native, planck.encode_nvenc.Native } fails { Error } {
+    let prev = std.mem.replace(mut e, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            let res = try v.encode_bgra_into(bgra, stride, width, height, force_key, mut out)
+            e = .Vaapi(move v)
+            match res {
+                .Ok(meta) => PacketMeta {
+                    bytes_written: meta.bytes_written,
+                    keyframe: meta.keyframe,
+                    slice_ends: [],
+                    pts: meta.pts,
+                    critical: 0u32,
+                }
+                .Err(err) => fail error_from_vaapi(err)
+            }
+        }
+        .Nvenc(n) => {
+            let res = try n.encode_bgra_into(bgra, stride, width, height, force_key, mut out)
+            e = .Nvenc(move n)
+            match res {
+                .Ok(meta) => PacketMeta {
+                    bytes_written: meta.bytes_written,
+                    keyframe: meta.keyframe,
+                    slice_ends: meta.slice_ends,
+                    pts: meta.pts,
+                    critical: 0u32,
+                }
+                .Err(err) => fail error_from_nvenc(err)
+            }
+        }
+        .Fake(f) => {
+            let res = try fake_encode_into(mut f, force_key, mut out)
+            e = .Fake(move f)
+            res?
+        }
+        .Closed => fail Error { kind: .Backend, detail: "encode: encoder is closed" }
+    }
+}
+
+pub fn Encoder.encode_nv12_into(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { planck.encode_vaapi.Native, planck.encode_nvenc.Native } fails { Error } {
+    let prev = std.mem.replace(mut e, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            let res = try v.encode_nv12_into(y_plane, uv_plane, y_stride, uv_stride, width, height, force_key, mut out)
+            e = .Vaapi(move v)
+            match res {
+                .Ok(meta) => PacketMeta {
+                    bytes_written: meta.bytes_written,
+                    keyframe: meta.keyframe,
+                    slice_ends: [],
+                    pts: meta.pts,
+                    critical: 0u32,
+                }
+                .Err(err) => fail error_from_vaapi(err)
+            }
+        }
+        .Nvenc(n) => {
+            let res = try n.encode_nv12_into(y_plane, uv_plane, y_stride, uv_stride, width, height, force_key, mut out)
+            e = .Nvenc(move n)
+            match res {
+                .Ok(meta) => PacketMeta {
+                    bytes_written: meta.bytes_written,
+                    keyframe: meta.keyframe,
+                    slice_ends: meta.slice_ends,
+                    pts: meta.pts,
+                    critical: 0u32,
+                }
+                .Err(err) => fail error_from_nvenc(err)
+            }
+        }
+        .Fake(f) => {
+            let res = try fake_encode_into(mut f, force_key, mut out)
+            e = .Fake(move f)
+            res?
+        }
+        .Closed => fail Error { kind: .Backend, detail: "encode: encoder is closed" }
+    }
+}
+
+pub fn Encoder.encode_p010_into(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { planck.encode_vaapi.Native, planck.encode_nvenc.Native } fails { Error } {
+    let prev = std.mem.replace(mut e, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            let res = try v.encode_p010_into(y_plane, uv_plane, y_stride, uv_stride, width, height, force_key, mut out)
+            e = .Vaapi(move v)
+            match res {
+                .Ok(meta) => PacketMeta {
+                    bytes_written: meta.bytes_written,
+                    keyframe: meta.keyframe,
+                    slice_ends: [],
+                    pts: meta.pts,
+                    critical: 0u32,
+                }
+                .Err(err) => fail error_from_vaapi(err)
+            }
+        }
+        .Nvenc(n) => {
+            let res = try n.encode_p010_into(y_plane, uv_plane, y_stride, uv_stride, width, height, force_key, mut out)
+            e = .Nvenc(move n)
+            match res {
+                .Ok(meta) => PacketMeta {
+                    bytes_written: meta.bytes_written,
+                    keyframe: meta.keyframe,
+                    slice_ends: meta.slice_ends,
+                    pts: meta.pts,
+                    critical: 0u32,
+                }
+                .Err(err) => fail error_from_nvenc(err)
+            }
+        }
+        .Fake(f) => {
+            let res = try fake_encode_into(mut f, force_key, mut out)
+            e = .Fake(move f)
+            res?
+        }
+        .Closed => fail Error { kind: .Backend, detail: "encode: encoder is closed" }
+    }
+}
+
+pub fn Encoder.encode_dmabuf_into(
+    mut e: Encoder,
+    dmabuf: planck.capture.DmaBuf,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { planck.encode_vaapi.Native, planck.encode_nvenc.Native } fails { Error } {
+    let prev = std.mem.replace(mut e, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            let res = try v.encode_dmabuf_into(dmabuf, force_key, mut out)
+            e = .Vaapi(move v)
+            match res {
+                .Ok(meta) => PacketMeta {
+                    bytes_written: meta.bytes_written,
+                    keyframe: meta.keyframe,
+                    slice_ends: [],
+                    pts: meta.pts,
+                    critical: 0u32,
+                }
+                .Err(err) => fail error_from_vaapi(err)
+            }
+        }
+        .Nvenc(n) => {
+            let res = try n.encode_dmabuf_into(dmabuf, force_key, mut out)
+            e = .Nvenc(move n)
+            match res {
+                .Ok(meta) => PacketMeta {
+                    bytes_written: meta.bytes_written,
+                    keyframe: meta.keyframe,
+                    slice_ends: meta.slice_ends,
+                    pts: meta.pts,
+                    critical: 0u32,
+                }
+                .Err(err) => fail error_from_nvenc(err)
+            }
+        }
+        .Fake(f) => {
+            let res = try fake_encode_into(mut f, force_key, mut out)
+            e = .Fake(move f)
+            res?
+        }
+        .Closed => fail Error { kind: .Backend, detail: "encode: encoder is closed" }
+    }
+}
+
+/// Convenience wrapper returning an owned `Packet` for BGRA8 input.
+pub fn Encoder.encode_bgra(
+    mut e: Encoder,
+    bgra: [u8],
+    stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+) -> Packet needs { planck.encode_vaapi.Native, planck.encode_nvenc.Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let meta = e.encode_bgra_into(bgra, stride, width, height, force_key, mut out)?
+    Packet {
+        data: std.bytes.Bytes.into_vec(move out),
+        keyframe: meta.keyframe,
+        slice_ends: meta.slice_ends,
+        pts: meta.pts,
+        critical: meta.critical,
+    }
+}
+
+/// Convenience wrapper returning an owned `Packet` for NV12 input.
+pub fn Encoder.encode_nv12(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+) -> Packet needs { planck.encode_vaapi.Native, planck.encode_nvenc.Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let meta = e.encode_nv12_into(y_plane, uv_plane, y_stride, uv_stride, width, height, force_key, mut out)?
+    Packet {
+        data: std.bytes.Bytes.into_vec(move out),
+        keyframe: meta.keyframe,
+        slice_ends: meta.slice_ends,
+        pts: meta.pts,
+        critical: meta.critical,
+    }
+}
+
+/// Convenience wrapper returning an owned `Packet` for P010 input.
+pub fn Encoder.encode_p010(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+) -> Packet needs { planck.encode_vaapi.Native, planck.encode_nvenc.Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let meta = e.encode_p010_into(y_plane, uv_plane, y_stride, uv_stride, width, height, force_key, mut out)?
+    Packet {
+        data: std.bytes.Bytes.into_vec(move out),
+        keyframe: meta.keyframe,
+        slice_ends: meta.slice_ends,
+        pts: meta.pts,
+        critical: meta.critical,
+    }
+}
+
+/// `SliceEncoder` contract: encodes a BGRA8 frame into `out` and invokes
+/// `emit(slice_index, slice_bytes, keyframe)` in order for each produced slice.
+pub fn Encoder.encode_slices_bgra(
+    mut e: Encoder,
+    bgra: [u8],
+    stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+    emit: (u32, [u8], bool) -> () fails E,
+) -> PacketMeta needs { planck.encode_vaapi.Native, planck.encode_nvenc.Native } fails { Error, E } {
+    let meta = e.encode_bgra_into(bgra, stride, width, height, force_key, mut out)?
+    let view = out.view_of()
+    if meta.slice_ends.is_empty() {
+        emit(0u32, view, meta.keyframe)?
+        return meta
+    }
+    let start: u64 = 0u64
+    for i in 0u64..meta.slice_ends.len() {
+        let end = meta.slice_ends[i]
+        let clamped = if end > view.len() { view.len() } else { end }
+        emit(i.to_u32(), view[start..clamped], meta.keyframe)?
+        start = clamped
+    }
+    meta
+}
+
+/// Requests an IDR keyframe on the next encoded picture.
+pub fn Encoder.force_idr(mut e: Encoder) {
+    let prev = std.mem.replace(mut e, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            v.force_idr()
+            e = .Vaapi(move v)
+        }
+        .Nvenc(n) => {
+            e = .Nvenc(move n)
+        }
+        .Fake(f) => {
+            f.force_next_key = true
+            e = .Fake(move f)
+        }
+        .Closed => {}
+    }
+}
+
+/// Updates target CBR bitrate dynamically.
+pub fn Encoder.set_bitrate(mut e: Encoder, kbps: u32) needs { planck.encode_nvenc.Native } fails { Error } {
+    if kbps == 0u32 {
+        fail Error { kind: .InvalidConfig, detail: "encode: bitrate must be positive" }
+    }
+    let prev = std.mem.replace(mut e, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            let res = try v.set_bitrate(kbps)
+            e = .Vaapi(move v)
+            match res {
+                .Ok(_) => {}
+                .Err(err) => fail error_from_vaapi(err)
+            }
+        }
+        .Nvenc(n) => {
+            let res = try n.set_bitrate(kbps)
+            e = .Nvenc(move n)
+            match res {
+                .Ok(_) => {}
+                .Err(err) => fail error_from_nvenc(err)
+            }
+        }
+        .Fake(f) => {
+            f.bitrate_kbps = kbps
+            e = .Fake(move f)
+        }
+        .Closed => fail Error { kind: .Backend, detail: "encode: encoder is closed" }
+    }
+}
+
+/// `RefInvalidator` contract: invalidates reference picture `pts` and all
+/// subsequent pictures when supported by the backend.
+pub fn Encoder.invalidate_refs(mut e: Encoder, pts: i64) needs { planck.encode_nvenc.Native } fails { Error } {
+    let prev = std.mem.replace(mut e, .Closed)
+    match move prev {
+        .Vaapi(v) => {
+            e = .Vaapi(move v)
+            fail Error { kind: .Unsupported, detail: "encode: VA-API does not support reference picture invalidation" }
+        }
+        .Nvenc(n) => {
+            let res = try n.invalidate_refs(pts)
+            e = .Nvenc(move n)
+            match res {
+                .Ok(_) => {}
+                .Err(err) => fail error_from_nvenc(err)
+            }
+        }
+        .Fake(f) => {
+            f.invalidated_pts.push(pts)
+            e = .Fake(move f)
+        }
+        .Closed => fail Error { kind: .Backend, detail: "encode: encoder is closed" }
+    }
+}
+
+/// Releases all native backend resources held by `e`.
+pub fn Encoder.close(mut e: Encoder) needs { planck.encode_vaapi.Native, planck.encode_nvenc.Native } {
+    let prev = std.mem.replace(mut e, .Closed)
+    match move prev {
+        .Vaapi(v) => v.close()
+        .Nvenc(n) => n.close()
+        .Fake(f) => { f.closed = true }
+        .Closed => {}
+    }
+}
+
+priv fn fake_encode_into(mut f: FakeEncoder, force_key: bool, mut out: std.bytes.Bytes) -> PacketMeta fails { Error } {
+    if f.closed {
+        fail Error { kind: .Backend, detail: "encode: fake encoder is closed" }
+    }
+    let key = force_key || f.force_next_key || f.frame_count == 0i64
+    f.force_next_key = false
+    let pts = f.frame_count
+    f.frame_count += 1i64
+    out.clear()
+    let ns: u64 = if f.cfg.slices > 1i32 { f.cfg.slices.to_u64() } else { 1u64 }
+    let ends: Vec<u64> = []
+    for s in 0u64..ns {
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(1u8)
+        out.push_byte(if key { 0x26u8 } else { 0x02u8 })
+        out.push_byte(s.to_u8())
+        if f.cfg.sub_frame && ns > 1u64 {
+            ends.push(out.len())
+        }
+    }
+    PacketMeta {
+        bytes_written: out.len(),
+        keyframe: key,
+        slice_ends: ends,
+        pts,
+        critical: 0u32,
+    }
+}
+
+priv fn caps_from_vaapi(c: planck.encode_vaapi.Caps) -> Caps {
+    let codecs: Vec<Codec> = []
+    let chroma: Vec<CodecChroma> = []
+    if c.supports_h264_nv12 {
+        codecs.push(.H264)
+        chroma.push(CodecChroma { codec: .H264, chromas: [.Nv12] })
+    }
+    if c.supports_hevc_nv12 || c.supports_hevc_p010 {
+        codecs.push(.Hevc)
+        let hevc_ch: Vec<Chroma> = []
+        if c.supports_hevc_nv12 { hevc_ch.push(.Nv12) }
+        if c.supports_hevc_p010 { hevc_ch.push(.P010) }
+        chroma.push(CodecChroma { codec: .Hevc, chromas: move hevc_ch })
+    }
+    Caps {
+        adapter: clone_adapter(c.adapter),
+        codecs,
+        chroma,
+        max_width: c.max_width,
+        max_height: c.max_height,
+        intra_refresh: false,
+        sub_frame: false,
+        ref_invalidation: false,
+        engines: c.engines,
+    }
+}
+
+priv fn convert_nvenc_chromas(src: [planck.encode_nvenc.Chroma]) -> Vec<Chroma> {
+    let out: Vec<Chroma> = Vec.with_capacity(src.len())
+    for ch in src {
+        let mapped: Chroma = match ch {
+            .Nv12 => .Nv12
+            .P010 => .P010
+            .Yuv444 => .Yuv444
+            .Yuv444P10 => .Yuv444P10
+        }
+        out.push(mapped)
+    }
+    out
+}
+
+priv fn caps_from_nvenc(c: planck.encode_nvenc.Caps) -> Caps {
+    let codecs: Vec<Codec> = []
+    let chroma: Vec<CodecChroma> = []
+    for nc in c.codecs {
+        match nc {
+            .H264 => {
+                codecs.push(.H264)
+                chroma.push(CodecChroma { codec: .H264, chromas: convert_nvenc_chromas(c.h264_chroma.view_of()) })
+            }
+            .Hevc => {
+                codecs.push(.Hevc)
+                chroma.push(CodecChroma { codec: .Hevc, chromas: convert_nvenc_chromas(c.hevc_chroma.view_of()) })
+            }
+            .Av1 => {
+                codecs.push(.Av1)
+                chroma.push(CodecChroma { codec: .Av1, chromas: convert_nvenc_chromas(c.av1_chroma.view_of()) })
+            }
+        }
+    }
+    Caps {
+        adapter: clone_adapter(c.adapter),
+        codecs,
+        chroma,
+        max_width: c.max_width,
+        max_height: c.max_height,
+        intra_refresh: c.intra_refresh,
+        sub_frame: c.sub_frame,
+        ref_invalidation: c.ref_invalidation,
+        engines: c.engines,
+    }
+}
+
+priv fn error_from_vaapi(err: planck.encode_vaapi.Error) -> Error {
+    let kind: Error.Kind = match err.kind {
+        .InvalidConfig => .InvalidConfig
+        .Unsupported => .Unsupported
+        .Vaapi => .Backend
+        .Io => .Io
+    }
+    Error { kind, detail: err.detail.clone() }
+}
+
+priv fn error_from_nvenc(err: planck.encode_nvenc.Error) -> Error {
+    let kind: Error.Kind = match err.kind {
+        .NotAvailable => .NotAvailable
+        .InvalidConfig => .InvalidConfig
+        .Unsupported => .Unsupported
+        .Nvenc | .Cuda => .Backend
+        .Io => .Io
+    }
+    Error { kind, detail: err.detail.clone() }
+}
+
+priv fn clone_adapter(a: planck.gpu.Adapter) -> planck.gpu.Adapter {
+    planck.gpu.Adapter {
+        luid: a.luid,
+        vendor: a.vendor,
+        device_id: a.device_id,
+        name: a.name.clone(),
+        vram_bytes: a.vram_bytes,
+        software: a.software,
+    }
+}
+
+priv fn clone_device(d: planck.gpu.Device) -> planck.gpu.Device {
+    planck.gpu.Device {
+        adapter: clone_adapter(d.adapter),
+        handle: d.handle,
+    }
+}

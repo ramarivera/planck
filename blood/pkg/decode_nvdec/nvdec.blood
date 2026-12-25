@@ -1,0 +1,280 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Linux NVDEC hardware video decoder backed by runtime `dlopen` of
+/// `libnvcuvid.so.1` and `libcuda.so.1` (exact port of
+/// `pkg/decode/nvdec/nvdec_linux.go`).
+namespace planck.decode_nvdec
+
+// FFmpeg nv-codec-headers 13.0 ABI layout constants (verified against
+// `pkg/decode/nvdec/nvdec_linux.go`).
+pub const PARSER_PARAMS_SIZE: u64 = 136u64
+pub const CREATE_INFO_SIZE: u64 = 176u64
+pub const PROC_PARAMS_SIZE: u64 = 264u64
+pub const MEMCPY2D_SIZE: u64 = 128u64
+pub const CUDA_VIDEO_CODEC_HEVC: u32 = 8u32
+pub const CUDA_VIDEO_CODEC_AV1: u32 = 11u32
+pub const HOSTBUF_POOL_LIMIT: u32 = 8u32
+
+/// Video codec passed to `Decoder.open`. Only `Hevc` and `Av1` are supported
+/// by NVDEC in Planck; `H264` and `PyroWave` fail with `Error.Kind.Unsupported`.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+    PyroWave,
+}
+
+pub fn Codec.label(c: Codec) -> str {
+    match c {
+        .H264 => "H.264"
+        .Hevc => "HEVC"
+        .Av1 => "AV1"
+        .PyroWave => "PyroWave"
+    }
+}
+
+/// Structured error kinds for NVDEC operations.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// NVIDIA driver / `libcuda.so.1` / `libnvcuvid.so.1` or CUDA device not present.
+    NotAvailable,
+    Unsupported,
+    InvalidConfig,
+    PoolExhausted,
+    Nvdec,
+    Io,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub detail: str,
+}
+
+/// NVDEC decoder configuration.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub codec: Codec = .Hevc,
+    pub width: u32 = 0u32,
+    pub height: u32 = 0u32,
+}
+
+/// One decoded picture backed by a memfd host-buffer slot in the NVDEC pool.
+///
+/// The caller MUST call `Decoder.release(frame)` when done so the slot returns
+/// to the 8-buffer pool.
+@derive(Copy, Eq, Show)
+pub struct DecodedFrame {
+    pub surface_id: u64,
+    pub pool_idx: u32,
+    pub slot: u32,
+    pub format: planck.capture.Format,
+    pub width: u32,
+    pub height: u32,
+    pub pts: i64,
+    pub latency_ns: u64,
+}
+
+/// Reports whether NVDEC (`libcuda.so.1` + `libnvcuvid.so.1` + >=1 CUDA device)
+/// is available on this machine, failing with `Error { kind: .NotAvailable, .. }`
+/// on non-NVIDIA systems.
+pub fn available() -> u32 needs { Native } fails { Error } {
+    let dev_count: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.available(mut dev_count, mut err_buf.slice_mut(0u64, 512u64))
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+    dev_count
+}
+
+/// Reports whether NVDEC is available without propagating an error.
+pub fn is_available() -> bool needs { Native } {
+    try {
+        let _ = available()?
+        true
+    } catch {
+        Error { .. } => false
+    }
+}
+
+/// Live Linux NVDEC hardware decoder session for HEVC or AV1.
+pub struct Decoder {
+    priv handle: u64,
+    priv vendor_string: str,
+    priv cfg: Config,
+}
+
+/// Opens an NVDEC hardware decoder for `cfg.codec` (`Hevc` or `Av1`) on the
+/// first CUDA device.
+pub fn Decoder.open(cfg: Config) -> Decoder needs { Native } fails { Error } {
+    let codec_id: u32 = match cfg.codec {
+        .Hevc => 2u32
+        .Av1 => 3u32
+        .H264 | .PyroWave => fail Error {
+            kind: .Unsupported,
+            detail: "nvdec: unsupported codec ${cfg.codec.label()}",
+        }
+    }
+    let _ = available()?
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let handle = Native.open(codec_id, mut err_buf.slice_mut(0u64, 512u64))
+    if handle == 0u64 {
+        let detail = cstr_buf_to_str(err_buf.view_of())
+        let kind: Error.Kind = if detail.contains("no NVIDIA") || detail.contains("no NVDEC") || detail.contains("no CUDA") {
+            .NotAvailable
+        } else {
+            .Nvdec
+        }
+        fail Error { kind, detail }
+    }
+    Decoder { handle, vendor_string: "NVIDIA NVDEC", cfg }
+}
+
+pub fn Decoder.vendor(d: Decoder) -> str { d.vendor_string.clone() }
+pub fn Decoder.codec(d: Decoder) -> Codec { d.cfg.codec }
+
+/// Decodes one access unit (Annex B for HEVC, temporal unit of OBUs for AV1).
+/// Returns `.None` when the access unit produced no displayable picture yet.
+pub fn Decoder.decode(mut d: Decoder, au: [u8], pts: i64) -> Option<DecodedFrame> needs { Native } fails { Error } {
+    d.ensure_open()?
+    if au.len() == 0u64 {
+        return .None
+    }
+    let meta: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.decode(
+        d.handle,
+        au,
+        pts,
+        mut meta.items.slice_mut(0u64, 7u64),
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc == SHIM_NO_FRAME {
+        return .None
+    }
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+    let fmt: planck.capture.Format = if meta[3u64] != 0u64 { .P010 } else { .Nv12 }
+    .Some(DecodedFrame {
+        surface_id: meta[0u64],
+        pool_idx: meta[1u64].to_u32(),
+        slot: meta[2u64].to_u32(),
+        format: fmt,
+        width: meta[4u64].to_u32(),
+        height: meta[5u64].to_u32(),
+        pts,
+        latency_ns: meta[6u64],
+    })
+}
+
+/// Exports the memfd-backed `DmaBuf` descriptor (`memory: true`, linear layout)
+/// for a decoded NVDEC frame.
+pub fn Decoder.export_dmabuf(mut d: Decoder, f: DecodedFrame) -> planck.capture.DmaBuf needs { Native } fails { Error } {
+    d.ensure_open()?
+    let fourcc: u32 = 0u32
+    let modifier: u64 = 0u64
+    let planes: u32 = 0u32
+    let serial: u64 = 0u64
+    let fds: Vec<i32> = [-1i32, -1i32, -1i32, -1i32]
+    let offsets: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+    let pitches: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.export_dmabuf(
+        d.handle,
+        f.pool_idx,
+        f.slot,
+        mut fourcc,
+        mut modifier,
+        mut planes,
+        mut fds.items.slice_mut(0u64, 4u64),
+        mut offsets.items.slice_mut(0u64, 4u64),
+        mut pitches.items.slice_mut(0u64, 4u64),
+        mut serial,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+    planck.capture.DmaBuf {
+        fourcc,
+        modifier,
+        width: f.width,
+        height: f.height,
+        planes,
+        fds: [fds[0u64], fds[1u64], fds[2u64], fds[3u64]],
+        offsets: [offsets[0u64], offsets[1u64], offsets[2u64], offsets[3u64]],
+        pitches: [pitches[0u64], pitches[1u64], pitches[2u64], pitches[3u64]],
+        memory: true,
+        serial,
+    }
+}
+
+/// Copies the decoded picture's visible tightly packed NV12 or P010 planes
+/// into `out`.
+pub fn Decoder.readback_yuv(mut d: Decoder, f: DecodedFrame, mut out: std.bytes.Bytes) needs { Native } fails { Error } {
+    d.ensure_open()?
+    let bpp: u64 = if f.format is .P010 { 2u64 } else { 1u64 }
+    let row_y = f.width.to_u64() * bpp
+    let row_c = ((f.width.to_u64() + 1u64) / 2u64) * 2u64 * bpp
+    let rows_c = (f.height.to_u64() + 1u64) / 2u64
+    let need = row_y * f.height.to_u64() + row_c * rows_c
+    out.resize(need, 0u8)
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.readback_yuv(
+        d.handle,
+        f.pool_idx,
+        f.slot,
+        f.width,
+        f.height,
+        mut out.slice_mut(0u64, need),
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+}
+
+/// Converts the decoded YUV picture to BGRA8 (BT.709 limited range) into `out`.
+pub fn Decoder.readback_bgra(mut d: Decoder, f: DecodedFrame, mut out: std.bytes.Bytes) needs { Native } fails { Error } {
+    d.ensure_open()?
+    let need = f.width.to_u64() * f.height.to_u64() * 4u64
+    out.resize(need, 0u8)
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.readback_bgra(
+        d.handle,
+        f.pool_idx,
+        f.slot,
+        f.width,
+        f.height,
+        mut out.slice_mut(0u64, need),
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != 0i32 {
+        fail error_from_shim(rc, err_buf.view_of())
+    }
+}
+
+/// Returns the picture's host-buffer slot to the decoder pool.
+pub fn Decoder.release(mut d: Decoder, f: DecodedFrame) needs { Native } {
+    if d.handle != 0u64 {
+        let _ = Native.release(d.handle, f.pool_idx, f.slot)
+    }
+}
+
+/// Destroys parser, decoder, CUDA context, and unmaps all host buffer pools.
+pub fn Decoder.close(mut d: Decoder) needs { Native } {
+    if d.handle != 0u64 {
+        Native.close(d.handle)
+        d.handle = 0u64
+    }
+}
+
+priv fn Decoder.ensure_open(d: Decoder) fails { Error } {
+    if d.handle == 0u64 {
+        fail Error { kind: .Nvdec, detail: "nvdec: decoder is closed" }
+    }
+}
