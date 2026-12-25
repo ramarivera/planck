@@ -1,0 +1,341 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit and real-testdata tests for `planck.decode_d3d11` covering Media
+/// Foundation GUID/codec/format negotiation, aperture & HRESULT handling,
+/// real HEVC reference-invalidation (`hevc_refinv_640x360.bin`) and 10-bit
+/// AV1 (`av1_640x360.tus`) clips, garbage rejection, surface-pool tracking,
+/// latency/PSNR statistics, and non-Windows stub behavior.
+namespace planck.decode_d3d11
+
+priv fn test_read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+test "Media Foundation GUIDs, codec selection, output negotiation, aperture, and HRESULTs" {
+    let (g_hevc, f_hevc) = codec_subtype(.Hevc)?
+    assert g_hevc == guid_format_hevc() && f_hevc == FOURCC_HEVC
+    let (g_av1, f_av1) = codec_subtype(.Av1)?
+    assert g_av1 == guid_format_av1() && f_av1 == FOURCC_AV1
+
+    // GUID wire layout check (HEVC = 'H','E','V','C' LE -> 0x48,0x45,0x56,0x43)
+    let hevc_bytes = g_hevc.to_bytes_le()
+    assert hevc_bytes.len() == 16u64
+    assert hevc_bytes[0u64] == 0x48u8
+    assert hevc_bytes[1u64] == 0x45u8
+    assert hevc_bytes[2u64] == 0x56u8
+    assert hevc_bytes[3u64] == 0x43u8
+
+    // Matches TestRejectsGarbage in d3d11_windows_test.go: H.264 is unsupported.
+    let h264_unsup = try {
+        let _ = codec_subtype(.H264)?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert h264_unsup
+
+    let pyro_unsup = try {
+        let _ = codec_subtype(.PyroWave)?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert pyro_unsup
+
+    // Output format selection picks whichever NV12 or P010 arrives first.
+    let cands_p010: [Guid; 3] = [guid_media_type_video(), guid_format_p010(), guid_format_nv12()]
+    assert choose_output_format(cands_p010)? == .P010
+    let cands_nv12: [Guid; 2] = [guid_format_nv12(), guid_format_p010()]
+    assert choose_output_format(cands_nv12)? == .Nv12
+    let no_yuv: [Guid; 1] = [guid_media_type_video()]
+    let no_yuv_err = try {
+        let _ = choose_output_format(no_yuv)?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert no_yuv_err
+
+    // Initial input size falls back to 1920x1080 when unhinted.
+    assert initial_input_size(0u32, 0u32) == (1920u32, 1080u32)
+    assert initial_input_size(2560u32, 1440u32) == (2560u32, 1440u32)
+
+    // MF_MT_FRAME_SIZE / MF_MT_FRAME_RATE packing.
+    let packed = pack_mf_pair(1920u32, 1080u32)
+    assert unpack_mf_pair(packed) == (1920u32, 1080u32)
+
+    // MFVideoArea minimum display aperture (offset 0,0; area 1920x1080).
+    let area = std.bytes.Bytes.new()
+    area.push_u32_le(0u32)
+    area.push_u32_le(0u32)
+    area.push_u32_le(1920u32)
+    area.push_u32_le(1080u32)
+    assert parse_min_display_aperture(area.view_of()) == .Some((1920u32, 1080u32))
+    let bad_area: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert parse_min_display_aperture(bad_area) is .None
+
+    // HRESULT classification.
+    assert classify_mf_hresult(HR_OK) == .Ready
+    assert classify_mf_hresult(HR_MF_E_TRANSFORM_NEED_MORE_INPUT) == .NeedMoreInput
+    assert classify_mf_hresult(HR_MF_E_TRANSFORM_STREAM_CHANGE) == .StreamChange
+    assert classify_mf_hresult(HR_MF_E_TRANSFORM_TYPE_NOT_SET) == .StreamChange
+    assert classify_mf_hresult(HR_MF_E_NOTACCEPTING) == .NotAccepting
+    assert classify_mf_hresult(0x80004005u32) == .Failed
+    assert hresult_failed(HR_RPC_E_CHANGED_MODE)
+    assert !hresult_failed(HR_OK)
+}
+
+test "preflight rejects empty access units and truncated VPS garbage" {
+    let empty: [u8; 0] = []
+    let empty_err = try {
+        let _ = preflight_access_unit(.Hevc, empty)?
+        false
+    } catch {
+        Error { kind: .Bitstream, .. } => true
+        Error { .. } => false
+    }
+    assert empty_err
+
+    // Exact truncated VPS byte sequence from TestRejectsGarbage in d3d11_windows_test.go.
+    let trunc_vps: [u8; 8] = [0u8, 0u8, 0u8, 1u8, 0x40u8, 0x01u8, 0xffu8, 0xffu8]
+    let garbage_err = try {
+        let _ = preflight_access_unit(.Hevc, trunc_vps)?
+        false
+    } catch {
+        Error { kind: .Bitstream, .. } => true
+        Error { .. } => false
+    }
+    assert garbage_err
+
+    // Truncated AV1 OBU must also be rejected.
+    let trunc_obu: [u8; 3] = [0x12u8, 0x05u8, 1u8]
+    let av1_err = try {
+        let _ = preflight_access_unit(.Av1, trunc_obu)?
+        false
+    } catch {
+        Error { kind: .Bitstream, .. } => true
+        Error { .. } => false
+    }
+    assert av1_err
+}
+
+test "real upstream HEVC reference-invalidation clip (hevc_refinv_640x360.bin)" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("pkg/decode/vt/testdata/hevc_refinv_640x360.bin")?
+        let raw = data.view_of()
+
+        let validator = HevcRefValidator.new()
+        let pos: u64 = 0u64
+        let frames: u32 = 0u32
+        let saw_frame_23 = false
+
+        while pos + 8u64 <= raw.len() {
+            let frame_idx = test_read_u32_be(raw, pos)
+            let au_len = test_read_u32_be(raw, pos + 4u64).to_u64()
+            assert pos + 8u64 + au_len <= raw.len()
+            let au = raw[pos + 8u64..pos + 8u64 + au_len]
+            pos += 8u64 + au_len
+
+            let pre = preflight_access_unit(.Hevc, au)?
+            if frame_idx == 0u32 {
+                assert pre.is_keyframe
+                assert pre.has_config
+                assert !pre.ten_bit
+                assert pre.width == 640u32 && pre.height == 360u32
+            } else {
+                assert !pre.is_keyframe
+            }
+
+            let info = validator.inspect(au)?
+            assert info.width == 640u32 && info.height == 360u32
+            assert info.missing_refs.len() == 0u64
+            if frame_idx == 23u32 {
+                assert !info.is_idr && !info.is_irap
+                assert info.ref_invalidated
+                for rp in info.ref_pocs {
+                    assert rp <= 19i32
+                }
+                saw_frame_23 = true
+            }
+            frames += 1u32
+        }
+
+        assert pos == raw.len()
+        assert frames == 45u32
+        assert validator.total_frames == 45u32
+        assert validator.idr_frames == 1u32
+        assert validator.ref_invalidated_frames == 1u32
+        assert validator.missing_ref_frames == 0u32
+        assert saw_frame_23
+
+        // Control run mirroring refinvalidate_windows_test.go (invalidate=false):
+        // skipping frame 23 causes frame 24 to reference missing POC 23.
+        let ctl = HevcRefValidator.new()
+        let cpos: u64 = 0u64
+        while cpos + 8u64 <= raw.len() {
+            let frame_idx = test_read_u32_be(raw, cpos)
+            let au_len = test_read_u32_be(raw, cpos + 4u64).to_u64()
+            let au = raw[cpos + 8u64..cpos + 8u64 + au_len]
+            cpos += 8u64 + au_len
+            if frame_idx == 23u32 {
+                continue
+            }
+            let _ = ctl.inspect(au)?
+        }
+        assert ctl.missing_ref_frames > 0u32
+    }
+}
+
+test "real upstream AV1 10-bit clip (av1_640x360.tus)" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("pkg/decode/vt/testdata/av1_640x360.tus")?
+        let raw = data.view_of()
+
+        let pos: u64 = 0u64
+        let tus: u32 = 0u32
+        let saw_seq = false
+
+        while pos + 4u64 <= raw.len() {
+            let tu_len = test_read_u32_be(raw, pos).to_u64()
+            assert pos + 4u64 + tu_len <= raw.len()
+            let tu = raw[pos + 4u64..pos + 4u64 + tu_len]
+            pos += 4u64 + tu_len
+
+            let pre = preflight_access_unit(.Av1, tu)?
+            assert pre.codec == .Av1
+            assert pre.unit_count > 0u32
+            if tus == 0u32 {
+                assert pre.is_keyframe
+                assert pre.has_config
+                assert pre.ten_bit
+                assert pre.width == 640u32 && pre.height == 360u32
+                saw_seq = true
+            }
+            tus += 1u32
+        }
+
+        assert pos == raw.len()
+        assert tus == 10u32
+        assert saw_seq
+    }
+}
+
+test "surface pool lifecycle, exhaustion, late drops, latency stats, and luma PSNR" {
+    let pool = SurfacePool.new(2u32)
+    assert pool.capacity() == 2u32
+    assert pool.in_flight() == 0u32
+    assert !pool.is_exhausted()
+
+    pool.acquire(101u64, 0xaaaau64, 0u32, 1i64)?
+    pool.acquire(102u64, 0xaaaau64, 1u32, 2i64)?
+    assert pool.in_flight() == 2u32
+    assert pool.peak_in_flight() == 2u32
+    assert pool.is_exhausted()
+
+    let exhausted = try {
+        pool.acquire(103u64, 0xaaaau64, 2u32, 3i64)?
+        false
+    } catch {
+        Error { kind: .PoolExhausted, .. } => true
+        Error { .. } => false
+    }
+    assert exhausted
+
+    assert pool.release(101u64)
+    assert !pool.release(101u64) // double release is a safe no-op
+    assert pool.in_flight() == 1u32
+    pool.record_dropped(2u64)
+    assert pool.dropped_late() == 2u64
+    let rem = pool.drain_refs()
+    assert rem.len() == 1u64 && rem[0u64] == 102u64
+    assert pool.in_flight() == 0u32
+
+    // Latency statistics.
+    let stats = LatencyStats.new()
+    stats.record(500000u64)
+    stats.record(1200000u64)
+    stats.record(800000u64)
+    stats.record(2000000u64)
+    stats.record(900000u64)
+    let sum = stats.summarize()
+    assert sum.count == 5u64
+    assert sum.min_ns == 500000u64
+    assert sum.max_ns == 2000000u64
+    assert sum.mean_ns == 1080000u64
+    assert sum.p50_ns == 900000u64
+    assert sum.p95_ns == 1200000u64 || sum.p95_ns == 2000000u64
+
+    // Luma PSNR (8-bit NV12 and 10-bit P010).
+    let ref_y: [u8; 4] = [100u8, 120u8, 140u8, 160u8]
+    let exact_8 = luma_psnr_db(ref_y, ref_y, false)?
+    assert exact_8 > 100.0
+
+    let noisy_8: [u8; 4] = [100u8, 121u8, 140u8, 159u8]
+    let noisy_db = luma_psnr_db(noisy_8, ref_y, false)?
+    assert noisy_db > 45.0 && noisy_db < 55.0
+
+    // P010 exact match: each 8-bit sample `v` placed in MSB byte (`v << 8`).
+    let p010_exact: [u8; 8] = [0u8, 100u8, 0u8, 120u8, 0u8, 140u8, 0u8, 160u8]
+    let p010_db = luma_psnr_db(p010_exact, ref_y, true)?
+    assert p010_db > 100.0
+}
+
+test "platform behavior returns UnsupportedPlatform on non-Windows hosts" {
+    provide { Native } {
+        let null_dev = planck.gpu.Device {
+            adapter: planck.gpu.Adapter.empty(),
+            handle: 0u64,
+        }
+        let null_err = try {
+            let dec = Decoder.open(null_dev, planck.decode.Config { codec: .Hevc })?
+            dec.close()
+            false
+        } catch {
+            Error { kind: .InvalidConfig, .. } => true
+            Error { .. } => false
+        }
+        assert null_err
+
+        let fake_dev = planck.gpu.Device {
+            adapter: planck.gpu.Adapter.empty(),
+            handle: 0x3000u64,
+        }
+        let h264_err = try {
+            let dec = Decoder.open(fake_dev, planck.decode.Config { codec: .H264 })?
+            dec.close()
+            false
+        } catch {
+            Error { kind: .Unsupported, .. } => true
+            Error { .. } => false
+        }
+        assert h264_err
+
+        if !is_windows() {
+            let list_unsup = try {
+                let _ = decoders(.Hevc)?
+                false
+            } catch {
+                Error { kind: .UnsupportedPlatform, .. } => true
+                Error { .. } => false
+            }
+            assert list_unsup
+
+            let open_unsup = try {
+                let dec = Decoder.open(fake_dev, planck.decode.Config { codec: .Hevc })?
+                dec.close()
+                false
+            } catch {
+                Error { kind: .UnsupportedPlatform, .. } => true
+                Error { .. } => false
+            }
+            assert open_unsup
+        }
+    }
+}

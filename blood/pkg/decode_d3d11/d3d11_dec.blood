@@ -1,0 +1,269 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Windows Direct3D 11 / Media Foundation (DXVA) hardware HEVC & AV1 decoder
+/// session (`pkg/decode/d3d11/d3d11_windows.go`).
+namespace planck.decode_d3d11
+
+/// Reports whether this package was compiled and linked with the Windows
+/// D3D11 / Media Foundation shim.
+pub fn is_windows() -> bool needs { Native } {
+    Native.is_windows() != 0i32
+}
+
+/// Lists the friendly names of Media Foundation hardware decoder transforms
+/// registered for `codec`, best first (`Decoders` in `d3d11_windows.go`).
+pub fn decoders(codec: planck.encode.Codec) -> Vec<str> needs { Native } fails { Error } {
+    let (_, fourcc) = codec_subtype(codec)?
+    let names_buf = std.bytes.Bytes.zeroed(4096u64)
+    let names_len = std.ffi.CSize.from_u64(0u64)
+    let count: u32 = 0u32
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+
+    let rc = Native.list_decoders(
+        fourcc,
+        mut names_buf.slice_mut(0u64, 4096u64),
+        mut names_len,
+        mut count,
+        mut hr,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, hr, err_buf.view_of(), "MFTEnumEx")
+    }
+    let n = names_len.to_u64()
+    if n == 0u64 || count == 0u32 {
+        return []
+    }
+    let clamped = if n > 4096u64 { 4096u64 } else { n }
+    let joined = std.text.from_utf8_lossy(names_buf.view_range(0u64, clamped))
+    let out: Vec<str> = []
+    for line in joined.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Live Windows D3D11 / Media Foundation hardware decoder bound to an
+/// `ID3D11Device*`. Decoded pictures stay in GPU texture array slices owned by
+/// the decoder until `Decoder.release`.
+pub linear struct Decoder {
+    priv handle: u64,
+    priv name: str,
+    priv cfg: planck.decode.Config,
+    priv format: planck.capture.Format,
+    priv width: u32,
+    priv height: u32,
+    priv pool: SurfacePool,
+    priv latency: LatencyStats,
+    priv hevc_validator: HevcRefValidator,
+    priv hevc_inspect_skipped: u64,
+}
+
+/// Opens a Media Foundation D3D11-aware hardware decoder for `cfg.codec` on
+/// `dev` (`dev.handle` is an `ID3D11Device*` created with video support).
+pub fn Decoder.open(
+    dev: planck.gpu.Device,
+    cfg: planck.decode.Config,
+) -> Decoder needs { Native } fails { Error } {
+    if dev.handle == 0u64 {
+        fail Error {
+            kind: .InvalidConfig,
+            hresult: 0u32,
+            detail: "d3d11: no device",
+        }
+    }
+    let (_, fourcc) = codec_subtype(cfg.codec)?
+    let (hint_w, hint_h) = initial_input_size(cfg.width, cfg.height)
+
+    let handle: u64 = 0u64
+    let name_buf = std.bytes.Bytes.zeroed(256u64)
+    let out_fmt: u32 = FOURCC_NV12
+    let out_w: u32 = hint_w
+    let out_h: u32 = hint_h
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+
+    let rc = Native.open(
+        dev.handle,
+        fourcc,
+        hint_w,
+        hint_h,
+        cfg.fps,
+        DEFAULT_MAX_WAIT_MS,
+        mut handle,
+        mut name_buf.slice_mut(0u64, 256u64),
+        mut out_fmt,
+        mut out_w,
+        mut out_h,
+        mut hr,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, hr, err_buf.view_of(), "open")
+    }
+
+    let friendly = cstr_buf_to_str(name_buf.view_of(), "D3D11 MFT Decoder")
+    Decoder {
+        handle,
+        name: friendly,
+        cfg,
+        format: format_from_fourcc(out_fmt),
+        width: out_w,
+        height: out_h,
+        pool: SurfacePool.new(16u32),
+        latency: LatencyStats.new(),
+        hevc_validator: HevcRefValidator.new(),
+        hevc_inspect_skipped: 0u64,
+    }
+}
+
+pub fn Decoder.name(d: Decoder) -> str { d.name.clone() }
+pub fn Decoder.config(d: Decoder) -> planck.decode.Config { d.cfg }
+pub fn Decoder.format(d: Decoder) -> planck.capture.Format { d.format }
+pub fn Decoder.width(d: Decoder) -> u32 { d.width }
+pub fn Decoder.height(d: Decoder) -> u32 { d.height }
+pub fn Decoder.dropped(d: Decoder) -> u64 { d.pool.dropped_late() }
+pub fn Decoder.in_flight(d: Decoder) -> u32 { d.pool.in_flight() }
+pub fn Decoder.hevc_inspect_skipped(d: Decoder) -> u64 { d.hevc_inspect_skipped }
+pub fn Decoder.latency_summary(d: Decoder) -> LatencySummary { d.latency.summarize() }
+
+/// Decodes one HEVC Annex B access unit or AV1 temporal unit on the D3D11 GPU.
+/// Performs bitstream preflight first, tracks checked-out `IMFSample` leases
+/// in `SurfacePool`, and records decode latency.
+pub fn Decoder.decode(
+    mut d: Decoder,
+    au: [u8],
+    pts: i64,
+) -> planck.decode.DecodedFrame needs { Native } fails { Error } {
+    let _ = preflight_access_unit(d.cfg.codec, au)?
+    if d.cfg.codec is .Hevc {
+        // Track reference-invalidation stats opportunistically; mid-stream
+        // non-IRAP frames before the first seen SPS/PPS are expected and must
+        // still reach the hardware decoder.
+        try {
+            let _ = d.hevc_validator.inspect(au)?
+        } catch {
+            Error { .. } => {
+                d.hevc_inspect_skipped += 1u64
+            }
+        }
+    }
+    if d.pool.is_exhausted() {
+        fail Error {
+            kind: .PoolExhausted,
+            hresult: HR_MF_E_NOTACCEPTING,
+            detail: "d3d11: decoder surface pool exhausted; release frames before decoding more",
+        }
+    }
+
+    let tex: u64 = 0u64
+    let slice: u32 = 0u32
+    let sample_ref: u64 = 0u64
+    let fmt_fourcc: u32 = FOURCC_NV12
+    let out_w: u32 = 0u32
+    let out_h: u32 = 0u32
+    let out_pts: i64 = 0i64
+    let lat_ns: u64 = 0u64
+    let dropped_delta: u32 = 0u32
+    let hr: u32 = 0u32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+
+    let rc = Native.decode(
+        d.handle,
+        au,
+        pts,
+        mut tex,
+        mut slice,
+        mut sample_ref,
+        mut fmt_fourcc,
+        mut out_w,
+        mut out_h,
+        mut out_pts,
+        mut lat_ns,
+        mut dropped_delta,
+        mut hr,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if dropped_delta > 0u32 {
+        d.pool.record_dropped(dropped_delta.to_u64())
+    }
+    if rc != SHIM_OK {
+        fail shim_error(rc, hr, err_buf.view_of(), "decode")
+    }
+
+    let fmt = format_from_fourcc(fmt_fourcc)
+    d.format = fmt
+    if out_w > 0u32 && out_h > 0u32 {
+        d.width = out_w
+        d.height = out_h
+    }
+    try {
+        d.pool.acquire(sample_ref, tex, slice, out_pts)?
+    } catch {
+        e => {
+            if sample_ref != 0u64 {
+                Native.release_sample(sample_ref)
+            }
+            fail e
+        }
+    }
+    d.latency.record(lat_ns)
+
+    planck.decode.DecodedFrame {
+        surface: tex,
+        slice,
+        pool_idx: 0u32,
+        slot: slice,
+        format: fmt,
+        width: d.width,
+        height: d.height,
+        pts: out_pts,
+        latency_ns: lat_ns,
+        ref_id: sample_ref,
+        finished: true,
+    }
+}
+
+/// Releases a decoded picture's `IMFSample` and returns its texture slice back
+/// to the Media Foundation decoder pool.
+pub fn Decoder.release(mut d: Decoder, frame: planck.decode.DecodedFrame) needs { Native } {
+    if frame.ref_id != 0u64 {
+        if d.pool.release(frame.ref_id) {
+            Native.release_sample(frame.ref_id)
+        }
+    }
+}
+
+/// Flushes and releases the MFT transform, DXGI device manager, and any
+/// remaining active sample leases, consuming `d`.
+pub fn Decoder.close(move d: Decoder) needs { Native } {
+    let Decoder {
+        handle,
+        name,
+        cfg: _,
+        format: _,
+        width: _,
+        height: _,
+        pool,
+        latency,
+        hevc_validator,
+        hevc_inspect_skipped: _,
+    } = move d
+    let _ = name.len()
+    let _ = latency.summarize()
+    let _ = hevc_validator.total_frames
+    let leaked = pool.drain_refs()
+    for sample_ref in leaked {
+        if sample_ref != 0u64 {
+            Native.release_sample(sample_ref)
+        }
+    }
+    if handle != 0u64 {
+        Native.close(handle)
+    }
+}

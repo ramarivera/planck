@@ -1,0 +1,292 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Unit tests for `planck.encode_amf` covering HDR10/BT.709/BT.2020/range
+/// colour mapping, config validation, low-latency CBR property planning,
+/// and cross-platform FFI stub behavior.
+namespace planck.encode_amf
+
+priv fn hevc_cfg(chroma: planck.encode.Chroma, src: planck.capture.Format) -> planck.encode.Config {
+    planck.encode.Config {
+        codec: .Hevc,
+        chroma,
+        source: .Some(src),
+        width: 1920u32,
+        height: 1080u32,
+        fps: 120u32,
+        bitrate_kbps: 30000u32,
+    }
+}
+
+priv fn find_int_prop(props: [IntProp], name: str) -> Option<i64> {
+    for p in props {
+        if p.name == name {
+            return .Some(p.value)
+        }
+    }
+    .None
+}
+
+priv fn find_plan_prop(props: [EncoderProp], name: str) -> Option<PropValue> {
+    for p in props {
+        if p.name == name {
+            return .Some(p.value)
+        }
+    }
+    .None
+}
+
+test "hdr_props matches pkg/encode/amf/color_test.go exactly" {
+    let got = hdr_props(planck.encode.hdr10_color())
+    assert got.len() == 6u64
+    assert find_int_prop(got.view_of(), "HevcInColorProfile") == .Some(2i64)
+    assert find_int_prop(got.view_of(), "HevcOutColorProfile") == .Some(2i64)
+    assert find_int_prop(got.view_of(), "HevcInColorTransferChar") == .Some(16i64)
+    assert find_int_prop(got.view_of(), "HevcOutColorTransferChar") == .Some(16i64)
+    assert find_int_prop(got.view_of(), "HevcInColorPrimaries") == .Some(9i64)
+    assert find_int_prop(got.view_of(), "HevcOutColorPrimaries") == .Some(9i64)
+}
+
+test "bt709, bt2020, bt601 and studio vs full range color mapping" {
+    assert color_profile_for(bt601_color(), .Studio) == COLOR_PROFILE_601
+    assert color_profile_for(bt601_color(), .Full) == COLOR_PROFILE_FULL_601
+    assert color_profile_for(bt709_color(), .Studio) == COLOR_PROFILE_709
+    assert color_profile_for(bt709_color(), .Full) == COLOR_PROFILE_FULL_709
+    assert color_profile_for(bt2020_sdr_color(), .Studio) == COLOR_PROFILE_2020
+    assert color_profile_for(bt2020_sdr_color(), .Full) == COLOR_PROFILE_FULL_2020
+    assert color_profile_for(planck.encode.hdr10_color(), .Studio) == COLOR_PROFILE_2020
+    assert color_profile_for(planck.encode.hdr10_color(), .Full) == COLOR_PROFILE_FULL_2020
+
+    assert ColorRange.Studio.nominal_range_prop() == NOMINAL_RANGE_STUDIO
+    assert ColorRange.Full.nominal_range_prop() == NOMINAL_RANGE_FULL
+
+    let sdr_studio = color_props(bt709_color(), .Studio)
+    assert sdr_studio.len() == 6u64
+    assert find_int_prop(sdr_studio.view_of(), "HevcInColorProfile") == .Some(COLOR_PROFILE_709)
+    assert find_int_prop(sdr_studio.view_of(), "HevcInColorPrimaries") == .Some(1i64)
+    assert find_int_prop(sdr_studio.view_of(), "HevcInColorTransferChar") == .Some(1i64)
+    assert find_int_prop(sdr_studio.view_of(), "HevcNominalRange") is .None
+
+    let sdr_full = color_props(bt709_color(), .Full)
+    assert sdr_full.len() == 7u64
+    assert find_int_prop(sdr_full.view_of(), "HevcOutColorProfile") == .Some(COLOR_PROFILE_FULL_709)
+    assert find_int_prop(sdr_full.view_of(), "HevcNominalRange") == .Some(NOMINAL_RANGE_FULL)
+}
+
+test "component names, surface formats, version formatting, and backend info" {
+    let (h264_comp, h264_pfx) = component_name(.H264)?
+    assert h264_comp == "AMFVideoEncoderVCE_AVC" && h264_pfx == ""
+    let (hevc_comp, hevc_pfx) = component_name(.Hevc)?
+    assert hevc_comp == "AMFVideoEncoderHW_HEVC" && hevc_pfx == "Hevc"
+    let (av1_comp, av1_pfx) = component_name(.Av1)?
+    assert av1_comp == "AMFVideoEncoderHW_AV1" && av1_pfx == "Av1"
+
+    let pyro_err = try {
+        let _ = component_name(.PyroWave)?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert pyro_err
+
+    assert surface_format(.Bgra8)? == SURFACE_BGRA
+    assert surface_format(.Nv12)? == SURFACE_NV12
+    assert surface_format(.P010)? == SURFACE_P010
+    assert surface_format(.Rgb10A2)? == SURFACE_R10G10B10A2
+
+    let fp16_err = try {
+        let _ = surface_format(.Rgba16F)?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert fp16_err
+
+    // AMF 1.5.3.0 packed as (1<<48)|(5<<32)|(3<<16)|0
+    let packed: u64 = (1u64 << 48u64) | (5u64 << 32u64) | (3u64 << 16u64) | 42u64
+    assert format_amf_version(packed) == "1.5.3.42"
+    assert is_keyframe_output_type(OUTPUT_DATA_IDR)
+    assert is_keyframe_output_type(OUTPUT_DATA_I)
+    assert !is_keyframe_output_type(2i64)
+
+    let info = backend_info()
+    assert info.name == "AMF"
+    assert info.vendor == planck.gpu.Vendor.amd()
+}
+
+test "config validation accepts valid HEVC configs and refuses unsupported features" {
+    validate_config(hevc_cfg(.Nv12, .Bgra8))?
+    validate_config(hevc_cfg(.Nv12, .Nv12))?
+    validate_config(hevc_cfg(.P010, .P010))?
+    validate_config(hevc_cfg(.P010, .Rgb10A2))?
+
+    let slices_cfg = hevc_cfg(.Nv12, .Bgra8)
+    slices_cfg.slices = 4i32
+    validate_config(slices_cfg)?
+
+    let hdr_cfg = hevc_cfg(.P010, .P010)
+    hdr_cfg.hdr10 = true
+    validate_config(hdr_cfg)?
+
+    // Matches TestRefuses444 in amf_windows_test.go.
+    let err_444 = try {
+        validate_config(hevc_cfg(.Yuv444, .Bgra8))?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert err_444
+
+    // Non-HEVC codec refused.
+    let h264_cfg = hevc_cfg(.Nv12, .Bgra8)
+    h264_cfg.codec = .H264
+    let err_h264 = try {
+        validate_config(h264_cfg)?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert err_h264
+
+    // Intra refresh refused.
+    let ir_cfg = hevc_cfg(.Nv12, .Bgra8)
+    ir_cfg.intra_refresh_period = 60i32
+    let err_ir = try {
+        validate_config(ir_cfg)?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert err_ir
+
+    // Sub-frame output refused.
+    let sf_cfg = hevc_cfg(.Nv12, .Bgra8)
+    sf_cfg.slices = 4i32
+    sf_cfg.sub_frame = true
+    let err_sf = try {
+        validate_config(sf_cfg)?
+        false
+    } catch {
+        Error { kind: .Unsupported, .. } => true
+        Error { .. } => false
+    }
+    assert err_sf
+
+    // HDR10 on 8-bit NV12 refused.
+    let bad_hdr = hevc_cfg(.Nv12, .Bgra8)
+    bad_hdr.hdr10 = true
+    let err_hdr = try {
+        validate_config(bad_hdr)?
+        false
+    } catch {
+        Error { kind: .InvalidConfig, .. } => true
+        Error { .. } => false
+    }
+    assert err_hdr
+}
+
+test "build_encoder_plan maps low-latency CBR, slices, split-frame, and HDR10 properties" {
+    let base_cfg = hevc_cfg(.Nv12, .Bgra8)
+    let p_sdr = build_encoder_plan(base_cfg, .Studio)?
+    assert p_sdr.component == "AMFVideoEncoderHW_HEVC"
+    assert p_sdr.surface_format == SURFACE_BGRA
+    assert p_sdr.profile == PROFILE_MAIN
+    assert p_sdr.bit_depth == 8i64
+    assert p_sdr.slices == 1u32
+    assert !p_sdr.split_frame
+    assert p_sdr.rate.target_bps == 30000000i64
+    assert p_sdr.rate.peak_bps == 30000000i64
+    assert p_sdr.rate.vbv_buffer_bits == 250000i64
+    assert p_sdr.props.len() == 17u64
+    assert find_plan_prop(p_sdr.props.view_of(), "HevcUsage") == .Some(.Int64(1i64))
+    assert find_plan_prop(p_sdr.props.view_of(), "HevcRateControlMethod") == .Some(.Int64(3i64))
+    assert find_plan_prop(p_sdr.props.view_of(), "HevcHeaderInsertionMode") == .Some(.Int64(2i64))
+    assert find_plan_prop(p_sdr.props.view_of(), "HevcMaxNumRefFrames") == .Some(.Int64(1i64))
+    assert find_plan_prop(p_sdr.props.view_of(), "HevcQueryTimeout") == .Some(.Int64(50i64))
+    assert find_plan_prop(p_sdr.props.view_of(), "LowLatencyInternal") == .Some(.Bool(true))
+    assert find_plan_prop(p_sdr.props.view_of(), "HevcQualityPreset") == .Some(.Int64(10i64))
+    assert find_plan_prop(p_sdr.props.view_of(), "HevcSlicesPerFrame") is .None
+
+    // 10-bit P010 HDR10 + 4 slices + full range + 1440p split-frame auto
+    let hdr_cfg = planck.encode.Config {
+        codec: .Hevc,
+        chroma: .P010,
+        source: .Some(.P010),
+        width: 2560u32,
+        height: 1440u32,
+        fps: 120u32,
+        bitrate_kbps: 40000u32,
+        slices: 4i32,
+        split: .On,
+        hdr10: true,
+    }
+    let p_hdr = build_encoder_plan(hdr_cfg, .Full)?
+    assert p_hdr.profile == PROFILE_MAIN_10
+    assert p_hdr.bit_depth == 10i64
+    assert p_hdr.slices == 4u32
+    assert p_hdr.split_frame
+    assert p_hdr.props.len() == 25u64 // 17 base + 1 slices + 6 HDR10 + 1 nominal range
+    assert find_plan_prop(p_hdr.props.view_of(), "HevcSlicesPerFrame") == .Some(.Int64(4i64))
+    assert find_plan_prop(p_hdr.props.view_of(), "HevcInColorProfile") == .Some(.Int64(2i64))
+    assert find_plan_prop(p_hdr.props.view_of(), "HevcOutColorTransferChar") == .Some(.Int64(16i64))
+    assert find_plan_prop(p_hdr.props.view_of(), "HevcNominalRange") == .Some(.Int64(1i64))
+}
+
+test "platform behavior returns UnsupportedPlatform on non-Windows hosts" {
+    provide { Native } {
+        // Null device rejected before FFI on every OS.
+        let null_probe = try {
+            let _ = probe(0u64)?
+            false
+        } catch {
+            Error { kind: .InvalidConfig, .. } => true
+            Error { .. } => false
+        }
+        assert null_probe
+
+        let null_open = try {
+            let e = Encoder.open(0u64, planck.gpu.Adapter.empty(), hevc_cfg(.Nv12, .Bgra8))?
+            e.close()
+            false
+        } catch {
+            Error { kind: .InvalidConfig, .. } => true
+            Error { .. } => false
+        }
+        assert null_open
+
+        if !is_windows() {
+            let ver_unsup = try {
+                let _ = version()?
+                false
+            } catch {
+                Error { kind: .UnsupportedPlatform, .. } => true
+                Error { .. } => false
+            }
+            assert ver_unsup
+
+            let probe_unsup = try {
+                let _ = probe(0x1000u64)?
+                false
+            } catch {
+                Error { kind: .UnsupportedPlatform, .. } => true
+                Error { .. } => false
+            }
+            assert probe_unsup
+
+            let open_unsup = try {
+                let e = Encoder.open(0x1000u64, planck.gpu.Adapter.empty(), hevc_cfg(.Nv12, .Bgra8))?
+                e.close()
+                false
+            } catch {
+                Error { kind: .UnsupportedPlatform, .. } => true
+                Error { .. } => false
+            }
+            assert open_unsup
+        }
+    }
+}

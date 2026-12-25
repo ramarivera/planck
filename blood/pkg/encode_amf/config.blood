@@ -1,0 +1,281 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Pure-Blood AMF encoder config validation, component/format mapping, CBR
+/// rate/VBV computation, and HEVC low-latency property plan builder.
+namespace planck.encode_amf
+
+/// AMF surface format enum (`AMF_SURFACE_FORMAT` in `Surface.h`).
+pub const SURFACE_NV12: i32 = 1i32
+pub const SURFACE_BGRA: i32 = 3i32
+pub const SURFACE_P010: i32 = 10i32
+pub const SURFACE_R10G10B10A2: i32 = 13i32
+
+/// AMF HEVC encoder property enum values (`VideoEncoderHEVC.h`).
+pub const USAGE_ULTRA_LOW_LATENCY: i64 = 1i64
+pub const PROFILE_MAIN: i64 = 1i64
+pub const PROFILE_MAIN_10: i64 = 2i64
+pub const RATE_CONTROL_CBR: i64 = 3i64
+pub const HEADER_INSERTION_IDR_ALIGNED: i64 = 2i64
+pub const QUALITY_PRESET_SPEED: i64 = 10i64
+pub const DEFAULT_QUERY_TIMEOUT_MS: i64 = 50i64
+pub const PICTURE_TYPE_IDR: i64 = 2i64
+pub const OUTPUT_DATA_IDR: i64 = 0i64
+pub const OUTPUT_DATA_I: i64 = 1i64
+
+/// AMF codec probe selectors passed across FFI.
+pub const CODEC_ID_H264: u32 = 1u32
+pub const CODEC_ID_HEVC: u32 = 2u32
+pub const CODEC_ID_AV1: u32 = 3u32
+
+/// Returns `(component_id, property_prefix)` for `codec` (exact parity with
+/// `componentName` in `pkg/encode/amf/amf_windows.go`).
+pub fn component_name(codec: planck.encode.Codec) -> (str, str) fails { Error } {
+    match codec {
+        .Hevc => ("AMFVideoEncoderHW_HEVC", "Hevc")
+        .Av1 => ("AMFVideoEncoderHW_AV1", "Av1")
+        .H264 => ("AMFVideoEncoderVCE_AVC", "")
+        .PyroWave => fail Error {
+            kind: .Unsupported,
+            code: 0i32,
+            detail: "amf: codec ${codec.label()} is not supported by AMF",
+        }
+    }
+}
+
+/// Maps a Planck capture surface format to `AMF_SURFACE_FORMAT`.
+pub fn surface_format(src: planck.capture.Format) -> i32 fails { Error } {
+    match src {
+        .Bgra8 => SURFACE_BGRA
+        .Nv12 => SURFACE_NV12
+        .P010 => SURFACE_P010
+        .Rgb10A2 => SURFACE_R10G10B10A2
+        .Rgba16F => fail Error {
+            kind: .Unsupported,
+            code: 0i32,
+            detail: "amf: unsupported source surface format ${src.label()}",
+        }
+    }
+}
+
+/// Validates `cfg` against both Planck's global encoder invariants and AMF's
+/// backend constraints (matches `Open` in `pkg/encode/amf/amf_windows.go`).
+pub fn validate_config(cfg: planck.encode.Config) fails { Error } {
+    let _ = try {
+        cfg.validate()?
+    } catch {
+        planck.encode.Error { kind, detail } => fail Error {
+            kind: if kind is .Unsupported { .Unsupported } else { .InvalidConfig },
+            code: 0i32,
+            detail,
+        }
+    }
+    if !(cfg.codec is .Hevc) {
+        fail Error {
+            kind: .Unsupported,
+            code: 0i32,
+            detail: "amf: Planck drives AMF HEVC only (got ${cfg.codec.label()})",
+        }
+    }
+    if cfg.chroma.is_full() {
+        fail Error {
+            kind: .Unsupported,
+            code: 0i32,
+            detail: "amf: AMF has no 4:4:4 encode",
+        }
+    }
+    if cfg.intra_refresh_period > 0i32 || cfg.sub_frame {
+        fail Error {
+            kind: .Unsupported,
+            code: 0i32,
+            detail: "amf: AMF intra refresh and sub-frame output are unsupported",
+        }
+    }
+    let .Some(src) = cfg.source else {
+        fail Error {
+            kind: .InvalidConfig,
+            code: 0i32,
+            detail: "amf: source format is required",
+        }
+    }
+    let _ = surface_format(src)?
+}
+
+/// CBR bitrate and single-frame VBV parameters derived from `bitrate_kbps` and `fps`.
+@derive(Copy, Eq, Show)
+pub struct RateParams {
+    pub target_bps: i64,
+    pub peak_bps: i64,
+    pub vbv_buffer_bits: i64,
+}
+
+/// Computes AMF CBR target/peak bitrate (bit/s) and 1-frame VBV buffer size.
+pub fn compute_rate_params(bitrate_kbps: u32, fps: u32) -> RateParams fails { Error } {
+    if bitrate_kbps == 0u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            code: 0i32,
+            detail: "amf: bitrate must be positive",
+        }
+    }
+    if fps == 0u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            code: 0i32,
+            detail: "amf: fps must be positive",
+        }
+    }
+    let bps = bitrate_kbps.to_i64() * 1000i64
+    let vbv = bps / fps.to_i64()
+    RateParams {
+        target_bps: bps,
+        peak_bps: bps,
+        vbv_buffer_bits: if vbv > 0i64 { vbv } else { 1i64 },
+    }
+}
+
+/// Typed AMF property value used by `EncoderPlan`.
+@derive(Copy, Eq, Show)
+pub enum PropValue {
+    Int64(i64),
+    Bool(bool),
+    Size { width: u32, height: u32 },
+    Rate { num: u32, den: u32 },
+}
+
+/// One named AMF encoder property in the initialization plan.
+@derive(Eq, Show)
+pub struct EncoderProp {
+    pub name: str,
+    pub value: PropValue,
+}
+
+/// Full pure-Blood encoder initialization plan matching `amf_windows.go:Open`.
+@derive(Eq, Show)
+pub struct EncoderPlan {
+    pub component: str,
+    pub surface_format: i32,
+    pub profile: i64,
+    pub bit_depth: i64,
+    pub rate: RateParams,
+    pub slices: u32,
+    pub split_frame: bool,
+    pub hdr10: bool,
+    pub color_range: ColorRange,
+    pub props: Vec<EncoderProp>,
+}
+
+/// Validates `cfg` and constructs the complete AMF property list for HEVC
+/// ultra-low-latency CBR encoding.
+pub fn build_encoder_plan(cfg: planck.encode.Config, range: ColorRange) -> EncoderPlan fails { Error } {
+    validate_config(cfg)?
+    let .Some(src) = cfg.source else {
+        fail Error { kind: .InvalidConfig, code: 0i32, detail: "amf: source format is required" }
+    }
+    let fmt = surface_format(src)?
+    let (comp, _) = component_name(cfg.codec)?
+    let rate = compute_rate_params(cfg.bitrate_kbps, cfg.fps)?
+    let profile: i64 = if cfg.chroma.is_ten_bit() { PROFILE_MAIN_10 } else { PROFILE_MAIN }
+    let bit_depth: i64 = if cfg.chroma.is_ten_bit() { 10i64 } else { 8i64 }
+    let slices: u32 = if cfg.slices > 1i32 { cfg.slices.to_u32() } else { 1u32 }
+
+    let props: Vec<EncoderProp> = [
+        EncoderProp { name: "HevcUsage", value: .Int64(USAGE_ULTRA_LOW_LATENCY) },
+        EncoderProp { name: "HevcFrameSize", value: .Size { width: cfg.width, height: cfg.height } },
+        EncoderProp { name: "HevcFrameRate", value: .Rate { num: cfg.fps, den: 1u32 } },
+        EncoderProp { name: "HevcProfile", value: .Int64(profile) },
+        EncoderProp { name: "HevcColorBitDepth", value: .Int64(bit_depth) },
+        EncoderProp { name: "HevcRateControlMethod", value: .Int64(RATE_CONTROL_CBR) },
+        EncoderProp { name: "HevcTargetBitrate", value: .Int64(rate.target_bps) },
+        EncoderProp { name: "HevcPeakBitrate", value: .Int64(rate.peak_bps) },
+        EncoderProp { name: "HevcVBVBufferSize", value: .Int64(rate.vbv_buffer_bits) },
+        EncoderProp { name: "HevcGOPSize", value: .Int64(0i64) },
+        EncoderProp { name: "HevcGOPSPerIDR", value: .Int64(0i64) },
+        EncoderProp { name: "HevcHeaderInsertionMode", value: .Int64(HEADER_INSERTION_IDR_ALIGNED) },
+        EncoderProp { name: "HevcMaxNumRefFrames", value: .Int64(1i64) },
+        EncoderProp { name: "HevcQueryTimeout", value: .Int64(DEFAULT_QUERY_TIMEOUT_MS) },
+        EncoderProp { name: "HevcInputQueueSize", value: .Int64(1i64) },
+        EncoderProp { name: "LowLatencyInternal", value: .Bool(true) },
+        EncoderProp { name: "HevcQualityPreset", value: .Int64(QUALITY_PRESET_SPEED) },
+    ]
+    if slices > 1u32 {
+        props.push(EncoderProp { name: "HevcSlicesPerFrame", value: .Int64(slices.to_i64()) })
+    }
+    if cfg.hdr10 {
+        for p in hdr_props(planck.encode.hdr10_color()) {
+            props.push(EncoderProp { name: p.name.clone(), value: .Int64(p.value) })
+        }
+    }
+    if range.is_full() {
+        props.push(EncoderProp { name: "HevcNominalRange", value: .Int64(NOMINAL_RANGE_FULL) })
+    }
+
+    EncoderPlan {
+        component: comp,
+        surface_format: fmt,
+        profile,
+        bit_depth,
+        rate,
+        slices,
+        split_frame: cfg.split_frame(),
+        hdr10: cfg.hdr10,
+        color_range: range,
+        props,
+    }
+}
+
+/// Formats an AMF 64-bit packed version (`AMF_MAKE_FULL_VERSION`) as
+/// `major.minor.release.build`.
+pub fn format_amf_version(packed: u64) -> str {
+    let major = packed >> 48u64
+    let minor = (packed >> 32u64) & 0xffffu64
+    let release = (packed >> 16u64) & 0xffffu64
+    let build = packed & 0xffffu64
+    "$major.$minor.$release.$build"
+}
+
+/// Reports whether an AMF `HevcOutputDataType` value indicates a keyframe (IDR or I).
+pub fn is_keyframe_output_type(output_type: i64) -> bool {
+    output_type == OUTPUT_DATA_IDR || output_type == OUTPUT_DATA_I
+}
+
+/// Per-frame AMF `SubmitInput` / `QueryOutput` stage timings (`Encoder.Stages`).
+@derive(Copy, Eq, Show)
+pub struct StageTimings {
+    pub submit_ns: i64,
+    pub query_ns: i64,
+    pub tries: u32,
+}
+
+/// Capabilities reported by one AMF encoder component during `probe`.
+@derive(Eq, Show)
+pub struct CodecCaps {
+    pub codec: planck.encode.Codec,
+    pub acceleration: i32,
+    pub max_bitrate: i64,
+    pub max_profile: i64,
+    pub streams: i64,
+    pub hw_instances: i64,
+    pub max_throughput_mb: i64,
+    pub slice_output: bool,
+    pub min_width: i32,
+    pub max_width: i32,
+    pub min_height: i32,
+    pub max_height: i32,
+    pub input_formats: Vec<i32>,
+    pub err: str,
+}
+
+/// Registration metadata matching `pkg/encode/amf/register_windows.go`.
+@derive(Eq, Show)
+pub struct BackendInfo {
+    pub name: str,
+    pub vendor: planck.gpu.Vendor,
+}
+
+pub fn backend_info() -> BackendInfo {
+    BackendInfo {
+        name: "AMF",
+        vendor: planck.gpu.Vendor.amd(),
+    }
+}
