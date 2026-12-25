@@ -1,0 +1,507 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Apple VideoToolbox hardware H.264 and HEVC (8-bit NV12 / 10-bit P010 HDR10)
+/// encoder (`pkg/encode/vt/vt_darwin.go`).
+namespace planck.encode_vt
+
+// ============================================================================
+// Codec, Chroma, Pixel Formats & Config
+// ============================================================================
+
+/// Video codec FourCCs for VideoToolbox.
+pub const FOURCC_H264: u32 = 0x61766331u32 // 'avc1'
+pub const FOURCC_HEVC: u32 = 0x68766331u32 // 'hvc1'
+pub const FOURCC_AV1: u32 = 0x61763031u32  // 'av01'
+
+/// CoreVideo pixel format FourCCs accepted by VideoToolbox.
+pub const PIXEL_BGRA: u32 = 0x42475241u32 // 'BGRA'
+pub const PIXEL_420V: u32 = 0x34323076u32 // '420v' NV12 video range
+pub const PIXEL_X420: u32 = 0x78343230u32 // 'x420' 10-bit 4:2:0 P010 video range
+pub const PIXEL_L10R: u32 = 0x6c313072u32 // 'l10r' ARGB 2:10:10:10 little-endian
+
+/// Video codec supported by `planck.encode_vt`.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    H264,
+    Hevc,
+}
+
+pub fn Codec.label(c: Codec) -> str {
+    match c {
+        .H264 => "H.264"
+        .Hevc => "HEVC"
+    }
+}
+
+pub fn Codec.fourcc(c: Codec) -> u32 {
+    match c {
+        .H264 => FOURCC_H264
+        .Hevc => FOURCC_HEVC
+    }
+}
+
+/// Coded chroma layout supported by Apple silicon VideoToolbox encoders.
+/// (4:4:4 is refused: Apple silicon exposes 4:2:0 only for low-latency H.264/HEVC.)
+@derive(Copy, Eq, Show)
+pub enum Chroma {
+    Nv12,
+    P010,
+}
+
+pub fn Chroma.label(c: Chroma) -> str {
+    match c {
+        .Nv12 => "NV12"
+        .P010 => "P010"
+    }
+}
+
+pub fn Chroma.is_ten_bit(c: Chroma) -> bool {
+    c is .P010
+}
+
+/// VideoToolbox hardware encoder session configuration.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub codec: Codec,
+    pub chroma: Chroma,
+    pub source: planck.capture.Format,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub hdr10: bool = false,
+    pub intra_refresh_period: u32 = 0u32,
+    pub slices: u32 = 1u32,
+    pub sub_frame: bool = false,
+    /// When true (default), converts VideoToolbox's length-prefixed AVCC/HVCC
+    /// payload (plus parameter sets on keyframes) into Annex B.
+    pub output_annex_b: bool = true,
+    /// Attempts `kVTVideoEncoderSpecification_EnableLowLatencyRateControl`
+    /// first, falling back cleanly if the Mac's encoder rejects it.
+    pub low_latency_rate_control: bool = true,
+}
+
+/// Validates encoder parameters before calling VideoToolbox (matching Go
+/// `pkg/encode/encode.go` and `pkg/encode/vt/vt_darwin.go`).
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.width == 0u32 || c.height == 0u32 || (c.width % 2u32) != 0u32 || (c.height % 2u32) != 0u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vt-enc: size ${c.width}x${c.height} must be positive and even",
+        }
+    }
+    if c.fps == 0u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vt-enc: fps must be positive",
+        }
+    }
+    if c.bitrate_kbps == 0u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vt-enc: bitrate must be positive",
+        }
+    }
+    if !c.chroma.is_ten_bit() && (c.source is .P010) {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vt-enc: P010 source cannot feed 8-bit NV12 encode",
+        }
+    }
+    if (c.codec is .H264) && c.chroma.is_ten_bit() {
+        fail Error {
+            kind: .Unsupported,
+            status: 0i32,
+            detail: "vt-enc: 10-bit H.264 is unsupported on VideoToolbox",
+        }
+    }
+    if c.hdr10 && (!c.chroma.is_ten_bit() || (c.codec is .H264)) {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vt-enc: HDR10 requires 10-bit P010 HEVC",
+        }
+    }
+    if c.intra_refresh_period > 0u32 || c.sub_frame || c.slices > 1u32 {
+        fail Error {
+            kind: .Unsupported,
+            status: 0i32,
+            detail: "vt-enc: VideoToolbox does not support intra refresh, multi-slice, or sub-frame output",
+        }
+    }
+}
+
+/// Capabilities reported for an opened VideoToolbox encoder.
+@derive(Show)
+pub struct Caps {
+    pub adapter: planck.gpu.Adapter,
+    pub supports_h264_nv12: bool,
+    pub supports_hevc_nv12: bool,
+    pub supports_hevc_p010: bool,
+    pub low_latency_rate_control: bool,
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+/// Metadata for one encoded frame written into a reusable `Bytes` buffer.
+@derive(Copy, Eq, Show)
+pub struct PacketMeta {
+    pub bytes_written: u64,
+    pub keyframe: bool,
+    pub pts: i64,
+    pub done_ns: i64,
+}
+
+/// Owned encoded access unit.
+pub struct Packet {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub pts: i64,
+    pub done_ns: i64,
+}
+
+/// Reports whether this host is macOS (Darwin).
+pub fn is_darwin() -> bool needs { Native } {
+    Native.is_darwin() != 0i32
+}
+
+/// Reports whether Apple VideoToolbox hardware encode is available for `codec`.
+pub fn hardware_encode_supported(codec: Codec) -> bool needs { Native } {
+    Native.hw_encode_supported(codec.fourcc()) != 0i32
+}
+
+/// Reports whether Apple VideoToolbox hardware decode is available for `codec`.
+pub fn hardware_decode_supported(codec: Codec) -> bool needs { Native } {
+    Native.hw_decode_supported(codec.fourcc()) != 0i32
+}
+
+// ============================================================================
+// Linear IOSurface-Backed CVPixelBuffer Helper
+// ============================================================================
+
+/// Linear handle to an IOSurface-backed `CVPixelBufferRef` (mirrors Go
+/// `vt.NewPixelBuffer` and `vt.FillPixelBuffer`).
+pub linear struct PixelBuffer {
+    priv raw_pb: u64,
+    priv raw_surface: u64,
+    priv width: u32,
+    priv height: u32,
+    priv pixel_format: u32,
+}
+
+/// Allocates an IOSurface-backed `CVPixelBuffer`.
+pub fn PixelBuffer.create(width: u32, height: u32, pixel_format: u32) -> PixelBuffer needs { Native } fails { Error } {
+    if width == 0u32 || height == 0u32 || (width % 2u32) != 0u32 || (height % 2u32) != 0u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vt-enc: pixel buffer size ${width}x${height} must be positive and even",
+        }
+    }
+    let pb: u64 = 0u64
+    let surf: u64 = 0u64
+    let status: i32 = 0i32
+    let rc = Native.pixel_buffer_create(width, height, pixel_format, mut pb, mut surf, mut status)
+    if rc != SHIM_OK {
+        let empty: [u8; 0] = []
+        fail shim_error(rc, status, empty, "CVPixelBufferCreate")
+    }
+    PixelBuffer {
+        raw_pb: pb,
+        raw_surface: surf,
+        width,
+        height,
+        pixel_format,
+    }
+}
+
+/// Copies tightly packed planes into the `CVPixelBuffer`, row by row.
+/// For single-plane formats (`PIXEL_BGRA`, `PIXEL_L10R`), pass an empty `plane1`.
+pub fn PixelBuffer.fill_packed(
+    pb: PixelBuffer,
+    plane0: [u8],
+    row_bytes0: u32,
+    plane1: [u8],
+    row_bytes1: u32,
+) needs { Native } fails { Error } {
+    let status: i32 = 0i32
+    let rc = Native.pixel_buffer_fill(pb.raw_pb, plane0, row_bytes0, plane1, row_bytes1, mut status)
+    if rc != SHIM_OK {
+        let empty: [u8; 0] = []
+        fail shim_error(rc, status, empty, "FillPixelBuffer")
+    }
+}
+
+pub fn PixelBuffer.raw(pb: PixelBuffer) -> u64 { pb.raw_pb }
+pub fn PixelBuffer.io_surface(pb: PixelBuffer) -> u64 { pb.raw_surface }
+pub fn PixelBuffer.width(pb: PixelBuffer) -> u32 { pb.width }
+pub fn PixelBuffer.height(pb: PixelBuffer) -> u32 { pb.height }
+pub fn PixelBuffer.pixel_format(pb: PixelBuffer) -> u32 { pb.pixel_format }
+
+/// Consumes and releases the underlying `CVPixelBufferRef`.
+pub fn PixelBuffer.close(move pb: PixelBuffer) needs { Native } {
+    let raw = pb.raw_pb
+    let PixelBuffer { raw_pb: _, raw_surface: _, width: _, height: _, pixel_format: _ } = move pb
+    if raw != 0u64 {
+        Native.pixel_buffer_release(raw)
+    }
+}
+
+// ============================================================================
+// Linear VideoToolbox Hardware Encoder
+// ============================================================================
+
+/// Live Apple VideoToolbox hardware compression session (`VTCompressionSessionRef`).
+pub linear struct Encoder {
+    priv handle: u64,
+    priv cfg: Config,
+    priv low_latency: bool,
+    priv frame_index: i64,
+    priv force_idr_next: bool,
+    priv last_done_ns: i64,
+    priv scratch_ps: std.bytes.Bytes,
+    priv scratch_payload: std.bytes.Bytes,
+}
+
+/// Opens a low-latency real-time VideoToolbox H.264 or HEVC compression session.
+pub fn Encoder.open(cfg: Config) -> Encoder needs { Native } fails { Error } {
+    cfg.validate()?
+    let handle: u64 = 0u64
+    let got_ll: u32 = 0u32
+    let status: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.open(
+        cfg.codec.fourcc(),
+        cfg.width,
+        cfg.height,
+        cfg.fps,
+        cfg.bitrate_kbps,
+        if cfg.chroma.is_ten_bit() { 1u32 } else { 0u32 },
+        if cfg.hdr10 { 1u32 } else { 0u32 },
+        if cfg.low_latency_rate_control { 1u32 } else { 0u32 },
+        mut got_ll,
+        mut handle,
+        mut status,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, status, err_buf.view_of(), "open")
+    }
+    Encoder {
+        handle,
+        cfg,
+        low_latency: got_ll != 0u32,
+        frame_index: 0i64,
+        force_idr_next: false,
+        last_done_ns: 0i64,
+        scratch_ps: std.bytes.Bytes.with_capacity(1024u64),
+        scratch_payload: std.bytes.Bytes.with_capacity(262144u64),
+    }
+}
+
+pub fn Encoder.config(e: Encoder) -> Config { e.cfg }
+pub fn Encoder.low_latency(e: Encoder) -> bool { e.low_latency }
+pub fn Encoder.last_done_ns(e: Encoder) -> i64 { e.last_done_ns }
+
+pub fn Encoder.caps(e: Encoder) -> Caps {
+    Caps {
+        adapter: planck.gpu.Adapter {
+            luid: planck.gpu.Luid.zero(),
+            vendor: planck.gpu.Vendor.apple(),
+            device_id: 0u32,
+            name: "Apple GPU",
+            vram_bytes: 0u64,
+            software: false,
+        },
+        supports_h264_nv12: true,
+        supports_hevc_nv12: true,
+        supports_hevc_p010: true,
+        low_latency_rate_control: e.low_latency,
+        max_width: 8192u32,
+        max_height: 4320u32,
+    }
+}
+
+/// Schedules the next encoded picture to be an IDR keyframe carrying parameter sets.
+pub fn Encoder.force_idr(mut e: Encoder) {
+    e.force_idr_next = true
+}
+
+/// Updates target average bitrate dynamically on the live compression session.
+pub fn Encoder.set_bitrate(mut e: Encoder, kbps: u32) needs { Native } fails { Error } {
+    if kbps == 0u32 {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vt-enc: bitrate must be positive",
+        }
+    }
+    let status: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = Native.set_bitrate(e.handle, kbps, mut status, mut err_buf.slice_mut(0u64, 512u64))
+    if rc != SHIM_OK {
+        fail shim_error(rc, status, err_buf.view_of(), "set_bitrate")
+    }
+    e.cfg.bitrate_kbps = kbps
+}
+
+/// Zero-copy encodes a `CVPixelBufferRef` directly into reusable buffer `out`.
+pub fn Encoder.encode_pixel_buffer_into(
+    mut e: Encoder,
+    pixel_buffer: u64,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.encode_surface_into(pixel_buffer, false, force_key, mut out)?
+}
+
+/// Zero-copy encodes an `IOSurfaceRef` (such as `planck.capture.Frame.surface`
+/// from `planck.capture_darwin`) directly into reusable buffer `out`.
+pub fn Encoder.encode_iosurface_into(
+    mut e: Encoder,
+    io_surface: u64,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.encode_surface_into(io_surface, true, force_key, mut out)?
+}
+
+/// Convenience wrapper returning an owned `Packet` for a `CVPixelBufferRef`.
+pub fn Encoder.encode_pixel_buffer(
+    mut e: Encoder,
+    pixel_buffer: u64,
+    force_key: bool,
+) -> Packet needs { Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let meta = e.encode_pixel_buffer_into(pixel_buffer, force_key, mut out)?
+    Packet {
+        data: std.bytes.Bytes.into_vec(move out),
+        keyframe: meta.keyframe,
+        pts: meta.pts,
+        done_ns: meta.done_ns,
+    }
+}
+
+/// Convenience wrapper returning an owned `Packet` for an `IOSurfaceRef`.
+pub fn Encoder.encode_iosurface(
+    mut e: Encoder,
+    io_surface: u64,
+    force_key: bool,
+) -> Packet needs { Native } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let meta = e.encode_iosurface_into(io_surface, force_key, mut out)?
+    Packet {
+        data: std.bytes.Bytes.into_vec(move out),
+        keyframe: meta.keyframe,
+        pts: meta.pts,
+        done_ns: meta.done_ns,
+    }
+}
+
+priv fn Encoder.encode_surface_into(
+    mut e: Encoder,
+    surface_handle: u64,
+    is_iosurface: bool,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    if surface_handle == 0u64 {
+        fail Error {
+            kind: .InvalidConfig,
+            status: 0i32,
+            detail: "vt-enc: null input surface handle",
+        }
+    }
+    let pts = e.frame_index
+    e.frame_index += 1i64
+    let want_key = force_key || e.force_idr_next || pts == 0i64
+    e.force_idr_next = false
+
+    let keyframe_u32: u32 = 0u32
+    let done_ns: i64 = 0i64
+    let payload_len = std.ffi.CSize.from_u64(0u64)
+    let ps_len = std.ffi.CSize.from_u64(0u64)
+    let status: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+
+    let rc = Native.encode_surface(
+        e.handle,
+        surface_handle,
+        if is_iosurface { 1u32 } else { 0u32 },
+        pts,
+        if want_key { 1u32 } else { 0u32 },
+        mut keyframe_u32,
+        mut done_ns,
+        mut payload_len,
+        mut ps_len,
+        mut status,
+        mut err_buf.slice_mut(0u64, 512u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, status, err_buf.view_of(), "encode")
+    }
+
+    let plen = payload_len.to_u64()
+    let pslen = ps_len.to_u64()
+    e.scratch_ps.resize(pslen, 0u8)
+    e.scratch_payload.resize(plen, 0u8)
+
+    let crc = Native.copy_output(
+        e.handle,
+        mut e.scratch_ps.slice_mut(0u64, pslen),
+        mut e.scratch_payload.slice_mut(0u64, plen),
+    )
+    if crc != SHIM_OK {
+        let empty: [u8; 0] = []
+        fail shim_error(crc, 0i32, empty, "copy_output")
+    }
+
+    let is_key = keyframe_u32 != 0u32
+    if e.cfg.output_annex_b {
+        let ps_view: [u8] = if is_key {
+            e.scratch_ps.view_range(0u64, pslen)
+        } else {
+            e.scratch_ps.view_range(0u64, 0u64)
+        }
+        let _ = assemble_annex_b_access_unit(
+            ps_view,
+            e.scratch_payload.view_range(0u64, plen),
+            mut out,
+        )?
+    } else {
+        out.clear()
+        out.push_bytes(e.scratch_payload.view_range(0u64, plen))
+    }
+
+    e.last_done_ns = done_ns
+    PacketMeta {
+        bytes_written: out.len(),
+        keyframe: is_key,
+        pts,
+        done_ns,
+    }
+}
+
+/// Invalidates and releases the `VTCompressionSessionRef`, consuming `e`.
+pub fn Encoder.close(move e: Encoder) needs { Native } {
+    let Encoder {
+        handle,
+        cfg: _,
+        low_latency: _,
+        frame_index: _,
+        force_idr_next: _,
+        last_done_ns: _,
+        scratch_ps,
+        scratch_payload,
+    } = move e
+    let _ = scratch_ps.len()
+    let _ = scratch_payload.len()
+    if handle != 0u64 {
+        Native.close(handle)
+    }
+}
