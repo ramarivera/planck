@@ -1,0 +1,412 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// macOS `CGEvent` keyboard and mouse injection + HID modifier/drag/click/wheel
+/// state machine (`pkg/input/inject_darwin.go`).
+namespace planck.darwin_io
+
+// Quartz `CGEventType` constants matching `pkg/input/inject_darwin.go`.
+pub const CG_EV_LEFT_DOWN: u32 = 1u32
+pub const CG_EV_LEFT_UP: u32 = 2u32
+pub const CG_EV_RIGHT_DOWN: u32 = 3u32
+pub const CG_EV_RIGHT_UP: u32 = 4u32
+pub const CG_EV_MOVED: u32 = 5u32
+pub const CG_EV_LEFT_DRAGGED: u32 = 6u32
+pub const CG_EV_RIGHT_DRAGGED: u32 = 7u32
+pub const CG_EV_OTHER_DOWN: u32 = 25u32
+pub const CG_EV_OTHER_UP: u32 = 26u32
+pub const CG_EV_OTHER_DRAGGED: u32 = 27u32
+
+// Quartz `CGMouseButton` constants.
+pub const CG_BUTTON_LEFT: u32 = 0u32
+pub const CG_BUTTON_RIGHT: u32 = 1u32
+pub const CG_BUTTON_CENTER: u32 = 2u32
+pub const CG_BUTTON_X1: u32 = 3u32
+pub const CG_BUTTON_X2: u32 = 4u32
+
+// Quartz `CGEventField` constants used by the Objective-C shim.
+pub const CG_FIELD_MOUSE_CLICK_STATE: u32 = 1u32
+pub const CG_FIELD_MOUSE_DELTA_X: u32 = 4u32
+pub const CG_FIELD_MOUSE_DELTA_Y: u32 = 5u32
+pub const CG_FIELD_KEYBOARD_AUTOREPEAT: u32 = 8u32
+pub const CG_FIELD_SOURCE_USER_DATA: u32 = 42u32
+
+// Quartz `CGEventFlags` generic + device-side NX_* modifier bits.
+pub const CG_FLAG_SHIFT: u64 = 0x00020000u64
+pub const CG_FLAG_CONTROL: u64 = 0x00040000u64
+pub const CG_FLAG_ALTERNATE: u64 = 0x00080000u64
+pub const CG_FLAG_COMMAND: u64 = 0x00100000u64
+
+pub const NX_DEV_LCTL: u64 = 0x0001u64
+pub const NX_DEV_LSHIFT: u64 = 0x0002u64
+pub const NX_DEV_RSHIFT: u64 = 0x0004u64
+pub const NX_DEV_LCMD: u64 = 0x0008u64
+pub const NX_DEV_RCMD: u64 = 0x0010u64
+pub const NX_DEV_LALT: u64 = 0x0020u64
+pub const NX_DEV_RALT: u64 = 0x0040u64
+pub const NX_DEV_RCTL: u64 = 0x2000u64
+
+/// Maps USB HID boot-report modifier bits to Quartz `CGEventFlags` including
+/// left/right device-side bits (`NX_DEVICEL*KEYMASK`), matching `TestMacFlags`.
+pub fn mac_flags(mods: u8) -> u64 {
+    let f: u64 = 0u64
+    if (mods & planck.input.MOD_LEFT_CONTROL) != 0u8 {
+        f |= CG_FLAG_CONTROL | NX_DEV_LCTL
+    }
+    if (mods & planck.input.MOD_RIGHT_CONTROL) != 0u8 {
+        f |= CG_FLAG_CONTROL | NX_DEV_RCTL
+    }
+    if (mods & planck.input.MOD_LEFT_SHIFT) != 0u8 {
+        f |= CG_FLAG_SHIFT | NX_DEV_LSHIFT
+    }
+    if (mods & planck.input.MOD_RIGHT_SHIFT) != 0u8 {
+        f |= CG_FLAG_SHIFT | NX_DEV_RSHIFT
+    }
+    if (mods & planck.input.MOD_LEFT_GUI) != 0u8 {
+        f |= CG_FLAG_COMMAND | NX_DEV_LCMD
+    }
+    if (mods & planck.input.MOD_RIGHT_GUI) != 0u8 {
+        f |= CG_FLAG_COMMAND | NX_DEV_RCMD
+    }
+    if (mods & planck.input.MOD_LEFT_ALT) != 0u8 {
+        f |= CG_FLAG_ALTERNATE | NX_DEV_LALT
+    }
+    if (mods & planck.input.MOD_RIGHT_ALT) != 0u8 {
+        f |= CG_FLAG_ALTERNATE | NX_DEV_RALT
+    }
+    f
+}
+
+/// Floating-point display bounds in Quartz global display coordinates.
+@derive(Copy, Eq, Show)
+pub struct CgRect {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub w: f64 = 0.0,
+    pub h: f64 = 0.0,
+}
+
+/// Floating-point pointer location in Quartz global display coordinates.
+@derive(Copy, Eq, Show)
+pub struct CgPoint {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+}
+
+/// Concrete Quartz event emitted by `CgInjectorState` for a `planck.input.Event`.
+@derive(Copy, Eq, Show)
+pub enum CgAction {
+    None,
+    Key {
+        mac_keycode: u16,
+        down: bool,
+        flags: u64,
+        is_repeat: bool,
+    },
+    Mouse {
+        ev_type: u32,
+        x: f64,
+        y: f64,
+        button: u32,
+        click_state: i64,
+        dx: i64,
+        dy: i64,
+    },
+    Scroll {
+        wheel1_y: i32,
+        wheel2_x: i32,
+    },
+}
+
+/// Pure-Blood host-injection state machine mirroring `cgInjector` in
+/// `pkg/input/inject_darwin.go`: tracks held mouse buttons (for drag event
+/// selection), multi-click count, sub-detent scroll remainders, and software
+/// key repeat (since `CGEventPost` does not auto-repeat held keys).
+@derive(Eq, Show)
+pub struct CgInjectorState {
+    pub held: [bool; 6],
+    pub clicks: planck.input.ClickTracker,
+    pub last_click_count: i64,
+    pub wheel_x: planck.input.WheelAccum,
+    pub wheel_y: planck.input.WheelAccum,
+    pub repeat: planck.input.KeyRepeat,
+}
+
+pub fn CgInjectorState.new() -> CgInjectorState {
+    CgInjectorState {
+        held: [false; 6],
+        clicks: planck.input.ClickTracker.new(),
+        last_click_count: 0i64,
+        wheel_x: planck.input.WheelAccum {},
+        wheel_y: planck.input.WheelAccum {},
+        repeat: planck.input.KeyRepeat.new(0u64, 0u64),
+    }
+}
+
+/// Selects the Quartz move/drag event type and active button based on which
+/// mouse buttons are currently held (`Left > Right > Middle > X1 > X2 > Moved`).
+pub fn CgInjectorState.move_type(s: CgInjectorState) -> (u32, u32) {
+    if s.held[1u64] {
+        return (CG_EV_LEFT_DRAGGED, CG_BUTTON_LEFT)
+    }
+    if s.held[2u64] {
+        return (CG_EV_RIGHT_DRAGGED, CG_BUTTON_RIGHT)
+    }
+    if s.held[3u64] {
+        return (CG_EV_OTHER_DRAGGED, CG_BUTTON_CENTER)
+    }
+    if s.held[4u64] {
+        return (CG_EV_OTHER_DRAGGED, CG_BUTTON_X1)
+    }
+    if s.held[5u64] {
+        return (CG_EV_OTHER_DRAGGED, CG_BUTTON_X2)
+    }
+    (CG_EV_MOVED, CG_BUTTON_LEFT)
+}
+
+/// Translates `ev` into a `CgAction` given main display `bounds`, current
+/// pointer `cursor`, and monotonic `now_ns`, updating held-button, click,
+/// scroll-accumulator, and key-repeat state.
+pub fn CgInjectorState.plan_event(
+    mut s: CgInjectorState,
+    ev: planck.input.Event,
+    bounds: CgRect,
+    cursor: CgPoint,
+    now_ns: u64,
+) -> CgAction fails { Error } {
+    match ev.kind {
+        .Key => {
+            let k = ev.key
+            let .Some(code) = planck.input.mac_from_hid(k.usage) else {
+                s.repeat.on_event(k, now_ns, false)
+                fail Error.Unsupported { detail: "input: unsupported HID usage ${k.usage}" }
+            }
+            s.repeat.on_event(k, now_ns, true)
+            .Key {
+                mac_keycode: code,
+                down: k.pressed,
+                flags: mac_flags(k.modifiers),
+                is_repeat: false,
+            }
+        },
+        .MouseMoveAbs => {
+            let x = planck.input.scale_abs(ev.mouse_abs.x, bounds.x, bounds.w)
+            let y = planck.input.scale_abs(ev.mouse_abs.y, bounds.y, bounds.h)
+            let (ev_type, button) = s.move_type()
+            .Mouse { ev_type, x, y, button, click_state: 0i64, dx: 0i64, dy: 0i64 }
+        },
+        .MouseMoveRel => {
+            let nx = cursor.x + ev.mouse_rel.dx.to_f64()
+            let ny = cursor.y + ev.mouse_rel.dy.to_f64()
+            let max_x = if bounds.w > 1.0 { bounds.x + bounds.w - 1.0 } else { bounds.x }
+            let max_y = if bounds.h > 1.0 { bounds.y + bounds.h - 1.0 } else { bounds.y }
+            let x = planck.input.clamp_f64(nx, bounds.x, max_x)
+            let y = planck.input.clamp_f64(ny, bounds.y, max_y)
+            let (ev_type, button) = s.move_type()
+            .Mouse {
+                ev_type,
+                x,
+                y,
+                button,
+                click_state: 0i64,
+                dx: ev.mouse_rel.dx.to_i64(),
+                dy: ev.mouse_rel.dy.to_i64(),
+            }
+        },
+        .MouseButton => {
+            let mb = ev.button
+            let (ev_type, button, idx) = match mb.button {
+                .Left => (if mb.pressed { CG_EV_LEFT_DOWN } else { CG_EV_LEFT_UP }, CG_BUTTON_LEFT, 1u64),
+                .Right => (if mb.pressed { CG_EV_RIGHT_DOWN } else { CG_EV_RIGHT_UP }, CG_BUTTON_RIGHT, 2u64),
+                .Middle => (if mb.pressed { CG_EV_OTHER_DOWN } else { CG_EV_OTHER_UP }, CG_BUTTON_CENTER, 3u64),
+                .X1 => (if mb.pressed { CG_EV_OTHER_DOWN } else { CG_EV_OTHER_UP }, CG_BUTTON_X1, 4u64),
+                .X2 => (if mb.pressed { CG_EV_OTHER_DOWN } else { CG_EV_OTHER_UP }, CG_BUTTON_X2, 5u64),
+                .Unknown(_) => return .None,
+            }
+            s.held[idx] = mb.pressed
+            let click_state = if mb.pressed {
+                let c = s.clicks.press(mb.button, now_ns, cursor.x, cursor.y)
+                s.last_click_count = c
+                c
+            } else {
+                s.last_click_count
+            }
+            .Mouse {
+                ev_type,
+                x: cursor.x,
+                y: cursor.y,
+                button,
+                click_state,
+                dx: 0i64,
+                dy: 0i64,
+            }
+        },
+        .MouseWheel => {
+            let wy = s.wheel_y.lines(ev.wheel.dy)
+            // Quartz wheel2 scrolls left on positive values, opposite to Planck +X right.
+            let wx = -s.wheel_x.lines(ev.wheel.dx)
+            if wy == 0i32 && wx == 0i32 {
+                return .None
+            }
+            .Scroll { wheel1_y: wy, wheel2_x: wx }
+        },
+        .Gamepad | .Rumble => {
+            fail Error.Unsupported { detail: "input: virtual gamepads are not supported on macOS" }
+        },
+        .Unknown(_) => .None,
+    }
+}
+
+/// Polls software key repeat at `now_ns`, returning a repeat `CgAction.Key` if due.
+pub fn CgInjectorState.poll_repeat(mut s: CgInjectorState, now_ns: u64) -> CgAction {
+    let .Some(k) = s.repeat.poll(now_ns) else {
+        return .None
+    }
+    let .Some(code) = planck.input.mac_from_hid(k.usage) else {
+        s.repeat.stop()
+        return .None
+    }
+    .Key {
+        mac_keycode: code,
+        down: true,
+        flags: mac_flags(k.modifiers),
+        is_repeat: true,
+    }
+}
+
+/// Queries `AXIsProcessTrusted()` on macOS.
+pub fn ax_is_process_trusted() -> bool needs { Native } fails { Error } {
+    let trusted: u32 = 0u32
+    let rc = Native.input_is_trusted(mut trusted)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "input_is_trusted", [])
+    }
+    trusted != 0u32
+}
+
+/// Reads the main display bounds via `CGDisplayBounds(CGMainDisplayID())`.
+pub fn main_display_bounds() -> CgRect needs { Native } fails { Error } {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.input_main_display_bounds(mut x, mut y, mut w, mut h, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_rc(rc, "input_main_display_bounds", err_buf.view_of())
+    }
+    CgRect { x, y, w, h }
+}
+
+/// Reads the current pointer location via `CGEventGetLocation(CGEventCreate(NULL))`.
+pub fn cursor_location() -> CgPoint needs { Native } fails { Error } {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.input_cursor_location(mut x, mut y, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_rc(rc, "input_cursor_location", err_buf.view_of())
+    }
+    CgPoint { x, y }
+}
+
+/// Linear macOS `CGEvent` input injector (`CGEventSourceRef` + `CgInjectorState`).
+pub linear struct CgInjector {
+    priv ptr: std.ffi.MutPtr<u8>,
+    pub state: CgInjectorState,
+}
+
+/// Opens a macOS `CGEvent` injector. Fails with `Error.NotTrusted` when the
+/// process lacks Accessibility permission (`AXIsProcessTrusted() == false`).
+pub fn CgInjector.open() -> CgInjector needs { Native } fails { Error } {
+    let err_code: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let .Some(ptr) = Native.input_open(mut err_code, mut err_buf.slice_mut(0u64, 256u64)) else {
+        fail error_from_rc(err_code, "input_open", err_buf.view_of())
+    }
+    CgInjector {
+        ptr,
+        state: CgInjectorState.new(),
+    }
+}
+
+priv fn dispatch_cg_action(ptr: std.ffi.MutPtr<u8>, action: CgAction) needs { Native } fails { Error } {
+    let marker = planck.input.INJECT_MARKER.to_i64()
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    match action {
+        .None => {},
+        .Key { mac_keycode, down, flags, is_repeat } => {
+            let rc = Native.input_post_key(
+                ptr,
+                mac_keycode,
+                if down { 1u32 } else { 0u32 },
+                flags,
+                if is_repeat { 1u32 } else { 0u32 },
+                marker,
+                mut err_buf.slice_mut(0u64, 256u64),
+            )
+            if rc != RC_OK {
+                fail error_from_rc(rc, "input_post_key", err_buf.view_of())
+            }
+        },
+        .Mouse { ev_type, x, y, button, click_state, dx, dy } => {
+            let rc = Native.input_post_mouse(
+                ptr,
+                ev_type,
+                x,
+                y,
+                button,
+                click_state,
+                dx,
+                dy,
+                marker,
+                mut err_buf.slice_mut(0u64, 256u64),
+            )
+            if rc != RC_OK {
+                fail error_from_rc(rc, "input_post_mouse", err_buf.view_of())
+            }
+        },
+        .Scroll { wheel1_y, wheel2_x } => {
+            let rc = Native.input_post_scroll(
+                ptr,
+                wheel1_y,
+                wheel2_x,
+                marker,
+                mut err_buf.slice_mut(0u64, 256u64),
+            )
+            if rc != RC_OK {
+                fail error_from_rc(rc, "input_post_scroll", err_buf.view_of())
+            }
+        },
+    }
+}
+
+/// Injects one `planck.input.Event` into macOS using Quartz `CGEventPost`.
+pub fn CgInjector.inject(mut inj: CgInjector, ev: planck.input.Event, now_ns: u64) needs { Native } fails { Error } {
+    let bounds = if ev.kind is .MouseMoveAbs | .MouseMoveRel {
+        main_display_bounds()?
+    } else {
+        CgRect {}
+    }
+    let cursor = if ev.kind is .MouseMoveRel | .MouseButton {
+        cursor_location()?
+    } else {
+        CgPoint {}
+    }
+    let action = inj.state.plan_event(ev, bounds, cursor, now_ns)?
+    dispatch_cg_action(inj.ptr, action)?
+}
+
+/// Fires any due software key-repeat event at `now_ns`.
+pub fn CgInjector.tick_repeat(mut inj: CgInjector, now_ns: u64) -> bool needs { Native } fails { Error } {
+    let action = inj.state.poll_repeat(now_ns)
+    if action is .None {
+        return false
+    }
+    dispatch_cg_action(inj.ptr, action)?
+    true
+}
+
+pub fn CgInjector.close(move inj: CgInjector) needs { Native } {
+    let CgInjector { ptr, .. } = move inj
+    Native.input_close(ptr)
+}

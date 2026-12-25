@@ -1,0 +1,522 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+
+/// macOS `CAMetalLayer` / `IOSurface` zero-copy direct-to-display presenter,
+/// HDR10 EDR metadata (`CAEDRMetadata`), Metal HUD overlay submission, and
+/// Core Animation refresh-timing bridge (`pkg/player/present_darwin.go`,
+/// `player_direct_darwin_test.go`, `pacing_darwin_test.go`).
+namespace planck.darwin_io
+
+/// Default 120 Hz ProMotion refresh period in nanoseconds (`8.333 ms`).
+pub const REFRESH_120HZ_NS: i64 = 1_000_000_000i64 / 120i64
+
+/// Configuration for opening a macOS `CAMetalLayer` direct/composited presenter.
+@derive(Copy, Eq, Show)
+pub struct PresentConfig {
+    /// Native `NSWindow*` handle (`0` rejected by macOS presenter).
+    pub ns_window: u64 = 0u64,
+    /// When `true`, starts in composited mode so AppKit UI overlays sit above the layer.
+    pub composite: bool = true,
+    /// Requests a 10-bit (`BGR10A2` / `RGBA16Float`) drawable required for HDR10/EDR.
+    pub drawable_10bit: bool = false,
+    /// Enables BT.2020 PQ (`kCGColorSpaceITUR_2100_PQ`) + `CAEDRMetadata` HDR10 output.
+    pub hdr10: bool = false,
+}
+
+/// HDR10 static mastering & content light level metadata passed to `CAEDRMetadata`.
+@derive(Copy, Eq, Show)
+pub struct Hdr10Metadata {
+    pub enabled: bool = false,
+    pub min_nits: f32 = 0.0001f32,
+    pub max_nits: f32 = 1000.0f32,
+    pub max_cll: f32 = 1000.0f32,
+    pub max_fall: f32 = 400.0f32,
+}
+
+/// Validates that HDR10 mode is only requested on a 10-bit drawable.
+pub fn validate_hdr10_config(cfg: PresentConfig) fails { Error } {
+    if cfg.hdr10 && !cfg.drawable_10bit {
+        fail Error.HdrNeeds10Bit
+    }
+}
+
+/// Validates and normalizes HDR10 luminance metadata before passing it to `CAEDRMetadata`.
+pub fn validate_hdr10_metadata(meta: Hdr10Metadata) -> Hdr10Metadata fails { Error } {
+    if !meta.enabled {
+        return Hdr10Metadata {
+            enabled: false,
+            min_nits: 0.0f32,
+            max_nits: 0.0f32,
+            max_cll: 0.0f32,
+            max_fall: 0.0f32,
+        }
+    }
+    if meta.min_nits < 0.0f32 || meta.max_nits <= 0.0f32 || meta.min_nits > meta.max_nits {
+        fail Error.InvalidArg { detail: "present: invalid HDR10 mastering luminance range" }
+    }
+    if meta.max_cll < 0.0f32 || meta.max_fall < 0.0f32 {
+        fail Error.InvalidArg { detail: "present: negative HDR10 content light level" }
+    }
+    meta
+}
+
+/// Validates RGBA8 glyph atlas pixel slice dimensions (`w * h * 4` bytes).
+pub fn validate_overlay_atlas(pix: [u8], w: u32, h: u32) fails { Error } {
+    if w == 0u32 || h == 0u32 {
+        if pix.is_empty() {
+            return
+        }
+        fail Error.InvalidArg { detail: "present: non-empty overlay atlas with zero dimension" }
+    }
+    let want = w.to_u64() * h.to_u64() * 4u64
+    if pix.len() != want {
+        fail Error.InvalidArg { detail: "present: overlay atlas size ${pix.len()} != ${w}x${h}x4 ($want)" }
+    }
+}
+
+/// Converts a `planck.player.OverlayRect` into the 52-byte C-ABI `COverlayRect`.
+@inline
+pub fn overlay_rect_to_c(r: planck.player.OverlayRect) -> COverlayRect {
+    COverlayRect {
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
+        radius: r.radius,
+        r: r.color[0u64],
+        g: r.color[1u64],
+        b: r.color[2u64],
+        a: r.color[3u64],
+        u0: r.uv[0u64],
+        v0: r.uv[1u64],
+        u1: r.uv[2u64],
+        v1: r.uv[3u64],
+    }
+}
+
+/// Packs a slice of `planck.player.OverlayRect` quads into C-ABI `COverlayRect` structs.
+pub fn overlay_rects_to_c(rects: [planck.player.OverlayRect]) -> Vec<COverlayRect> {
+    let out: Vec<COverlayRect> = Vec.with_capacity(rects.len())
+    for r in rects {
+        out.push(overlay_rect_to_c(r))
+    }
+    out
+}
+
+/// Submission timestamps returned immediately when presenting one `IOSurface`.
+@derive(Copy, Eq, Show)
+pub struct PresentTiming {
+    pub tag: i64 = 0i64,
+    pub submitted_ns: i64 = 0i64,
+    pub encoded_ns: i64 = 0i64,
+}
+
+/// Core Animation `addPresentedHandler:` + `addCompletedHandler:` telemetry for
+/// one displayed picture, matching `gpusurface.OnPresentedGPU`.
+@derive(Copy, Eq, Show)
+pub struct PresentedEvent {
+    pub tag: i64 = 0i64,
+    pub submitted_ns: i64 = 0i64,
+    pub gpu_done_ns: i64 = 0i64,
+    pub presented_ns: i64 = 0i64,
+}
+
+pub fn presented_event_from_c(ev: CPresentEvent) -> PresentedEvent {
+    PresentedEvent {
+        tag: ev.tag,
+        submitted_ns: ev.submitted_ns,
+        gpu_done_ns: ev.gpu_done_ns,
+        presented_ns: ev.presented_ns,
+    }
+}
+
+/// Elapsed nanoseconds from `present_iosurface` submission to glass presentation.
+@inline
+pub fn PresentedEvent.present_to_glass_ns(ev: PresentedEvent) -> i64 {
+    if ev.presented_ns > ev.submitted_ns {
+        ev.presented_ns - ev.submitted_ns
+    } else {
+        0i64
+    }
+}
+
+/// Elapsed nanoseconds from submission to Metal command buffer GPU completion.
+@inline
+pub fn PresentedEvent.gpu_duration_ns(ev: PresentedEvent) -> i64 {
+    if ev.gpu_done_ns > ev.submitted_ns {
+        ev.gpu_done_ns - ev.submitted_ns
+    } else {
+        0i64
+    }
+}
+
+/// Current display geometry, refresh period, and presentation mode snapshot.
+@derive(Copy, Eq, Show)
+pub struct PresentInfo {
+    pub screen_width: u32 = 0u32,
+    pub screen_height: u32 = 0u32,
+    pub refresh_period_ns: i64 = 0i64,
+    pub is_direct: bool = false,
+    pub is_hdr10: bool = false,
+}
+
+/// Computes the direct-mode present-to-glass p50 upper bound in milliseconds
+/// for a display running at `hz` (`1000 / hz / 2 + 1.0`, matching
+/// `pkg/player/player_direct_darwin_test.go`).
+pub fn direct_glass_limit_ms(hz: f64) -> f64 {
+    if hz <= 0.0 {
+        return 0.0
+    }
+    1000.0 / hz / 2.0 + 1.0
+}
+
+/// Deterministic summary of a simulated 120 Hz pacing run, mirroring `pacingRun`
+/// in `pkg/player/pacing_darwin_test.go`.
+@derive(Copy, Eq, Show)
+pub struct PacingRunSummary {
+    pub superseded: i64 = 0i64,
+    pub hidden: i64 = 0i64,
+    pub repeats: i64 = 0i64,
+    pub shown: i64 = 0i64,
+    pub mean_latency_ns: i64 = 0i64,
+}
+
+/// Total judder events (`superseded + hidden + repeats`).
+@inline
+pub fn PacingRunSummary.judder(s: PacingRunSummary) -> i64 {
+    s.superseded + s.hidden + s.repeats
+}
+
+/// Pure-Blood deterministic simulator of a 120 Hz Core Animation display with
+/// latch deadline, verifying that `Pacing.Smooth` driven by `VsyncState` removes
+/// refresh-boundary judder compared to `Pacing.LowestLatency` (port of
+/// `TestSmoothPacingRemovesJudder` in `pkg/player/pacing_darwin_test.go`).
+pub fn simulate_darwin_pacing(
+    mode: planck.player.Pacing,
+    jitter_ns: i64,
+    frames: i64,
+) -> PacingRunSummary {
+    let period = REFRESH_120HZ_NS
+    let latch: i64 = 1_500_000i64
+    let origin: i64 = 1_000_000_000i64
+    let base = origin + 3i64 * period - latch
+
+    let vsync = planck.player.VsyncState.new()
+    vsync.set_nominal(period)
+
+    let state: u64 = 0x9E3779B97F4A7C15u64
+    let arrived: Vec<i64> = Vec.with_capacity(frames.to_u64())
+    for i in 0i64..frames {
+        // Deterministic LCG jitter in [-jitter_ns, +jitter_ns).
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let span = (2i64 * jitter_ns).to_u64()
+        let off = if span > 0u64 { ((state >> 16u64) % span).to_i64() - jitter_ns } else { 0i64 }
+        arrived.push(base + i * period + off)
+    }
+
+    let refreshes: Vec<i64> = Vec.with_capacity(frames.to_u64())
+    let superseded: i64 = 0i64
+    let sum_latency: i64 = 0i64
+    let shown: i64 = 0i64
+    let half = frames / 2i64
+
+    // Pending presented event queue sorted by presented_ns: (tag, presented_ns).
+    let pending_tags: Vec<i64> = []
+    let pending_ats: Vec<i64> = []
+    let pending_idx: u64 = 0u64
+
+    let last_target_refresh: i64 = 0i64
+    for i in 0i64..frames {
+        let now = arrived[i.to_u64()]
+        // Deliver any Core Animation presented callbacks that reached glass by `now`.
+        while pending_idx < pending_ats.len() && pending_ats[pending_idx] <= now {
+            vsync.observe(pending_tags[pending_idx], pending_ats[pending_idx])
+            pending_idx += 1u64
+        }
+
+        let present_at = now
+        if mode == .Smooth {
+            let (start_ns, target_refresh, locked) = vsync.deadline(now)
+            if locked {
+                let effective_refresh = if target_refresh <= last_target_refresh {
+                    last_target_refresh + period
+                } else {
+                    target_refresh
+                }
+                let effective_start = effective_refresh - vsync.lead
+                if effective_start > now {
+                    // Hold until the refresh lead window opens; catch up if >1 refresh late.
+                    present_at = effective_start
+                }
+                vsync.aim(i, effective_refresh)
+                last_target_refresh = effective_refresh
+            }
+        }
+
+        // Core Animation latches on the first refresh at least `latch` after `present_at`.
+        let k = (present_at + latch - origin) / period + 1i64
+        let landed = origin + k * period
+        pending_tags.push(i)
+        pending_ats.push(landed)
+
+        if i >= half {
+            refreshes.push(landed)
+            sum_latency += landed - now
+            shown += 1i64
+        }
+    }
+
+    // Drain remaining callbacks cleanly.
+    while pending_idx < pending_ats.len() {
+        vsync.observe(pending_tags[pending_idx], pending_ats[pending_idx])
+        pending_idx += 1u64
+    }
+
+    // Insertion-sort `refreshes` (already nearly sorted).
+    for idx in 1u64..refreshes.len() {
+        let key = refreshes[idx]
+        let j = idx
+        while j > 0u64 && refreshes[j - 1u64] > key {
+            refreshes[j] = refreshes[j - 1u64]
+            j -= 1u64
+        }
+        refreshes[j] = key
+    }
+
+    let unique: Vec<i64> = Vec.with_capacity(refreshes.len())
+    for r in refreshes {
+        if unique.is_empty() || unique[unique.len() - 1u64] != r {
+            unique.push(r)
+        }
+    }
+    let hidden = shown - unique.len().to_i64()
+    let repeats: i64 = 0i64
+    for idx in 1u64..unique.len() {
+        let gap = (unique[idx] - unique[idx - 1u64]) / period - 1i64
+        if gap > 0i64 {
+            repeats += gap
+        }
+    }
+    let denom = if shown > 0i64 { shown } else { 1i64 }
+    PacingRunSummary {
+        superseded,
+        hidden,
+        repeats,
+        shown,
+        mean_latency_ns: sum_latency / denom,
+    }
+}
+
+/// Linear macOS `CAMetalLayer` + `IOSurface` zero-copy presenter handle.
+pub linear struct MetalPresenter {
+    priv ptr: std.ffi.MutPtr<u8>,
+    pub drawable_10bit: bool,
+    pub hdr10: bool,
+    pub direct: bool,
+}
+
+/// Opens a `CAMetalLayer` presenter bound to `cfg.ns_window`.
+pub fn MetalPresenter.open(cfg: PresentConfig) -> MetalPresenter needs { Native } fails { Error } {
+    validate_hdr10_config(cfg)?
+    let err_code: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let .Some(ptr) = Native.present_open(
+        cfg.ns_window,
+        if cfg.composite { 1u32 } else { 0u32 },
+        if cfg.drawable_10bit { 1u32 } else { 0u32 },
+        if cfg.hdr10 { 1u32 } else { 0u32 },
+        mut err_code,
+        mut err_buf.slice_mut(0u64, 256u64),
+    ) else {
+        fail error_from_rc(err_code, "present_open", err_buf.view_of())
+    }
+    MetalPresenter {
+        ptr,
+        drawable_10bit: cfg.drawable_10bit,
+        hdr10: cfg.hdr10,
+        direct: !cfg.composite,
+    }
+}
+
+/// Returns the presenter's underlying `(id<MTLDevice>, id<MTLCommandQueue>)`
+/// pointers so `MetalPyroDecoder` can decode on the exact same device and queue
+/// with zero cross-queue fence overhead.
+pub fn MetalPresenter.device_handles(p: MetalPresenter) -> (u64, u64) needs { Native } fails { Error } {
+    let dev: u64 = 0u64
+    let queue: u64 = 0u64
+    let rc = Native.present_device_handles(p.ptr, mut dev, mut queue)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "present_device_handles", [])
+    }
+    (dev, queue)
+}
+
+pub fn MetalPresenter.resize(p: MetalPresenter, width: u32, height: u32) needs { Native } fails { Error } {
+    if width == 0u32 || height == 0u32 {
+        fail Error.InvalidArg { detail: "present: resize dimensions must be non-zero" }
+    }
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.present_resize(p.ptr, width, height, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_rc(rc, "present_resize", err_buf.view_of())
+    }
+}
+
+/// Switches the `CAMetalLayer` between WindowServer direct scanout and composited mode.
+pub fn MetalPresenter.set_direct(mut p: MetalPresenter, direct: bool) needs { Native } fails { Error } {
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.present_set_direct(
+        p.ptr,
+        if direct { 1u32 } else { 0u32 },
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "present_set_direct", err_buf.view_of())
+    }
+    p.direct = direct
+}
+
+/// Updates HDR10 `CAEDRMetadata` and BT.2020 PQ colorspace on the `CAMetalLayer`.
+pub fn MetalPresenter.set_hdr10(mut p: MetalPresenter, meta: Hdr10Metadata) needs { Native } fails { Error } {
+    validate_hdr10_config(PresentConfig { drawable_10bit: p.drawable_10bit, hdr10: meta.enabled })?
+    let norm = validate_hdr10_metadata(meta)?
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.present_set_hdr10(
+        p.ptr,
+        if norm.enabled { 1u32 } else { 0u32 },
+        norm.min_nits,
+        norm.max_nits,
+        norm.max_cll,
+        norm.max_fall,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "present_set_hdr10", err_buf.view_of())
+    }
+    p.hdr10 = norm.enabled
+}
+
+/// Uploads the RGBA8 HUD glyph atlas texture used to composite `OverlayRect` quads.
+pub fn MetalPresenter.set_overlay_atlas(
+    p: MetalPresenter,
+    pix: [u8],
+    w: u32,
+    h: u32,
+) needs { Native } fails { Error } {
+    validate_overlay_atlas(pix, w, h)?
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.present_set_overlay_atlas(p.ptr, pix, w, h, mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_rc(rc, "present_set_overlay_atlas", err_buf.view_of())
+    }
+}
+
+/// Updates the HUD overlay rectangle list rendered in the same Metal render pass.
+pub fn MetalPresenter.set_overlay(
+    p: MetalPresenter,
+    rects: [planck.player.OverlayRect],
+) needs { Native } fails { Error } {
+    let packed = overlay_rects_to_c(rects)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.present_set_overlay(p.ptr, packed.view_of(), mut err_buf.slice_mut(0u64, 256u64))
+    if rc != RC_OK {
+        fail error_from_rc(rc, "present_set_overlay", err_buf.view_of())
+    }
+}
+
+/// Presents an `IOSurfaceRef` handle zero-copy onto the `CAMetalLayer` tagged with `tag` (PTS).
+pub fn MetalPresenter.present_iosurface(
+    p: MetalPresenter,
+    iosurface: u64,
+    tag: i64,
+) -> PresentTiming needs { Native } fails { Error } {
+    if iosurface == 0u64 {
+        fail Error.InvalidArg { detail: "present: null IOSurface handle" }
+    }
+    let submitted_ns: i64 = 0i64
+    let encoded_ns: i64 = 0i64
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.present_iosurface(
+        p.ptr,
+        iosurface,
+        tag,
+        mut submitted_ns,
+        mut encoded_ns,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "present_iosurface", err_buf.view_of())
+    }
+    PresentTiming { tag, submitted_ns, encoded_ns }
+}
+
+/// Drains completed Core Animation presented-frame events (`max_events` cap).
+pub fn MetalPresenter.drain_presented_events(
+    p: MetalPresenter,
+    max_events: u64,
+) -> Vec<PresentedEvent> needs { Native } fails { Error } {
+    let cap = if max_events == 0u64 { 32u64 } else { max_events }
+    let raw: Vec<CPresentEvent> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        raw.push(CPresentEvent {})
+    }
+    let count = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.present_drain_events(p.ptr, mut raw.view_of_mut(), mut count)
+    if rc != RC_OK {
+        fail error_from_rc(rc, "present_drain_events", [])
+    }
+    let n = count.to_u64()
+    let lim = if n <= cap { n } else { cap }
+    let out: Vec<PresentedEvent> = Vec.with_capacity(lim)
+    for i in 0u64..lim {
+        out.push(presented_event_from_c(raw[i]))
+    }
+    out
+}
+
+/// Drains presented events and feeds their screen timestamps into `vsync`,
+/// mirroring `watchPresents` in `pkg/player/present_darwin.go`.
+pub fn MetalPresenter.feed_vsync_clock(
+    p: MetalPresenter,
+    mut vsync: planck.player.VsyncState,
+    max_events: u64,
+) -> Vec<PresentedEvent> needs { Native } fails { Error } {
+    let evs = p.drain_presented_events(max_events)?
+    for ev in evs {
+        if ev.presented_ns > 0i64 {
+            vsync.observe(ev.tag, ev.presented_ns)
+        }
+    }
+    evs
+}
+
+/// Reads the presenter's current display dimensions, refresh period, and mode flags.
+pub fn MetalPresenter.info(p: MetalPresenter) -> PresentInfo needs { Native } fails { Error } {
+    let sw: u32 = 0u32
+    let sh: u32 = 0u32
+    let refresh_ns: i64 = 0i64
+    let is_direct: u32 = 0u32
+    let is_hdr10: u32 = 0u32
+    let rc = Native.present_info(
+        p.ptr,
+        mut sw,
+        mut sh,
+        mut refresh_ns,
+        mut is_direct,
+        mut is_hdr10,
+    )
+    if rc != RC_OK {
+        fail error_from_rc(rc, "present_info", [])
+    }
+    PresentInfo {
+        screen_width: sw,
+        screen_height: sh,
+        refresh_period_ns: refresh_ns,
+        is_direct: is_direct != 0u32,
+        is_hdr10: is_hdr10 != 0u32,
+    }
+}
+
+pub fn MetalPresenter.close(move p: MetalPresenter) needs { Native } {
+    let MetalPresenter { ptr, .. } = move p
+    Native.present_close(ptr)
+}
