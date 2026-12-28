@@ -30,6 +30,8 @@ enum {
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+void planck_vpl_close(uint64_t handle);
+
 enum {
     VPL_SIZE_VIDEO_PARAM = 208,
     VPL_VP_MFX = 16,

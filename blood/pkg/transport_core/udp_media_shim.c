@@ -8,22 +8,52 @@
  *   (matching Planck Go `pkg/transport/sockbuf.go`).
  * - `SO_RCVTIMEO` setup for blocking media receive loops with periodic stop-flag wakeups.
  * - Batched UDP datagram transmission and reception (`sendmmsg`/`recvmmsg` on Linux,
- *   `sendmsg_x`/`recvmsg_x` on macOS, POSIX `sendto`/`recvfrom` fallback).
+ *   `sendmsg_x`/`recvmsg_x` on macOS, WinSock2 `WSAPoll` + `sendto`/`recvfrom` on Windows,
+ *   POSIX `sendto`/`recvfrom` fallback).
  */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 
-#include <arpa/inet.h>
-#include <errno.h>
-#include <netinet/in.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+typedef int pu_socklen_t;
+typedef SOCKET pu_socket_t;
+static int pu_to_sock(uint64_t fd, pu_socket_t *out) {
+    SOCKET s = (SOCKET)(uintptr_t)fd;
+    if (s == INVALID_SOCKET) return -1;
+    *out = s;
+    return 0;
+}
+#else
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+
+typedef socklen_t pu_socklen_t;
+typedef int pu_socket_t;
+static int pu_to_sock(uint64_t fd, pu_socket_t *out) {
+    if (fd > (uint64_t)INT_MAX) return -1;
+    *out = (int)fd;
+    return 0;
+}
+#endif
 
 #define PU_OK               0
 #define PU_ERR_INVALID_ARG -1
@@ -49,7 +79,7 @@ static const int PU_SOCKBUF_STEPS[5] = {
     1 * 1024 * 1024,
 };
 
-static int pu_addr_to_sockaddr(const pu_addr *a, struct sockaddr_storage *ss, socklen_t *out_len) {
+static int pu_addr_to_sockaddr(const pu_addr *a, struct sockaddr_storage *ss, pu_socklen_t *out_len) {
     memset(ss, 0, sizeof(*ss));
     if (a->family == 4) {
         struct sockaddr_in *s4 = (struct sockaddr_in *)ss;
@@ -59,7 +89,7 @@ static int pu_addr_to_sockaddr(const pu_addr *a, struct sockaddr_storage *ss, so
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
         s4->sin_len = (uint8_t)sizeof(struct sockaddr_in);
 #endif
-        *out_len = (socklen_t)sizeof(struct sockaddr_in);
+        *out_len = (pu_socklen_t)sizeof(struct sockaddr_in);
         return 0;
     } else if (a->family == 6) {
         struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)ss;
@@ -70,22 +100,22 @@ static int pu_addr_to_sockaddr(const pu_addr *a, struct sockaddr_storage *ss, so
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
         s6->sin6_len = (uint8_t)sizeof(struct sockaddr_in6);
 #endif
-        *out_len = (socklen_t)sizeof(struct sockaddr_in6);
+        *out_len = (pu_socklen_t)sizeof(struct sockaddr_in6);
         return 0;
     }
     return -1;
 }
 
-static void pu_sockaddr_to_addr(const struct sockaddr *sa, socklen_t salen, pu_addr *out) {
+static void pu_sockaddr_to_addr(const struct sockaddr *sa, pu_socklen_t salen, pu_addr *out) {
     memset(out, 0, sizeof(*out));
-    if (!sa || salen < (socklen_t)sizeof(struct sockaddr)) return;
-    if (sa->sa_family == AF_INET && salen >= (socklen_t)sizeof(struct sockaddr_in)) {
+    if (!sa || salen < (pu_socklen_t)sizeof(struct sockaddr)) return;
+    if (sa->sa_family == AF_INET && salen >= (pu_socklen_t)sizeof(struct sockaddr_in)) {
         struct sockaddr_in s4;
         memcpy(&s4, sa, sizeof(s4));
         out->family = 4;
         out->port = ntohs(s4.sin_port);
         memcpy(out->ip, &s4.sin_addr, 4);
-    } else if (sa->sa_family == AF_INET6 && salen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+    } else if (sa->sa_family == AF_INET6 && salen >= (pu_socklen_t)sizeof(struct sockaddr_in6)) {
         struct sockaddr_in6 s6;
         memcpy(&s6, sa, sizeof(s6));
         out->family = 6;
@@ -95,47 +125,57 @@ static void pu_sockaddr_to_addr(const struct sockaddr *sa, socklen_t salen, pu_a
     }
 }
 
-static int pu_step_down_sockopt(int fd, int optname) {
+static int pu_step_down_sockopt(pu_socket_t s, int optname) {
     for (size_t i = 0; i < sizeof(PU_SOCKBUF_STEPS) / sizeof(PU_SOCKBUF_STEPS[0]); i++) {
         int val = PU_SOCKBUF_STEPS[i];
-        if (setsockopt(fd, SOL_SOCKET, optname, &val, (socklen_t)sizeof(val)) == 0) {
+        if (setsockopt(s, SOL_SOCKET, optname, (const char *)&val, (pu_socklen_t)sizeof(val)) == 0) {
             return 0;
         }
     }
     return -1;
 }
 
-int32_t planck_udp_read_buffers(int32_t fd, uint32_t *recv_out, uint32_t *send_out) {
-    if (fd < 0 || !recv_out || !send_out) return PU_ERR_INVALID_ARG;
+int32_t planck_udp_read_buffers(uint64_t fd, uint32_t *recv_out, uint32_t *send_out) {
+    pu_socket_t s;
+    if (pu_to_sock(fd, &s) != 0 || !recv_out || !send_out) return PU_ERR_INVALID_ARG;
     int rcv = 0;
     int snd = 0;
-    socklen_t rlen = (socklen_t)sizeof(rcv);
-    socklen_t slen = (socklen_t)sizeof(snd);
-    if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, &rlen) != 0) return PU_ERR_IO;
-    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &snd, &slen) != 0) return PU_ERR_IO;
+    pu_socklen_t rlen = (pu_socklen_t)sizeof(rcv);
+    pu_socklen_t slen = (pu_socklen_t)sizeof(snd);
+    if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&rcv, &rlen) != 0) return PU_ERR_IO;
+    if (getsockopt(s, SOL_SOCKET, SO_SNDBUF, (char *)&snd, &slen) != 0) return PU_ERR_IO;
     *recv_out = rcv > 0 ? (uint32_t)rcv : 0u;
     *send_out = snd > 0 ? (uint32_t)snd : 0u;
     return PU_OK;
 }
 
-int32_t planck_udp_size_buffers(int32_t fd, uint32_t *recv_out, uint32_t *send_out) {
-    if (fd < 0 || !recv_out || !send_out) return PU_ERR_INVALID_ARG;
-    int rc_r = pu_step_down_sockopt(fd, SO_RCVBUF);
-    int rc_s = pu_step_down_sockopt(fd, SO_SNDBUF);
+int32_t planck_udp_size_buffers(uint64_t fd, uint32_t *recv_out, uint32_t *send_out) {
+    pu_socket_t s;
+    if (pu_to_sock(fd, &s) != 0 || !recv_out || !send_out) return PU_ERR_INVALID_ARG;
+    int rc_r = pu_step_down_sockopt(s, SO_RCVBUF);
+    int rc_s = pu_step_down_sockopt(s, SO_SNDBUF);
     int32_t rd = planck_udp_read_buffers(fd, recv_out, send_out);
     if (rd != PU_OK) return rd;
     if (rc_r != 0 || rc_s != 0) return PU_ERR_IO;
     return PU_OK;
 }
 
-int32_t planck_udp_set_recv_timeout_ms(int32_t fd, uint32_t timeout_ms) {
-    if (fd < 0) return PU_ERR_INVALID_ARG;
+int32_t planck_udp_set_recv_timeout_ms(uint64_t fd, uint32_t timeout_ms) {
+    pu_socket_t s;
+    if (pu_to_sock(fd, &s) != 0) return PU_ERR_INVALID_ARG;
+#ifdef _WIN32
+    DWORD ms = (DWORD)timeout_ms;
+    if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, (int)sizeof(ms)) != 0) {
+        return PU_ERR_IO;
+    }
+#else
     struct timeval tv;
     tv.tv_sec = (time_t)(timeout_ms / 1000u);
     tv.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u);
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv)) != 0) {
+    if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv)) != 0) {
         return PU_ERR_IO;
     }
+#endif
     return PU_OK;
 }
 
@@ -155,7 +195,7 @@ extern ssize_t recvmsg_x(int s, struct pu_msghdr_x *msgp, unsigned int cnt, int 
 #endif
 
 int32_t planck_udp_send_batch(
-    int32_t fd,
+    uint64_t fd,
     const pu_addr *remote,
     const uint8_t *buf,
     size_t buf_len,
@@ -163,7 +203,8 @@ int32_t planck_udp_send_batch(
     size_t count,
     size_t *sent_out
 ) {
-    if (fd < 0 || !remote || !buf || !lens || !sent_out) return PU_ERR_INVALID_ARG;
+    pu_socket_t s;
+    if (pu_to_sock(fd, &s) != 0 || !remote || !buf || !lens || !sent_out) return PU_ERR_INVALID_ARG;
     *sent_out = 0;
     if (count == 0) return PU_OK;
     if (count > PU_UDP_BATCH_MAX) count = PU_UDP_BATCH_MAX;
@@ -175,7 +216,7 @@ int32_t planck_udp_send_batch(
     }
 
     struct sockaddr_storage ss;
-    socklen_t slen = 0;
+    pu_socklen_t slen = 0;
     void *msg_name = NULL;
     if (remote->family != 0) {
         if (pu_addr_to_sockaddr(remote, &ss, &slen) != 0) return PU_ERR_INVALID_ARG;
@@ -196,7 +237,7 @@ int32_t planck_udp_send_batch(
         hdrs[i].msg_iovlen = 1;
         off += lens[i];
     }
-    ssize_t n = sendmsg_x(fd, hdrs, (unsigned int)count, 0);
+    ssize_t n = sendmsg_x(s, hdrs, (unsigned int)count, 0);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) {
             return PU_OK;
@@ -219,7 +260,7 @@ int32_t planck_udp_send_batch(
         hdrs[i].msg_hdr.msg_iovlen = 1;
         off += lens[i];
     }
-    int n = sendmmsg(fd, hdrs, (unsigned int)count, MSG_DONTWAIT);
+    int n = sendmmsg(s, hdrs, (unsigned int)count, MSG_DONTWAIT);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) {
             return PU_OK;
@@ -228,13 +269,33 @@ int32_t planck_udp_send_batch(
     }
     *sent_out = (size_t)n;
     return PU_OK;
+#elif defined(_WIN32)
+    size_t off = 0;
+    size_t sent = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (lens[i] > (uint32_t)INT_MAX) return PU_ERR_INVALID_ARG;
+        int n = msg_name
+            ? sendto(s, (const char *)(buf + off), (int)lens[i], 0, (const struct sockaddr *)msg_name, slen)
+            : send(s, (const char *)(buf + off), (int)lens[i], 0);
+        if (n == SOCKET_ERROR) {
+            int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK || err == WSAENOBUFS || err == WSAEINTR) {
+                break;
+            }
+            return PU_ERR_IO;
+        }
+        off += lens[i];
+        sent++;
+    }
+    *sent_out = sent;
+    return PU_OK;
 #else
     size_t off = 0;
     size_t sent = 0;
     for (size_t i = 0; i < count; i++) {
         ssize_t n = msg_name
-            ? sendto(fd, buf + off, lens[i], 0, (const struct sockaddr *)msg_name, slen)
-            : send(fd, buf + off, lens[i], 0);
+            ? sendto(s, buf + off, lens[i], 0, (const struct sockaddr *)msg_name, slen)
+            : send(s, buf + off, lens[i], 0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) {
                 break;
@@ -250,7 +311,7 @@ int32_t planck_udp_send_batch(
 }
 
 int32_t planck_udp_recv_batch(
-    int32_t fd,
+    uint64_t fd,
     uint8_t *buf,
     size_t buf_len,
     size_t slot_stride,
@@ -259,7 +320,8 @@ int32_t planck_udp_recv_batch(
     size_t max_pkts,
     size_t *recv_out
 ) {
-    if (fd < 0 || !buf || slot_stride == 0 || !lens_out || !addrs_out || !recv_out) {
+    pu_socket_t s;
+    if (pu_to_sock(fd, &s) != 0 || !buf || slot_stride == 0 || !lens_out || !addrs_out || !recv_out) {
         return PU_ERR_INVALID_ARG;
     }
     *recv_out = 0;
@@ -268,9 +330,9 @@ int32_t planck_udp_recv_batch(
     if (max_pkts > buf_len / slot_stride) return PU_ERR_INVALID_ARG;
 
     struct sockaddr_storage addrs[PU_UDP_BATCH_MAX];
-    struct iovec iovs[PU_UDP_BATCH_MAX];
 
 #ifdef __APPLE__
+    struct iovec iovs[PU_UDP_BATCH_MAX];
     struct pu_msghdr_x hdrs[PU_UDP_BATCH_MAX];
     for (size_t i = 0; i < max_pkts; i++) {
         iovs[i].iov_base = buf + i * slot_stride;
@@ -281,7 +343,7 @@ int32_t planck_udp_recv_batch(
         hdrs[i].msg_iov = &iovs[i];
         hdrs[i].msg_iovlen = 1;
     }
-    ssize_t n = recvmsg_x(fd, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT);
+    ssize_t n = recvmsg_x(s, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return PU_OK;
         return PU_ERR_IO;
@@ -293,6 +355,7 @@ int32_t planck_udp_recv_batch(
     *recv_out = (size_t)n;
     return PU_OK;
 #elif defined(__linux__)
+    struct iovec iovs[PU_UDP_BATCH_MAX];
     struct mmsghdr hdrs[PU_UDP_BATCH_MAX];
     for (size_t i = 0; i < max_pkts; i++) {
         iovs[i].iov_base = buf + i * slot_stride;
@@ -303,7 +366,7 @@ int32_t planck_udp_recv_batch(
         hdrs[i].msg_hdr.msg_iov = &iovs[i];
         hdrs[i].msg_hdr.msg_iovlen = 1;
     }
-    int n = recvmmsg(fd, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT, NULL);
+    int n = recvmmsg(s, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT, NULL);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return PU_OK;
         return PU_ERR_IO;
@@ -314,13 +377,53 @@ int32_t planck_udp_recv_batch(
     }
     *recv_out = (size_t)n;
     return PU_OK;
+#elif defined(_WIN32)
+    int cap_i = slot_stride > (size_t)INT_MAX ? INT_MAX : (int)slot_stride;
+    size_t got = 0;
+    size_t skipped = 0;
+    while (got < max_pkts) {
+        WSAPOLLFD pfd;
+        pfd.fd = s;
+        pfd.events = POLLRDNORM;
+        pfd.revents = 0;
+        int pr = WSAPoll(&pfd, 1, 0);
+        if (pr == 0) {
+            break;
+        }
+        if (pr == SOCKET_ERROR) {
+            if (got > 0) break;
+            return PU_ERR_IO;
+        }
+        if ((pfd.revents & POLLRDNORM) == 0) {
+            break;
+        }
+        pu_socklen_t alen = (pu_socklen_t)sizeof(addrs[got]);
+        int n = recvfrom(s, (char *)(buf + got * slot_stride), cap_i, 0, (struct sockaddr *)&addrs[got], &alen);
+        if (n == SOCKET_ERROR) {
+            int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK || err == WSAETIMEDOUT || err == WSAEINTR) break;
+            if (err == WSAEMSGSIZE || err == WSAECONNRESET) {
+                /* Datagram was already consumed by WinSock (oversized/ICMP reset); drop and keep draining. */
+                if (++skipped >= PU_UDP_BATCH_MAX) break;
+                continue;
+            }
+            if (got > 0) break;
+            return PU_ERR_IO;
+        }
+        lens_out[got] = (uint32_t)n;
+        pu_sockaddr_to_addr((const struct sockaddr *)&addrs[got], alen, &addrs_out[got]);
+        got++;
+    }
+    *recv_out = got;
+    return PU_OK;
 #else
     size_t got = 0;
     for (size_t i = 0; i < max_pkts; i++) {
         socklen_t alen = (socklen_t)sizeof(addrs[i]);
-        ssize_t n = recvfrom(fd, buf + i * slot_stride, slot_stride, MSG_DONTWAIT, (struct sockaddr *)&addrs[i], &alen);
+        ssize_t n = recvfrom(s, buf + i * slot_stride, slot_stride, MSG_DONTWAIT, (struct sockaddr *)&addrs[i], &alen);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+            if (got > 0) break;
             return PU_ERR_IO;
         }
         lens_out[got] = (uint32_t)n;
@@ -333,20 +436,38 @@ int32_t planck_udp_recv_batch(
 }
 
 int32_t planck_udp_recv_blocking(
-    int32_t fd,
+    uint64_t fd,
     uint8_t *buf,
     size_t buf_cap,
     pu_addr *from_out,
     size_t *len_out
 ) {
-    if (fd < 0 || !buf || buf_cap == 0 || !from_out || !len_out) {
+    pu_socket_t s;
+    if (pu_to_sock(fd, &s) != 0 || !buf || buf_cap == 0 || !from_out || !len_out) {
         return PU_ERR_INVALID_ARG;
     }
     *len_out = 0;
     memset(from_out, 0, sizeof(*from_out));
     struct sockaddr_storage ss;
-    socklen_t slen = (socklen_t)sizeof(ss);
-    ssize_t n = recvfrom(fd, buf, buf_cap, 0, (struct sockaddr *)&ss, &slen);
+    pu_socklen_t slen = (pu_socklen_t)sizeof(ss);
+#ifdef _WIN32
+    int cap_i = buf_cap > (size_t)INT_MAX ? INT_MAX : (int)buf_cap;
+    for (size_t attempt = 0; attempt < 16u; attempt++) {
+        slen = (pu_socklen_t)sizeof(ss);
+        int n = recvfrom(s, (char *)buf, cap_i, 0, (struct sockaddr *)&ss, &slen);
+        if (n == SOCKET_ERROR) {
+            int err = WSAGetLastError();
+            if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAEINTR) return PU_ERR_TIMEOUT;
+            if (err == WSAEMSGSIZE || err == WSAECONNRESET) continue;
+            return PU_ERR_IO;
+        }
+        pu_sockaddr_to_addr((const struct sockaddr *)&ss, slen, from_out);
+        *len_out = (size_t)n;
+        return PU_OK;
+    }
+    return PU_ERR_TIMEOUT;
+#else
+    ssize_t n = recvfrom(s, buf, buf_cap, 0, (struct sockaddr *)&ss, &slen);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) return PU_ERR_TIMEOUT;
         if (errno == EINTR) return PU_ERR_TIMEOUT;
@@ -355,4 +476,5 @@ int32_t planck_udp_recv_blocking(
     pu_sockaddr_to_addr((const struct sockaddr *)&ss, slen, from_out);
     *len_out = (size_t)n;
     return PU_OK;
+#endif
 }
