@@ -111,6 +111,8 @@ pub linear struct Client {
     priv video: ClientVideoDecoder,
     priv events: ClientSessionEvents,
     priv clipboard: SessionClipboard,
+    priv last_phase_ns: u64,
+    priv last_report_ns: u64,
 }
 
 /// Dials `remote`, exchanges client/host capabilities, resolves the stream profile,
@@ -236,6 +238,7 @@ pub fn Client.connect(
 
     let clip = SessionClipboard.new(cfg.clipboard)
     clip.connected(sess.peer_fingerprint)
+    let connected_ns = planck.transport_core.mono_ns()
 
     Client {
         cfg: cfg.clone(),
@@ -246,6 +249,8 @@ pub fn Client.connect(
         video: move video,
         events: ClientSessionEvents.new(),
         clipboard: move clip,
+        last_phase_ns: connected_ns,
+        last_report_ns: connected_ns,
     }
 }
 
@@ -375,7 +380,56 @@ pub fn Client.pump_once(
             let _ = c.clipboard.apply_incoming(cl) { _ => () }
         }
     }
-    !c.session.is_closed() && !c.events.peer_closed
+    if c.session.is_closed() || c.events.peer_closed { return false }
+    if !(c.cfg.calibrate is .None) { return true }
+    c.send_feedback(step_now)
+}
+
+// The desktop pumps a frame at a time. Keep both report clocks on the
+// connection so a quiet tick or a switch to the Hosts view cannot reset them.
+priv fn Client.send_feedback(mut c: Client, step_now: u64) -> bool needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+} {
+    // Periodic DisplayPhase feedback to host
+    if step_now - c.last_phase_ns >= CLIENT_PHASE_INTERVAL_NS {
+        c.last_phase_ns = step_now
+        let rep = c.video.phase_report()
+        if rep.valid {
+            match try c.session.send_control(.DisplayPhase(wire_display_phase_from_report(rep))) {
+                .Ok(()) => ()
+                .Err(pe) => {
+                    if pe.is_closed() {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+
+    // Periodic StatsReport
+    if step_now - c.last_report_ns >= CLIENT_REPORT_INTERVAL_NS {
+        c.last_report_ns = step_now
+        let st_now = c.stats()
+        let sr = planck.wire.StatsReport {
+            rtt_micros: std.num.clamp((st_now.rtt_ms * 1000.0 + 0.5).to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+            jitter_micros: 0u32,
+            loss_permille: std.num.clamp((st_now.loss_pct * 10.0 + 0.5).to_i64(), 0i64, 1000i64).to_u16(),
+            frames_received: std.num.clamp(st_now.frames_received.to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+            frames_dropped: std.num.clamp(st_now.frames_dropped.to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+            frames_recovered: std.num.clamp(st_now.slices_recovered.to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+            decode_micros: std.num.clamp((st_now.decode_ms * 1000.0 + 0.5).to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+            received_kbps: std.num.clamp((st_now.kbps + 0.5).to_i64(), 0i64, 4_294_967_295i64).to_u32(),
+        }
+        match try c.session.send_control(.StatsReport(sr)) {
+            .Ok(()) => ()
+            .Err(se) => {
+                if se.is_closed() {
+                    return false
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Sends one input event to the host over AEAD UDP.
@@ -467,8 +521,6 @@ pub fn Client.run_cancellable(
     StopFlag,
 } fails { SessionError } {
     let start_ns = planck.transport_core.mono_ns()
-    let last_report_ns = start_ns
-    let last_phase_ns = start_ns
     let rtts_ms: Vec<f64> = Vec.with_capacity(256u64)
 
     loop {
@@ -483,98 +535,11 @@ pub fn Client.run_cancellable(
             break
         }
 
-        let pump_res = try c.session.pump(mut c.events, 2u64)
-        if pump_res is .Err(te) {
-            if te.is_closed() {
-                break
-            }
-            fail err_from_transport(te)
-        }
-
-        // Apply FEC frame loss / recovery stats
-        if !c.events.pending_frame_stats.is_empty() {
-            let fstats = std.mem.replace(mut c.events.pending_frame_stats, [])
-            for fs in fstats {
-                c.video.on_frame_stats(fs)
-            }
-        }
-
-        // Decode all received video access units in FIFO order and recycle their byte buffers
-        if !c.events.pending_frames.is_empty() {
-            let frames = std.mem.replace(mut c.events.pending_frames, [])
-            let qlen = frames.len().to_i64()
-            let off_ns = c.session.clock_offset_ns()
-            let rtt_ns = c.session.rtt_ns()
-            for qf in move frames {
-                let QueuedVideoFrame { meta, data } = move qf
-                c.video.decode_frame(meta, data.view_of(), qlen, off_ns, rtt_ns)
-                c.events.recycle(move data)
-                if c.cfg.target_frames > 0u64 && c.video.frames_decoded >= c.cfg.target_frames {
-                    break
-                }
-            }
-        }
-
-        // Apply incoming clipboard items through echo-suppression guard
-        if !c.events.pending_clips.is_empty() {
-            let clips = std.mem.replace(mut c.events.pending_clips, [])
-            for cl in clips {
-                let _ = c.clipboard.apply_incoming(cl) { _ => () }
-            }
-        }
-
-        // Flush PLI / RefInvalidate recovery requests
-        let step_now = planck.transport_core.mono_ns()
-        let rec_res = try c.video.flush_recovery(mut c.session, step_now)
-        if rec_res is .Err(re) {
-            if re.kind is .Closed {
-                break
-            }
-            fail move re
-        }
-
-        // Periodic DisplayPhase feedback to host
-        if step_now - last_phase_ns >= CLIENT_PHASE_INTERVAL_NS {
-            last_phase_ns = step_now
-            let rep = c.video.phase_report()
-            if rep.valid {
-                match try c.session.send_control(.DisplayPhase(wire_display_phase_from_report(rep))) {
-                    .Ok(()) => ()
-                    .Err(pe) => {
-                        if pe.is_closed() {
-                            break
-                        }
-                    }
-                }
-            }
-        }
-
-        // Periodic StatsReport & RTT sample collection
-        if step_now - last_report_ns >= CLIENT_REPORT_INTERVAL_NS {
-            last_report_ns = step_now
+        let previous_report = c.last_report_ns
+        if !c.pump_once(2u64)? { break }
+        if c.last_report_ns != previous_report {
             let rtt = c.session.rtt_ns()
-            if rtt > 0i64 {
-                rtts_ms.push(ns_to_ms(rtt))
-            }
-            let st_now = c.stats()
-            let sr = planck.wire.StatsReport {
-                rtt_micros: std.num.clamp((st_now.rtt_ms * 1000.0 + 0.5).to_i64(), 0i64, 4_294_967_295i64).to_u32(),
-                jitter_micros: 0u32,
-                loss_permille: std.num.clamp((st_now.loss_pct * 10.0 + 0.5).to_i64(), 0i64, 1000i64).to_u16(),
-                frames_received: std.num.clamp(st_now.frames_received.to_i64(), 0i64, 4_294_967_295i64).to_u32(),
-                frames_dropped: std.num.clamp(st_now.frames_dropped.to_i64(), 0i64, 4_294_967_295i64).to_u32(),
-                frames_recovered: std.num.clamp(st_now.slices_recovered.to_i64(), 0i64, 4_294_967_295i64).to_u32(),
-                decode_micros: std.num.clamp((st_now.decode_ms * 1000.0 + 0.5).to_i64(), 0i64, 4_294_967_295i64).to_u32(),
-                received_kbps: std.num.clamp((st_now.kbps + 0.5).to_i64(), 0i64, 4_294_967_295i64).to_u32(),
-            }
-            match try c.session.send_control(.StatsReport(sr)) {
-                .Ok(()) => ()
-                .Err(se) => {
-                    if se.is_closed() {
-                        break
-                    }
-                }
-            }
+            if rtt > 0i64 { rtts_ms.push(ns_to_ms(rtt)) }
         }
     }
 
@@ -652,6 +617,8 @@ pub fn Client.close(
         session,
         video,
         events: _,
+        last_phase_ns: _,
+        last_report_ns: _,
         clipboard,
     } = move c
     clipboard.disconnected(false, planck.transport_core.mono_ns())
