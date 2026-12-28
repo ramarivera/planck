@@ -8,9 +8,9 @@ Tracked toolkit, host-ABI, and workspace gaps encountered while porting Planck's
 
 | Desktop Requirement (Planck) | `pkg/ui` `0.0.22` Status | Exact Source Citation | `planck.ui_app` Integration |
 |---|---|---|---|
-| **External Linux `Dep { name: "ui", source: .Blood }` native compile/test** | **CRITICAL BLOCKER (Linux native emit fails)** — compiler forces `-fno-gnu-inline-asm` on external C sources while `pkg/ui/linux/ui_linux.h` uses `__asm__` in `UI_LINUX_DEP_LIB` | `compiler/emit/native/compile.blood:16,465,518`, `compiler/emit/native/probe.blood:388,601`, `compiler/emit/native/probe/external.blood:368-371`, `pkg/ui/linux/ui_linux.h:73-75`, `pkg/ui/linux/shell_linux.c:12-19` | `blood check` + `blood lint` + `blood test --engine vm -k "pure:"` pass; native Linux builds blocked until upstream fixes `UI_LINUX_DEP_LIB` (see Section 0) |
+| **External Linux `Dep { name: "ui", source: .Blood }` native compile/test** | **Direct builds fail** — compiler forces `-fno-gnu-inline-asm` on external C sources while `pkg/ui/linux/ui_linux.h` uses `__asm__` in `UI_LINUX_DEP_LIB` | `compiler/emit/native/compile.blood:16,465,518`, `compiler/emit/native/probe.blood:388,601`, `compiler/emit/native/probe/external.blood:368-371`, `pkg/ui/linux/ui_linux.h:73-75`, `pkg/ui/linux/shell_linux.c:12-19` | `blood check` + `blood lint` + `blood test --engine vm -k "pure:"` pass; use `scripts/build-blood-gui-linux.sh` for native builds and tests |
 | GPU-accelerated retained layout, theme tokens, typography, rounded cards, borders, alpha glass, clipping, scroll, text fields, sliders, switches, vector canvas (`ui.View`, `ui.kit`, `ui.tokens`) | **Native** (Metal / D3D12 / wgpu-Vulkan + headless `ui.Window.headless`) | `pkg/ui/view.blood`, `pkg/ui/canvas.blood`, `pkg/ui/kit/*.blood` | Used directly across every view in `blood/pkg/ui_app/` |
-| Headless deterministic UI & allocation tests (`ui.FakeShell`, `ui.Window.headless`, `ui.OutlineText`, `ui.Scene`) | **Native (blocked on external Linux by Section 0; VM runs pure tests)** | `pkg/ui/window/shell.blood`, `pkg/ui/inspect/tape.blood`, `pkg/ui/step.blood` | Pure MVU tests execute on VM; scene & GPU tests ready for native once Section 0 is fixed |
+| Headless deterministic UI & allocation tests (`ui.FakeShell`, `ui.Window.headless`, `ui.OutlineText`, `ui.Scene`) | **Native with the Linux build script** | `pkg/ui/window/shell.blood`, `pkg/ui/inspect/tape.blood`, `pkg/ui/step.blood` | Native tests exercise scene rendering and warm redraws |
 | Native subview slot placement (`View.surface(key, slot_id, w, h)`) | **Native layout placement** (`w.slab.shown.surfaces` / `sh.core.last_surfaces` carry logical `SurfacePlacement`) | `pkg/ui/view.blood`, `pkg/ui/slab/slab.blood:1212`, `pkg/ui/window/core.blood:179` | `stream_overlay.blood` reserves the video slot via `v.surface_styled` |
 | Right / Middle / X1 / X2 mouse buttons & horizontal scroll | **Gap (left button + vertical scroll only on all 3 OS hosts)** | `pkg/ui/view.blood` (`MouseButton` doc), `linux/wayland_linux.c:574-586`, `linux/x11_linux.c:1221-1226`, `mac/shell_mac.m:1389-1406`, `win/shell_win.c:1234-1244` | `WindowBridgeCaps.secondary_mouse_buttons` + native input capture bridge |
 | Raw relative mouse / pointer lock & confinement for gaming | **Gap (no lock/confine/warp/relative-delta API in `ui.Window`)** | `pkg/ui/window/shell.blood` (`set_cursor` only) | `WindowBridgeCaps.raw_relative_pointer_lock` + `CursorLockMode` in `backend.blood` |
@@ -24,7 +24,17 @@ Tracked toolkit, host-ABI, and workspace gaps encountered while porting Planck's
 
 ---
 
-## 0. CRITICAL BLOCKER: External Linux Packages Importing `Dep { name: "ui", source: .Blood }` Cannot Compile or Link Natively
+## 0. Build the Linux GUI with Blood 0.0.22
+
+Install Clang, the desktop libraries in section 6 and [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1). On x86-64 the release archive `wgpu-linux-x86_64-release.zip` has SHA-256 `95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a`. Set `WGPU_PREFIX` to the extracted directory containing `include/webgpu` and `lib/libwgpu_native.so`. Keep that directory installed because the executable loads the shared library there.
+
+```nu
+./scripts/build-blood-gui-linux.sh ./planck-gui
+./planck-gui -headless-smoke
+./scripts/build-blood-gui-linux.sh --test
+```
+
+The script verifies the locked dependencies, copies them to a temporary workspace, and uses Clang library pragmas for the Linux UI. It leaves the dependency store unchanged. Native tests also need Blood's `pkg/verify`. Set `BLOOD_SOURCE` to an existing Blood checkout with the locked commit or the script fetches that commit for the test. The direct external build still fails as shown below.
 
 ### Observed Failure (Live Reproduction on `x86_64-pc-linux-gnu`, `blood 0.0.22`, `clang 23.1.5`)
 
@@ -240,7 +250,7 @@ Run after `blood pkg lock && blood pkg fetch` with `BLOOD_JOBS=2` under `MemoryM
 | Linux (`x86_64-pc-linux-gnu`): `blood lint blood/pkg/ui_app/ blood/cmd/planck_gui/` | **PASS** (`ok: 0 lint findings`) | Zero lint warnings or errors across both UI packages |
 | Linux (`x86_64-pc-linux-gnu`): `blood test --engine vm -k "pure:" blood/cmd/planck_gui/ blood/pkg/ui_app/` | **PASS** (`10/10 passed, 0 failed, 0 skipped, 0 refused`) | Exercises `planck_gui` CLI flags/dispatch plus theme tokens, anchor/snap/dock geometry, formatters, host sorting, overrides, hotkeys, navigation, hosting capsule, Hosts CRUD, PIN & tailnet pairing, all 7 Settings tabs + search, Statistics, Calibration wizard, File Transfer drop/offer/accept/cancel, and Stream Overlay / HUD / bridge intents |
 | Linux (`x86_64-pc-linux-gnu`): `blood test --engine vm blood/pkg/ui_app/` | **9 passed / 5 refused** (`host effects require native execution`) | The 4 `scene:*` tests and 1 `native:*` test in `ui_app_scene_tests.blood` transitively touch `pkg/ui` host effects / `SystemFs` / `std.perf.heap_allocs` and require native execution |
-| Linux (`x86_64-pc-linux-gnu`): `blood test --release blood/pkg/ui_app/` | **BLOCKED (14/14 refused by Section 0)** | Fails in Blood's own external `pkg/ui/linux/shell_linux.c:12` with `error: GNU-style inline assembly is disabled` on `UI_LINUX_DEP_LIB(...)` |
+| Linux (`x86_64-pc-linux-gnu`): `scripts/build-blood-gui-linux.sh --test` | **PASS** | Native session, GUI, UI and power tests using the locked toolkit |
 | **macOS Apple Silicon (`arm64-apple-darwin`, `blood 0.0.22`)**: `blood test --release blood/pkg/ui_app/` | **PASS** (`14/14 passed, 0 failed, 0 skipped, 0 refused`) | Live native Metal verification covering `ui.Window.headless`, `ui.Scene`, `ui.FakeShell`, real `assets/tokens.json` parity, and 0-alloc steady-state idle redraw (macOS does not compile `linux/*.c`) |
 
 ### Native Desktop Binary Isolation (`blood/cmd/planck_gui/`)
@@ -251,7 +261,7 @@ Blood's `UiBackend` trait is pure. The live window calls `update_with` and dispa
 
 Pairing verifies the advertised certificate during a real control and media handshake. Tailnet trust also requires a fresh same-user WhoIs result. The host still decides whether it already trusts this client. When it refuses, the GUI offers PIN pairing. The client stores a pin only after successful authentication.
 
-Connect and Quick Connect currently verify a session in network probe mode and close it. The GUI reports the outcome and stays on Hosts. It never presents an authenticated probe as a running stream. In-window video still needs a decoder worker, frame lifetime management and a renderer with `CAP_EXTERNAL_TEX`. Calibration measures the network and codec candidates and skips display timing until frames reach a window.
+Connect and Quick Connect keep a pinned session open in the native window. The client decodes on VA-API, VideoToolbox or D3D11 and uploads an RGBA image to the toolkit. This copies pixels through CPU memory. Headless checks and pairing still use short network probes. The timing overlay measures through decode, excluding window presentation. Live calibrated display timing, HDR presentation and zero-copy texture import remain open.
 
 ### macOS QUIC dependencies
 

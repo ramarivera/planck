@@ -697,3 +697,29 @@ void planck_vt_dec_close(uint64_t handle) {
     pthread_mutex_destroy(&s->mu);
     free(s);
 }
+
+#import <CoreImage/CoreImage.h>
+
+// Blood's image API accepts straight RGBA. Core Image reads both NV12 and
+// P010 using the buffer's color attachments before the decoder releases it.
+int32_t planck_vt_dec_copy_rgba(uint64_t handle, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        CVPixelBufferRef pb = (CVPixelBufferRef)(uintptr_t)handle;
+        if (!pb || !out) return -1;
+        size_t w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb);
+        if (!w || !h || w > cap / 4 / h) return -1;
+        static CIContext *context;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ context = [CIContext contextWithOptions:nil]; });
+        CIImage *image = [CIImage imageWithCVPixelBuffer:pb];
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!space || !context || !image) {
+            if (space) CGColorSpaceRelease(space);
+            return -1;
+        }
+        [context render:image toBitmap:out rowBytes:w * 4 bounds:image.extent
+                 format:kCIFormatRGBA8 colorSpace:space];
+        CGColorSpaceRelease(space);
+        return 0;
+    }
+}

@@ -292,6 +292,8 @@ func TestHostConfigHostingFields(t *testing.T) {
 	for _, bad := range []func(*HostConfig){
 		func(c *HostConfig) { c.FixedPIN = "12345" },
 		func(c *HostConfig) { c.FixedPIN = "12345a" },
+		func(c *HostConfig) { c.NextPIN = "12345a" },
+		func(c *HostConfig) { c.FixedPIN, c.NextPIN = "123456", "654321" },
 		func(c *HostConfig) { c.Clipboard = "sideways" },
 	} {
 		c := DefaultHostConfig(dir)
@@ -432,5 +434,27 @@ func TestUpdateClientConfigPreservesDesktopPreferences(t *testing.T) {
 	}
 	if desktop["lan_discovery"] != false || desktop["rumble"] != false || desktop["derp_cap_mbps"] != float64(15) {
 		t.Fatalf("desktop preferences mutated: %#v", desktop)
+	}
+}
+
+func TestHostEditPreservesPendingPIN(t *testing.T) {
+	dir := t.TempDir()
+	cfg := DefaultHostConfig(dir)
+	cfg.NextPIN = "012345"
+	if err := SaveHostConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateHostConfig(dir, func(h *HostConfig) error {
+		h.Name = "Studio"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadHostConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "Studio" || got.NextPIN != cfg.NextPIN {
+		t.Fatal("host edit lost pending PIN or name")
 	}
 }

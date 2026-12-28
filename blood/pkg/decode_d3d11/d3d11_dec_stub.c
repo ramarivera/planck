@@ -125,3 +125,9 @@ void planck_d3d11_dec_release_sample(uint64_t sample_ref) {
 void planck_d3d11_dec_close(uint64_t handle) {
     (void)handle;
 }
+
+int32_t planck_d3d11_dec_copy_rgba(uint64_t handle, uint32_t slice, uint32_t w,
+                                  uint32_t h, uint8_t *out, size_t cap) {
+    (void)handle; (void)slice; (void)w; (void)h; (void)out; (void)cap;
+    return -1;
+}

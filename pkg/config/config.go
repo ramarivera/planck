@@ -90,6 +90,8 @@ type HostConfig struct {
 	// FixedPIN is a pairing PIN that never changes; empty rotates a random
 	// one after each pairing.
 	FixedPIN string `json:"fixedPIN,omitempty"`
+	// NextPIN holds the one-time pairing PIN until the Blood host consumes it.
+	NextPIN string `json:"nextPIN,omitempty"`
 	// NoInput ignores clients' keyboard, mouse and gamepad.
 	NoInput bool `json:"noInput,omitempty"`
 	// Clipboard is what the host shares: one of the Clipboard constants,
@@ -446,6 +448,8 @@ func (c HostConfig) Validate() error {
 		return fmt.Errorf("config: host: controlPort and mediaPort are both %d", c.ControlPort)
 	case c.FixedPIN != "" && !validPIN(c.FixedPIN):
 		return errors.New("config: host: fixedPIN must be 6 digits")
+	case c.NextPIN != "" && (!validPIN(c.NextPIN) || c.FixedPIN != ""):
+		return errors.New("config: host: nextPIN must be 6 digits with fixedPIN unset")
 	case c.Clipboard != "" && !slices.Contains(clipboards, c.Clipboard):
 		return fmt.Errorf("config: host: unknown clipboard %q (want one of %v)", c.Clipboard, clipboards)
 	case c.FPS <= 0 || c.MaxBitrateKbps <= 0:

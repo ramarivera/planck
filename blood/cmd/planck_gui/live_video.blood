@@ -1,0 +1,97 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+struct VideoDial {
+    address: std.sys.SocketAddr,
+    cfg: planck.session.ClientConfig,
+}
+
+fn stop_picture(mut sh: ui.Window, mut app: LiveApp, reason: str) needs { ui.WindowHost } {
+    sh.release_image(app.ui.bridge.video.image)
+    app.ui.bridge.video = planck.ui_app.VideoSurfaceBridge {}
+    app.ui.telemetry = planck.ui_app.Telemetry {}
+    app.ui.screen = .Hosts
+    app.ui.connect_error = reason.clone()
+    app.ui.stream_menu_open = false
+    app.backend.disconnect_video = false
+}
+
+fn show_picture(
+    mut sh: ui.Window, mut app: LiveApp, mut client: planck.session.Client, mut pixels: std.bytes.Bytes,
+) -> bool needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+    ui.WindowHost,
+} fails { planck.session.SessionError } {
+    if !client.pump_once(0u64)? { fail planck.session.err(.Closed, "Host disconnected") }
+    let .Some(size) = client.take_picture(mut pixels)? else { return false }
+    let image = sh.replace_image(app.ui.bridge.video.image, pixels.view_of(), size.0.to_u64(), size.1.to_u64())
+    if image.is_none() { fail planck.session.err(.Decode, "Window rejected the decoded picture") }
+    app.ui.bridge.video.image = image
+    app.ui.bridge.video.frame_width = size.0
+    app.ui.bridge.video.frame_height = size.1
+    // Windowed percentiles sort samples. Limit that work to four HUD updates a second.
+    let now = planck.transport_core.mono_ns()
+    if app.ui.telemetry.connected && now < app.backend.next_stats_ns { return true }
+    app.backend.next_stats_ns = now + 250_000_000u64
+    let stats = client.stats()
+    if !app.ui.telemetry.connected {
+        app.ui.screen = .Stream
+        app.ui.quick_connect = ""
+        app.ui.connect_error = ""
+        app.ui.connect_error_host_id = ""
+        if app.ui.client_settings.metrics_at_start { app.ui.metrics_mode = .Full }
+    }
+    app.ui.telemetry = planck.ui_app.Telemetry {
+        connected: true, host_id: stats.host_id.clone(), host_name: stats.host_name.clone(),
+        address: stats.addr.clone(), codec: stats.codec.clone(), chroma: stats.chroma.clone(),
+        width: size.0.to_i64(), height: size.1.to_i64(), fps: stats.fps, rtt_ms: stats.rtt_ms,
+        encode_ms: stats.encode_ms, decode_ms: stats.decode_ms, glass_ms: stats.e2e_ms,
+    }
+    true
+}
+
+fn close_video(move slot: Option<planck.session.Client>) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    match move slot {
+        .Some(client) => client.close()
+        .None => {}
+    }
+}
+
+fn tick_video(
+    mut sh: ui.Window, mut app: LiveApp, mut slot: Option<planck.session.Client>, mut pixels: std.bytes.Bytes,
+) -> bool needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, ui.WindowHost,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, planck.decode_d3d11.Native,
+    planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+} {
+    if app.backend.disconnect_video || app.backend.video_dial.is_some() {
+        close_video(slot.take())
+        stop_picture(mut sh, mut app, "")
+        let .Some(dial) = app.backend.video_dial.take() else { return true }
+        let client = planck.session.Client.connect(dial.address, dial.cfg) catch {
+            e => { app.ui.connect_error = e.detail.clone(); return true }
+        }
+        client.enable_picture()
+        close_video(std.mem.replace(mut slot, .Some(move client)))
+        app.ui.screen = .Stream
+        app.ui.telemetry = planck.ui_app.Telemetry { connecting: true, host_name: dial.address.text() }
+        return true
+    }
+    let .Some(client) = slot.take() else { return false }
+    match try show_picture(mut sh, mut app, mut client, mut pixels) {
+        .Ok(updated) => {
+            close_video(std.mem.replace(mut slot, .Some(move client)))
+            updated
+        }
+        .Err(e) => {
+            client.close()
+            stop_picture(mut sh, mut app, e.detail)
+            true
+        }
+    }
+}
