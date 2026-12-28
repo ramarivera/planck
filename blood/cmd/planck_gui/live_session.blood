@@ -1,6 +1,23 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.gui_cli
 
+/// Result of verifying a paired host or probing an unpaired Quick Connect target.
+pub enum DialOutcome {
+    Error(str)
+    OpenPair(planck.ui_app.PairState)
+    Verified(str)
+}
+
+/// Resolves the canonical calibration/profile route key (`lan-direct`,
+/// `tailscale-direct`, or `tailscale-derp`) for `target` and `id`.
+pub fn host_route(b: LiveBackend, target: std.sys.SocketAddr, id: str) -> str {
+    if planck.session.is_lan_addr(target.ip()) { return "lan-direct" }
+    if !id.is_empty() && b.find_host(id) is .Some(h) && h.path is .TailscaleRelay {
+        return "tailscale-derp"
+    }
+    "tailscale-direct"
+}
+
 fn dial_options(
     b: LiveBackend, target: std.sys.SocketAddr, id: str, fingerprint: str,
 ) -> planck.session.ClientConfig fails { CliError } {
@@ -14,9 +31,7 @@ fn dial_options(
     }
     let overrides = b.client.overrides_for(id)
     let lan = planck.session.is_lan_addr(target.ip())
-    let route = if lan { "lan-direct" } else if b.find_host(id) is .Some(h) && h.path is .TailscaleRelay {
-        "tailscale-derp"
-    } else { "tailscale-direct" }
+    let route = host_route(b, target, id)
     if b.client.calibration(id, route) is .Some(saved) {
         overrides = saved.resolve_overrides(overrides)
     }
@@ -51,13 +66,15 @@ fn verify_session(
     stats
 }
 
-fn check_connection(mut b: LiveBackend, raw: str, id: str) -> str needs {
-    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+fn check_connection(mut b: LiveBackend, raw: str, id: str) -> DialOutcome needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
     planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native,
 } {
     b.last_probe = .None
-    let .Some(addr) = socket_address(raw) else { return "Enter an IP address with an optional control port" }
+    let .Some(addr) = resolve_socket_address(raw) else {
+        return .Error("Enter an IP address or hostname with an optional control port")
+    }
     let key = id.clone()
     if key.is_empty() {
         for h in b.hosts {
@@ -76,17 +93,41 @@ fn check_connection(mut b: LiveBackend, raw: str, id: str) -> str needs {
             }
         }
     }
-    let fingerprint = if key.is_empty() { "" } else {
-        let .Some(pin) = b.client.pinned_hosts.lookup(key) else { return "Pair this host before connecting" }
-        pin.cert_fingerprint.clone()
-    }
-    let cfg = dial_options(b, addr, key, fingerprint) catch { CliError { message } => return message }
-    let stats = verify_session(addr, cfg) catch { e => return "${addr.text()}: ${e.detail}" }
     if key.is_empty() {
-        return "Host responded, but its certificate isn't pinned. Pair the host before connecting."
+        // Manual Quick Connect to an unpinned address: probe its leaf TLS
+        // certificate and Hello name so the user can explicitly confirm the
+        // fingerprint and complete a pinned 6-digit PIN handshake.
+        let client_name = if b.client.device_name.is_empty() { "planck-gui" } else { b.client.device_name.clone() }
+        let (probed_name, fp_hex) = planck.session.probe_host_identity(addr, b.config_dir, client_name, 1_200u64) catch {
+            e => return .Error("${addr.text()}: ${e.detail}")
+        }
+        for saved_id in b.client.pinned_hosts.keys_view() {
+            if b.client.pinned_hosts.lookup(saved_id) is .Some(pin) && pin.cert_fingerprint == fp_hex {
+                key = saved_id.clone()
+                break
+            }
+        }
+        if key.is_empty() {
+            let display_name = if probed_name.is_empty() { addr.text() } else { probed_name }
+            return .OpenPair(planck.ui_app.PairState {
+                host_id: fp_hex.clone(),
+                host_name: display_name,
+                address: addr.text(),
+                fingerprint: fp_hex,
+                status: .WaitingPin,
+                fingerprint_matched: false,
+            })
+        }
     }
+    let .Some(pin) = b.client.pinned_hosts.lookup(key) else {
+        return .Error("Pair this host before connecting")
+    }
+    let cfg = dial_options(b, addr, key, pin.cert_fingerprint) catch {
+        CliError { message } => return .Error(message)
+    }
+    let stats = verify_session(addr, cfg) catch { e => return .Error("${addr.text()}: ${e.detail}") }
     b.last_probe = .Some(move stats)
-    "Handshake verified and closed. In-window video is unavailable."
+    .Verified("Handshake verified and closed. In-window video is unavailable.")
 }
 
 fn begin_pair(b: LiveBackend, id: str) -> planck.ui_app.PairState {
@@ -129,14 +170,15 @@ fn pair_session(mut b: LiveBackend, p: planck.ui_app.PairState, pin: str, trust:
     let stats = verify_session(target, cfg) catch { e => return .Some(e.detail) }
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
     let addr = target.text()
+    let host_id = if !stats.host_id.is_empty() { stats.host_id.clone() } else { p.host_id.clone() }
     let err = b.edit_client() { mut c =>
-        let h = c.pinned_hosts.lookup(p.host_id) ?? planck.config.PinnedHost {}
-        if !h.cert_fingerprint.is_empty() && (try c.check_pin(p.host_id, stats.identity)) is .Err(_) {
+        let h = c.pinned_hosts.lookup(host_id) ?? planck.config.PinnedHost {}
+        if !h.cert_fingerprint.is_empty() && (try c.check_pin(host_id, stats.identity)) is .Err(_) {
             return .Some("Host certificate changed. Verify the fingerprint and pair again.")
         }
-        h.host_id = p.host_id.clone()
+        h.host_id = host_id.clone()
         h.cert_fingerprint = stats.identity.clone()
-        h.name = stats.host_name.clone()
+        h.name = if !stats.host_name.is_empty() { stats.host_name.clone() } else { p.host_name.clone() }
         h.paired_at = now.clone()
         h.last_addr = addr.clone()
         if cfg.lan_path { h.last_lan_addr = addr.clone() } else { h.last_tailscale_addr = addr.clone() }

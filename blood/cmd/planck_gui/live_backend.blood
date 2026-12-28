@@ -21,6 +21,7 @@ pub struct LiveBackend {
     pub os: str = "",
     pub last_probe: Option<planck.session.ClientStats> = .None,
     pub host_revision: u64 = 0u64,
+    pub kick_revision: u64 = 0u64,
     pub worker_attached: bool = false,
     pub calibration_revision: u64 = 0u64,
 }
@@ -85,11 +86,12 @@ fn LiveBackend.edit_client(
 fn LiveBackend.save_host(mut b: LiveBackend, s: planck.ui_app.HostSettings, rotated: Option<str>) -> Option<str> needs {
     std.sys.Fs, std.sys.Env, std.sys.Random,
 } {
+    let prev = host_settings(b.host)
     let h = planck.config.load_host_config_or(b.config_dir, b.host) catch {
         e => { b.error = e.format_message(); return .Some(b.error.clone()) }
     }
-    write_host_settings(mut h, s)
-    if !s.fixed_pin.is_empty() { h.next_pin = "" }
+    patch_host_settings(mut h, prev, s)
+    if s.fixed_pin != prev.fixed_pin && !s.fixed_pin.is_empty() { h.next_pin = "" }
     if rotated is .Some(pin) {
         if h.fixed_pin.is_empty() { h.next_pin = pin.clone() } else { h.fixed_pin = pin.clone() }
     }
@@ -98,7 +100,7 @@ fn LiveBackend.save_host(mut b: LiveBackend, s: planck.ui_app.HostSettings, rota
         return .Some(b.error.clone())
     }
     b.host = move h
-    b.hosting.fixed_pin = !s.fixed_pin.is_empty()
+    b.hosting.fixed_pin = !b.host.fixed_pin.is_empty()
     b.hosting.pin = b.configured_pin()
     if b.hosting.running || b.hosting.starting { b.restart_host() }
     .None
@@ -227,7 +229,9 @@ impl planck.ui_app.UiBackend for LiveBackend {
         b.hosting.clone()
     }
     fn kick_client(mut b: Self) -> planck.ui_app.HostingState {
-        if b.hosting.running { b.restart_host() }
+        if b.hosting.running && !b.hosting.connected_client.is_empty() {
+            b.kick_revision += 1u64
+        }
         b.hosting.clone()
     }
     fn revoke_client(mut b: Self, client_id: str) -> Vec<planck.ui_app.PairedClient> {
@@ -267,7 +271,7 @@ fn LiveBackend.rebuild_hosts(mut b: LiveBackend, mut s: planck.ui_app.AppState) 
 }
 
 fn LiveBackend.dispatch(mut b: LiveBackend, mut s: planck.ui_app.AppState) needs {
-    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
     planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
     planck.discovery.DiscSys, planck.encode_vt.Native,
@@ -283,9 +287,15 @@ fn LiveBackend.dispatch(mut b: LiveBackend, mut s: planck.ui_app.AppState) needs
             sync_calibrations(mut s, b.client)
         }
         .SaveClient(settings) => {
-            let _ = b.edit_client() { mut cfg => write_client_settings(mut cfg, settings); .None }
+            let prev = client_settings(b.client)
+            let _ = b.edit_client() { mut cfg => patch_client_settings(mut cfg, prev, settings); .None }
+            s.client_settings = client_settings(b.client)
+            s.input_trace.enabled = b.client.input_trace
         }
-        .SaveHost(settings) => { let _ = b.save_host(settings, .None) }
+        .SaveHost(settings) => {
+            let _ = b.save_host(settings, .None)
+            s.host_settings = host_settings(b.host)
+        }
         .Rename { id, name } => {
             let _ = b.edit_client() { mut cfg =>
                 if !cfg.pinned_hosts.contains(id) { return .Some("Host is not paired") }
@@ -306,8 +316,22 @@ fn LiveBackend.dispatch(mut b: LiveBackend, mut s: planck.ui_app.AppState) needs
             sync_calibrations(mut s, b.client)
         }
         .Dial { address, id } => {
-            s.connect_error = check_connection(mut b, address, id)
-            if id.is_empty() || b.last_probe is .Some(_) { s.connect_error_host_id = "" }
+            match check_connection(mut b, address, id) {
+                .Error(msg) => {
+                    s.connect_error = msg
+                    if id.is_empty() { s.connect_error_host_id = "" }
+                }
+                .OpenPair(pair) => {
+                    b.pairing = pair.clone()
+                    s.pair = pair
+                    s.connect_error = ""
+                    s.connect_error_host_id = ""
+                }
+                .Verified(msg) => {
+                    s.connect_error = msg
+                    s.connect_error_host_id = ""
+                }
+            }
         }
         .Pair { pin, trust } => {
             let matched = s.pair.fingerprint_matched

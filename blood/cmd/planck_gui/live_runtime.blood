@@ -10,11 +10,13 @@ struct HostJob {
     revision: u64,
     cfg: planck.session.HostConfig,
     discovery_port: u16,
+    lock_on_disconnect: bool = false,
 }
 
 struct CalibrationJob {
     revision: u64,
     target: std.sys.SocketAddr,
+    route: str,
     cfg: planck.session.ClientConfig,
 }
 
@@ -25,7 +27,7 @@ enum WorkerEvent {
 }
 
 fn LiveApp.run_pending(mut app: LiveApp) needs {
-    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
     planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
     planck.discovery.DiscSys, planck.encode_vt.Native,
@@ -43,11 +45,12 @@ fn schedule_calibration(mut app: LiveApp, jobs: std.sync.Channel<CalibrationJob>
     s.error = "Missing address or pinned certificate"
     if app.backend.find_host(id) is .Some(h) && socket_address(h.address) is .Some(target)
         && app.backend.client.pinned_hosts.lookup(id) is .Some(p) {
+        let route = host_route(app.backend, target, id)
         match try dial_options(app.backend, target, id, p.cert_fingerprint) {
             .Ok(cfg) => {
                 // Re-measure auto choices instead of forcing the previous recommendation.
                 cfg.overrides = app.backend.client.overrides_for(id)
-                let _ = jobs.try_send(CalibrationJob { revision: app.backend.calibration_revision, target, cfg })
+                let _ = jobs.try_send(CalibrationJob { revision: app.backend.calibration_revision, target, route, cfg })
                 return
             }
             .Err(e) => s.error = e.message
@@ -121,6 +124,7 @@ fn calibration_worker(
         let stamped: Result<planck.calibrate.CalibrationResult, planck.calibrate.CalibrateError> = match move result {
             .Ok(r) => {
                 r.at = std.time.format_rfc3339(std.sys.Clock.wall())
+                if !job.route.is_empty() { r.link.route = job.route.clone() }
                 .Ok(move r)
             }
             .Err(e) => .Err(move e)
@@ -134,12 +138,12 @@ fn calibration_worker(
 fn run_live_window(
     mut sh: ui.Window, mut scene: ui.Scene<planck.ui_app.Msg>, mut app: LiveApp,
 ) needs {
-    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
     planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
     planck.discovery.DiscSys, planck.encode_vt.Native, planck.encode_vaapi.Native,
     planck.encode_nvenc.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
-    std.tasks.Tasks, ui.WindowHost,
+    planck.power.PowerSys, std.tasks.Tasks, ui.WindowHost,
 } {
     let hosts = std.sync.Channel.unbounded<HostJob>()
     let calibrations = std.sync.Channel.unbounded<CalibrationJob>()
@@ -148,6 +152,7 @@ fn run_live_window(
     defer calibrations.release()
     defer events.release()
     let hgen = std.sync.Atomic.new(0u64)
+    let kgen = std.sync.Atomic.new(0u64)
     let cgen = std.sync.Atomic.new(0u64)
     let env = std.sys.Env.snapshot()
     app.backend.worker_attached = true
@@ -155,7 +160,9 @@ fn run_live_window(
     app.run_pending()
     scope {
         let hosting = fork {
-            provide { std.sys.Env.Fixed(env.clone()) } { host_worker(hosts, hgen, events) }
+            provide { std.sys.Env.Fixed(env.clone()) } {
+                host_worker(hosts, hgen, kgen, events)
+            }
         }
         let calibrating = fork {
             provide { std.sys.Env.Fixed(env.clone()) } { calibration_worker(calibrations, cgen, events) }
@@ -185,6 +192,9 @@ fn run_live_window(
                 if !(app.backend.pending is .None) || !app.backend.error.is_empty() {
                     app.run_pending()
                     scene.invalidate()
+                }
+                if kgen.load(.Acquire) != app.backend.kick_revision {
+                    kgen.store(app.backend.kick_revision, .Release)
                 }
                 if hgen.load(.Acquire) != app.backend.host_revision {
                     hgen.store(app.backend.host_revision, .Release)

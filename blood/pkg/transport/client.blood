@@ -399,3 +399,62 @@ pub fn dial(
     }
     sess
 }
+
+/// Unauthenticated peer identity observed during a manual Quick Connect probe
+/// before the user confirms the SHA-256 certificate fingerprint and enters a PIN.
+@derive(Eq, Show)
+pub struct PeerProbe {
+    pub host_name: str,
+    pub fingerprint: [u8; 32],
+}
+
+/// Connects to `remote` over mTLS QUIC (`AnyVerifiedPeer`), reads its TLS leaf
+/// certificate fingerprint and Host `Hello` display name, and immediately closes
+/// without authenticating or persisting trust.
+pub fn probe_peer(
+    remote: std.sys.SocketAddr,
+    identity: planck.quic_mtls.Identity,
+    client_name: str,
+    timeout_ms: u64,
+) -> PeerProbe needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let deadline_ns = std.u64.saturating_add(
+        planck.transport_core.mono_ns(),
+        timeout_ms * 1_000_000u64,
+    )
+    let quic_cfg = planck.quic_mtls.ClientConfig {
+        identity: identity.clone(),
+        host_policy: .AnyVerifiedPeer,
+        alpn: [CONTROL_ALPN],
+        server_name: "",
+        transport: planck.quic_mtls.TransportConfig { handshake_timeout_ms: timeout_ms },
+    }
+    let cli = planck.quic_mtls.Client.connect(remote, quic_cfg) catch { e => fail map_quic_err(move e) }
+    let res: Result<PeerProbe, Error> = try {
+        let peer_fp = cli.peer_cert_fingerprint() catch { e => fail map_quic_err(move e) }
+        let sid = cli.open_bidi_stream() catch { e => fail map_quic_err(move e) }
+        let cbuf = ControlBuf.new()
+        client_write_control_msg(mut cli, sid, .Hello(planck.wire.Hello {
+            version: planck.wire.VERSION,
+            role: .Client,
+            name: client_name.clone(),
+            features: 0u32,
+        }))?
+        let host_hello = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+            .Hello(h) => h,
+            .Goodbye(g) => fail Error.ClosedByPeer { reason: g.reason, message: g.message },
+            _ => fail Error.Protocol { detail: "expected Host Hello" },
+        }
+        if host_hello.version != planck.wire.VERSION || !(host_hello.role is .Host) {
+            fail Error.Protocol { detail: "unexpected Host Hello version or role" }
+        }
+        .Ok(PeerProbe {
+            host_name: host_hello.name,
+            fingerprint: peer_fp,
+        })
+    } catch { e => .Err(move e) }
+    cli.close(0u64, "probe")
+    match move res {
+        .Ok(p) => p
+        .Err(e) => fail move e
+    }
+}

@@ -200,6 +200,9 @@ type ClientConfig struct {
 	// InputTrace traces input and the cursor (pkg/inputtrace) on this
 	// device, and asks each host to trace its own.
 	InputTrace bool `json:"inputTrace,omitempty"`
+	// Desktop holds frontend-only preferences written by the Blood desktop
+	// GUI so Go read-modify-write updates preserve them verbatim.
+	Desktop json.RawMessage `json:"desktop,omitempty"`
 }
 
 // TelemetryOn reports whether anonymous usage telemetry may send: on

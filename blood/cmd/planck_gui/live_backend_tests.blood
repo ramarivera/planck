@@ -116,7 +116,7 @@ test "pure: live calibration conversion and connection requests never simulate s
 }
 
 priv fn send_live(mut app: LiveApp, move msg: planck.ui_app.Msg) needs {
-    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
     planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
     planck.discovery.DiscSys, planck.encode_vt.Native,
@@ -246,6 +246,7 @@ test "native: live PIN pairing persists the authenticated peer and reconnect clo
         planck.decode_vt.Native, planck.darwin_io.Native, planck.discovery.DiscSys,
         planck.encode_vt.Native, planck.encode_vaapi.Native, planck.encode_nvenc.Native,
         planck.capture_linux.Native, planck.capture_darwin.Native,
+        planck.power.PowerFFI, planck.power.PowerSys.Live,
     } {
         let dir = std.r#test.TempDir.with_prefix("planck-live-pair-")?
         defer { let _ = try dir.close() }
@@ -269,12 +270,15 @@ test "native: live PIN pairing persists the authenticated peer and reconnect clo
         defer updates.release()
         let rev = local.backend.host_revision
         let hgen = std.sync.Atomic.new(rev)
+        let kgen = std.sync.Atomic.new(0u64)
         let env = std.sys.Env.snapshot()
-        let _ = hosts.try_send(HostJob { revision: rev, cfg: move config, discovery_port: udp })
+        let _ = hosts.try_send(HostJob { revision: rev, cfg: move config, discovery_port: udp, lock_on_disconnect: false })
         hosts.close()
         scope {
             let server = fork {
-                provide { std.sys.Env.Fixed(env.clone()) } { host_worker(hosts, hgen, updates) }
+                provide { std.sys.Env.Fixed(env.clone()) } {
+                    host_worker(hosts, hgen, kgen, updates)
+                }
             }
             errdefer {
                 hgen.store(std.u64.MAX, .Release)
@@ -346,6 +350,280 @@ test "native: live PIN pairing persists the authenticated peer and reconnect clo
             hgen.store(local.backend.host_revision, .Release)
             let _ = server.join_ok()
             assert !local.ui.hosting.running && port_available(udp) && port_available(port)
+        }
+    }
+}
+
+test "pure: Quick Connect host-port parsing and unsupported privacy refusal stay pure" {
+    assert split_host_port("studio.local") == .Some(("studio.local", planck.config.DEFAULT_CONTROL_PORT))
+    assert split_host_port("studio.local:42000") == .Some(("studio.local", 42000u16))
+    assert split_host_port("[::1]:41001") == .Some(("::1", 41001u16))
+    assert split_host_port("[::1]") == .Some(("::1", planck.config.DEFAULT_CONTROL_PORT))
+    assert split_host_port("") is .None
+    assert split_host_port("studio.local:0") is .None
+    assert split_host_port("bad host:41001") is .None
+    let b = LiveBackend { client: pinned_config() }
+    b.hosts = [planck.ui_app.HostInfo {
+        id: "studio", name: "Studio", address: "100.80.10.2:41001",
+        paired: true, online: true, path: .TailscaleRelay, fingerprint: TEST_FP,
+    }]
+    let app = LiveApp.from_backend(move b)
+    assert !app.ui.privacy_mode_problem.is_empty()
+    let _ = live_on(mut app, .TogglePrivacyMode, ui.Cmds.new<planck.ui_app.Msg>())
+    assert !app.ui.host_settings.privacy_mode && !app.ui.settings_error.is_empty()
+}
+
+test "native: Quick Connect resolves hostnames via DNS, discovery probes pinned hosts, and relay calibration preserves tailscale-derp" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("studio.local", ["192.168.1.50"])
+        std.sys.DnsTable.set("dual.local", ["2001:db8::1", "10.0.0.8"])
+        std.sys.DnsTable.set("v6only.local", ["2001:db8::2"])
+        assert resolve_socket_address("studio.local") == .Some(std.sys.SocketAddr.parse("192.168.1.50:41001")?)
+        assert resolve_socket_address("studio.local:42000") == .Some(std.sys.SocketAddr.parse("192.168.1.50:42000")?)
+        assert resolve_socket_address("dual.local:41009") == .Some(std.sys.SocketAddr.parse("10.0.0.8:41009")?)
+        assert resolve_socket_address("v6only.local") == .Some(std.sys.SocketAddr.parse("[2001:db8::2]:41001")?)
+        assert resolve_socket_address("missing.local") is .None
+    }
+    let disc_cfg = pinned_config()
+    disc_cfg.desktop = .Some(planck.config.DesktopPreferences { lan_discovery: false })
+    let .Some(dp) = disc_cfg.pinned_hosts.lookup("studio") else { assert false; return }
+    dp.last_lan_addr = "192.168.1.44:41001"
+    dp.last_tailscale_addr = "100.64.1.9:41001"
+    disc_cfg.pinned_hosts.insert("studio", move dp)
+    let fake_bcast: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.parse("255.255.255.255:41000")?]
+    let targets = discovery_targets(disc_cfg, planck.tailscale.Status {}, fake_bcast)
+    assert targets.len() == 3u64
+    let expected = [
+        std.sys.SocketAddr.parse("127.0.0.1:${planck.config.DEFAULT_DISCOVERY_PORT}")?,
+        std.sys.SocketAddr.parse("192.168.1.44:${planck.config.DEFAULT_DISCOVERY_PORT}")?,
+        std.sys.SocketAddr.parse("100.64.1.9:${planck.config.DEFAULT_DISCOVERY_PORT}")?,
+    ]
+    for e in expected {
+        let found = false
+        for t in targets {
+            if t == e { found = true; break }
+        }
+        assert found
+    }
+    let cfg = pinned_config()
+    let direct_src = sample_calibration()
+    direct_src.link.route = "tailscale-direct"
+    direct_src.recommended.bitrate_mbps = 45
+    cfg.apply_calibration("studio", "tailscale-direct", direct_src.stored())?
+    cfg.desktop = .Some(planck.config.DesktopPreferences { derp_cap_mbps: 18 })
+    let relay_addr = std.sys.SocketAddr.parse("100.80.10.2:41001")?
+    let b = LiveBackend { client: move cfg }
+    b.hosts = [planck.ui_app.HostInfo {
+        id: "studio", name: "Studio", address: relay_addr.text(),
+        paired: true, online: true, path: .TailscaleRelay, fingerprint: TEST_FP,
+    }]
+    assert host_route(b, relay_addr, "studio") == "tailscale-derp"
+    let app = LiveApp.from_backend(move b)
+    app.backend.worker_attached = true
+    let jobs = std.sync.Channel.unbounded<CalibrationJob>()
+    defer jobs.release()
+    let _ = live_on(mut app, .OpenCalibration { host_id: "studio", host_name: "Studio" }, ui.Cmds.new<planck.ui_app.Msg>())
+    schedule_calibration(mut app, jobs)
+    let .Ok(job) = jobs.try_recv() else { fail CliError { message: "Expected relay calibration job" } }
+    assert job.route == "tailscale-derp"
+    let relay_res = sample_calibration()
+    relay_res.link.route = job.route.clone()
+    relay_res.recommended.bitrate_mbps = 30
+    app.backend.client.apply_calibration("studio", relay_res.link.route, relay_res.stored())?
+    assert app.backend.client.calibration("studio", "tailscale-direct") is .Some(d) && d.overrides.bitrate_mbps == 45
+    assert app.backend.client.calibration("studio", "tailscale-derp") is .Some(r) && r.overrides.bitrate_mbps == 30
+    let dial = dial_options(app.backend, relay_addr, "studio", TEST_FP)?
+    assert dial.overrides.bitrate_mbps == 18
+}
+
+test "native: concurrent client and host settings saves merge independent deltas and privacy host start fails cleanly" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native,
+        planck.decode_vt.Native, planck.darwin_io.Native, planck.discovery.DiscSys,
+        planck.encode_vt.Native, planck.encode_vaapi.Native, planck.encode_nvenc.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("planck-live-merge-")?
+        defer { let _ = try dir.close() }
+        let path = dir.path()
+        let app_a = LiveApp.from_backend(LiveBackend.open(path)?)
+        let app_b = LiveApp.from_backend(LiveBackend.open(path)?)
+        send_live(mut app_a, .ToggleFullscreenOnConnect)
+        send_live(mut app_b, .SetDeviceName("Merged Client"))
+        let saved_c = planck.config.load_client_config(path)?
+        assert saved_c.device_name == "Merged Client"
+        assert !client_settings(saved_c).fullscreen_on_connect
+        assert !app_b.ui.client_settings.fullscreen_on_connect && app_b.ui.client_settings.device_name == "Merged Client"
+        send_live(mut app_a, .SetHostName("Merged Host"))
+        send_live(mut app_b, .ToggleHostAllowInput)
+        let saved_h = planck.config.load_host_config(path)?
+        assert saved_h.name == "Merged Host" && saved_h.no_input
+        assert app_b.ui.host_settings.name == "Merged Host" && !app_b.ui.host_settings.allow_input
+        saved_h.privacy_mode = true
+        planck.config.save_host_config(path, saved_h)?
+        let priv_backend = LiveBackend.open(path)?
+        assert (try take_host_job(mut priv_backend)) is .Err(_)
+    }
+}
+
+test "native: Quick Connect probes unpaired hostname, host reports connected client, kick preserves listener, and disconnect locks" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native,
+        planck.decode_vt.Native, planck.darwin_io.Native, planck.discovery.DiscSys,
+        planck.encode_vt.Native, planck.encode_vaapi.Native, planck.encode_nvenc.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native,
+        planck.power.PowerFFI, planck.power.PowerSys.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("planck-live-qc-kick-")?
+        defer { let _ = try dir.close() }
+        let client_dir = std.path.join(dir.path(), "client")
+        let host_dir = std.path.join(dir.path(), "host")
+        let local = LiveApp.from_backend(LiveBackend.open(host_dir)?)
+        local.backend.worker_attached = true
+        send_live(mut local, .ToggleHosting)
+        let config = host_options(local.backend)
+        config.listen_addr = std.sys.SocketAddr.localhost(0u16)
+        config.media_port = 0u16
+        config.name = "studio-qc"
+        config.synth = true
+        let hosts = std.sync.Channel.unbounded<HostJob>()
+        defer hosts.release()
+        let updates = std.sync.Channel.unbounded<WorkerEvent>()
+        defer updates.release()
+        let rev = local.backend.host_revision
+        let hgen = std.sync.Atomic.new(rev)
+        let kgen = std.sync.Atomic.new(0u64)
+        let locks = std.sync.Atomic.new(0u64)
+        let env = std.sys.Env.snapshot()
+        let _ = hosts.try_send(HostJob {
+            revision: rev,
+            cfg: move config,
+            discovery_port: 0u16,
+            lock_on_disconnect: true,
+        })
+        hosts.close()
+        scope {
+            let server = fork {
+                provide { std.sys.Env.Fixed(env.clone()) } {
+                    host_worker_with_lock(hosts, hgen, kgen, true, locks, updates)
+                }
+            }
+            errdefer {
+                hgen.store(std.u64.MAX, .Release)
+                let _ = server.join_ok()
+            }
+            let .Ok(start_ev) = updates.recv_timeout(10_000_000_000u64) else {
+                fail CliError { message: "Timed out waiting for host startup" }
+            }
+            apply_event(mut local, move start_ev)
+            assert local.ui.hosting.running && local.ui.hosting.pin.len() == 6u64
+            let fp = local.ui.hosting.fingerprint.clone()
+            let host_addr = std.sys.SocketAddr.parse(local.ui.hosting.address)?
+            let port = host_addr.port()
+
+            // 1. Unpaired manual Quick Connect using a hostname resolves via DNS, probes
+            // the live certificate, and opens the inline pairing sheet.
+            let qc_app = LiveApp.from_backend(LiveBackend.open(client_dir)?)
+            send_live(mut qc_app, .QuickConnectChanged("localhost:$port"))
+            send_live(mut qc_app, .QuickConnectSubmit)
+            assert qc_app.ui.pair.status is .WaitingPin
+            assert qc_app.ui.pair.fingerprint == fp && !qc_app.ui.pair.fingerprint_matched
+            assert qc_app.ui.pair.host_name == "studio-qc"
+            assert qc_app.ui.connect_error.is_empty()
+            send_live(mut qc_app, .PairToggleFingerprintMatch)
+            let wrong = if local.ui.hosting.pin == "000000" { "111111" } else { "000000" }
+            send_live(mut qc_app, .PairPinChanged(wrong))
+            send_live(mut qc_app, .PairSubmitPin)
+            assert qc_app.ui.pair.status is .WaitingPin && !qc_app.ui.pair.error.is_empty()
+            assert planck.config.load_client_config(client_dir)?.pinned_hosts.len() == 0u64
+            send_live(mut qc_app, .PairPinChanged(local.ui.hosting.pin.clone()))
+            send_live(mut qc_app, .PairSubmitPin)
+            assert qc_app.ui.pair.error.is_empty() && qc_app.ui.hosts.len() == 1u64 && qc_app.ui.hosts[0].paired
+            let saved = planck.config.load_client_config(client_dir)?
+            assert saved.pinned_hosts.lookup(fp) is .Some(p) && p.cert_fingerprint == fp
+            // Drain host events from the pairing verification session (which closed on its own -> locked once).
+            let saw_locked = false
+            for _ in 0u64..8u64 {
+                if updates.recv_timeout(250_000_000u64) is .Ok(ev) {
+                    apply_event(mut local, move ev)
+                }
+                if locks.load(.Acquire) >= 1u64 && local.ui.hosting.connected_client.is_empty() {
+                    saw_locked = true
+                    break
+                }
+            }
+            assert saw_locked
+            let locks_before_kick = locks.load(.Acquire)
+
+            // 2. Active session reports connected_client; kicking ends the session without
+            // locking the workstation or restarting the listener.
+            let dial_cfg = dial_options(qc_app.backend, host_addr, fp, fp)?
+            dial_cfg.name = "guest-session"
+            dial_cfg.calibrate = .Network
+            {
+                let live_client = planck.session.Client.connect(host_addr, dial_cfg)?
+                defer live_client.close()
+                let saw_connected = false
+                for _ in 0u64..20u64 {
+                    if updates.recv_timeout(250_000_000u64) is .Ok(ev) {
+                        apply_event(mut local, move ev)
+                        if local.ui.hosting.connected_client == "guest-session" {
+                            saw_connected = true
+                            break
+                        }
+                    }
+                }
+                assert saw_connected
+                send_live(mut local, .KickConnectedClient)
+                assert local.backend.kick_revision == 1u64
+                kgen.store(local.backend.kick_revision, .Release)
+                let saw_kicked = false
+                for _ in 0u64..20u64 {
+                    let _ = try live_client.pump_once(10u64)
+                    if updates.recv_timeout(250_000_000u64) is .Ok(ev) {
+                        apply_event(mut local, move ev)
+                        if local.ui.hosting.connected_client.is_empty() {
+                            saw_kicked = true
+                            break
+                        }
+                    }
+                }
+                assert saw_kicked && local.ui.hosting.running
+            }
+            assert locks.load(.Acquire) == locks_before_kick
+
+            // 3. The same host port immediately accepts a second client and locks on client-initiated disconnect.
+            let second_client = planck.session.Client.connect(host_addr, dial_cfg)?
+            let saw_second = false
+            for _ in 0u64..20u64 {
+                if updates.recv_timeout(250_000_000u64) is .Ok(ev) {
+                    apply_event(mut local, move ev)
+                    if local.ui.hosting.connected_client == "guest-session" {
+                        saw_second = true
+                        break
+                    }
+                }
+            }
+            assert saw_second
+            second_client.close()
+            let saw_second_lock = false
+            for _ in 0u64..20u64 {
+                if updates.recv_timeout(250_000_000u64) is .Ok(ev) {
+                    apply_event(mut local, move ev)
+                }
+                if locks.load(.Acquire) == locks_before_kick + 1u64 && local.ui.hosting.connected_client.is_empty() {
+                    saw_second_lock = true
+                    break
+                }
+            }
+            assert saw_second_lock
+
+            send_live(mut local, .ToggleHosting)
+            hgen.store(local.backend.host_revision, .Release)
+            let _ = server.join_ok()
+            assert !local.ui.hosting.running && port_available(port)
         }
     }
 }
