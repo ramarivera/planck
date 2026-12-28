@@ -485,6 +485,7 @@ int32_t planck_winio_link_list_adapters(
     }
     size_t n = 0;
     for (IP_ADAPTER_ADDRESSES *a = list; a != NULL; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp) continue;
         if (out_ptr && n < out_len) {
             fill_link_info(&out_ptr[n], a);
         }

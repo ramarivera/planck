@@ -234,6 +234,37 @@ int32_t planck_win_d3d11_create_texture2d(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
+int32_t planck_win_d3d11_create_texture2d_init(
+    uint64_t device,
+    uint32_t width,
+    uint32_t height,
+    uint32_t format,
+    uint32_t usage,
+    uint32_t bind_flags,
+    uint32_t cpu_access,
+    uint32_t misc_flags,
+    const uint8_t *init_data,
+    size_t init_len,
+    uint32_t row_pitch,
+    uint64_t *tex_out,
+    uint32_t *hr_out
+) {
+    (void)device;
+    (void)width;
+    (void)height;
+    (void)format;
+    (void)usage;
+    (void)bind_flags;
+    (void)cpu_access;
+    (void)misc_flags;
+    (void)init_data;
+    (void)init_len;
+    (void)row_pitch;
+    if (tex_out) *tex_out = 0;
+    if (hr_out) *hr_out = 0;
+    return PLANCK_WIN_ERR_UNSUPPORTED;
+}
+
 int32_t planck_win_d3d11_create_compute_shader(
     uint64_t device,
     const uint8_t *code,

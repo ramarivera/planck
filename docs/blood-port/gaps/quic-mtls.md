@@ -91,3 +91,20 @@ let scfg = quic.ServerConfig {
 - `peer_cert_der()` and `peer_cert_fingerprint()` via `SSL_get1_peer_certificate` + `i2d_X509` + SHA-256.
 - `export_keying_material(label, context, out_len)` via `SSL_export_keying_material` matching Go's `tls.ConnectionState.ExportKeyingMaterial` for both empty-context (`EXPORTER-planck-pair-v1`) and non-empty-context (`EXPORTER-planck-media-v1`) exports.
 - Bidirectional and unidirectional QUIC streams (`open_bidi_stream`, `open_uni_stream`, `accept_stream`, `stream_write`, `stream_read`, `stream_finish`, `close`) with Planck's default 30 s idle timeout and 5 s keepalive.
+
+## Windows x64 build
+
+The host and client link the static ngtcp2 and ngtcp2_crypto_ossl libraries
+and the OpenSSL DLL import libraries. On Zeph the tested versions are
+ngtcp2 v1.26.0 and OpenSSL 3.5.4 x64. Use the x64 MSVC developer environment
+with the Windows SDK. Configure ngtcp2 with CMake and the NMake Makefiles
+generator. Set ENABLE_LIB_ONLY, ENABLE_OPENSSL and ENABLE_STATIC_LIB to ON,
+ENABLE_SHARED_LIB to OFF and CMAKE_BUILD_TYPE to Release. Point
+OPENSSL_ROOT_DIR, OPENSSL_SSL_LIBRARY and OPENSSL_CRYPTO_LIBRARY at the
+same installation used by Blood. Build the install target.
+
+Add both include directories to INCLUDE and CPATH, the ngtcp2 library
+directory and OpenSSL lib/VC/x64/MD to LIB, and the OpenSSL bin directory to
+PATH. Run `blood test --release blood/pkg/quic_mtls` before building
+`blood/cmd/planck_host` and `blood/cmd/planck_client`. Both executables
+need the matching OpenSSL DLLs at runtime.

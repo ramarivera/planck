@@ -158,3 +158,9 @@ int32_t planck_dxgi_copy_staging(
     }
     return PLANCK_DXGI_ERR_UNSUPPORTED;
 }
+
+int32_t planck_dxgi_save_frame(uint64_t source, uint64_t *saved) {
+    (void)source;
+    (void)saved;
+    return PLANCK_DXGI_ERR_UNSUPPORTED;
+}
