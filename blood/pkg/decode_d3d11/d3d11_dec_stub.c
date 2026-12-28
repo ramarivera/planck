@@ -131,3 +131,13 @@ int32_t planck_d3d11_dec_copy_rgba(uint64_t handle, uint32_t slice, uint32_t w,
     (void)handle; (void)slice; (void)w; (void)h; (void)out; (void)cap;
     return -1;
 }
+
+int32_t planck_d3d11_dec_convert_rgba(uint64_t *cache, uint64_t texture, uint32_t slice,
+                                     uint32_t w, uint32_t h, uint8_t *dst, size_t cap) {
+    (void)cache; (void)texture; (void)slice; (void)w; (void)h; (void)dst; (void)cap;
+    return -1;
+}
+
+void planck_d3d11_dec_free_converter(uint64_t handle) {
+    (void)handle;
+}
