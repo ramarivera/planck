@@ -58,6 +58,42 @@ int32_t planck_darwin_input_main_display_bounds(
     return PLANCK_DARWIN_OK;
 }
 
+int32_t planck_darwin_input_main_display_pixel_mode(
+    uint32_t *pixel_w_out, uint32_t *pixel_h_out,
+    double *scale_out, double *refresh_hz_out,
+    uint8_t *err_ptr, size_t err_len) {
+    CGDirectDisplayID main_id = CGMainDisplayID();
+    CGRect b = CGDisplayBounds(main_id);
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(main_id);
+    uint32_t pw = 0;
+    uint32_t ph = 0;
+    double refresh = 0.0;
+    if (mode != NULL) {
+        pw = (uint32_t)CGDisplayModeGetPixelWidth(mode);
+        ph = (uint32_t)CGDisplayModeGetPixelHeight(mode);
+        refresh = CGDisplayModeGetRefreshRate(mode);
+        CGDisplayModeRelease(mode);
+    }
+    if (pw == 0 || ph == 0) {
+        pw = (uint32_t)CGDisplayPixelsWide(main_id);
+        ph = (uint32_t)CGDisplayPixelsHigh(main_id);
+    }
+    if (pw == 0 || ph == 0) {
+        set_err(err_ptr, err_len, "main display mode unavailable");
+        return PLANCK_DARWIN_ERR_NOT_FOUND;
+    }
+    double scale = 1.0;
+    if (b.size.width > 0.0) {
+        scale = (double)pw / (double)b.size.width;
+        if (scale < 1.0) scale = 1.0;
+    }
+    if (pixel_w_out) *pixel_w_out = pw;
+    if (pixel_h_out) *pixel_h_out = ph;
+    if (scale_out) *scale_out = scale;
+    if (refresh_hz_out) *refresh_hz_out = refresh;
+    return PLANCK_DARWIN_OK;
+}
+
 int32_t planck_darwin_input_cursor_location(
     double *x_out, double *y_out, uint8_t *err_ptr, size_t err_len) {
     CGEventRef ev = CGEventCreate(NULL);

@@ -240,20 +240,22 @@ func TestMacUnstampedEventTakesNow(t *testing.T) {
 }
 
 // TestMacUptimeIsEventClock reads the real clocks, without moving the
-// cursor: systemUptime is positive, advances, and fits inside the time
-// since boot, and an NSEvent's timestamp reads back as the float it was
+// cursor: systemUptime is positive, advances, and matches the native
+// uptime clock, and an NSEvent's timestamp reads back as the float it was
 // made with.
 func TestMacUptimeIsEventClock(t *testing.T) {
 	a := systemUptime()
 	time.Sleep(20 * time.Millisecond)
 	b := systemUptime()
-	boot, err := unix.SysctlTimeval("kern.boottime")
-	if err != nil {
+	// Wall time minus kern.boottime drifts when the wall clock is adjusted.
+	// CLOCK_UPTIME_RAW counts awake time like NSProcessInfo and NSEvent.
+	var raw unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_UPTIME_RAW, &raw); err != nil {
 		t.Fatal(err)
 	}
-	sinceBoot := time.Since(time.Unix(boot.Unix())).Seconds()
-	if a <= 0 || b-a < 0.015 || b-a > 1 || b > sinceBoot+1 {
-		t.Fatalf("uptime %v then %v, %v s since boot", a, b, sinceBoot)
+	uptime := float64(raw.Nano()) / 1e9
+	if a <= 0 || b-a < 0.015 || b-a > 1 || b > uptime || uptime-b > 1 {
+		t.Fatalf("uptime %v then %v, native uptime %v s", a, b, uptime)
 	}
 	ev := objc.ID(objc.GetClass("NSEvent")).Send(objc.RegisterName("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
 		uint(15), nsPoint{}, uint(0), b, 0, objc.ID(0), int16(0), 0, 0)
@@ -263,7 +265,7 @@ func TestMacUptimeIsEventClock(t *testing.T) {
 	if got := objc.Send[float64](ev, objc.RegisterName("timestamp")); got != b {
 		t.Fatalf("timestamp %v, want %v", got, b)
 	}
-	t.Logf("systemUptime %.6f s, %.0f s since boot", b, sinceBoot)
+	t.Logf("systemUptime %.6f s, %.6f s native uptime", b, uptime)
 }
 
 // TestMacRelativeHoldInPlace: a relative hold with no place to go, as a

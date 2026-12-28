@@ -230,14 +230,19 @@ In `compiler/drive_core/workspace/discover.blood:279-284,430-440`, `pkg_found_ch
 
 ---
 
-## 9. Verification Matrix (`x86_64-pc-linux-gnu`, `blood 0.0.22`)
+## 9. Verification Matrix (`blood 0.0.22`)
 
-Run after `blood pkg lock && blood pkg fetch` with `BLOOD_JOBS=2` under `MemoryMax=6G`:
+Run after `blood pkg lock && blood pkg fetch` with `BLOOD_JOBS=2` under `MemoryMax=6G` on Linux and native `arm64-apple-darwin` on macOS:
 
-| Command | Result | Notes |
+| Platform / Command | Result | Notes |
 |---|---|---|
-| `blood check blood/pkg/ui_app/` | **PASS** (`ok: check`) | Full type-check across all 24 `.blood` files including `ui_app_scene_tests.blood` (`ui.Scene`, `ui.FakeShell`, `ui.Window.headless`, `ui.OutlineText`, `std.perf.heap_allocs`) |
-| `blood lint blood/pkg/ui_app/` | **PASS** (`ok: 0 lint findings`) | Zero lint warnings or errors across the entire package |
-| `blood test --engine vm -k "pure:" blood/pkg/ui_app/` | **PASS** (`9/9 passed, 0 failed, 0 skipped, 0 refused`) | Exercises theme tokens, anchor/snap/dock geometry, formatters, host sorting, overrides, hotkeys, navigation, hosting capsule, Hosts CRUD, PIN & tailnet pairing, all 7 Settings tabs + search, Statistics, Calibration wizard, File Transfer drop/offer/accept/cancel, and Stream Overlay / HUD / bridge intents |
-| `blood test --engine vm blood/pkg/ui_app/` | **9 passed / 5 refused** (`host effects require native execution`) | The 4 `scene:*` tests and 1 `native:*` test in `ui_app_scene_tests.blood` transitively touch `pkg/ui` host effects / `SystemFs` / `std.perf.heap_allocs` and require native execution |
-| `blood test --release blood/pkg/ui_app/` | **BLOCKED (14/14 refused by Section 0)** | Fails in Blood's own external `pkg/ui/linux/shell_linux.c:12` with `error: GNU-style inline assembly is disabled` on `UI_LINUX_DEP_LIB(...)` |
+| Linux (`x86_64-pc-linux-gnu`): `blood check blood/pkg/ui_app/ blood/cmd/planck_gui/` | **PASS** (`ok: check`) | Full type-check across all `planck.ui_app` and `planck.gui_cli` files (`ui.Scene`, `ui.FakeShell`, `ui.Window.headless`, `ui.Window.open`, `ui.OutlineText`, `std.perf.heap_allocs`) |
+| Linux (`x86_64-pc-linux-gnu`): `blood lint blood/pkg/ui_app/ blood/cmd/planck_gui/` | **PASS** (`ok: 0 lint findings`) | Zero lint warnings or errors across both UI packages |
+| Linux (`x86_64-pc-linux-gnu`): `blood test --engine vm -k "pure:" blood/cmd/planck_gui/ blood/pkg/ui_app/` | **PASS** (`10/10 passed, 0 failed, 0 skipped, 0 refused`) | Exercises `planck_gui` CLI flags/dispatch plus theme tokens, anchor/snap/dock geometry, formatters, host sorting, overrides, hotkeys, navigation, hosting capsule, Hosts CRUD, PIN & tailnet pairing, all 7 Settings tabs + search, Statistics, Calibration wizard, File Transfer drop/offer/accept/cancel, and Stream Overlay / HUD / bridge intents |
+| Linux (`x86_64-pc-linux-gnu`): `blood test --engine vm blood/pkg/ui_app/` | **9 passed / 5 refused** (`host effects require native execution`) | The 4 `scene:*` tests and 1 `native:*` test in `ui_app_scene_tests.blood` transitively touch `pkg/ui` host effects / `SystemFs` / `std.perf.heap_allocs` and require native execution |
+| Linux (`x86_64-pc-linux-gnu`): `blood test --release blood/pkg/ui_app/` | **BLOCKED (14/14 refused by Section 0)** | Fails in Blood's own external `pkg/ui/linux/shell_linux.c:12` with `error: GNU-style inline assembly is disabled` on `UI_LINUX_DEP_LIB(...)` |
+| **macOS Apple Silicon (`arm64-apple-darwin`, `blood 0.0.22`)**: `blood test --release blood/pkg/ui_app/` | **PASS** (`14/14 passed, 0 failed, 0 skipped, 0 refused`) | Live native Metal verification covering `ui.Window.headless`, `ui.Scene`, `ui.FakeShell`, real `assets/tokens.json` parity, and 0-alloc steady-state idle redraw (macOS does not compile `linux/*.c`) |
+
+### Native Desktop Binary Isolation (`blood/cmd/planck_gui/`)
+
+`blood/cmd/planck_gui/` (`planck.gui_cli`) is the dedicated native GPU desktop client entrypoint for macOS (Metal) and Windows (D3D12), wrapping `planck.ui_app` with `ui.Window.open` + `Window.run_with` plus a zero-window, zero-focus-steal `-headless-smoke` verification mode (`-demo`, `-light`, `-headless-smoke`, `-version`, `-help`). Keeping `Dep { name: "ui", source: .Blood }` isolated to `blood/pkg/ui_app` and `blood/cmd/planck_gui` ensures `blood/pkg/session`, `blood/cmd/planck_host`, and `blood/cmd/planck_client` build, link, and pass all live hardware streaming tests natively on Linux while Section 0 remains open upstream.

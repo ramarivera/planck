@@ -263,6 +263,14 @@ int32_t planck_darwin_input_main_display_bounds(
     uint8_t *err_ptr,
     size_t err_len);
 
+int32_t planck_darwin_input_main_display_pixel_mode(
+    uint32_t *pixel_w_out,
+    uint32_t *pixel_h_out,
+    double *scale_out,
+    double *refresh_hz_out,
+    uint8_t *err_ptr,
+    size_t err_len);
+
 int32_t planck_darwin_input_cursor_location(
     double *x_out,
     double *y_out,

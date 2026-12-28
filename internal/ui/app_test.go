@@ -66,6 +66,7 @@ func TestHostsListAndConnect(t *testing.T) {
 	}
 	tt.Frame()
 	eventually(t, tt, func() bool { return tt.HasText("Connecting to bigboi") })
+	eventually(t, tt, f.startedConnect)
 	f.mu.Lock()
 	got := slices.Clone(f.connects)
 	f.mu.Unlock()
@@ -126,6 +127,7 @@ func TestQuickConnect(t *testing.T) {
 	tt.Frame()
 	click(t, tt, "Connect")
 	eventually(t, tt, func() bool { return tt.HasText("Connecting to 10.0.0.7") })
+	eventually(t, tt, f.startedConnect)
 	f.mu.Lock()
 	got := slices.Clone(f.connects)
 	f.mu.Unlock()
@@ -457,6 +459,7 @@ func TestPairedHostNotFoundConnects(t *testing.T) {
 	}
 	tt.Frame()
 	eventually(t, tt, func() bool { return tt.HasText("Connecting to 192.168.188.126:41001") })
+	eventually(t, tt, f.startedConnect)
 	f.mu.Lock()
 	got := slices.Clone(f.connects)
 	f.mu.Unlock()

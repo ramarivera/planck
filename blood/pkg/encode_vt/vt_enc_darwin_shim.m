@@ -14,6 +14,7 @@
 #import <IOSurface/IOSurface.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <dispatch/dispatch.h>
+#import <errno.h>
 #import <mach/mach_time.h>
 #import <pthread.h>
 #import <stdarg.h>
@@ -23,6 +24,7 @@
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#import <time.h>
 
 #if !__has_feature(objc_arc)
 #error "vt_enc_darwin_shim.m must be compiled with -fobjc-arc"
@@ -88,6 +90,8 @@ typedef struct {
     CFMutableDictionaryRef force_key_props;
     uint32_t codec_fourcc;
     uint32_t fps;
+    bool used_ll;
+    bool zero_delay;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     bool ready;
@@ -219,10 +223,37 @@ int32_t planck_vt_enc_hw_decode_supported(uint32_t codec_fourcc) {
 }
 
 int32_t planck_vt_enc_hw_encode_supported(uint32_t codec_fourcc) {
-    if (codec_fourcc == kCMVideoCodecType_H264 || codec_fourcc == kCMVideoCodecType_HEVC) {
-        return 1;
+    if (codec_fourcc != kCMVideoCodecType_H264 && codec_fourcc != kCMVideoCodecType_HEVC) {
+        return 0;
     }
-    return 0;
+    CFArrayRef list = NULL;
+    if (VTCopyVideoEncoderList(NULL, &list) != noErr || list == NULL) {
+        return 0;
+    }
+    int32_t found = 0;
+    CFIndex count = CFArrayGetCount(list);
+    for (CFIndex i = 0; i < count; i++) {
+        CFDictionaryRef entry = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
+        if (!entry || CFGetTypeID(entry) != CFDictionaryGetTypeID()) {
+            continue;
+        }
+        CFNumberRef ct = (CFNumberRef)CFDictionaryGetValue(entry, kVTVideoEncoderList_CodecType);
+        if (!ct || CFGetTypeID(ct) != CFNumberGetTypeID()) {
+            continue;
+        }
+        int32_t entry_codec = 0;
+        if (!CFNumberGetValue(ct, kCFNumberSInt32Type, &entry_codec) ||
+            (uint32_t)entry_codec != codec_fourcc) {
+            continue;
+        }
+        CFTypeRef hw = CFDictionaryGetValue(entry, kVTVideoEncoderList_IsHardwareAccelerated);
+        if (hw == kCFBooleanTrue) {
+            found = 1;
+            break;
+        }
+    }
+    CFRelease(list);
+    return found;
 }
 
 static OSStatus set_prop_i64(VTCompressionSessionRef s, CFStringRef key, int64_t val) {
@@ -347,9 +378,11 @@ int32_t planck_vt_enc_open(
         return PLANCK_VT_ENC_ERR_VT;
     }
 
-    // Best-effort low-latency hints (ignored on older macOS / encoders that reject them).
+    // Best-effort low-latency hints; track whether zero-frame-delay was applied
+    // so fallback sessions synchronously flush each submitted frame instead of stalling.
     (void)VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
-    (void)set_prop_i64(enc->session, kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
+    enc->used_ll = used_ll;
+    enc->zero_delay = (set_prop_i64(enc->session, kVTCompressionPropertyKey_MaxFrameDelayCount, 0) == noErr);
 
     if (hdr10 != 0) {
         (void)VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020);
@@ -464,10 +497,52 @@ int32_t planck_vt_enc_encode_surface(
         return PLANCK_VT_ENC_ERR_VT;
     }
 
-    pthread_mutex_lock(&enc->mu);
-    while (!enc->ready) {
-        pthread_cond_wait(&enc->cv, &enc->mu);
+    // If neither low-latency rate control nor zero-frame-delay was applied,
+    // explicitly flush this frame so VideoToolbox cannot buffer it indefinitely.
+    if (!enc->used_ll && !enc->zero_delay) {
+        OSStatus flush_st = VTCompressionSessionCompleteFrames(enc->session, cm_pts);
+        if (flush_st != noErr) {
+            if (status_out) *status_out = (int32_t)flush_st;
+            write_err_fmt(err_buf, err_cap, "vt-enc: VTCompressionSessionCompleteFrames failed (%d)", (int)flush_st);
+            return PLANCK_VT_ENC_ERR_VT;
+        }
     }
+
+    bool timed_out = false;
+    pthread_mutex_lock(&enc->mu);
+    if (!enc->ready) {
+        struct timespec wait_rel = { 2, 0 };
+        while (!enc->ready) {
+            int wrc = pthread_cond_timedwait_relative_np(&enc->cv, &enc->mu, &wait_rel);
+            if (wrc == ETIMEDOUT) {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&enc->mu);
+
+    if (timed_out) {
+        (void)VTCompressionSessionCompleteFrames(enc->session, cm_pts);
+        pthread_mutex_lock(&enc->mu);
+        if (!enc->ready) {
+            struct timespec flush_rel = { 0, 500000000L };
+            while (!enc->ready) {
+                int wrc = pthread_cond_timedwait_relative_np(&enc->cv, &enc->mu, &flush_rel);
+                if (wrc == ETIMEDOUT) {
+                    break;
+                }
+            }
+        }
+        bool still_unready = !enc->ready;
+        pthread_mutex_unlock(&enc->mu);
+        if (still_unready) {
+            write_err(err_buf, err_cap, "vt-enc: timed out waiting for encoded frame");
+            return PLANCK_VT_ENC_ERR_VT;
+        }
+    }
+
+    pthread_mutex_lock(&enc->mu);
     OSStatus cb_st = enc->cb_status;
     bool key = enc->cb_keyframe;
     int64_t done_ns = enc->cb_done_ns;
