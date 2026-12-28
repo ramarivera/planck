@@ -1,0 +1,316 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Windows hardware capability probing: DXGI GPU/display enumeration, AMD AMF
+/// and Intel oneVPL hardware encoder probing, SudoVDA virtual display
+/// discovery/filtering, D3D11 Media Foundation hardware decoder enumeration,
+/// and Win32 IP Helper link classification.
+/// Port of Go `internal/session/caps_windows.go`.
+namespace planck.session
+
+priv fn is_virtual_display(virtual: Vec<str>, id: str) -> bool {
+    for v in virtual {
+        if v == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn list_virtual_display_ids() -> Vec<str> needs { planck.vdd.Native } {
+    let out: Vec<str> = []
+    if (try planck.vdd.monitors()) is .Ok(ms) {
+        for m in ms {
+            if !m.gdi_name.is_empty() {
+                out.push(m.gdi_name.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn adapter_drives_physical_display(
+    displays: [planck.capture.Display],
+    virtual: Vec<str>,
+    luid: planck.gpu.Luid,
+) -> bool {
+    for d in displays {
+        if d.adapter.luid == luid && !is_virtual_display(virtual, d.id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn seen_adapter_name(seen: Vec<str>, name: str) -> bool {
+    for s in seen {
+        if s == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Picks the fastest active Windows network link (preferring wired Ethernet).
+pub fn probe_win_link(fallback_wired: bool) -> planck.defaults.Link needs {
+    planck.win_io.Native,
+} {
+    let best = planck.defaults.Link {}
+    let found = false
+    if (try planck.win_io.list_interfaces()) is .Ok(ifaces) {
+        for iface in ifaces {
+            let l = iface.link
+            if l.speed_mbps <= 0i64 && !l.wired {
+                continue
+            }
+            if !found
+                || (l.wired && !best.wired)
+                || (l.wired == best.wired && l.speed_mbps > best.speed_mbps)
+            {
+                best = l
+                found = true
+            }
+        }
+    }
+    if found {
+        return best
+    }
+    if fallback_wired {
+        return planck.defaults.Link { speed_mbps: 1000i64, wired: true }
+    }
+    planck.defaults.Link {}
+}
+
+/// Probes SudoVDA virtual display driver metadata.
+/// Keeps `available: false` until session-owned virtual display creation,
+/// capture binding, and teardown are wired into `HostVideoPipeline` so profile
+/// negotiation never selects a virtual display that the session does not create.
+pub fn probe_win_vdd() -> planck.defaults.VDDCap needs { planck.vdd.Native } {
+    match try planck.vdd.driver_info() {
+        .Ok(info) => planck.defaults.VDDCap {
+            available: false,
+            protocol: info.protocol.format(),
+            can_set_render_adapter: false,
+            registry_gpu: info.registry_gpu_name.clone(),
+        },
+        .Err(_) => planck.defaults.VDDCap {},
+    }
+}
+
+/// Filters AMF probe results down to codecs supported by `open_amf_live_encoder`
+/// and `open_amf_synth_encoder` (currently HEVC only).
+pub fn filter_win_amf_codecs(caps: [planck.encode_amf.CodecCaps]) -> Vec<planck.defaults.CodecCap> {
+    let codecs: Vec<planck.defaults.CodecCap> = []
+    for c in caps {
+        if !c.err.is_empty() || !(c.codec is .Hevc) {
+            continue
+        }
+        codecs.push(planck.defaults.CodecCap {
+            codec: codec_to_defaults(c.codec),
+            ten_bit: true,
+            chroma444: false,
+            max_width: c.max_width.to_i64(),
+            max_height: c.max_height.to_i64(),
+        })
+    }
+    codecs
+}
+
+priv fn probe_win_amf_adapter(
+    a: planck.gpu.Adapter,
+    drives: bool,
+) -> Option<planck.defaults.EncoderCap> needs {
+    planck.win.Native,
+    planck.encode_amf.Native,
+} {
+    let dev = match try planck.capture_win.open_device(a.luid) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let probe_res = try planck.encode_amf.probe(dev.d3d)
+    dev.close()
+    let .Ok(caps) = probe_res else { return .None }
+    let codecs = filter_win_amf_codecs(caps.view_of())
+    if codecs.is_empty() {
+        return .None
+    }
+    .Some(planck.defaults.EncoderCap {
+        adapter: defaults_adapter_from_gpu(a),
+        api: planck.defaults.API_AMF,
+        codecs: move codecs,
+        engines: 1i64,
+        sub_frame: false,
+        drives_display: drives,
+    })
+}
+
+/// Reports whether the Intel oneVPL runtime DLL is present (diagnostic helper;
+/// oneVPL is not advertised to session negotiation until structured codec
+/// probing and oneVPL encoder dispatch are wired into `HostVideoPipeline`).
+pub fn win_vpl_runtime_available() -> bool needs { planck.encode_vpl.Native } {
+    planck.encode_vpl.runtime_available()
+}
+
+/// Probes Windows hardware video encoders per DXGI adapter that `HostVideoPipeline`
+/// can actually open (currently AMD AMF HEVC), deduplicating multi-path adapter
+/// listings by name as in Go `caps_windows.go`.
+pub fn probe_win_encoders(adapter_match: str) -> Vec<planck.defaults.EncoderCap> needs {
+    planck.win.Native,
+    planck.capture_win.Native,
+    planck.vdd.Native,
+    planck.encode_amf.Native,
+    planck.encode_vpl.Native,
+} {
+    if !planck.encode_amf.is_windows() {
+        return []
+    }
+    let _ = win_vpl_runtime_available()
+    let ads = match try planck.capture_win.adapters() {
+        .Ok(list) => list,
+        .Err(_) => return [],
+    }
+    let displays = match try planck.capture_win.displays() {
+        .Ok(list) => list,
+        .Err(_) => [],
+    }
+    let virtual = list_virtual_display_ids()
+    let seen: Vec<str> = []
+    let out: Vec<planck.defaults.EncoderCap> = []
+    for a in ads {
+        if a.vendor == planck.gpu.Vendor.unknown() || seen_adapter_name(seen, a.name) {
+            continue
+        }
+        seen.push(a.name.clone())
+        if !matches_adapter(a, adapter_match) {
+            continue
+        }
+        let drives = adapter_drives_physical_display(displays.view_of(), virtual, a.luid)
+        if a.vendor == planck.gpu.Vendor.amd() {
+            if probe_win_amf_adapter(a, drives) is .Some(ec) {
+                out.push(move ec)
+            }
+        }
+    }
+    out
+}
+
+/// Probes host displays on Windows (synthetic display when `synth == true`, else
+/// DXGI desktop outputs filtered to exclude SudoVDA virtual displays).
+pub fn probe_win_displays(
+    synth: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    adapter_match: str,
+) -> Vec<planck.defaults.HostDisplay> needs {
+    planck.win.Native,
+    planck.capture_win.Native,
+    planck.vdd.Native,
+} {
+    if synth {
+        let luid: u64 = 0u64
+        if (try planck.capture_win.adapters()) is .Ok(ads) {
+            for a in ads {
+                if matches_adapter(a, adapter_match) {
+                    luid = a.luid.raw
+                    break
+                }
+            }
+        }
+        let w = if width > 0u32 { width.to_i64() } else { 1920i64 }
+        let h = if height > 0u32 { height.to_i64() } else { 1080i64 }
+        let hz = if fps >= 60u32 { fps.to_i64() } else { 60i64 }
+        return [
+            planck.defaults.HostDisplay {
+                id: "synthetic",
+                name: "Synthetic",
+                width: w,
+                height: h,
+                refresh_hz: hz,
+                adapter: luid,
+                primary: true,
+            },
+        ]
+    }
+    let all = match try planck.capture_win.displays() {
+        .Ok(ds) => ds,
+        .Err(_) => return [],
+    }
+    let virtual = list_virtual_display_ids()
+    let names = match try planck.vdd.display_names() {
+        .Ok(m) => m,
+        .Err(_) => Map.new(),
+    }
+    let out: Vec<planck.defaults.HostDisplay> = []
+    for d in all {
+        if is_virtual_display(virtual, d.id) {
+            continue
+        }
+        let friendly = match names.lookup(d.id) {
+            .Some(n) => n.clone(),
+            .None => d.name.clone(),
+        }
+        let hz = if d.refresh > 0.0 { (d.refresh + 0.5).to_i64() } else { 60i64 }
+        out.push(planck.defaults.HostDisplay {
+            id: d.id.clone(),
+            name: move friendly,
+            width: d.width.to_i64(),
+            height: d.height.to_i64(),
+            refresh_hz: hz,
+            adapter: d.adapter.luid.raw,
+            primary: d.primary,
+            hdr: d.hdr,
+        })
+    }
+    out
+}
+
+/// Probes Windows client hardware decoder capabilities via Media Foundation /
+/// D3D11 DXVA plus primary DXGI display geometry and Win32 IP Helper link info.
+pub fn probe_win_client_capabilities() -> planck.defaults.ClientCapabilities needs {
+    planck.win.Native,
+    planck.capture_win.Native,
+    planck.decode_d3d11.Native,
+    planck.win_io.Native,
+} {
+    let decoders: Vec<planck.defaults.CodecCap> = []
+    if (try planck.decode_d3d11.decoders(.Hevc)) is .Ok(names) && !names.is_empty() {
+        decoders.push(planck.defaults.CodecCap {
+            codec: .HEVC,
+            ten_bit: true,
+        })
+    }
+    if (try planck.decode_d3d11.decoders(.Av1)) is .Ok(names) && !names.is_empty() {
+        decoders.push(planck.defaults.CodecCap {
+            codec: .AV1,
+            ten_bit: true,
+        })
+    }
+
+    let display = planck.defaults.ClientDisplay {}
+    if (try planck.capture_win.displays()) is .Ok(ds) {
+        for d in ds {
+            if d.primary {
+                let hz = if d.refresh > 0.0 { (d.refresh + 0.5).to_i64() } else { 60i64 }
+                display = planck.defaults.ClientDisplay {
+                    width_px: d.width.to_i64(),
+                    height_px: d.height.to_i64(),
+                    scale: 1.0,
+                    max_hz: hz,
+                    min_hz: hz,
+                    hdr: d.hdr,
+                }
+                break
+            }
+        }
+    }
+
+    planck.defaults.ClientCapabilities {
+        os: "windows",
+        display,
+        decoders: move decoders,
+        present_10bit: false,
+        direct_display: false,
+        present_hdr10: false,
+        link: probe_win_link(false),
+    }
+}

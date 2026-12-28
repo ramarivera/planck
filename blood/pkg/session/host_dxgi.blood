@@ -1,0 +1,61 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// Check the actual converted texture before giving it to AMF. Recovery can
+/// change either the desktop mode or the output of the HDR converter.
+fn HostVideoPipeline.encode_windows(
+    mut p: HostVideoPipeline, mut source: planck.capture_win.Source, force_key: bool,
+    mut present: i64, mut acquired: i64, mut enc_start: i64,
+) -> Option<HostEncodedMeta> needs {
+    std.sys.Clock, planck.capture_win.Native, planck.win.Native, planck.encode_amf.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.transport_core.Native,
+} fails { SessionError } {
+    let timeout_ms = std.num.max(p.period_ns / 1_000_000u64, 1u64)
+    let incoming = try source.next(timeout_ms)
+    match move incoming {
+        .Err(ce) => {
+            if ce.kind is .AccessLost {
+                source.recover(1_000u64, 50u64) catch {
+                    e => fail err(.Capture, "session: DXGI recover: ${e.detail}")
+                }
+                p.force_idr = true
+                return .None
+            }
+            if !(ce.kind is .Timeout) { fail err(.Capture, "session: DXGI next: ${ce.detail}") }
+            if !force_key { return .None }
+            let now = planck.transport_core.mono_ns()
+            let .Some(saved) = source.recovery_frame(now) else { return .None }
+            present = now.to_i64()
+            acquired = present
+            enc_start = present
+            let meta = host_encoder_encode_d3d11(mut p.encoder, saved, true, mut p.enc_buf)?
+            .Some(meta)
+        }
+        .Ok(cf) => {
+            defer { let _ = try source.release() }
+            acquired = planck.transport_core.mono_ns().to_i64()
+            present = if cf.presented_ns > 0u64 { cf.presented_ns.to_i64() } else { acquired }
+            enc_start = acquired
+            let frame = source.convert(move cf, p.win_pq) catch {
+                ce => fail err(.Capture, "session: DXGI convert: ${ce.detail}")
+            }
+            if frame.surface == 0u64 || !source.save_frame(frame) {
+                fail err(.Capture, "session: cannot retain the DXGI recovery texture")
+            }
+            if frame.width != p.params.width || frame.height != p.params.height || frame.format != p.win_format {
+                close_host_encoder(std.mem.replace(mut p.encoder, .Closed))
+                let encoder = open_amf_live_encoder(
+                    source.device_handle(), source.adapter(), p.params.codec, p.ten_bit, frame.format,
+                    frame.width, frame.height, p.params.fps, p.last_bitrate_kbps, p.params.slices, p.win_pq,
+                )?
+                put_back_host_encoder(mut p.encoder, move encoder)
+                p.params.width = frame.width
+                p.params.height = frame.height
+                p.win_format = frame.format
+                p.force_idr = true
+            }
+            let meta = host_encoder_encode_d3d11(mut p.encoder, frame, force_key || p.force_idr, mut p.enc_buf)?
+            .Some(meta)
+        }
+    }
+}

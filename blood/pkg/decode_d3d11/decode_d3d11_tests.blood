@@ -344,3 +344,177 @@ test "platform behavior returns UnsupportedPlatform on non-Windows hosts" {
         }
     }
 }
+
+test "live windows 1080p60 amf hardware hevc encode into d3d11 dxva decode" {
+    provide {
+        std.sys.Host,
+        Native,
+        planck.win.Native,
+        planck.capture_win.Native,
+        planck.encode_amf.Native,
+    } {
+        if !is_windows() || !planck.encode_amf.is_windows() {
+            return
+        }
+        let ads = planck.capture_win.adapters()?
+        let amd_idx: Option<u64> = .None
+        for i in 0u64..ads.len() {
+            if ads[i].vendor == planck.gpu.Vendor.amd() {
+                amd_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = amd_idx else { return }
+        let adapter = ads[idx].clone()
+
+        let dev = planck.capture_win.open_device(adapter.luid)?
+        let w: u32 = 1920u32
+        let h: u32 = 1080u32
+        let w64 = w.to_u64()
+        let h64 = h.to_u64()
+        let bgra = std.bytes.Bytes.zeroed(w64 * h64 * 4u64)
+        let desc = planck.win.Texture2DDesc {
+            width: w,
+            height: h,
+            format: planck.win.DXGI_FORMAT_B8G8R8A8_UNORM,
+            usage: planck.win.D3D11_USAGE_DEFAULT,
+            bind_flags: planck.win.D3D11_BIND_RENDER_TARGET | planck.win.D3D11_BIND_SHADER_RESOURCE,
+        }
+        let textures: Vec<u64> = []
+        for i in 0u64..4u64 {
+            planck.synth.bgra(mut bgra.slice_mut(0u64, w64 * h64 * 4u64), w64, h64, i * 16u64)
+            let tex = planck.win.create_texture2d_init(dev.d3d, desc, bgra.view_of(), w * 4u32)?
+            textures.push(tex)
+        }
+
+        let enc_cfg = planck.encode.Config {
+            codec: .Hevc,
+            chroma: .Nv12,
+            source: .Some(.Bgra8),
+            width: w,
+            height: h,
+            fps: 60u32,
+            bitrate_kbps: 20_000u32,
+            slices: 1i32,
+            adapter: dev.info.luid,
+            hdr10: false,
+        }
+        let enc_res = try planck.encode_amf.Encoder.open(dev.d3d, dev.info, enc_cfg)
+        let enc = match move enc_res {
+            .Ok(e) => e
+            .Err(ee) => {
+                for t in textures {
+                    match try planck.win.com_release(t) {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                }
+                dev.close()
+                fail move ee
+            }
+        }
+        let gdev = planck.gpu.Device { adapter: dev.info.clone(), handle: dev.d3d }
+        let dec_res = try Decoder.open(
+            gdev,
+            planck.decode.Config {
+                codec: .Hevc,
+                width: w,
+                height: h,
+                fps: 60u32,
+                chroma: .Nv12,
+                hdr10: false,
+            },
+        )
+        let dec = match move dec_res {
+            .Ok(d) => d
+            .Err(de) => {
+                enc.close()
+                for t in textures {
+                    match try planck.win.com_release(t) {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                }
+                dev.close()
+                fail move de
+            }
+        }
+
+        let bitstream = std.bytes.Bytes.with_capacity(2u64 * 1024u64 * 1024u64)
+        let encoded: u64 = 0u64
+        let keyframes: u64 = 0u64
+        let decoded: u64 = 0u64
+        let total_bytes: u64 = 0u64
+        let loop_err: str = ""
+
+        for i in 0u64..30u64 {
+            let tex = textures[i % textures.len()]
+            let frame = planck.capture.Frame {
+                surface: tex,
+                adapter: dev.info.luid,
+                format: .Bgra8,
+                width: w,
+                height: h,
+                hdr: false,
+                presented_ns: 0u64,
+                acquired_ns: 0u64,
+                dirty: [],
+            }
+            bitstream.clear()
+            let meta_res = try enc.encode_into(frame, i == 0u64 || i == 15u64, mut bitstream)
+            let meta = match meta_res {
+                .Ok(m) => m
+                .Err(ee) => {
+                    loop_err = "amf encode failed: ${ee.detail}"
+                    break
+                }
+            }
+            if meta.bytes_written == 0u64 {
+                loop_err = "amf encode wrote 0 bytes"
+                break
+            }
+            encoded += 1u64
+            total_bytes += meta.bytes_written
+            if meta.keyframe {
+                keyframes += 1u64
+            }
+            let au = bitstream.view_range(0u64, meta.bytes_written)
+            match try dec.decode(au, (i * 16_666_667u64).to_i64()) {
+                .Ok(df) => {
+                    if df.width != w || df.height != h || df.surface == 0u64 {
+                        dec.release(df)
+                        loop_err = "d3d11 decoded unexpected geometry ${df.width}x${df.height}"
+                        break
+                    }
+                    dec.release(df)
+                    decoded += 1u64
+                }
+                .Err(Error { kind: .NoFrame, .. }) => {}
+                .Err(e) => {
+                    loop_err = "d3d11 decode failed: ${e.detail}"
+                    break
+                }
+            }
+        }
+
+        let sum = dec.latency_summary()
+        let dec_name = dec.name()
+        dec.close()
+        enc.close()
+        for t in textures {
+            match try planck.win.com_release(t) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        dev.close()
+
+        assert loop_err.is_empty()
+        assert encoded == 30u64
+        assert keyframes >= 2u64
+        assert decoded >= 28u64
+        std.sys.Stdio.eprintln(
+            "[WIN LIVE AMF->D3D11 1080p60 HEVC] adapter=${adapter.name} dec=${dec_name} enc=${encoded} dec=${decoded} keyframes=${keyframes} bytes=${total_bytes} dec_p50_us=${sum.p50_ns / 1000u64}",
+        )
+    }
+}

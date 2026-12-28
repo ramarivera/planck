@@ -1,9 +1,10 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 
-/// Host-side video capture, hardware encoding (Linux VA-API and macOS
-/// VideoToolbox), frame pacing, phase-lock cadence steering, dynamic rate
-/// control, PLI/recovery IDR handling, and `PLANCK_TRACE_HOST` emission.
-/// Port of Go `internal/session/{host.go,videosend.go,platform_linux.go,platform_darwin.go}`.
+/// Host-side video capture, hardware encoding (Linux VA-API, macOS
+/// VideoToolbox, and Windows AMD AMF), frame pacing, phase-lock cadence
+/// steering, dynamic rate control, PLI/recovery IDR handling, and
+/// `PLANCK_TRACE_HOST` emission.
+/// Port of Go `internal/session/{host.go,videosend.go,platform_linux.go,platform_darwin.go,platform_windows.go}`.
 namespace planck.session
 
 /// Number of distinct synthetic motion frames pre-rendered into a ring for
@@ -29,6 +30,7 @@ pub enum VideoSourceMode {
 pub struct HostVideoParams {
     pub codec: planck.encode.Codec = .Hevc,
     pub chroma: planck.encode.Chroma = .Nv12,
+    pub hdr10: bool = false,
     pub width: u32 = 1920u32,
     pub height: u32 = 1080u32,
     pub fps: u32 = 60u32,
@@ -36,6 +38,19 @@ pub struct HostVideoParams {
     pub slices: u32 = 1u32,
     pub adapter_match: str = "",
     pub source: VideoSourceMode = .Synth,
+}
+
+/// Computes the next non-zero transmitted frame ID (wrapping past `0`).
+pub fn next_transmitted_frame_id(cur: u32) -> u32 {
+    let next = cur.wrapping_add(1u32)
+    if next == 0u32 { 1u32 } else { next }
+}
+
+/// Decides whether Windows DXGI capture + AMF encoding should convert to HDR10 PQ.
+/// Only active when the stream is 10-bit, the client negotiated HDR10, and the
+/// captured desktop output is in HDR mode.
+pub fn win_use_hdr10_pq(ten_bit: bool, negotiated_hdr10: bool, desktop_hdr: bool) -> bool {
+    ten_bit && negotiated_hdr10 && desktop_hdr
 }
 
 /// Converts a `wire.DisplayPhase` control message into a `phaselock.Report`.
@@ -112,6 +127,8 @@ pub linear struct HostVideoPipeline {
 
     priv encoder: HostVideoEncoder,
     priv ten_bit: bool,
+    priv win_pq: bool,
+    priv win_format: planck.capture.Format = .Bgra8,
     priv synth_ring: Vec<std.bytes.Bytes>,
     priv live_source: Option<HostLiveSource>,
     priv x11_pixels: std.bytes.Bytes,
@@ -126,8 +143,9 @@ pub linear struct HostVideoPipeline {
     priv last_encode_us: u32,
 }
 
-/// Opens a synthetic host video pipeline (macOS VideoToolbox on Darwin, Linux
-/// VA-API otherwise) without requiring `std.sys.Env` (safe inside `fork` tasks).
+/// Opens a synthetic host video pipeline (macOS VideoToolbox on Darwin,
+/// Windows AMD AMF on Windows, Linux VA-API otherwise) without requiring
+/// `std.sys.Env` (safe inside `fork` tasks).
 pub fn HostVideoPipeline.open_synth(
     params: HostVideoParams,
     trace_path: str,
@@ -136,8 +154,11 @@ pub fn HostVideoPipeline.open_synth(
     planck.gpu.Native,
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.win.Native,
 } fails { SessionError } {
     let is_darwin = planck.encode_vt.is_darwin()
+    let is_windows = planck.encode_amf.is_windows()
     let ten_bit = effective_ten_bit(params.codec, params.chroma)
     let eff_w = even_dim(params.width, 1920u32)
     let eff_h = even_dim(params.height, 1080u32)
@@ -155,10 +176,25 @@ pub fn HostVideoPipeline.open_synth(
         1u32
     }
     let src_fmt: planck.capture.Format = if ten_bit { .P010 } else { .Nv12 }
-    let synth_ring = build_synth_ring(eff_w, eff_h, ten_bit)
+    let synth_ring: Vec<std.bytes.Bytes> = if is_windows {
+        []
+    } else {
+        build_synth_ring(eff_w, eff_h, ten_bit)
+    }
 
     let encoder: HostVideoEncoder = if is_darwin {
         open_vt_encoder(params.codec, ten_bit, src_fmt, eff_w, eff_h, eff_fps, eff_kbps, true)?
+    } else if is_windows {
+        open_amf_synth_encoder(
+            params.codec,
+            ten_bit,
+            eff_w,
+            eff_h,
+            eff_fps,
+            eff_kbps,
+            eff_slices,
+            params.adapter_match,
+        )?
     } else {
         open_vaapi_encoder(
             params.codec,
@@ -177,6 +213,7 @@ pub fn HostVideoPipeline.open_synth(
     let eff_params = HostVideoParams {
         codec: params.codec,
         chroma: if ten_bit { .P010 } else { .Nv12 },
+        hdr10: false,
         width: eff_w,
         height: eff_h,
         fps: eff_fps,
@@ -197,6 +234,7 @@ pub fn HostVideoPipeline.open_synth(
         tracer: HostTracer.from_path(trace_path),
         encoder: move encoder,
         ten_bit,
+        win_pq: false,
         synth_ring: move synth_ring,
         live_source: .None,
         x11_pixels: std.bytes.Bytes.new(),
@@ -216,7 +254,8 @@ pub fn HostVideoPipeline.open_synth(
 }
 
 /// Opens a host video pipeline for `params` (synthetic or live display capture
-/// via ScreenCaptureKit + VideoToolbox on macOS, or X11/Wayland + VA-API on Linux).
+/// via ScreenCaptureKit + VideoToolbox on macOS, DXGI Desktop Duplication +
+/// AMD AMF on Windows, or X11/Wayland + VA-API on Linux).
 pub fn HostVideoPipeline.open(
     params: HostVideoParams,
     trace_path: str,
@@ -226,13 +265,17 @@ pub fn HostVideoPipeline.open(
     planck.gpu.Native,
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
+    planck.encode_amf.Native,
     planck.capture_linux.Native,
     planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.win.Native,
 } fails { SessionError } {
     if params.source is .Synth {
         return HostVideoPipeline.open_synth(params, trace_path)?
     }
     let is_darwin = planck.encode_vt.is_darwin()
+    let is_windows = planck.encode_amf.is_windows()
     let ten_bit = effective_ten_bit(params.codec, params.chroma)
     let eff_w = even_dim(params.width, 1920u32)
     let eff_h = even_dim(params.height, 1080u32)
@@ -255,6 +298,9 @@ pub fn HostVideoPipeline.open(
         .Synth => "",
     }
     let src_fmt: planck.capture.Format = if ten_bit { .P010 } else { .Nv12 }
+    let win_d3d: u64 = 0u64
+    let win_adapter = planck.gpu.Adapter.empty()
+    let win_pq = false
 
     let live_src: Option<HostLiveSource> = if is_darwin {
         let did_u32 = parse_darwin_display_id(display_id)?
@@ -267,6 +313,25 @@ pub fn HostVideoPipeline.open(
             ce => fail err(.Capture, "session: ScreenCaptureKit open: ${ce.detail}")
         }
         .Some(.Darwin(move sck))
+    } else if is_windows {
+        let dxgi = planck.capture_win.Source.open_display(display_id, planck.capture_win.Options {}) catch {
+            ce => fail err(.Capture, "session: DXGI open_display: ${ce.detail}")
+        }
+        let (dw, dh) = dxgi.size()
+        if dw >= 2u32 && dh >= 2u32 {
+            eff_w = even_dim(dw, eff_w)
+            eff_h = even_dim(dh, eff_h)
+        }
+        win_d3d = dxgi.device_handle()
+        win_adapter = dxgi.adapter()
+        win_pq = win_use_hdr10_pq(ten_bit, params.hdr10, dxgi.hdr())
+        let cap_fmt = dxgi.format()
+        src_fmt = if cap_fmt is .Rgba16F {
+            if win_pq { .Rgb10A2 } else { .Bgra8 }
+        } else {
+            cap_fmt
+        }
+        .Some(.Windows(move dxgi))
     } else {
         let ds = planck.capture_linux.DisplaySource.open(
             display_id,
@@ -290,6 +355,20 @@ pub fn HostVideoPipeline.open(
 
     let enc_res: Result<HostVideoEncoder, SessionError> = if is_darwin {
         try open_vt_encoder(params.codec, ten_bit, src_fmt, eff_w, eff_h, eff_fps, eff_kbps, false)
+    } else if is_windows {
+        try open_amf_live_encoder(
+            win_d3d,
+            win_adapter,
+            params.codec,
+            ten_bit,
+            src_fmt,
+            eff_w,
+            eff_h,
+            eff_fps,
+            eff_kbps,
+            eff_slices,
+            win_pq,
+        )
     } else {
         try open_vaapi_encoder(
             params.codec,
@@ -318,6 +397,7 @@ pub fn HostVideoPipeline.open(
     let eff_params = HostVideoParams {
         codec: params.codec,
         chroma: if ten_bit { .P010 } else { .Nv12 },
+        hdr10: if is_windows { win_pq } else { params.hdr10 },
         width: eff_w,
         height: eff_h,
         fps: eff_fps,
@@ -338,6 +418,8 @@ pub fn HostVideoPipeline.open(
         tracer: HostTracer.from_path(trace_path),
         encoder: move encoder,
         ten_bit,
+        win_pq,
+        win_format: src_fmt,
         synth_ring: [],
         live_source: move live_src,
         x11_pixels: std.bytes.Bytes.new(),
@@ -360,7 +442,7 @@ pub fn HostVideoPipeline.open(
 pub fn HostVideoPipeline.request_keyframe(
     mut p: HostVideoPipeline,
     recovery: bool,
-) needs { planck.encode_vaapi.Native, planck.encode_vt.Native } {
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } {
     p.force_idr = true
     if recovery {
         p.recovery_next = true
@@ -374,7 +456,7 @@ pub fn HostVideoPipeline.apply_bitrate(
     mut p: HostVideoPipeline,
     target_kbps: i64,
     request_keyframe: bool,
-) needs { planck.encode_vaapi.Native, planck.encode_vt.Native } {
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } {
     if request_keyframe {
         p.request_keyframe(false)
     }
@@ -423,8 +505,11 @@ pub fn HostVideoPipeline.step_and_send(
 ) -> bool needs {
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
+    planck.encode_amf.Native,
     planck.capture_linux.Native,
     planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.win.Native,
     planck.transport_core.Native,
     std.sys.Net,
     std.sys.Clock,
@@ -433,23 +518,16 @@ pub fn HostVideoPipeline.step_and_send(
         return false
     }
 
-    p.frame_id = p.frame_id.wrapping_add(1u32)
-    if p.frame_id == 0u32 {
-        p.frame_id = 1u32
-    }
-    let fid = p.frame_id
-    let phase_adj = p.phase.advance(fid)
-    let step_ns_i = p.period_ns.to_i64() + phase_adj
-    let step_ns = if step_ns_i > 1_000_000i64 { step_ns_i.to_u64() } else { p.period_ns }
-
-    if p.next_frame_ns == 0u64 {
-        p.next_frame_ns = now_ns + step_ns
+    // Advance the base cadence slot before capture so idle desktop timeouts do
+    // not busy-spin, while deferring `frame_id` allocation and phase steering
+    // until a frame is actually captured and encoded (zero gaps on static screens).
+    let base_next_ns = if p.next_frame_ns == 0u64 {
+        now_ns + p.period_ns
     } else {
-        p.next_frame_ns = p.next_frame_ns + step_ns
-        if now_ns > p.next_frame_ns + p.period_ns {
-            p.next_frame_ns = now_ns + step_ns
-        }
+        let candidate = p.next_frame_ns + p.period_ns
+        if now_ns > candidate + p.period_ns { now_ns + p.period_ns } else { candidate }
     }
+    p.next_frame_ns = base_next_ns
 
     let wait_start = now_ns.to_i64()
     let present = wait_start
@@ -520,10 +598,24 @@ pub fn HostVideoPipeline.step_and_send(
                     }
                 }
             }
+            .Windows(dxgi) => {
+                let result = try p.encode_windows(mut dxgi, force_key, mut present, mut acquired, mut enc_start)
+                put_back_live_source(mut p.live_source, .Windows(move dxgi))
+                match move result {
+                    .Ok(.Some(m)) => m
+                    .Ok(.None) => return false
+                    .Err(e) => fail e.clone()
+                }
+            }
         }
     } else {
-        let ring_idx = p.frames_encoded % p.synth_ring.len()
-        let frame_view = p.synth_ring[ring_idx].view_of()
+        let empty_buf: [u8; 0] = []
+        let frame_view: [u8] = if p.synth_ring.is_empty() {
+            empty_buf[0u64..0u64]
+        } else {
+            let ring_idx = p.frames_encoded % p.synth_ring.len()
+            p.synth_ring[ring_idx].view_of()
+        }
         host_encoder_encode_synth(
             mut p.encoder,
             frame_view,
@@ -543,6 +635,14 @@ pub fn HostVideoPipeline.step_and_send(
     }
     p.force_idr = false
     p.recovery_next = false
+
+    let fid = next_transmitted_frame_id(p.frame_id)
+    p.frame_id = fid
+    let phase_adj = p.phase.advance(fid)
+    let adjusted_ns = base_next_ns.to_i64() + phase_adj
+    if adjusted_ns > now_ns.to_i64() + 1_000_000i64 {
+        p.next_frame_ns = adjusted_ns.to_u64()
+    }
 
     let vinfo = planck.wire.VideoInfo {
         frame_id: fid,
@@ -600,8 +700,11 @@ pub fn HostVideoPipeline.close(
     std.sys.Fs,
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
+    planck.encode_amf.Native,
     planck.capture_linux.Native,
     planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.win.Native,
 } {
     let HostVideoPipeline {
         params: _,
@@ -614,6 +717,8 @@ pub fn HostVideoPipeline.close(
         tracer,
         encoder,
         ten_bit: _,
+        win_pq: _,
+        win_format: _,
         synth_ring: _,
         live_source,
         x11_pixels: _,

@@ -13,6 +13,10 @@ priv linear enum ClientHardwareDecoder {
     None,
     Vaapi(planck.decode_vaapi.Decoder),
     VideoToolbox(planck.decode_vt.Decoder),
+    D3d11 {
+        dev: planck.capture_win.Device,
+        dec: planck.decode_d3d11.Decoder,
+    },
 }
 
 priv fn select_vaapi_decode_adapter(
@@ -67,6 +71,64 @@ priv fn err_from_vt_dec(e: planck.decode_vt.Error) -> SessionError {
     SessionError { kind, detail: e.detail.clone() }
 }
 
+priv fn err_from_d3d11_dec(e: planck.decode_d3d11.Error) -> SessionError {
+    let kind: ErrorKind = match e.kind {
+        .InvalidConfig => .InvalidArgument,
+        .Unsupported | .UnsupportedPlatform => .Unsupported,
+        .Closed => .Closed,
+        .NoFrame | .PoolExhausted | .NotAccepting | .Bitstream | .MediaFoundation => .Decode,
+    }
+    SessionError { kind, detail: e.detail.clone() }
+}
+
+priv fn open_d3d11_decoder(
+    codec: planck.encode.Codec,
+    chroma: planck.encode.Chroma,
+    width: u32,
+    height: u32,
+    fps: u32,
+    adapter_match: str,
+) -> ClientHardwareDecoder needs { planck.win.Native, planck.decode_d3d11.Native } fails { SessionError } {
+    let ads = planck.capture_win.adapters() catch {
+        ce => fail err(.Decode, "session: DXGI adapters for D3D11 decode: ${ce.detail}")
+    }
+    let chosen_luid = planck.gpu.Luid.zero()
+    let found = for a in ads {
+        if matches_adapter(a, adapter_match) {
+            chosen_luid = a.luid
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        fail err(.Unsupported, "session: no Windows DXGI GPU matches \"$adapter_match\"")
+    }
+    let dev = planck.capture_win.open_device(chosen_luid) catch {
+        ce => fail err(.Decode, "session: DXGI open_device for decode: ${ce.detail}")
+    }
+    let gdev = planck.gpu.Device {
+        adapter: dev.info.clone(),
+        handle: dev.d3d,
+    }
+    let dcfg = planck.decode.Config {
+        codec,
+        width,
+        height,
+        fps,
+        chroma,
+        hdr10: chroma is .P010 || chroma is .Yuv444P10,
+    }
+    let dec_res = try planck.decode_d3d11.Decoder.open(gdev, dcfg)
+    match move dec_res {
+        .Ok(dec) => .D3d11 { dev: move dev, dec: move dec }
+        .Err(de) => {
+            dev.close()
+            fail err_from_d3d11_dec(de)
+        }
+    }
+}
+
 priv fn vt_decode_config(
     codec: planck.encode.Codec,
     chroma: planck.encode.Chroma,
@@ -85,18 +147,23 @@ priv fn vt_decode_config(
 
 priv fn close_client_decoder(
     move dec: ClientHardwareDecoder,
-) needs { planck.decode_vaapi.Native, planck.decode_vt.Native } {
+) needs { planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native } {
     match move dec {
         .None => {}
         .Vaapi(d) => d.close()
         .VideoToolbox(d) => d.close()
+        .D3d11 { dev, dec: d } => {
+            d.close()
+            let dd = move dev
+            dd.close()
+        }
     }
 }
 
 priv fn put_back_client_decoder(
     mut slot: ClientHardwareDecoder,
     move dec: ClientHardwareDecoder,
-) needs { planck.decode_vaapi.Native, planck.decode_vt.Native } {
+) needs { planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native } {
     let old = std.mem.replace(mut slot, move dec)
     close_client_decoder(move old)
 }
@@ -153,6 +220,8 @@ pub fn ClientVideoDecoder.open(
     planck.gpu.Native,
     planck.decode_vaapi.Native,
     planck.decode_vt.Native,
+    planck.decode_d3d11.Native,
+    planck.win.Native,
 } fails { SessionError } {
     let eff_w = if width > 0u32 { width } else { 1920u32 }
     let eff_h = if height > 0u32 { height } else { 1080u32 }
@@ -162,6 +231,8 @@ pub fn ClientVideoDecoder.open(
         let vt_cfg = vt_decode_config(codec, chroma, eff_w, eff_h, eff_fps)?
         let vt_dec = planck.decode_vt.Decoder.open(vt_cfg) catch { e => fail err_from_vt_dec(e) }
         .VideoToolbox(move vt_dec)
+    } else if planck.decode_d3d11.is_windows() {
+        open_d3d11_decoder(codec, chroma, eff_w, eff_h, eff_fps, adapter_match)?
     } else {
         let vcodec = vaapi_decode_codec(codec)?
         let adapter = select_vaapi_decode_adapter(adapter_match)
@@ -285,7 +356,7 @@ pub fn ClientVideoDecoder.decode_frame(
     queue_len: i64,
     clock_offset_ns: i64,
     rtt_ns: i64,
-) needs { planck.decode_vaapi.Native, planck.decode_vt.Native, planck.transport_core.Native } {
+) needs { planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.transport_core.Native } {
     v.frames_received += 1u64
     if meta.partial {
         v.frames_partial += 1u64
@@ -339,6 +410,22 @@ pub fn ClientVideoDecoder.decode_frame(
                 }
             }
             put_back_client_decoder(mut v.decoder, .VideoToolbox(move d))
+            out
+        }
+        .D3d11 { dev, dec: d } => {
+            let dec_res = try d.decode(data, meta.info.capture_ts)
+            let out: DecodeOutcome = match dec_res {
+                .Ok(df) => {
+                    let w = df.width
+                    let h = df.height
+                    d.release(df)
+                    .Frame { width: w, height: h }
+                }
+                .Err(de) => {
+                    if de.kind is .NoFrame { .NoFrame } else { .Error }
+                }
+            }
+            put_back_client_decoder(mut v.decoder, .D3d11 { dev: move dev, dec: move d })
             out
         }
     }
@@ -487,7 +574,7 @@ pub fn ClientVideoDecoder.flush_recovery(
 /// Flushes `PLANCK_TRACE_CLIENT` CSV and closes the hardware decoder.
 pub fn ClientVideoDecoder.close(
     move v: ClientVideoDecoder,
-) needs { std.sys.Fs, planck.decode_vaapi.Native, planck.decode_vt.Native } {
+) needs { std.sys.Fs, planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native } {
     let ClientVideoDecoder {
         codec: _,
         chroma: _,
