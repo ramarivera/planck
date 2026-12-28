@@ -212,6 +212,11 @@ func TestPortYieldsUnicastToAnotherProcess(t *testing.T) {
 	}
 
 	dst := BroadcastAddrs(uint16(port))
+	// Linux can filter locally originated LAN broadcasts before delivery.
+	// Also send over the loopback broadcast domain to exercise socket sharing.
+	if runtime.GOOS == "linux" {
+		dst = append(dst, netip.AddrPortFrom(netip.MustParseAddr("127.255.255.255"), uint16(port)))
+	}
 	if len(dst) == 0 {
 		t.Skip("no broadcast interface to check the browser still hears beacons")
 	}
