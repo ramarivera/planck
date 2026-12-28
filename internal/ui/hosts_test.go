@@ -93,6 +93,7 @@ func TestHostsGridStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, tt, func() bool { return tt.HasText("Connecting to cabin-pc") })
+	eventually(t, tt, f.startedConnect)
 	f.mu.Lock()
 	got := slices.Clone(f.connects)
 	f.mu.Unlock()
