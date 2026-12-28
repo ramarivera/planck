@@ -76,14 +76,14 @@ enum {
     FOURCC_AV1 = 0x31305641u,
     FOURCC_NV12 = 0x3231564eu,
     FOURCC_P010 = 0x30313050u,
-
-    HR_NEED_MORE_INPUT = 0xc00d6d72u,
-    HR_STREAM_CHANGE = 0xc00d6d61u,
-    HR_NOT_ACCEPTING = 0xc00d36b5u,
-    HR_NO_MORE_TYPES = 0xc00d36b9u,
-    HR_TYPE_NOT_SET = 0xc00d6d60u,
-    HR_RPC_CHANGED_MODE = 0x80010106u,
 };
+
+static const uint32_t HR_NEED_MORE_INPUT = 0xc00d6d72u;
+static const uint32_t HR_STREAM_CHANGE = 0xc00d6d61u;
+static const uint32_t HR_NOT_ACCEPTING = 0xc00d36b5u;
+static const uint32_t HR_NO_MORE_TYPES = 0xc00d36b9u;
+static const uint32_t HR_TYPE_NOT_SET = 0xc00d6d60u;
+static const uint32_t HR_RPC_CHANGED_MODE = 0x80010106u;
 
 typedef struct com_obj {
     void **vtbl;
