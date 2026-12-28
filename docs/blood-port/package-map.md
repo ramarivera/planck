@@ -64,3 +64,11 @@ Complete mapping of all 70 Go packages (plus `third_party/mygo`) in `planck` (`4
 | `internal/ui`, `internal/ui/theme`, `assets`, `third_party/mygo` | `blood/pkg/ui_app`, `blood/pkg/assets` | `ui`, `ui.tokens` | Native Planck client GUI (host list, pairing PIN, settings, stats HUD drawer, calibration, hosting switch) replacing MyGo/GTK | `pkg/ui` native GPU backends (AppKit+Metal on macOS, Win32+D3D12 on Windows, Wayland/X11+wgpu on Linux) + native video surface & relative mouse input bridge |
 | `cmd/planck-host`, `cmd/planck-client`, `cmd/planck-trace`, `cmd/planck-vdd` | `blood/cmd/planck_host`, `blood/cmd/planck_client`, `blood/cmd/planck_gui`, `blood/cmd/planck_trace`, `blood/cmd/planck_vdd` | `std.sys.Host`, `ui` (`planck_gui` only) | Production host & headless/calibrate client binaries, isolated native GPU desktop GUI binary (`planck_gui`), trace analyzer, Windows VDD tool | Entrypoint wiring (`provide { ... }`) |
 | `cmd/planck-spike2`, `cmd/spike-mygo-surface`, `cmd/spike-transport` | (Phase 0 dev spikes; not shipped) | — | Replaced by Blood `blood bench` and integration tests | — |
+
+## Fleet-Only CI & Build Verification Policy
+
+All Blood and Go builds, tests, and hardware streaming benchmarks for `ramarivera/planck` run exclusively on our own fleet hardware—never on paid Depot CI, Depot GitHub runners, Depot remote builds, or GitHub-hosted CI/build compute (`ci.yml` and `release.yml` automatic hosted builds are disabled on `ramarivera/planck`; security and code review apps remain active):
+
+- **Linux (`arch-cachy`, `workbench`)**: Workspace `blood check` / `blood lint`, pure VM test suites, native Linux package tests, VA-API cross-machine streaming proofs, and Go `go vet` / `go test` / `go build` checks.
+- **macOS (`ramiro-macmini`, `ramiro-macbook`)**: Native macOS `planck_gui` + `ui_app` GPU/headless-smoke tests, live loopback pairing/session tests, Go macOS tests/builds, and Apple Silicon VideoToolbox/ScreenCaptureKit verification.
+- **Windows 11 (`zeph`)**: Native `blood.exe` workspace check, Windows package tests (`win`, `capture_win`, `vdd`, `encode_amf`, `encode_vpl`, `decode_d3d11`, `win_io`), Go Windows tests/builds, and live AMF->D3D11 DXVA hardware decode verification.
