@@ -140,30 +140,6 @@ priv fn select_win_amf_adapter(
     fail err(.Unsupported, "session: no Windows DXGI GPU matches \"$adapter_match\"")
 }
 
-priv fn build_synth_ring(
-    width: u32,
-    height: u32,
-    ten_bit: bool,
-) -> Vec<std.bytes.Bytes> {
-    let w = width.to_u64()
-    let h = height.to_u64()
-    let ring: Vec<std.bytes.Bytes> = Vec.with_capacity(SYNTH_RING_LEN)
-    for i in 0u64..SYNTH_RING_LEN {
-        if ten_bit {
-            let len = w * h * 3u64
-            let buf = std.bytes.Bytes.zeroed(len)
-            planck.synth.p010(mut buf.slice_mut(0u64, len), w, h, i)
-            ring.push(move buf)
-        } else {
-            let len = w * h * 3u64 / 2u64
-            let buf = std.bytes.Bytes.zeroed(len)
-            planck.synth.nv12(mut buf.slice_mut(0u64, len), w, h, i)
-            ring.push(move buf)
-        }
-    }
-    ring
-}
-
 priv fn parse_darwin_display_id(display_id: str) -> u32 needs { planck.capture_darwin.Native } fails { SessionError } {
     if display_id.is_empty() {
         return 0u32
@@ -511,16 +487,32 @@ priv fn host_encoder_set_bitrate(
     }
 }
 
-priv fn host_encoder_encode_dmabuf(
+priv fn host_encoder_encode_linux(
     mut slot: HostVideoEncoder,
+    mut display: planck.capture_linux.DisplaySource,
     dmabuf: planck.capture.DmaBuf,
+    mut pixels: std.bytes.Bytes,
     force_key: bool,
     mut out: std.bytes.Bytes,
-) -> HostEncodedMeta needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } fails { SessionError } {
+) -> HostEncodedMeta needs { planck.capture_linux.Native, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } fails { SessionError } {
+    if !dmabuf.has_fds() {
+        if !dmabuf.memory || dmabuf.fourcc != planck.capture.FOURCC_XRGB8888 {
+            fail err(.Capture, "session: unsupported host-memory capture format")
+        }
+        let size = dmabuf.pitches[0].to_u64() * dmabuf.height.to_u64()
+        if pixels.len() != size { pixels = std.bytes.Bytes.zeroed(size) }
+        display.copy_x11_pixels(mut pixels.slice_mut(0u64, size)) catch {
+            e => fail err(.Capture, e.detail)
+        }
+    }
     let prev = std.mem.replace(mut slot, .Closed)
     match move prev {
         .Vaapi(v) => {
-            let res = try v.encode_dmabuf_into(dmabuf, force_key, mut out)
+            let res = if dmabuf.has_fds() {
+                try v.encode_dmabuf_into(dmabuf, force_key, mut out)
+            } else {
+                try v.encode_bgra_into(pixels.view_of(), dmabuf.pitches[0], dmabuf.width, dmabuf.height, force_key, mut out)
+            }
             put_back_host_encoder(mut slot, .Vaapi(move v))
             match res {
                 .Ok(m) => HostEncodedMeta { bytes_written: m.bytes_written, keyframe: m.keyframe }
@@ -529,7 +521,7 @@ priv fn host_encoder_encode_dmabuf(
         }
         .VideoToolbox { enc: vt, synth_pb } => {
             put_back_host_encoder(mut slot, .VideoToolbox { enc: move vt, synth_pb: move synth_pb })
-            fail err(.Unsupported, "session: DMA-BUF input requires Linux VA-API encoder")
+            fail err(.Unsupported, "session: Linux capture requires Linux VA-API encoder")
         }
         .Amf { dev, enc: amf, synth_textures, synth_fmt, synth_w, synth_h, synth_luid, synth_idx } => {
             put_back_host_encoder(
