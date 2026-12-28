@@ -36,6 +36,8 @@ typedef struct d3d11_dec_state {
     uint32_t max_wait_ms;
 } d3d11_dec_state;
 
+void planck_d3d11_dec_close(uint64_t handle);
+
 static int32_t dec_read_size(d3d11_dec_state *d, uint32_t *hr_out, uint8_t *err_buf, size_t err_len) {
     com_obj *mt = NULL;
     typedef uint32_t (WINAPI *pfn_get_cur)(com_obj *, uint32_t, com_obj **);
