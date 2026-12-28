@@ -472,6 +472,51 @@ int32_t planck_win_d3d11_create_texture2d(
     return map_hr(hr, hr_out);
 }
 
+int32_t planck_win_d3d11_create_texture2d_init(
+    uint64_t device,
+    uint32_t width,
+    uint32_t height,
+    uint32_t format,
+    uint32_t usage,
+    uint32_t bind_flags,
+    uint32_t cpu_access,
+    uint32_t misc_flags,
+    const uint8_t *init_data,
+    size_t init_len,
+    uint32_t row_pitch,
+    uint64_t *tex_out,
+    uint32_t *hr_out
+) {
+    if (device == 0 || !init_data || row_pitch == 0 || height == 0 || !tex_out) {
+        return PLANCK_WIN_ERR_INVALID_ARG;
+    }
+    uint64_t required = (uint64_t)row_pitch * (uint64_t)height;
+    if (required > (uint64_t)init_len) {
+        return PLANCK_WIN_ERR_INVALID_ARG;
+    }
+    ID3D11Device *dev = (ID3D11Device *)(uintptr_t)device;
+    D3D11_TEXTURE2D_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = (DXGI_FORMAT)format;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = (D3D11_USAGE)usage;
+    desc.BindFlags = bind_flags;
+    desc.CPUAccessFlags = cpu_access;
+    desc.MiscFlags = misc_flags;
+    D3D11_SUBRESOURCE_DATA srd;
+    memset(&srd, 0, sizeof(srd));
+    srd.pSysMem = init_data;
+    srd.SysMemPitch = row_pitch;
+    ID3D11Texture2D *tex = NULL;
+    HRESULT hr = ID3D11Device_CreateTexture2D(dev, &desc, &srd, &tex);
+    *tex_out = (uint64_t)(uintptr_t)tex;
+    return map_hr(hr, hr_out);
+}
+
 int32_t planck_win_d3d11_create_compute_shader(
     uint64_t device,
     const uint8_t *code,
