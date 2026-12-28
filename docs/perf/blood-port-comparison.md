@@ -77,3 +77,88 @@ Tested live on `arch-cachy` (`1080p60` HEVC NV12, 20 Mbps, `-headless -json`, PI
 | **Go `planck-client` -> Blood `planck_host`** | 0 | 0 | HEVC 1920x1080 | 60.2 | **172 / 0 / 0** | 18.5 Mbps | 4.39 / 5.68 / 7.03 | 2.57 / 2.90 / 3.48 | 7.38 / 8.51 / 10.05 |
 
 Both directions authenticate via mTLS QUIC + PIN, negotiate `ResolvedProfile` JSON, establish AEAD UDP media + NTP clock sync, stream VA-API HEVC frames with 0 lost / 0 dropped, and shut down cleanly on `SIGINT` with exit code `0`.
+
+## Linux to Windows over Tailscale
+
+On 2026-12-29, Go delivered **59.26 decoded fps** and Blood **58.26**
+across the same 1080p60 workload. Median delay through decode was 18.18 ms
+for Go and 19.68 ms for Blood. The largest timing gap within the video pipeline was the
+host's capture-to-encode interval. Blood took 4.48 ms longer at p50 and
+10.03 ms longer at p99. I'd profile the Linux X11 capture, pixel conversion
+and VA-API submission path together first. The timer covers that whole
+interval, so these runs can't isolate the encoder itself.
+
+[Repeat the runs](blood-port-baseline.md#repeat-the-paired-run) with Go
+`4b022cd` and Blood `0e5cd2b` in release mode. Each host paired with its
+own Windows client over a direct Tailscale route. The Linux machine
+arch-cachy encoded with VA-API on the Radeon 8060S. Zeph ran Windows 11
+build 26300 on a Ryzen 9 7940HS with Radeon 780M and RTX 4090 Laptop
+graphics. Both clients used the D3D11 decode path. The summaries don't
+identify which Windows adapter decoded the stream.
+
+Both hosts captured the same running Xvfb screen, with GStreamer scrolling
+SMPTE bars at 60 fps. This exercises X11 capture on a virtual screen.
+Neither host captured a physical desktop, used Planck's virtual display
+driver or ran the built-in `-synth` generator. Clients decoded headlessly.
+Delay runs from the host capture timestamp to client decoder return, with
+clock offset correction. It excludes screen presentation and scanout.
+
+### Streaming results
+
+Each pair ran three 12-second sessions. The table shows medians of the
+three per-session values, including medians of each reported percentile.
+Each client keeps up to 600 recent samples per frame timing metric. Frame counts
+are totals across all three sessions.
+
+| Metric | Go | Blood | Blood minus Go |
+|---|---:|---:|---:|
+| Decoded frames per session second | 59.26 | 58.26 | −0.99 |
+| Video payload, Mbps | 24.16 | 23.52 | −0.64 |
+| Decoded / lost / dropped frames | 2,145 / 0 / 5 | 2,087 / 2 / 3 | −58 / +2 / −2 |
+| Capture through encode, ms p50 / p95 / p99 | 6.79 / 14.33 / 20.19 | 11.28 / 19.96 / 30.22 | +4.48 / +5.63 / +10.03 |
+| Decode, ms p50 / p95 / p99 | 0.37 / 0.56 / 0.69 | 0.51 / 0.81 / 0.97 | +0.14 / +0.25 / +0.28 |
+| Capture through decode, ms p50 / p95 / p99 | 18.18 / 30.63 / 42.75 | 19.68 / 36.19 / 43.21 | +1.51 / +5.56 / +0.45 |
+| Round trip, ms p50 | 13.88 | 10.22 | −3.66 |
+
+Differences use unrounded values. Every profile negotiated 1920×1080 at
+60 fps, HEVC 8-bit 4:2:0, one slice and 20,000 kbps. Both pairs exceeded
+the requested bitrate in all six runs. Video payload uses compressed bytes
+in the client trace divided by the JSON duration in seconds, converted to Mbps. The trace row count
+matched decoded frames in every run. FPS uses that same duration, including
+time before the first decoded frame. A shortfall against 60 fps doesn't
+necessarily count as a lost or dropped frame.
+
+| Order | Pair | Seconds | Decoded / lost / dropped | FPS | Mbps | Encode p50 ms | Decode p50 ms | Through decode p50 / p99 ms | RTT p50 ms |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | Go | 12.030 | 712 / 0 / 3 | 59.19 | 24.16 | 6.79 | 0.36 | 18.18 / 42.75 | 13.88 |
+| 2 | Blood | 12.013 | 714 / 0 / 0 | 59.44 | 24.35 | 8.42 | 0.51 | 18.58 / 39.14 | 10.22 |
+| 3 | Blood | 12.014 | 700 / 2 / 3 | 58.26 | 23.52 | 12.10 | 0.50 | 21.24 / 55.31 | 14.60 |
+| 4 | Go | 12.019 | 721 / 0 / 2 | 59.99 | 24.56 | 6.66 | 0.37 | 17.85 / 41.40 | 14.31 |
+| 5 | Go | 12.015 | 712 / 0 / 0 | 59.26 | 23.92 | 11.17 | 0.37 | 22.40 / 53.64 | 12.81 |
+| 6 | Blood | 12.001 | 673 / 0 / 0 | 56.08 | 23.14 | 11.28 | 0.61 | 19.68 / 43.21 | 9.60 |
+
+All twelve processes exited successfully. Clients reported zero partial
+frames, sink errors, audio or microphone packets and input events.
+Network conditions varied, and both pairs' p99 delay ranges overlapped.
+Three runs per pair don't establish a repeatable tail latency advantage.
+
+### Resource use and startup
+
+| Metric | Go | Blood | Blood minus Go |
+|---|---:|---:|---:|
+| Host CPU | 14.12% | 14.95% | +0.83 percentage points |
+| Client CPU | 7.78% | 8.66% | +0.88 percentage points |
+| Host peak RSS | 93.92 MiB | 79.95 MiB | −13.97 MiB |
+| Client peak working set | 65.26 MiB | 55.32 MiB | −9.94 MiB |
+| Host ready, median | 226.21 ms | 166.81 ms | −59.39 ms |
+| Host `-version`, median | 9.66 ms | 16.84 ms | +7.18 ms |
+| Client `-version`, median | 35.88 ms | 34.46 ms | −1.42 ms |
+| Linux host executable | 27,698,990 B | 2,357,528 B | −91.5% |
+| Windows client executable | 39,423,488 B | 2,950,656 B | −92.5% |
+
+Blood's largest relative advantage was the Windows executable, about
+7.5% of the size of the Go client. Sizes exclude shared libraries. Both Blood processes
+used less resident memory and slightly more CPU. CPU and memory figures
+are medians over the three process lifetimes per endpoint. Host lifetime
+includes waiting for the client over SSH. Host readiness varied from 181
+to 1,090 ms for Go and 130 to 746 ms for Blood with fresh configs.
