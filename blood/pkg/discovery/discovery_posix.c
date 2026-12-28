@@ -15,6 +15,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stddef.h>
@@ -22,21 +23,29 @@
 #include <string.h>
 #include <sys/socket.h>
 
-int32_t planck_disc_enable_broadcast(int32_t fd) {
+int32_t planck_disc_enable_broadcast(uint64_t fd) {
+    if (fd > (uint64_t)INT_MAX) {
+        errno = EBADF;
+        return -1;
+    }
     int one = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, (socklen_t)sizeof(one)) != 0) {
+    if (setsockopt((int)fd, SOL_SOCKET, SO_BROADCAST, &one, (socklen_t)sizeof(one)) != 0) {
         return -1;
     }
     return 0;
 }
 
-int32_t planck_disc_enable_reuse(int32_t fd) {
+int32_t planck_disc_enable_reuse(uint64_t fd) {
+    if (fd > (uint64_t)INT_MAX) {
+        errno = EBADF;
+        return -1;
+    }
     int one = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one)) != 0) {
+    if (setsockopt((int)fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one)) != 0) {
         return -1;
     }
 #ifdef SO_REUSEPORT
-    if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, (socklen_t)sizeof(one)) != 0) {
+    if (setsockopt((int)fd, SOL_SOCKET, SO_REUSEPORT, &one, (socklen_t)sizeof(one)) != 0) {
         return -1;
     }
 #endif
