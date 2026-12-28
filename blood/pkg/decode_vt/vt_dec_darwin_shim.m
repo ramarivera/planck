@@ -151,10 +151,13 @@ static int32_t reopen_session(
             .decompressionOutputCallback = vt_dec_output_callback,
             .decompressionOutputRefCon = s,
         };
+        NSDictionary *spec = @{
+            (__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES,
+        };
         OSStatus st = VTDecompressionSessionCreate(
             kCFAllocatorDefault,
             new_fmt,
-            NULL,
+            (__bridge CFDictionaryRef)spec,
             (__bridge CFDictionaryRef)attrs,
             &cb,
             &s->session
@@ -564,11 +567,14 @@ int32_t planck_vt_dec_decode_sample(
     }
 
     IOSurfaceRef surf = CVPixelBufferGetIOSurface(img);
-    if (out_pixel_buffer) {
-        *out_pixel_buffer = (uint64_t)(uintptr_t)img;
-    } else {
+    OSType actual = CVPixelBufferGetPixelFormatType(img);
+    OSType expected = s->ten_bit ? PLANCK_PIXEL_X420 : PLANCK_PIXEL_420V;
+    if (!out_pixel_buffer || !surf || actual != expected) {
         CFRelease(img);
+        write_err(err_buf, err_len, "vt-dec: expected IOSurface-backed format %u, got %u", expected, actual);
+        return PLANCK_VT_DEC_ERR_VT;
     }
+    *out_pixel_buffer = (uint64_t)(uintptr_t)img;
     if (out_io_surface) {
         *out_io_surface = (uint64_t)(uintptr_t)surf;
     }
