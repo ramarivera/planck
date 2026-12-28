@@ -219,3 +219,8 @@ void planck_vt_dec_release_pixel_buffer(uint64_t pb_handle) {
 void planck_vt_dec_close(uint64_t handle) {
     (void)handle;
 }
+
+int32_t planck_vt_dec_copy_rgba(uint64_t handle, uint8_t *out, size_t cap) {
+    (void)handle; (void)out; (void)cap;
+    return PLANCK_VT_DEC_ERR_UNSUPPORTED_PLATFORM;
+}

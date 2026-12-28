@@ -17,6 +17,30 @@ pub layer StopFlag.Never: StopFlag {
     fn is_stopped() -> bool { false }
 }
 
+/// Cooperative per-session disconnect signal allowing a host operator to kick
+/// the active client without tearing down the host listener.
+pub shareable service KickFlag default KickFlag.Never {
+    fn is_kicked() -> bool;
+}
+
+pub layer KickFlag.Never: KickFlag {
+    fn is_kicked() -> bool { false }
+}
+
+/// Host session lifecycle hook invoked right after a client authenticates and
+/// again when the session ends. `ended_by_host` is true when stopped/kicked by
+/// the host operator or an internal host startup failure rather than the client
+/// disconnecting on its own.
+pub shareable service SessionObserver default SessionObserver.None {
+    fn on_session_start(client_name: str, client_fingerprint: str, client_addr: str);
+    fn on_session_end(client_name: str, client_fingerprint: str, ended_by_host: bool);
+}
+
+pub layer SessionObserver.None: SessionObserver {
+    fn on_session_start(_name: str, _fp: str, _addr: str) {}
+    fn on_session_end(_name: str, _fp: str, _ended_by_host: bool) {}
+}
+
 priv fn Host.make_hooks(h: Host) -> HostServerHooks {
     HostServerHooks {
         host_id: h.host_id.clone(),
@@ -133,6 +157,7 @@ priv fn Host.run_network_calibration_session(
     planck.quic_mtls.Native,
     planck.transport_core.Native,
     StopFlag,
+    KickFlag,
 } fails { SessionError } {
     let events = HostSessionEvents.new(
         false,
@@ -146,7 +171,7 @@ priv fn Host.run_network_calibration_session(
     let path_str = discovery_path_str(sess.path)
 
     loop {
-        if StopFlag.is_stopped() || sess.is_closed() || events.peer_closed {
+        if StopFlag.is_stopped() || KickFlag.is_kicked() || sess.is_closed() || events.peer_closed {
             break
         }
         let now_ns = planck.transport_core.mono_ns()
@@ -203,6 +228,7 @@ priv fn Host.run_accepted_session(
     planck.capture_win.Native,
     planck.win.Native,
     StopFlag,
+    KickFlag,
 } fails { SessionError } {
     let events = HostSessionEvents.new(
         h.cfg.file_transfer,
@@ -213,12 +239,14 @@ priv fn Host.run_accepted_session(
 
     let start_ns = planck.transport_core.mono_ns()
     let last_stats_sent_ns = start_ns
+    let idle = InputIdle { last_ns: start_ns }
+    let close_reason = "session finished"
     let peer_name = sess.peer_name.clone()
     let peer_addr = "${sess.remote_control_addr}"
     let path_str = discovery_path_str(sess.path)
 
     loop {
-        if StopFlag.is_stopped() || sess.is_closed() || events.peer_closed {
+        if StopFlag.is_stopped() || KickFlag.is_kicked() || sess.is_closed() || events.peer_closed {
             break
         }
         let now_ns = planck.transport_core.mono_ns()
@@ -260,6 +288,11 @@ priv fn Host.run_accepted_session(
         }
 
         let step_now = planck.transport_core.mono_ns()
+        if idle.expired(step_now, events.input_events, h.cfg.idle_timeout_minutes) {
+            close_reason = "Idle disconnect timeout"
+            events.goodbye_reason = close_reason.clone()
+            break
+        }
         let send_res = try video.step_and_send(mut sess, step_now)
         if send_res is .Err(se) {
             if se.kind is .Closed {
@@ -319,7 +352,7 @@ priv fn Host.run_accepted_session(
     }
 
     video.close()
-    sess.close(.Normal, "session finished")
+    sess.close(.Normal, close_reason)
     h.clipboard.disconnected(false, planck.transport_core.mono_ns())
     final_stats
 }
@@ -359,7 +392,9 @@ pub fn Host.accept_and_serve_synth_cancellable(
     h.clipboard.connected(sess.peer_fingerprint)
 
     if hooks.calibrate_mode is .Network {
-        return h.run_network_calibration_session(move sess, hooks.resolved_profile)?
+        return provide { KickFlag.Never } {
+            h.run_network_calibration_session(move sess, hooks.resolved_profile)?
+        }
     }
 
     let vparams = h.build_video_params(sess, hooks, true)
@@ -371,7 +406,9 @@ pub fn Host.accept_and_serve_synth_cancellable(
             fail move e
         }
     }
-    h.run_accepted_session(move sess, move video, hooks.resolved_profile)?
+    provide { KickFlag.Never } {
+        h.run_accepted_session(move sess, move video, hooks.resolved_profile)?
+    }
 }
 
 /// Accepts and serves one synthetic-source client session without requiring `std.sys.Env`
@@ -401,6 +438,100 @@ pub fn Host.accept_and_serve_synth(
     }
 }
 
+/// Accepts one client connection, notifies `SessionObserver` as soon as the
+/// client authenticates and again when the session finishes, and serves until
+/// disconnect, `StopFlag`, `KickFlag`, or configured limits.
+pub fn Host.accept_and_serve_one_observed(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
+    planck.encode_amf.Native, planck.capture_win.Native, planck.win.Native,
+    StopFlag,
+    KickFlag,
+    SessionObserver,
+} fails { SessionError } {
+    let hooks = h.make_hooks()
+    let sess = h.server.accept_with(mut hooks, accept_timeout_ms) catch {
+        e => {
+            h.apply_pairing_outcome(hooks)
+            fail err_from_transport(e)
+        }
+    }
+    h.apply_pairing_outcome(hooks)
+    h.sessions_served += 1u64
+    h.clipboard.connected(sess.peer_fingerprint)
+
+    let client_fp = planck.quic_mtls.fingerprint_hex(sess.peer_fingerprint)
+    let client_name = if sess.peer_name.is_empty() { client_fp.clone() } else { sess.peer_name.clone() }
+    let client_addr = "${sess.remote_control_addr}"
+    SessionObserver.on_session_start(client_name, client_fp, client_addr)
+
+    if hooks.calibrate_mode is .Network {
+        let res = try h.run_network_calibration_session(move sess, hooks.resolved_profile)
+        let ended_by_host = StopFlag.is_stopped() || KickFlag.is_kicked()
+        SessionObserver.on_session_end(client_name, client_fp, ended_by_host)
+        return match move res {
+            .Ok(st) => st
+            .Err(e) => fail move e
+        }
+    }
+
+    let force_synth = hooks.calibrate_mode is .Video
+    let vparams = h.build_video_params(sess, hooks, force_synth)
+    let trace_path = if hooks.calibrate_mode is .None { h.cfg.trace_host_path.clone() } else { "" }
+    let video = if force_synth || h.cfg.synth {
+        HostVideoPipeline.open_synth(vparams, trace_path) catch {
+            e => {
+                sess.close(.ProtocolError, e.detail)
+                h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+                SessionObserver.on_session_end(client_name, client_fp, true)
+                fail move e
+            }
+        }
+    } else {
+        HostVideoPipeline.open(vparams, trace_path) catch {
+            e => {
+                sess.close(.ProtocolError, e.detail)
+                h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+                SessionObserver.on_session_end(client_name, client_fp, true)
+                fail move e
+            }
+        }
+    }
+    let muted = mute_for_stream(h.cfg.mute_speakers && !force_synth) catch {
+        e => {
+            video.close()
+            sess.close(.ProtocolError, e.detail)
+            h.clipboard.disconnected(false, planck.transport_core.mono_ns())
+            SessionObserver.on_session_end(client_name, client_fp, true)
+            fail move e
+        }
+    }
+    let res = try h.run_accepted_session(move sess, move video, hooks.resolved_profile)
+    let restore = try muted.restore()
+    let ended_by_host = StopFlag.is_stopped() || KickFlag.is_kicked()
+    SessionObserver.on_session_end(client_name, client_fp, ended_by_host)
+    if restore is .Err(e) { fail e.clone() }
+    match move res {
+        .Ok(st) => st
+        .Err(e) => fail move e
+    }
+}
+
 /// Accepts one client connection, negotiates its video profile, streams live
 /// hardware-encoded video (synthetic or live display) and bidirectional control/
 /// input/clipboard/file-transfer until the client disconnects, `StopFlag.is_stopped()`
@@ -423,46 +554,14 @@ pub fn Host.accept_and_serve_one_cancellable(
     planck.encode_amf.Native,
     planck.capture_linux.Native,
     planck.capture_darwin.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
     planck.capture_win.Native,
     planck.win.Native,
     StopFlag,
 } fails { SessionError } {
-    let hooks = h.make_hooks()
-    let sess = h.server.accept_with(mut hooks, accept_timeout_ms) catch {
-        e => {
-            h.apply_pairing_outcome(hooks)
-            fail err_from_transport(e)
-        }
+    provide { KickFlag.Never, SessionObserver.None } {
+        h.accept_and_serve_one_observed(accept_timeout_ms)?
     }
-    h.apply_pairing_outcome(hooks)
-    h.sessions_served += 1u64
-    h.clipboard.connected(sess.peer_fingerprint)
-
-    if hooks.calibrate_mode is .Network {
-        return h.run_network_calibration_session(move sess, hooks.resolved_profile)?
-    }
-
-    let force_synth = hooks.calibrate_mode is .Video
-    let vparams = h.build_video_params(sess, hooks, force_synth)
-    let trace_path = if hooks.calibrate_mode is .None { h.cfg.trace_host_path.clone() } else { "" }
-    let video = if force_synth || h.cfg.synth {
-        HostVideoPipeline.open_synth(vparams, trace_path) catch {
-            e => {
-                sess.close(.ProtocolError, e.detail)
-                h.clipboard.disconnected(false, planck.transport_core.mono_ns())
-                fail move e
-            }
-        }
-    } else {
-        HostVideoPipeline.open(vparams, trace_path) catch {
-            e => {
-                sess.close(.ProtocolError, e.detail)
-                h.clipboard.disconnected(false, planck.transport_core.mono_ns())
-                fail move e
-            }
-        }
-    }
-    h.run_accepted_session(move sess, move video, hooks.resolved_profile)?
 }
 
 /// Accepts one client connection, negotiates its video profile, streams live VA-API
@@ -485,10 +584,26 @@ pub fn Host.accept_and_serve_one(
     planck.encode_amf.Native,
     planck.capture_linux.Native,
     planck.capture_darwin.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
     planck.capture_win.Native,
     planck.win.Native,
 } fails { SessionError } {
     provide { StopFlag.Never } {
         h.accept_and_serve_one_cancellable(accept_timeout_ms)?
     }
+}
+
+/// Only validated input events reset the timer. Media and QUIC keepalives
+/// continue even when the user has left the keyboard.
+struct InputIdle {
+    last_ns: u64,
+    count: u64 = 0u64,
+}
+
+fn InputIdle.expired(mut timer: InputIdle, now_ns: u64, count: u64, minutes: u64) -> bool {
+    if count != timer.count {
+        timer.count = count
+        timer.last_ns = now_ns
+    }
+    minutes > 0u64 && (now_ns - timer.last_ns) / 60_000_000_000u64 >= minutes
 }

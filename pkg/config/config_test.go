@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -291,6 +292,8 @@ func TestHostConfigHostingFields(t *testing.T) {
 	for _, bad := range []func(*HostConfig){
 		func(c *HostConfig) { c.FixedPIN = "12345" },
 		func(c *HostConfig) { c.FixedPIN = "12345a" },
+		func(c *HostConfig) { c.NextPIN = "12345a" },
+		func(c *HostConfig) { c.FixedPIN, c.NextPIN = "123456", "654321" },
 		func(c *HostConfig) { c.Clipboard = "sideways" },
 	} {
 		c := DefaultHostConfig(dir)
@@ -393,5 +396,65 @@ func TestChosenPortsRoundTrip(t *testing.T) {
 	}
 	if c.ControlPort != 47701 || c.MediaPort != 47702 || c.DiscoveryPort != 41000 {
 		t.Fatalf("ports %d %d %d, want 47701 47702 41000", c.ControlPort, c.MediaPort, c.DiscoveryPort)
+	}
+}
+
+func TestUpdateClientConfigPreservesDesktopPreferences(t *testing.T) {
+	dir := t.TempDir()
+	initial := DefaultClientConfig()
+	initial.PinnedHosts["studio"] = PinnedHost{
+		HostID:          "studio",
+		Name:            "Studio",
+		CertFingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		LastAddr:        "127.0.0.1:41001",
+	}
+	initial.Desktop = json.RawMessage(`{"lan_discovery":false,"rumble":false,"derp_cap_mbps":15}`)
+	if err := SaveClientConfig(dir, initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateClientConfig(dir, func(c *ClientConfig) error {
+		if c.HostAliases == nil {
+			c.HostAliases = map[string]string{}
+		}
+		c.HostAliases["studio"] = "Desk"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadClientConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.HostAliases["studio"] != "Desk" {
+		t.Fatalf("alias = %q, want Desk", loaded.HostAliases["studio"])
+	}
+	var desktop map[string]any
+	if err := json.Unmarshal(loaded.Desktop, &desktop); err != nil {
+		t.Fatalf("desktop preferences lost or malformed (%q): %v", string(loaded.Desktop), err)
+	}
+	if desktop["lan_discovery"] != false || desktop["rumble"] != false || desktop["derp_cap_mbps"] != float64(15) {
+		t.Fatalf("desktop preferences mutated: %#v", desktop)
+	}
+}
+
+func TestHostEditPreservesPendingPIN(t *testing.T) {
+	dir := t.TempDir()
+	cfg := DefaultHostConfig(dir)
+	cfg.NextPIN = "012345"
+	if err := SaveHostConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateHostConfig(dir, func(h *HostConfig) error {
+		h.Name = "Studio"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadHostConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "Studio" || got.NextPIN != cfg.NextPIN {
+		t.Fatal("host edit lost pending PIN or name")
 	}
 }

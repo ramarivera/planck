@@ -104,6 +104,9 @@ func applyHostSettings(c *config.HostConfig, s ui.HostSettings) error {
 		return err
 	}
 	c.Name, c.Adapter, c.Display, c.Policy, c.VDDPrimary = s.Name, s.Encoder, s.Display, policy, s.VDDPrimary
+	if s.FixedPIN != "" {
+		c.NextPIN = ""
+	}
 	c.FixedPIN, c.RequirePINForLAN, c.AllowTailscaleSameUser = s.FixedPIN, s.RequirePINForLAN, s.AllowTailscaleSameUser
 	c.NoInput = !s.AllowInput
 	c.FileTransfer = s.FileTransfer

@@ -1,0 +1,236 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+/// Invalidate old worker results on cancellation, restart, or window close.
+layer RevisionStop(current: std.sync.Atomic<u64>, revision: u64): planck.session.StopFlag {
+    fn is_stopped() -> bool { current.load(.Acquire) != revision }
+}
+
+struct HostJob {
+    revision: u64,
+    cfg: planck.session.HostConfig,
+    discovery_port: u16,
+    lock_on_disconnect: bool = false,
+    stay_awake: bool = false,
+}
+
+struct CalibrationJob {
+    revision: u64,
+    target: std.sys.SocketAddr,
+    route: str,
+    cfg: planck.session.ClientConfig,
+}
+
+enum WorkerEvent {
+    Hosting { revision: u64, state: planck.ui_app.HostingState }
+    Progress { revision: u64, phase: planck.calibrate.Phase, step: str, percent: i64 }
+    Finished { revision: u64, result: Result<planck.calibrate.CalibrationResult, planck.calibrate.CalibrateError> }
+}
+
+fn LiveApp.run_pending(mut app: LiveApp) needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
+    planck.discovery.DiscSys, planck.encode_vt.Native,
+} {
+    let b = std.mem.replace(mut app.backend, LiveBackend {})
+    b.dispatch(mut app.ui)
+    app.backend = move b
+}
+
+fn schedule_calibration(mut app: LiveApp, jobs: std.sync.Channel<CalibrationJob>) {
+    let id = app.backend.calibration_id.clone()
+    if id.is_empty() { return }
+    let s = app.ui.calibration.clone()
+    s.phase = .Failed
+    s.error = "Missing address or pinned certificate"
+    if app.backend.find_host(id) is .Some(h) && socket_address(h.address) is .Some(target)
+        && app.backend.client.pinned_hosts.lookup(id) is .Some(p) {
+        let route = host_route(app.backend, target, id)
+        match try dial_options(app.backend, target, id, p.cert_fingerprint) {
+            .Ok(cfg) => {
+                // Re-measure auto choices instead of forcing the previous recommendation.
+                cfg.overrides = app.backend.client.overrides_for(id)
+                let _ = jobs.try_send(CalibrationJob { revision: app.backend.calibration_revision, target, route, cfg })
+                return
+            }
+            .Err(e) => s.error = e.message
+        }
+    }
+    app.ui.calibration = move s
+}
+
+fn apply_event(mut app: LiveApp, move ev: WorkerEvent) needs { std.sys.Fs } {
+    match move ev {
+        .Hosting { revision, state } => {
+            if revision != app.backend.host_revision { return }
+            if !state.error.is_empty() {
+                app.ui.toast = planck.ui_app.ToastState { visible: true, is_error: true, message: state.error.clone() }
+            }
+            app.backend.read_clients(.None)
+            app.ui.paired_clients = app.backend.paired.clone()
+            app.ui.hosting = state.clone()
+            app.backend.hosting = move state
+        }
+        .Progress { revision, phase, step, percent } => {
+            if revision != app.backend.calibration_revision { return }
+            app.ui.calibration.phase = match phase {
+                .Network => .Network
+                .Codec => .Codec
+                .Display => .Display
+                .Done => .Done
+            }
+            app.ui.calibration.progress = percent.to_f32() / 100.0
+            app.ui.calibration.step_text = step
+        }
+        .Finished { revision, result } => {
+            if revision != app.backend.calibration_revision { return }
+            match move result {
+                .Ok(r) => {
+                    app.ui.calibration.phase = .Done
+                    app.ui.calibration.progress = 1.0
+                    app.ui.calibration.result = .Some(calibration_result(r))
+                    app.backend.calibration = .Some(move r)
+                }
+                .Err(e) => {
+                    app.ui.calibration.phase = .Failed
+                    app.ui.calibration.error = e.message()
+                }
+            }
+        }
+    }
+}
+
+fn calibration_worker(
+    jobs: std.sync.Channel<CalibrationJob>, generation: std.sync.Atomic<u64>, events: std.sync.Channel<WorkerEvent>,
+) needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native,
+} {
+    loop {
+        let .Ok(job) = (try jobs.recv()) else { break }
+        let rev = job.revision
+        if rev != generation.load(.Acquire) { continue }
+        let opts = planck.calibrate.Options {
+            client: planck.session.probe_client_capabilities(),
+            user: job.cfg.overrides.clone(),
+        }
+        let dialer = planck.calibrate.SessionDialer { config: job.cfg.clone(), target: job.target }
+        let result = provide { RevisionStop(generation, rev) } {
+            try dialer.run(opts) { p =>
+                let _ = events.try_send(.Progress { revision: rev, phase: p.phase, step: p.step.clone(), percent: p.percent })
+            }
+        }
+        let stamped: Result<planck.calibrate.CalibrationResult, planck.calibrate.CalibrateError> = match move result {
+            .Ok(r) => {
+                r.at = std.time.format_rfc3339(std.sys.Clock.wall())
+                if !job.route.is_empty() { r.link.route = job.route.clone() }
+                .Ok(move r)
+            }
+            .Err(e) => .Err(move e)
+        }
+        let _ = events.try_send(.Finished { revision: rev, result: move stamped })
+    }
+}
+
+/// Keep native effects outside Blood's pure MVU callbacks. Drain each event
+/// before routing the next so rapid edits can't overwrite a pending action.
+fn run_live_window(
+    mut sh: ui.Window, mut scene: ui.Scene<planck.ui_app.Msg>, mut app: LiveApp,
+) needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.encode_amf.Native, planck.encode_vpl.Native, planck.vdd.Native, planck.audio.Native,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
+    planck.discovery.DiscSys, planck.encode_vt.Native, planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+    planck.win_io.Native, planck.power.PowerSys, std.tasks.Tasks, ui.WindowHost,
+} {
+    let hosts = std.sync.Channel.unbounded<HostJob>()
+    let calibrations = std.sync.Channel.unbounded<CalibrationJob>()
+    let events = std.sync.Channel.unbounded<WorkerEvent>()
+    defer hosts.release()
+    defer calibrations.release()
+    defer events.release()
+    let hgen = std.sync.Atomic.new(0u64)
+    let kgen = std.sync.Atomic.new(0u64)
+    let cgen = std.sync.Atomic.new(0u64)
+    let env = std.sys.Env.snapshot()
+    app.backend.worker_attached = true
+    let _ = live_on(mut app, .RefreshHosts, ui.Cmds.new<planck.ui_app.Msg>())
+    app.run_pending()
+    scope {
+        let hosting = fork {
+            provide { std.sys.Env.Fixed(env.clone()) } {
+                host_worker(hosts, hgen, kgen, events)
+            }
+        }
+        let calibrating = fork {
+            provide { std.sys.Env.Fixed(env.clone()) } { calibration_worker(calibrations, cgen, events) }
+        }
+        let ev = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 32]
+        let active: Option<planck.session.Client> = .None
+        let pixels = std.bytes.Bytes.new()
+        let alive = true
+        while alive {
+            while events.try_recv() is .Ok(event) {
+                apply_event(mut app, move event)
+                scene.invalidate()
+            }
+            if tick_video(mut sh, mut app, mut active, mut pixels) { scene.invalidate() }
+            let kind = scene.step_host_with(app, mut sh, live_draw)
+            if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(scene.wants_frame()) {
+                let _ = sh.present(mut scene, kind, scene.wants_frame())
+            }
+            let count = sh.poll_window(if active.is_some() { 2u64 } else { 16u64 }, mut ev, mut scene, ui.OutlineText {})
+            for i in 0u64..count {
+                alive = sh.route_event_with(ev[i], mut scene, mut app, live_draw, live_on)
+                if !alive { break }
+                if app.backend.copy_diagnostics {
+                    app.backend.copy_diagnostics = false
+                    if !sh.clipboard_write(app.ui.bridge.last_copied_text) {
+                        app.ui.diagnostics_copied = false
+                        app.backend.error = "Couldn't copy diagnostics to the clipboard"
+                    }
+                }
+                if !(app.backend.pending is .None) || !app.backend.error.is_empty() {
+                    app.run_pending()
+                    scene.invalidate()
+                }
+                if kgen.load(.Acquire) != app.backend.kick_revision {
+                    kgen.store(app.backend.kick_revision, .Release)
+                }
+                if hgen.load(.Acquire) != app.backend.host_revision {
+                    hgen.store(app.backend.host_revision, .Release)
+                    if app.backend.hosting.starting {
+                        match try take_host_job(mut app.backend) {
+                            .Ok(job) => { let _ = hosts.try_send(move job) }
+                            .Err(e) => {
+                                apply_event(mut app, .Hosting {
+                                    revision: hgen.load(.Acquire),
+                                    state: planck.ui_app.HostingState { error: e.format_message() },
+                                })
+                                scene.invalidate()
+                            }
+                        }
+                    }
+                }
+                if cgen.load(.Acquire) != app.backend.calibration_revision {
+                    cgen.store(app.backend.calibration_revision, .Release)
+                    schedule_calibration(mut app, calibrations)
+                }
+            }
+        }
+        close_video(move active)
+        sh.release_image(app.ui.bridge.video.image)
+        hgen.store(std.u64.MAX, .Release)
+        cgen.store(std.u64.MAX, .Release)
+        hosts.close()
+        calibrations.close()
+        let _ = hosting.join_ok()
+        let _ = calibrating.join_ok()
+    }
+}
