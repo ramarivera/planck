@@ -1,0 +1,372 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+/// Native services live on this side of the pure UiBackend interface.
+pub struct LiveBackend {
+    pub config_dir: str = "",
+    pub client: planck.config.ClientConfig = planck.config.ClientConfig {},
+    pub host: planck.config.HostConfig = planck.config.HostConfig {},
+    pub hosts: Vec<planck.ui_app.HostInfo> = [],
+    pub replies: Vec<planck.discovery.Announcement> = [],
+    pub status: planck.tailscale.Status = planck.tailscale.Status {},
+    pub tailnet: planck.ui_app.TailnetStatus = planck.ui_app.TailnetStatus {},
+    pub hosting: planck.ui_app.HostingState = planck.ui_app.HostingState {},
+    pub paired: Vec<planck.ui_app.PairedClient> = [],
+    pub pairing: planck.ui_app.PairState = planck.ui_app.PairState {},
+    pub calibration: Option<planck.calibrate.CalibrationResult> = .None,
+    pub calibration_id: str = "",
+    pub error: str = "",
+    pub pending: LiveAction = .None,
+    pub copy_diagnostics: bool = false,
+    pub os: str = "",
+    pub last_probe: Option<planck.session.ClientStats> = .None,
+    pub host_revision: u64 = 0u64,
+    pub worker_attached: bool = false,
+    pub calibration_revision: u64 = 0u64,
+}
+
+pub fn LiveBackend.open(config_dir: str) -> LiveBackend needs { std.sys.Fs, std.sys.Env, std.sys.Random, planck.encode_vt.Native } fails { planck.config.ConfigError } {
+    let dir = if config_dir.is_empty() { planck.config.dir()? } else { config_dir.clone() }
+    let b = LiveBackend {
+        config_dir: dir.clone(),
+        os: if planck.encode_vt.is_darwin() { "macOS" } else { "Linux" },
+        client: planck.config.load_client_config(dir)?,
+        host: planck.config.load_host_config(dir)?,
+    }
+    b.hosts = merge_hosts(b.client, [], planck.tailscale.Status {})
+    b.hosting.fixed_pin = !b.host.fixed_pin.is_empty()
+    b.hosting.pin = b.configured_pin()
+    b.read_clients(.None)
+    b
+}
+
+fn LiveBackend.read_clients(mut b: LiveBackend, revoke: Option<str>) needs { std.sys.Fs } {
+    let path = std.path.join(b.config_dir, planck.session.PAIRED_CLIENTS_FILE)
+    let store = planck.session.PairingStore.load(path) catch {
+        e => { b.error = e.detail; return }
+    }
+    if revoke is .Some(id) {
+        if id.is_empty() {
+            store.revoke_all() catch { e => { b.error = e.detail; return } }
+        } else {
+            let _ = store.revoke(id) catch { e => { b.error = e.detail; return } }
+        }
+        // HostServerHooks snapshots trust at startup. Drop that snapshot.
+        if b.hosting.running || b.hosting.starting { b.restart_host() }
+    }
+    let clients: Vec<planck.ui_app.PairedClient> = []
+    for id in store.clients.keys_view() {
+        if store.clients.lookup(id) is .Some(pc) {
+            clients.push(planck.ui_app.PairedClient {
+                id: id.clone(), fingerprint: id.clone(), name: pc.name.clone(), paired_at: pc.paired_at.clone(),
+            })
+        }
+    }
+    b.paired = move clients
+}
+
+fn LiveBackend.edit_client(
+    mut b: LiveBackend,
+    edit: (mut planck.config.ClientConfig) -> Option<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let updated = try {
+        let cfg = planck.config.load_client_config(b.config_dir)?
+        if edit(mut cfg) is .Some(message) { b.error = message.clone(); return .Some(message.clone()) }
+        planck.config.save_client_config(b.config_dir, cfg)?
+        b.client = move cfg
+    }
+    if updated is .Err(e) {
+        b.error = e.format_message()
+        return .Some(b.error.clone())
+    }
+    .None
+}
+
+fn LiveBackend.save_host(mut b: LiveBackend, s: planck.ui_app.HostSettings, rotated: Option<str>) -> Option<str> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Random,
+} {
+    let h = planck.config.load_host_config_or(b.config_dir, b.host) catch {
+        e => { b.error = e.format_message(); return .Some(b.error.clone()) }
+    }
+    write_host_settings(mut h, s)
+    if !s.fixed_pin.is_empty() { h.next_pin = "" }
+    if rotated is .Some(pin) {
+        if h.fixed_pin.is_empty() { h.next_pin = pin.clone() } else { h.fixed_pin = pin.clone() }
+    }
+    if (try planck.config.save_host_config(b.config_dir, h)) is .Err(e) {
+        b.error = e.format_message()
+        return .Some(b.error.clone())
+    }
+    b.host = move h
+    b.hosting.fixed_pin = !s.fixed_pin.is_empty()
+    b.hosting.pin = b.configured_pin()
+    if b.hosting.running || b.hosting.starting { b.restart_host() }
+    .None
+}
+
+fn LiveBackend.configured_pin(b: LiveBackend) -> str {
+    if b.host.fixed_pin.is_empty() { b.host.next_pin.clone() } else { b.host.fixed_pin.clone() }
+}
+
+fn LiveBackend.restart_host(mut b: LiveBackend) {
+    b.host_revision += 1u64
+    b.hosting = planck.ui_app.HostingState {
+        starting: b.worker_attached,
+        fixed_pin: !b.host.fixed_pin.is_empty(),
+        pin: b.configured_pin(),
+        error: if b.worker_attached { "" } else { "Host worker is unavailable" },
+    }
+}
+
+fn LiveBackend.find_host(b: LiveBackend, id: str) -> Option<planck.ui_app.HostInfo> {
+    for h in b.hosts {
+        if h.id == id { return .Some(h.clone()) }
+    }
+    .None
+}
+
+/// Blood traits are pure. update_with records an intent and the window
+/// dispatches it with native services before the next event. Returning .None
+/// from connect would put the UI into a stream before verification.
+pub enum LiveAction {
+    None
+    Refresh
+    SaveClient(planck.ui_app.ClientSettings)
+    SaveHost(planck.ui_app.HostSettings)
+    Rename { id: str, name: str }
+    Forget(str)
+    Dial { address: str, id: str }
+    Pair { pin: str, trust: bool }
+    Revoke(str)
+    Rotate
+    Ports
+    Apply(str)
+    Reset(str)
+}
+
+impl planck.ui_app.UiBackend for LiveBackend {
+    fn refresh_hosts(mut b: Self) -> Vec<planck.ui_app.HostInfo> {
+        if b.pending is .None { b.pending = .Refresh }
+        b.hosts.clone()
+    }
+    fn save_client_settings(mut b: Self, s: planck.ui_app.ClientSettings) -> Option<str> {
+        b.pending = .SaveClient(s.clone())
+        .None
+    }
+    fn save_host_settings(mut b: Self, s: planck.ui_app.HostSettings) -> Option<str> {
+        b.pending = .SaveHost(s.clone())
+        .None
+    }
+    fn rename_host(mut b: Self, host_id: str, name: str) -> Option<str> {
+        b.pending = .Rename { id: host_id.clone(), name: name.trim().clone() }
+        .None
+    }
+    fn forget_host(mut b: Self, host_id: str) -> Option<str> {
+        b.pending = .Forget(host_id.clone())
+        .None
+    }
+    fn start_pair(mut b: Self, host_id: str) -> planck.ui_app.PairState {
+        b.pairing = begin_pair(b, host_id)
+        b.pairing.clone()
+    }
+    fn submit_pair_pin(mut b: Self, pin: str) -> planck.ui_app.PairState {
+        b.pending = .Pair { pin: pin.clone(), trust: false }
+        b.pairing.clone()
+    }
+    fn trust_pair_tailnet(mut b: Self) -> planck.ui_app.PairState {
+        b.pending = .Pair { pin: "", trust: true }
+        b.pairing.clone()
+    }
+    fn cancel_pair(mut b: Self) { b.pairing = planck.ui_app.PairState {} }
+    fn connect(mut b: Self, host_id: str) -> Option<str> {
+        let .Some(h) = b.find_host(host_id) else { return .Some("Unknown host") }
+        b.pending = .Dial { address: h.address.clone(), id: host_id.clone() }
+        .Some("Verifying connection")
+    }
+    fn connect_manual(mut b: Self, addr: str) -> Option<str> {
+        b.pending = .Dial { address: addr.clone(), id: "" }
+        .Some("Verifying connection")
+    }
+    fn disconnect(mut b: Self) {
+        // Verification sessions are closed by verify_session before it returns.
+        b.last_probe = .None
+    }
+    fn start_calibration(mut b: Self, host_id: str, host_name: str) -> planck.ui_app.CalibrationState {
+        begin_calibration(mut b, host_id, host_name)
+    }
+    fn cancel_calibration(mut b: Self) -> planck.ui_app.CalibrationState {
+        b.calibration_revision += 1u64
+        b.calibration = .None
+        b.calibration_id = ""
+        planck.ui_app.CalibrationState { phase: .Cancelled }
+    }
+    fn apply_calibration(mut b: Self, host_id: str) -> Option<str> {
+        if b.calibration is .None || host_id != b.calibration_id { return .Some("No calibration for this host") }
+        b.pending = .Apply(host_id.clone())
+        .None
+    }
+    fn reset_calibration(mut b: Self, host_id: str) -> Option<str> {
+        b.pending = .Reset(host_id.clone())
+        .None
+    }
+    fn test_ports(mut b: Self) -> planck.ui_app.PortStatus {
+        b.pending = .Ports
+        planck.ui_app.PortStatus {}
+    }
+    fn start_hosting(mut b: Self) -> planck.ui_app.HostingState {
+        b.restart_host()
+        b.hosting.clone()
+    }
+    fn stop_hosting(mut b: Self) -> planck.ui_app.HostingState {
+        b.host_revision += 1u64
+        b.hosting = planck.ui_app.HostingState { fixed_pin: !b.host.fixed_pin.is_empty() }
+        b.hosting.clone()
+    }
+    fn rotate_pin(mut b: Self) -> planck.ui_app.HostingState {
+        b.pending = .Rotate
+        b.hosting.clone()
+    }
+    fn kick_client(mut b: Self) -> planck.ui_app.HostingState {
+        if b.hosting.running { b.restart_host() }
+        b.hosting.clone()
+    }
+    fn revoke_client(mut b: Self, client_id: str) -> Vec<planck.ui_app.PairedClient> {
+        if !client_id.is_empty() { b.pending = .Revoke(client_id.clone()) }
+        b.paired.clone()
+    }
+    fn revoke_all_clients(mut b: Self) -> Vec<planck.ui_app.PairedClient> {
+        b.pending = .Revoke("")
+        b.paired.clone()
+    }
+    fn select_display(mut b: Self, display_id: str) -> Option<str> { .Some("No active session") }
+    fn request_keyframe(mut b: Self) { b.error = "No active video session" }
+    fn send_ctrl_alt_del(mut b: Self) { b.error = "No active input session" }
+    fn test_gamepad_rumble(mut b: Self, pad_id: str) { b.error = "No gamepad bridge for $pad_id" }
+    fn offer_file(mut b: Self, path: str) -> planck.ui_app.FileStatus {
+        planck.ui_app.FileStatus { phase: .Error, file_name: path.clone(), message: "No active file session" }
+    }
+    fn accept_file_transfer(mut b: Self) -> planck.ui_app.FileStatus {
+        planck.ui_app.FileStatus { phase: .Error, message: "No incoming transfer" }
+    }
+    fn cancel_file_transfer(mut b: Self) -> planck.ui_app.FileStatus { planck.ui_app.FileStatus {} }
+    fn diagnostics_text(b: Self, t: planck.ui_app.Telemetry) -> str {
+        let probe = if b.last_probe is .Some(p) {
+            "Last handshake: ${p.path} ${p.codec} ${p.width}x${p.height}, RTT ${p.rtt_ms} ms"
+        } else { "No verified handshake" }
+        let stream = "Connected: ${t.connected}, route: ${planck.ui_app.path_label(t.path)}, codec: ${t.codec}"
+        let rates = "FPS: ${t.fps}, RTT: ${t.rtt_ms} ms, loss: ${t.loss_pct}%"
+        let frames = "received: ${t.frames_received}, dropped: ${t.frames_dropped}"
+        let network = "Tailscale: ${b.tailnet.connected}, usage telemetry: ${b.client.telemetry_on()}"
+        "${version_line()} on ${b.os}\n$probe\n$stream\n$rates, $frames\n$network"
+    }
+}
+
+fn LiveBackend.rebuild_hosts(mut b: LiveBackend, mut s: planck.ui_app.AppState) {
+    b.hosts = merge_hosts(b.client, b.replies, b.status)
+    s.hosts = b.hosts.clone()
+}
+
+fn LiveBackend.dispatch(mut b: LiveBackend, mut s: planck.ui_app.AppState) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
+    planck.discovery.DiscSys, planck.encode_vt.Native,
+} {
+    let action = std.mem.replace(mut b.pending, LiveAction.None)
+    match move action {
+        .None => ()
+        .Refresh => {
+            b.read_clients(.None)
+            s.hosts = discover(mut b)
+            s.client_settings = client_settings(b.client)
+            s.input_trace.enabled = b.client.input_trace
+            sync_calibrations(mut s, b.client)
+        }
+        .SaveClient(settings) => {
+            let _ = b.edit_client() { mut cfg => write_client_settings(mut cfg, settings); .None }
+        }
+        .SaveHost(settings) => { let _ = b.save_host(settings, .None) }
+        .Rename { id, name } => {
+            let _ = b.edit_client() { mut cfg =>
+                if !cfg.pinned_hosts.contains(id) { return .Some("Host is not paired") }
+                if name.is_empty() { let _ = cfg.host_aliases.remove(id) }
+                else { cfg.host_aliases.insert(id.clone(), name.clone()) }
+                .None
+            }
+            b.rebuild_hosts(mut s)
+        }
+        .Forget(id) => {
+            let _ = b.edit_client() { mut cfg =>
+                let _ = cfg.pinned_hosts.remove(id)
+                let _ = cfg.host_aliases.remove(id)
+                let _ = cfg.host_overrides.remove(id)
+                .None
+            }
+            b.rebuild_hosts(mut s)
+            sync_calibrations(mut s, b.client)
+        }
+        .Dial { address, id } => {
+            s.connect_error = check_connection(mut b, address, id)
+            if id.is_empty() || b.last_probe is .Some(_) { s.connect_error_host_id = "" }
+        }
+        .Pair { pin, trust } => {
+            let matched = s.pair.fingerprint_matched
+            s.pair = finish_pair(mut b, pin, trust)
+            s.pair.fingerprint_matched = matched
+            if s.pair.status is .Succeeded {
+                s.pair = planck.ui_app.PairState {}
+                b.rebuild_hosts(mut s)
+                s.connect_error = "Paired. The verification session closed because in-window video is unavailable."
+                s.connect_error_host_id = ""
+            }
+        }
+        .Revoke(id) => b.read_clients(.Some(id))
+        .Rotate => {
+            match try planck.session.generate_pin() {
+                .Ok(pin) => {
+                    let settings = host_settings(b.host)
+                    let _ = b.save_host(settings, .Some(pin))
+                    s.host_settings = host_settings(b.host)
+                }
+                .Err(e) => b.error = e.detail
+            }
+        }
+        .Ports => s.port_status = check_ports(host_settings(b.host).ports)
+        .Apply(id) => {
+            if b.calibration.clone() is .Some(r) {
+                let .Some(saved) = b.client.pinned_hosts.lookup(id) else {
+                    s.calibration.applied = false
+                    s.calibration.error = "Host is no longer paired"
+                    sync_calibrations(mut s, b.client)
+                    return
+                }
+                let err = b.edit_client() { mut cfg =>
+                    if (try cfg.check_pin(id, saved.cert_fingerprint)) is .Err(e) {
+                        return .Some(e.format_message())
+                    }
+                    if (try cfg.apply_calibration(id, r.link.route, r.stored())) is .Err(e) {
+                        return .Some(e.format_message())
+                    }
+                    .None
+                }
+                if err is .Some(e) { s.calibration.error = e.clone(); s.calibration.applied = false; s.calibration.note = "" }
+            }
+            sync_calibrations(mut s, b.client)
+        }
+        .Reset(id) => {
+            let err = b.edit_client() { mut cfg => cfg.reset_calibration(id, ""); .None }
+            if err is .Some(e) { s.calibration.error = e.clone(); s.calibration.note = "" }
+            sync_calibrations(mut s, b.client)
+        }
+    }
+    s.hosting = b.hosting.clone()
+    s.paired_clients = b.paired.clone()
+    s.tailnet = b.tailnet.clone()
+    if !b.error.is_empty() {
+        s.toast = planck.ui_app.ToastState { visible: true, is_error: true, message: b.error.clone() }
+        s.client_settings = client_settings(b.client)
+        s.input_trace.enabled = b.client.input_trace
+        s.host_settings = host_settings(b.host)
+        b.error = ""
+    }
+}

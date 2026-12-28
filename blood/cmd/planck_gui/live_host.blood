@@ -1,0 +1,118 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+fn host_options(b: LiveBackend) -> planck.session.HostConfig {
+    let h = b.host
+    let opts = planck.session.HostConfig {
+        config_dir: b.config_dir.clone(), name: h.name.clone(),
+        listen_addr: std.sys.SocketAddr.unspecified(h.control_port), media_port: h.media_port,
+        display: h.display.clone(), adapter: h.adapter.clone(), policy: h.policy.clone(),
+        fps: h.fps.to_u32(), bitrate_kbps: h.max_bitrate_kbps.to_u32(),
+        pin: b.hosting.pin.clone(), fixed_pin: !h.fixed_pin.is_empty(),
+        file_transfer: h.file_transfer, file_transfer_dir: h.file_transfer_dir.clone(),
+        inject_input: !h.no_input,
+    }
+    opts.codec = match h.codec { "av1" => .Av1, "h264" => .H264, _ => .Hevc }
+    opts.chroma = match h.chroma {
+        "p010" => .P010
+        "yuv444" => .Yuv444
+        "yuv444p10" => .Yuv444P10
+        _ => .Nv12
+    }
+    opts.clipboard.send = h.clipboard == planck.config.CLIPBOARD_BOTH || h.clipboard == planck.config.CLIPBOARD_HOST_TO_CLIENT
+    opts.clipboard.receive = h.clipboard == planck.config.CLIPBOARD_BOTH || h.clipboard == planck.config.CLIPBOARD_CLIENT_TO_HOST
+    opts
+}
+
+/// Consume the one-time PIN on disk before handing it to the listener.
+/// A restart after a crash must not reissue an already used PIN.
+fn take_host_job(mut b: LiveBackend) -> HostJob needs {
+    std.sys.Fs, std.sys.Env, std.sys.Random,
+} fails { planck.config.ConfigError } {
+    let cfg = host_options(b)
+    if !b.host.next_pin.is_empty() {
+        let saved = planck.config.load_host_config(b.config_dir)?
+        if saved.next_pin != b.host.next_pin {
+            fail planck.config.ConfigError.Validation { message: "Pairing PIN changed. Reload the host configuration." }
+        }
+        saved.next_pin = ""
+        planck.config.save_host_config(b.config_dir, saved)?
+        b.host.next_pin = ""
+    }
+    HostJob { revision: b.host_revision, cfg: move cfg, discovery_port: b.host.discovery_port }
+}
+
+fn serve_host(
+    job: HostJob, events: std.sync.Channel<WorkerEvent>,
+) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.darwin_io.Native,
+    planck.encode_vt.Native, planck.discovery.DiscSys, planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+    planck.session.StopFlag,
+} fails { planck.session.SessionError } {
+    let cfg = job.cfg
+    let host = planck.session.Host.start(cfg)?
+    defer host.stop()
+    let state = planck.ui_app.HostingState {
+        running: true, pin: host.pin(), fixed_pin: cfg.fixed_pin,
+        fingerprint: planck.quic_mtls.fingerprint_hex(host.fingerprint()),
+        address: host.local_addr().text(),
+    }
+    let beacon = planck.discovery.Beacon {
+        host_id: host.host_id.clone(), name: cfg.name.clone(), control_port: host.local_addr().port(),
+        cert_fingerprint: state.fingerprint.clone(), os: host.capabilities.os.clone(),
+    }
+    for e in host.capabilities.encoders { beacon.gpus.push(e.adapter.name.clone()) }
+    let port = job.discovery_port
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let rev = job.revision
+    let fd = planck.discovery.open_udp(std.sys.SocketAddr.from_ip(cfg.listen_addr.ip(), port), planck.discovery.UdpOptions {}) catch {
+        e => fail planck.session.err(.Io, "Discovery port $port: $e")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let initial = state.clone()
+    scope {
+        let discovery = fork {
+            if port != 0u16 {
+                let result = try planck.discovery.serve(fd, beacon, cancel)
+                if result is .Err(e) && !(e is .Cancelled) {
+                    let failed = initial.clone()
+                    failed.error = "LAN discovery failed: $e"
+                    let _ = events.try_send(.Hosting { revision: rev, state: move failed })
+                }
+            }
+        }
+        let _ = events.try_send(.Hosting { revision: rev, state: state.clone() })
+        while !planck.session.StopFlag.is_stopped() {
+            let served = try host.accept_and_serve_one_cancellable(150u64)
+            if served is .Err(e) && e.kind is .Timeout { continue }
+            state.pin = host.pin()
+            state.error = if served is .Err(e) { e.detail.clone() } else { "" }
+            let _ = events.try_send(.Hosting { revision: rev, state: state.clone() })
+        }
+        cancel.cancel()
+        let _ = discovery.join_ok()
+    }
+}
+
+fn host_worker(
+    jobs: std.sync.Channel<HostJob>, generation: std.sync.Atomic<u64>, events: std.sync.Channel<WorkerEvent>,
+) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.darwin_io.Native,
+    planck.encode_vt.Native, planck.discovery.DiscSys, planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+} {
+    loop {
+        let .Ok(job) = (try jobs.recv()) else { break }
+        if job.revision != generation.load(.Acquire) { continue }
+        let result = provide { RevisionStop(generation, job.revision) } { try serve_host(job, events) }
+        if result is .Err(e) {
+            let _ = events.try_send(.Hosting {
+                revision: job.revision, state: planck.ui_app.HostingState { error: e.detail.clone() },
+            })
+        }
+    }
+}

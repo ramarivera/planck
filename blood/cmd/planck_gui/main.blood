@@ -15,11 +15,12 @@ pub enum GuiMode {
 }
 
 /// Parsed CLI options for `planck_gui`.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct GuiOptions {
     pub mode: GuiMode = .RunGui,
     pub light: bool = false,
     pub demo: bool = false,
+    pub config_dir: str = "",
 }
 
 /// CLI flag parsing error.
@@ -109,7 +110,7 @@ impl std.Json for SmokeSummary {
 
 /// Returns CLI usage text for `planck_gui`.
 pub fn usage_text() -> str {
-    "Usage: planck-gui [flags]\n  -demo            Launch with populated demo hosts and telemetry\n  -light           Start in light theme (default: dark)\n  -headless-smoke  Run headless GPU scene verification across all screens (no OS window)\n  -version         Print version and exit\n  -help, -h        Show this help message\n\nNote: Without -demo, planck-gui opens the native GPU UI shell in preview mode\n(no mock connections); use planck-client -connect <addr> for live streaming.\n"
+    "Usage: planck-gui [flags]\n  -config <dir>    Location of client.json, host.json and identities\n  -demo            Launch with populated demo hosts and telemetry\n  -light           Start in light theme (default: dark)\n  -headless-smoke  Run headless GPU scene verification across all screens (no OS window)\n  -version         Print version and exit\n  -help, -h        Show this help message\n\nLive mode verifies sessions and closes them. In-window video is unavailable.\n"
 }
 
 /// Formats the `-version` line for `planck_gui`.
@@ -129,6 +130,12 @@ pub fn parse_args(args: [str]) -> GuiOptions fails { CliError } {
         } else if a == "-version" || a == "--version" {
             o.mode = .ShowVersion
             return o
+        } else if a == "-config" || a == "--config" {
+            i += 1u64
+            if i >= args.len() || args[i].trim().is_empty() || args[i].starts_with("-") {
+                fail CliError { message: "-config requires a directory" }
+            }
+            o.config_dir = args[i].clone()
         } else if a == "-light" || a == "--light" {
             o.light = true
         } else if a == "-demo" || a == "--demo" {
@@ -257,34 +264,56 @@ pub fn run_headless_smoke(light: bool) -> SmokeSummary {
     }
 }
 
-priv fn init_desktop_app(o: GuiOptions) -> planck.ui_app.DesktopApp needs {
-    std.sys.Fs,
-    std.sys.Env,
-} {
-    let app = if o.demo {
-        planck.ui_app.DesktopApp.demo()
-    } else {
-        let empty = planck.ui_app.DesktopApp.empty()
-        empty.backend.allow_fake_connect = false
-        if (try planck.config.dir()) is .Ok(dir) {
-            if (try planck.config.load_client_config(dir)) is .Ok(cfg) && !cfg.device_name.is_empty() {
-                empty.ui.client_settings.device_name = cfg.device_name
-            }
-        }
-        move empty
+pub struct LiveApp {
+    pub ui: planck.ui_app.AppState,
+    pub backend: LiveBackend,
+}
+
+pub fn LiveApp.from_backend(move backend: LiveBackend) -> LiveApp {
+    let s = planck.ui_app.AppState {
+        hosts: backend.hosts.clone(), client_settings: client_settings(backend.client),
+        host_settings: host_settings(backend.host), paired_clients: backend.paired.clone(),
+        hosting: backend.hosting.clone(), tailnet: backend.tailnet.clone(),
+        virtual_pad: planck.ui_app.VirtualPadStatus { available: false, driver: "", detail: "No active bridge" },
     }
-    app.ui.dark = !o.light
-    app
+    s.input_trace.enabled = backend.client.input_trace
+    sync_calibrations(mut s, backend.client)
+    s.bridge.overlay_rest = s.compute_overlay_rest()
+    LiveApp { ui: move s, backend: move backend }
+}
+
+pub fn live_draw(app: LiveApp, mut v: ui.View<planck.ui_app.Msg>) {
+    planck.ui_app.draw_app(app.ui, mut v)
+}
+
+pub fn live_on(
+    mut app: LiveApp, move msg: planck.ui_app.Msg, move cmds: ui.Cmds<planck.ui_app.Msg>,
+) -> ui.Cmds<planck.ui_app.Msg> {
+    let b = std.mem.replace(mut app.backend, LiveBackend {})
+    let s = std.mem.replace(mut app.ui, planck.ui_app.AppState {})
+    let c = move cmds
+    if msg is .CopyDiagnostics { b.copy_diagnostics = true }
+    let overlay_changed = msg is .ToggleMetricsCompact || msg is .DockStreamButton(_)
+    if msg is .CloseCalibration && !b.calibration_id.is_empty() {
+        b.calibration_revision += 1u64
+        b.calibration_id = ""
+    }
+    planck.ui_app.update_with(mut s, mut b, move msg, mut c)
+    if overlay_changed { b.pending = .SaveClient(s.client_settings.clone()) }
+    app.backend = move b
+    app.ui = move s
+    move c
 }
 
 priv fn run_native_gui(o: GuiOptions) -> u8 needs {
-    std.sys.Fs,
-    std.sys.Env,
-    std.sys.Stdio,
-    ui.WindowHost,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
+    planck.discovery.DiscSys, planck.encode_vt.Native, planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+    std.tasks.Tasks, std.sys.Stdio, ui.WindowHost,
 } {
     let theme = if o.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
-    let app = init_desktop_app(o)
     let sh = ui.Window.open(1280.0, 800.0, "Planck", theme, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
         std.sys.Stdio.eprintln("planck-gui: failed to open native GPU window")
@@ -292,13 +321,19 @@ priv fn run_native_gui(o: GuiOptions) -> u8 needs {
     }
     defer sh.close()
     let scene = ui.Scene.open<planck.ui_app.Msg>(2048u64, 1280.0, 800.0)
-    sh.run_with(
-        mut scene,
-        mut app,
-        16u64,
-        planck.ui_app.desktop_draw,
-        planck.ui_app.desktop_on,
-    )
+    if o.demo {
+        let demo = planck.ui_app.DesktopApp.demo()
+        demo.ui.dark = !o.light
+        sh.run_with(mut scene, mut demo, 16u64, planck.ui_app.desktop_draw, planck.ui_app.desktop_on)
+    } else {
+        let backend = LiveBackend.open(o.config_dir) catch {
+            e => { std.sys.Stdio.eprintln("planck-gui: ${e.format_message()}"); return 1u8 }
+        }
+        let app = LiveApp.from_backend(move backend)
+        app.ui.dark = !o.light
+        probe_hardware(mut app.ui)
+        run_live_window(mut sh, mut scene, mut app)
+    }
     0u8
 }
 
@@ -316,10 +351,12 @@ pub fn dispatch_info_args(args: [str]) -> Option<(u8, bool, str)> {
 
 /// Full CLI entrypoint taking injected host services.
 pub fn run_cli_args(args: [str]) -> u8 needs {
-    std.sys.Fs,
-    std.sys.Env,
-    std.sys.Stdio,
-    ui.WindowHost,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
+    planck.discovery.DiscSys, planck.encode_vt.Native, planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+    std.tasks.Tasks, std.sys.Stdio, ui.WindowHost,
 } {
     if dispatch_info_args(args) is .Some((code, to_stderr, text)) {
         if to_stderr {
@@ -353,8 +390,11 @@ pub fn run_cli_args(args: [str]) -> u8 needs {
 /// Production binary entry point for `planck_gui`.
 pub fn main() -> u8 {
     provide {
-        std.sys.Host,
-        ui.WindowHost,
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native,
+        planck.decode_vt.Native, planck.darwin_io.Native, planck.discovery.DiscSys,
+        planck.encode_vt.Native, planck.encode_vaapi.Native, planck.encode_nvenc.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native, ui.WindowHost,
     } {
         let args = std.os.args()
         run_cli_args(args.view_of())

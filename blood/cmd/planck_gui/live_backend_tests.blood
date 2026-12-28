@@ -1,0 +1,351 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv const TEST_FP: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn pinned_config() -> planck.config.ClientConfig {
+    let c = planck.config.default_client_config()
+    c.pinned_hosts.insert("studio", planck.config.PinnedHost {
+        host_id: "studio", name: "Studio", cert_fingerprint: TEST_FP, last_addr: "127.0.0.1:41001",
+    })
+    c
+}
+
+priv fn sample_calibration() -> planck.calibrate.CalibrationResult {
+    planck.calibrate.CalibrationResult {
+        host_id: "studio", host_name: "Studio", addr: "127.0.0.1:41001",
+        before_ms: 20.0, after_ms: 12.0, at: "2026-12-28T15:00:00Z",
+        recommended: planck.defaults.UserOverrides { codec: "hevc", bitrate_mbps: 40 },
+        link: planck.calibrate.Link {
+            route: "lan-direct", rtt: planck.calibrate.Stage { p50: 1.5 }, bandwidth_mbps: 180.0,
+        },
+        candidates: [planck.calibrate.Candidate {
+            name: "HEVC", codec: "hevc", encode: planck.calibrate.Stage { p50: 2.5 },
+        }],
+        best: 0,
+        display: planck.calibrate.DisplayProbe {
+            status: .Measured, best: 0,
+            variants: [planck.calibrate.DisplayVariant { name: "vsync", refresh_hz: 120.0, locked: true }],
+        },
+    }
+}
+
+test "pure: live CLI config and settings map both ways, retaining pins and overrides" {
+    assert parse_args([])?.config_dir == ""
+    assert parse_args(["-config", "my dir", "-light"])?.config_dir == "my dir"
+    assert parse_args(["--config", "test", "--demo"])?.demo
+    assert (try parse_args(["-config"])) is .Err(_)
+    assert (try parse_args(["-config", "-light"])) is .Err(_)
+    assert usage_text().contains("-config")
+    let c = pinned_config()
+    let s = client_settings(c)
+    assert s.lan_discovery && s.relative_mouse && s.fullscreen_on_connect && s.usage_telemetry
+    s.volume_pct = 57
+    s.device_name = "Mini"
+    s.gamepad.invert_y = true
+    s.gamepad.sdl_mapping = "test-map"
+    s.lan_discovery = false
+    s.derp_cap_mbps = 10
+    s.relative_mouse = false
+    s.mic_enabled = true
+    s.clipboard_recv = true
+    s.metrics_at_start = true
+    s.overlay.button = planck.ui_app.Placement { anchor: .BottomLeft, dx: 55.0, dy: 28.0 }
+    s.overlay.dock_edge = .Right
+    s.defaults.codec = "av1"
+    s.host_overrides.insert("studio", planck.defaults.UserOverrides { codec: "hevc" })
+    write_client_settings(mut c, s)
+    let loaded = std.json.decode<planck.config.ClientConfig>(std.json.encode(c))?
+    assert loaded.pinned_hosts.contains("studio")
+    assert client_settings(loaded) == s
+    let h = planck.config.HostConfig { host_id: "immutable", key_path: "private.pem" }
+    let hs = host_settings(h)
+    hs.name = "Host"
+    hs.ports.control = 43210u16
+    hs.allow_input = false
+    hs.exclude_apps = ["app1", "app2"]
+    write_host_settings(mut h, hs)
+    assert h.host_id == "immutable" && h.key_path == "private.pem" && h.no_input
+    assert host_settings(h) == hs
+}
+
+test "native: live discovery merges pins, aliases and tailnet peers without changing trust" {
+    let c = pinned_config()
+    c.host_aliases.insert("studio", "Office")
+    let a = planck.discovery.Announcement {
+        addr: std.sys.SocketAddr.localhost(41000u16), rtt_ns: 2_500_000u64,
+        beacon: planck.discovery.Beacon {
+            host_id: "studio", name: "Studio", cert_fingerprint: TEST_FP, control_port: 48001u16,
+            os: "linux", gpus: ["GPU"],
+        },
+    }
+    let st = planck.tailscale.Status {}
+    let rows = merge_hosts(c, [a.clone(), a.clone()], st)
+    assert rows.len() == 1 && rows[0].name == "Office" && rows[0].paired && rows[0].online
+    assert rows[0].address == "127.0.0.1:48001" && rows[0].path is .LAN && rows[0].rtt_ms == 2.5
+    a.beacon.cert_fingerprint = "different"
+    let offline = merge_hosts(c, [a.clone()], st)
+    assert !offline[0].online && offline[0].fingerprint == TEST_FP
+    let ip = std.sys.IpAddr.parse("100.99.88.77")?
+    st.backend_state = "Running"
+    st.self_node.user_id = 12
+    st.peers.push(planck.tailscale.Node { user_id: 12, online: true, tailscale_ips: [ip], user_login: "user" })
+    a.addr = std.sys.SocketAddr.from_ip(ip, 41000u16)
+    a.beacon.host_id = "new"
+    a.beacon.cert_fingerprint = TEST_FP
+    let peers = merge_hosts(planck.config.default_client_config(), [a], st)
+    assert peers.len() == 1 && peers[0].same_tailnet_user && !peers[0].paired
+    assert peers[0].path is .TailscaleRelay
+    assert tailnet_status(st).connected && tailnet_status(st).peer_count == 1
+}
+
+test "pure: live calibration conversion and connection requests never simulate streaming" {
+    let r = calibration_result(sample_calibration())
+    assert r.before_ms == 20.0 && r.after_ms == 12.0 && r.recommended.codec == "hevc"
+    assert r.links[0].rtt_ms == 1.5 && r.candidates[0].best && r.candidates[0].encode_ms == 2.5
+    assert r.display.status is .Measured && r.display.variants[0].locked && r.display.variants[0].best
+    let b = LiveBackend { client: pinned_config() }
+    b.hosts = [planck.ui_app.HostInfo { id: "studio", address: "127.0.0.1:41001", paired: true }]
+    let app = LiveApp.from_backend(move b)
+    let _ = live_on(mut app, .ConnectHost("studio"), ui.Cmds.new<planck.ui_app.Msg>())
+    assert app.backend.pending is .Dial { .. }
+    assert app.ui.screen is .Hosts && !app.ui.telemetry.connected && !app.ui.hosts[0].connected
+    let _ = live_on(mut app, .CopyDiagnostics, ui.Cmds.new<planck.ui_app.Msg>())
+    assert app.ui.bridge.last_copied_text.contains(planck.version.full())
+    assert !app.ui.bridge.last_copied_text.contains(TEST_FP)
+}
+
+priv fn send_live(mut app: LiveApp, move msg: planck.ui_app.Msg) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
+    planck.discovery.DiscSys, planck.encode_vt.Native,
+} {
+    let _ = live_on(mut app, move msg, ui.Cmds.new<planck.ui_app.Msg>())
+    app.run_pending()
+}
+
+test "native: live GUI round trips client and host files, aliases, calibration and revocation" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native,
+        planck.decode_vt.Native, planck.darwin_io.Native, planck.discovery.DiscSys,
+        planck.encode_vt.Native, planck.encode_vaapi.Native, planck.encode_nvenc.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("planck-live-config-")?
+        defer { let _ = try dir.close() }
+        let path = dir.path()
+        planck.config.save_client_config(path, pinned_config())?
+        let store = planck.session.PairingStore.load(std.path.join(path, planck.session.PAIRED_CLIENTS_FILE))?
+        store.add([1u8; 32], planck.session.PairedClient { name: "one", method: "pin" })?
+        store.add([2u8; 32], planck.session.PairedClient { name: "two", method: "pin" })?
+        let app = LiveApp.from_backend(LiveBackend.open(path)?)
+        assert app.ui.paired_clients.len() == 2
+        let win = ui.Window.headless(ui.tokens.Theme.Dark)
+        let scene = ui.Scene.open<planck.ui_app.Msg>(2048u64, 1280.0, 800.0)
+        let _ = scene.step_with(app, mut win, ui.OutlineText { advance: 8.0 }, live_draw)
+        assert win.core.gpu.error is .None && win.core.fb.quads.len() > 0u64
+        assert scene.slab.shown.surfaces.len() == 0u64 && !app.ui.telemetry.connected
+        send_live(mut app, .SetDeviceName("Client name"))
+        send_live(mut app, .ToggleLanDiscovery)
+        send_live(mut app, .SetVolume(32.0))
+        send_live(mut app, .ToggleGamepadRumble)
+        send_live(mut app, .ToggleInputTrace)
+        send_live(mut app, .SetHostName("Host name"))
+        send_live(mut app, .ToggleHostAllowInput)
+        send_live(mut app, .RotatePin)
+        assert !app.ui.hosting.fixed_pin && planck.config.load_host_config(path)?.fixed_pin.is_empty()
+        let reopened = LiveBackend.open(path)?
+        assert reopened.host.next_pin.len() == 6u64 && reopened.host.next_pin == app.ui.hosting.pin
+        let once = take_host_job(mut reopened)?
+        assert once.cfg.pin == app.ui.hosting.pin && !once.cfg.fixed_pin
+        assert planck.config.load_host_config(path)?.next_pin.is_empty()
+        send_live(mut app, .FixedPinDraftChanged("123456"))
+        send_live(mut app, .SaveFixedPin)
+        assert planck.config.load_host_config(path)?.fixed_pin == "123456"
+        send_live(mut app, .RotatePin)
+        let pin = app.ui.hosting.pin.clone()
+        assert pin.len() == 6
+        send_live(mut app, .StartRenameHost("studio"))
+        send_live(mut app, .RenameDraftChanged("Desk"))
+        send_live(mut app, .CommitRenameHost)
+        let after = LiveBackend.open(path)?
+        assert after.host.name == "Host name" && after.host.no_input && after.host.fixed_pin == pin
+        assert after.host.host_id == app.backend.host.host_id
+        assert after.client.input_trace && after.client.device_name == "Client name"
+        assert client_settings(after.client).volume_pct == 32 && !client_settings(after.client).gamepad.rumble
+        assert !client_settings(after.client).lan_discovery
+        assert after.hosts.len() == 1 && after.hosts[0].name == "Desk" && after.hosts[0].paired
+        send_live(mut app, .SetOverrideScopeHost { host_id: "studio", host_name: "Desk" })
+        send_live(mut app, .SetVideoKnob { knob: .Codec, value: "av1" })
+        app.backend.calibration_id = "studio"
+        app.ui.calibration.host_id = "studio"
+        apply_event(mut app, .Finished { revision: 0u64, result: .Ok(sample_calibration()) })
+        send_live(mut app, .ApplyCalibration)
+        let kept = planck.config.load_client_config(path)?
+        assert kept.calibration("studio", "lan-direct") is .Some(k) && k.glass_ms == 12.0
+        assert kept.overrides_for("studio").codec == "av1"
+        send_live(mut app, .ResetCalibration)
+        let reset = planck.config.load_client_config(path)?
+        assert reset.calibration("studio", "lan-direct") is .None
+        assert reset.overrides_for("studio").codec == "av1"
+        send_live(mut app, .ConfirmRemoveHost("studio"))
+        let gone = planck.config.load_client_config(path)?
+        assert gone.pinned_hosts.len() == 0 && gone.host_aliases.len() == 0 && gone.host_overrides.len() == 0
+        send_live(mut app, .RevokeClient(planck.quic_mtls.fingerprint_hex([1u8; 32])))
+        assert LiveBackend.open(path)?.paired.len() == 1
+        send_live(mut app, .ConfirmRevokeAllClients)
+        store.reload()?
+        assert store.clients.len() == 0 && store.revoked.len() == 2
+        std.sys.write_text(std.path.join(path, "host.json"), "{bad json")?
+        send_live(mut app, .SetHostName("must not overwrite"))
+        assert app.ui.toast.is_error
+        assert std.sys.Fs.read_text(std.path.join(path, "host.json"))? == "{bad json"
+        std.sys.write_text(std.path.join(path, "client.json"), "{bad json")?
+        send_live(mut app, .SetDeviceName("must not overwrite"))
+        assert app.ui.toast.is_error
+        assert std.sys.Fs.read_text(std.path.join(path, "client.json"))? == "{bad json"
+    }
+}
+
+test "native: UDP self test releases sockets and unreachable Quick Connect returns a real error" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native,
+        planck.decode_vt.Native, planck.darwin_io.Native, planck.discovery.DiscSys,
+        planck.encode_vt.Native, planck.encode_vaapi.Native, planck.encode_nvenc.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("planck-live-udp-")?
+        defer { let _ = try dir.close() }
+        let app = LiveApp.from_backend(LiveBackend.open(dir.path())?)
+        let fd = planck.discovery.open_udp(std.sys.SocketAddr.localhost(0u16), planck.discovery.UdpOptions {})?
+        let port = std.sys.Net.local_port(fd) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+        app.backend.host.discovery_port = 0u16
+        app.backend.host.control_port = port
+        app.backend.host.media_port = 0u16
+        send_live(mut app, .TestPorts)
+        std.sys.Net.close_quiet(move fd)
+        assert app.ui.port_status.tested && !app.ui.port_status.control_ok
+        assert app.ui.port_status.discovery_ok && app.ui.port_status.media_ok
+        send_live(mut app, .TestPorts)
+        assert app.ui.port_status.control_ok && port_available(port)
+        send_live(mut app, .QuickConnectChanged("127.0.0.1:$port"))
+        send_live(mut app, .QuickConnectSubmit)
+        assert app.ui.connect_error.contains("127.0.0.1:$port")
+        assert app.backend.last_probe is .None && !app.ui.telemetry.connected && app.ui.screen is .Hosts
+        assert app.ui.hosts.is_empty() && app.backend.client.pinned_hosts.len() == 0
+    }
+}
+
+test "native: live PIN pairing persists the authenticated peer and reconnect closes without a fake stream" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native,
+        planck.decode_vt.Native, planck.darwin_io.Native, planck.discovery.DiscSys,
+        planck.encode_vt.Native, planck.encode_vaapi.Native, planck.encode_nvenc.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("planck-live-pair-")?
+        defer { let _ = try dir.close() }
+        let client_dir = std.path.join(dir.path(), "client")
+        let host_dir = std.path.join(dir.path(), "host")
+        let local = LiveApp.from_backend(LiveBackend.open(host_dir)?)
+        local.backend.worker_attached = true
+        send_live(mut local, .ToggleHosting)
+        assert local.ui.hosting.starting && !local.ui.hosting.running
+        let config = host_options(local.backend)
+        config.listen_addr = std.sys.SocketAddr.localhost(0u16)
+        config.media_port = 0u16
+        config.name = "studio"
+        config.synth = true
+        let fd = planck.discovery.open_udp(std.sys.SocketAddr.localhost(0u16), planck.discovery.UdpOptions {})?
+        let udp = std.sys.Net.local_port(fd) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+        std.sys.Net.close_quiet(move fd)
+        let hosts = std.sync.Channel.unbounded<HostJob>()
+        defer hosts.release()
+        let updates = std.sync.Channel.unbounded<WorkerEvent>()
+        defer updates.release()
+        let rev = local.backend.host_revision
+        let hgen = std.sync.Atomic.new(rev)
+        let env = std.sys.Env.snapshot()
+        let _ = hosts.try_send(HostJob { revision: rev, cfg: move config, discovery_port: udp })
+        hosts.close()
+        scope {
+            let server = fork {
+                provide { std.sys.Env.Fixed(env.clone()) } { host_worker(hosts, hgen, updates) }
+            }
+            errdefer {
+                hgen.store(std.u64.MAX, .Release)
+                let _ = server.join_ok()
+            }
+            let .Ok(event) = updates.recv_timeout(10_000_000_000u64) else {
+                fail CliError { message: "Timed out waiting for the host" }
+            }
+            apply_event(mut local, move event)
+            assert local.ui.hosting.running && local.ui.hosting.pin.len() == 6u64
+            let fp = local.ui.hosting.fingerprint.clone()
+            let b = LiveBackend.open(client_dir)?
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let targets = [std.sys.SocketAddr.localhost(udp)]
+            planck.discovery.probe_all(targets, 250_000_000u64, stop) { a => b.replies.push(a.clone()) }?
+            assert !b.replies.is_empty() && b.replies[0].beacon.cert_fingerprint == fp
+            let port = b.replies[0].beacon.control_port
+            b.hosts = merge_hosts(b.client, b.replies, b.status)
+            let app = LiveApp.from_backend(move b)
+            send_live(mut app, .StartPair(fp.clone()))
+            assert app.ui.pair.status is .WaitingPin
+            send_live(mut app, .PairToggleFingerprintMatch)
+            let wrong = if local.ui.hosting.pin == "000000" { "111111" } else { "000000" }
+            send_live(mut app, .PairPinChanged(wrong))
+            send_live(mut app, .PairSubmitPin)
+            assert app.ui.pair.status is .WaitingPin && !app.ui.pair.error.is_empty()
+            assert planck.config.load_client_config(client_dir)?.pinned_hosts.len() == 0
+            assert !app.ui.telemetry.connected && app.ui.pair.fingerprint_matched
+            send_live(mut app, .PairPinChanged(local.ui.hosting.pin.clone()))
+            send_live(mut app, .PairSubmitPin)
+            assert app.ui.pair.error.is_empty()
+            assert app.ui.hosts[0].paired && app.ui.screen is .Hosts && !app.ui.telemetry.connected
+            let saved = planck.config.load_client_config(client_dir)?
+            assert saved.pinned_hosts.lookup(fp) is .Some(p) && p.cert_fingerprint == fp && p.last_addr == "127.0.0.1:$port"
+            let next = LiveApp.from_backend(LiveBackend.open(client_dir)?)
+            send_live(mut next, .ConnectHost(fp.clone()))
+            assert next.backend.last_probe is .Some(stats) && stats.identity == fp
+            assert next.ui.connect_error.contains("verified and closed")
+            assert next.ui.screen is .Hosts && !next.ui.telemetry.connected && !next.ui.hosts[0].connected
+            // Exercise the same job queue and event path as the desktop window.
+            let jobs = std.sync.Channel.unbounded<CalibrationJob>()
+            defer jobs.release()
+            let events = std.sync.Channel.unbounded<WorkerEvent>()
+            defer events.release()
+            next.backend.worker_attached = true
+            send_live(mut next, .OpenCalibration { host_id: fp.clone(), host_name: "studio" })
+            let revision = next.backend.calibration_revision
+            let generation = std.sync.Atomic.new(revision)
+            schedule_calibration(mut next, jobs)
+            jobs.close()
+            calibration_worker(jobs, generation, events)
+            let steps = 0u64
+            while events.try_recv() is .Ok(ev) {
+                if ev is .Progress { .. } { steps += 1u64 }
+                apply_event(mut next, move ev)
+            }
+            assert steps > 0u64 && next.ui.calibration.phase is .Done
+            assert next.ui.calibration.result is .Some(r) && r.links[0].rtt_ms > 0.0 && r.links[0].bandwidth_mbps > 0.0
+            send_live(mut next, .ApplyCalibration)
+            let persisted = planck.config.load_client_config(client_dir)?
+            assert persisted.calibration(fp, "lan-direct") is .Some(c) && c.at != planck.config.ZERO_TIMESTAMP
+            send_live(mut next, .CancelCalibration)
+            apply_event(mut next, .Finished { revision, result: .Ok(sample_calibration()) })
+            assert next.ui.calibration.phase is .Cancelled && next.backend.calibration is .None
+            local.backend.read_clients(.None)
+            assert local.backend.paired.len() == 1
+            send_live(mut local, .ToggleHosting)
+            hgen.store(local.backend.host_revision, .Release)
+            let _ = server.join_ok()
+            assert !local.ui.hosting.running && port_available(udp) && port_available(port)
+        }
+    }
+}

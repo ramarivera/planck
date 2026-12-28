@@ -245,4 +245,21 @@ Run after `blood pkg lock && blood pkg fetch` with `BLOOD_JOBS=2` under `MemoryM
 
 ### Native Desktop Binary Isolation (`blood/cmd/planck_gui/`)
 
-`blood/cmd/planck_gui/` (`planck.gui_cli`) is the dedicated native GPU desktop client entrypoint for macOS (Metal) and Windows (D3D12), wrapping `planck.ui_app` with `ui.Window.open` + `Window.run_with` plus a zero-window, zero-focus-steal `-headless-smoke` verification mode (`-demo`, `-light`, `-headless-smoke`, `-version`, `-help`). Keeping `Dep { name: "ui", source: .Blood }` isolated to `blood/pkg/ui_app` and `blood/cmd/planck_gui` ensures `blood/pkg/session`, `blood/cmd/planck_host`, and `blood/cmd/planck_client` build, link, and pass all live hardware streaming tests natively on Linux while Section 0 remains open upstream.
+The native GUI runs `LiveApp` by default. Use `-config <dir>` to select a separate directory for settings, identities and trust stores. Without it, Planck uses `planck.config.dir()`. Both `-demo` and `-headless-smoke` use the demo app and leave the live configuration alone. Only `blood/pkg/ui_app` and `blood/cmd/planck_gui` depend on Blood's `ui` package.
+
+Blood's `UiBackend` trait is pure. The live window calls `update_with` and dispatches the resulting request before routing the next event. Refresh queries the local Tailscale daemon and probes LAN and online tailnet addresses, each with a 250 ms budget. Accepting connections and calibrating run in separate cancellable tasks. Changing host settings while hosting restarts the listener. Rotating a fixed PIN replaces it in `host.json`. A rotated one-time PIN is removed from that file before the listener starts and the session service handles subsequent rotations.
+
+Pairing verifies the advertised certificate during a real control and media handshake. Tailnet trust also requires a fresh same-user WhoIs result. The host still decides whether it already trusts this client. When it refuses, the GUI offers PIN pairing. The client stores a pin only after successful authentication.
+
+Connect and Quick Connect currently verify a session in network probe mode and close it. The GUI reports the outcome and stays on Hosts. It never presents an authenticated probe as a running stream. In-window video still needs a decoder worker, frame lifetime management and a renderer with `CAP_EXTERNAL_TEX`. Calibration measures the network and codec candidates and skips display timing until frames reach a window.
+
+### macOS QUIC dependencies
+
+Check `otool -L /opt/homebrew/lib/libngtcp2_crypto_ossl.dylib` before building. The OpenSSL major version in that output must match the one linked by the GUI. Mixing OpenSSL 3 and 4 can crash the first dial. For installations where the unversioned Homebrew links point at a different version, the QUIC package searches two optional directories first. For example, when ngtcp2 uses OpenSSL 4, create these links if absent.
+
+```nu
+ln -s /opt/homebrew/opt/openssl@4/include /opt/homebrew/include/planck-openssl
+ln -s /opt/homebrew/opt/openssl@4/lib /opt/homebrew/lib/planck-openssl
+```
+
+Check `otool -L ./gui_cli` after building. Both libssl and libcrypto should resolve to the matching major version. The native GUI loopback test exercises discovery, PIN rejection, pairing, reconnect, calibration and listener shutdown without opening a window.
