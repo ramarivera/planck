@@ -1,0 +1,459 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+// Portions adapted from anomalyco/blood pkg/quic/endpoint.blood, Copyright (c) 2026 Anomaly (MIT License).
+
+namespace planck.quic_mtls
+
+priv fn Server.drain_rx_now(mut s: Server, rx_now: u64) -> u64 needs { Native, std.sys.Net } fails { Error } {
+    if s.fast_rx {
+        let total: u64 = 0
+        let rounds: u64 = 0
+        while rounds < 8 {
+            let got = std.ffi.CSize.from_u64(0)
+            let bbuf = std.mem.take(mut s.rx_batch_buf)
+            let blens = std.mem.take(mut s.rx_batch_lens)
+            let baddrs = std.mem.take(mut s.rx_batch_addrs)
+            let rc = with_udp_sock(s.sock.borrow()) { raw =>
+                Native.udp_recv_batch(
+                    raw,
+                    mut bbuf.slice_mut(0, RX_BATCH_PACKETS * RX_BATCH_STRIDE),
+                    std.ffi.CSize.from_u64(RX_BATCH_STRIDE),
+                    mut blens.slice_mut(0, RX_BATCH_PACKETS),
+                    mut baddrs.slice_mut(0, RX_BATCH_PACKETS),
+                    std.ffi.CSize.from_u64(RX_BATCH_PACKETS),
+                    mut got,
+                )
+            }
+            let n = got.to_u64()
+            if rc != PQ_OK || n == 0 {
+                s.rx_batch_buf = move bbuf
+                s.rx_batch_lens = move blens
+                s.rx_batch_addrs = move baddrs
+                if rc != PQ_OK { fail Error.IoError { detail: "UDP batch recv failed" } }
+                break
+            }
+            total += n
+            let bv = bbuf.view_of()
+            let c_dcid = ConnectionId.empty()
+            let c_slot: u64 = 0
+            let has_c = false
+            for i in 0..n {
+                let plen = blens[i].to_u64()
+                if plen == 0 || plen > RX_BATCH_STRIDE { continue }
+                if socket_addr_of_raw(baddrs[i]) is .Some(from) {
+                    let base = i * RX_BATCH_STRIDE
+                    server_ingest_packet(mut s, bv[base..base + plen], from, rx_now, mut c_dcid, mut c_slot, mut has_c)
+                }
+            }
+            s.rx_batch_buf = move bbuf
+            s.rx_batch_lens = move blens
+            s.rx_batch_addrs = move baddrs
+            for pi in 0..s.peers.len() {
+                if s.peers[pi].events_dirty {
+                    s.drain_peer_events(pi)
+                }
+            }
+            if n < RX_BATCH_PACKETS { break }
+            rounds += 1
+        }
+        return total
+    }
+    let drained: u64 = 0
+    while drained < 256 {
+        s.rx_buf.clear()
+        let r: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(s.sock, mut s.rx_buf, RX_DATAGRAM_MAX)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Ok(info) => {
+                drained += 1
+                if info.len > 0 {
+                    let c_dcid = ConnectionId.empty()
+                    let c_slot: u64 = 0
+                    let has_c = false
+                    let rbuf = std.mem.take(mut s.rx_buf)
+                    server_ingest_packet(mut s, rbuf.view_of()[0..info.len], info.addr, rx_now, mut c_dcid, mut c_slot, mut has_c)
+                    s.rx_buf = move rbuf
+                    for pi in 0..s.peers.len() {
+                        if s.peers[pi].events_dirty {
+                            s.drain_peer_events(pi)
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock { break }
+                fail io_err(e)
+            }
+        }
+    }
+    drained
+}
+
+/// Drives one poll/recv/timer/flush cycle on the server UDP socket, waiting at most `timeout_ms`.
+pub fn Server.drive_once(
+    mut s: Server,
+    timeout_ms: u64,
+) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    s.flush_all()?
+    let now = std.sys.Clock.now()
+    if s.drain_rx_now(now)? == 0 {
+        let wait_ns = ms_to_ns_sat(timeout_ms)
+        for i in 0..s.peers.len() {
+            if s.peers[i].conn.next_expiry_ns() is .Some(exp) {
+                if exp <= now {
+                    wait_ns = 0
+                    break
+                }
+                let delta = exp - now
+                if delta < wait_ns { wait_ns = delta }
+            }
+        }
+        if wait_ns > 0 {
+            let _ = std.sys.Poll.wait(mut s.poller, mut s.poll_events, .Some(wait_ns)) catch { e => fail io_err(e) }
+        }
+        let rx_now = std.sys.Clock.now()
+        let _ = s.drain_rx_now(rx_now)?
+    }
+
+    let after = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < s.peers.len() {
+        let expired = match s.peers[i].conn.next_expiry_ns() {
+            .Some(exp) => exp <= after,
+            .None => false,
+        }
+        if expired {
+            s.peers[i].tx_dirty = true
+            s.peers[i].events_dirty = true
+            let exp_res: Result<(), Error> = try {
+                s.peers[i].conn.handle_expiry(after)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            s.drain_peer_events(i)
+            if exp_res is .Err(_) {
+                s.remove_slot(i, true)
+            } else {
+                if conn_active_remote_addr(s.peers[i].conn) is .Some(active) {
+                    s.peers[i].remote = active
+                }
+                let _ = flush_slot_best_effort(mut s, i, after)
+                s.drain_peer_events(i)
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    s.flush_all()?
+}
+
+/// Drives the server until the next client completes the mTLS handshake, returning its `conn_id`.
+pub fn Server.accept_conn(
+    mut s: Server,
+    timeout_ms: u64,
+) -> u64 needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let deadline = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
+    loop {
+        while s.accepted_head < s.accepted_conns.len() {
+            let cid = s.accepted_conns[s.accepted_head]
+            s.accepted_head += 1u64
+            if s.accepted_head >= s.accepted_conns.len() {
+                s.accepted_conns.clear()
+                s.accepted_head = 0u64
+            }
+            if s.id_to_slot.contains(cid) {
+                return cid
+            }
+        }
+        let .Some(wait_ms) = deadline_wait_ms(std.sys.Clock.now(), deadline, 20u64) else {
+            fail .Timeout
+        }
+        s.drive_once(wait_ms)?
+    }
+}
+
+/// Drives the server until peer `conn_id` opens a new stream, returning its `StreamId`.
+pub fn Server.accept_stream(
+    mut s: Server,
+    conn_id: u64,
+    timeout_ms: u64,
+) -> StreamId needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let deadline = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
+    loop {
+        let slot = s.slot_for(conn_id)?
+        if s.peers[slot].pending_stream_head < s.peers[slot].pending_streams.len() {
+            let sid = s.peers[slot].pending_streams[s.peers[slot].pending_stream_head]
+            s.peers[slot].pending_stream_head += 1u64
+            if s.peers[slot].pending_stream_head >= s.peers[slot].pending_streams.len() {
+                s.peers[slot].pending_streams.clear()
+                s.peers[slot].pending_stream_head = 0u64
+            }
+            return sid
+        }
+        let .Some(wait_ms) = deadline_wait_ms(std.sys.Clock.now(), deadline, 20u64) else {
+            fail .Timeout
+        }
+        s.drive_once(wait_ms)?
+    }
+}
+
+/// Returns the 32-byte SHA-256 fingerprint of client `conn_id`'s verified leaf X.509 certificate.
+pub fn Server.peer_cert_fingerprint(s: Server, conn_id: u64) -> [u8; 32] needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.peer_cert_fingerprint()?
+}
+
+/// Returns the DER-encoded leaf X.509 certificate bytes of client `conn_id`.
+pub fn Server.peer_cert_der(s: Server, conn_id: u64) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.peer_cert_der()?
+}
+
+/// Exports `length` bytes of RFC 8446 §7.5 TLS 1.3 keying material from `conn_id`.
+pub fn Server.export_keying_material(
+    s: Server,
+    conn_id: u64,
+    label: str,
+    context: Option<[u8]>,
+    length: u64,
+) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.export_keying_material(label, context, length)?
+}
+
+/// Returns the peer's current remote UDP address for `conn_id`.
+pub fn Server.peer_addr(s: Server, conn_id: u64) -> std.sys.SocketAddr fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].remote
+}
+
+/// Opens a server-initiated bidirectional stream (`1, 5, 9, ...`) on `conn_id`.
+pub fn Server.open_bidi_stream(mut s: Server, conn_id: u64) -> StreamId needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].tx_dirty = true
+    s.peers[slot].conn.open_bidi_stream()?
+}
+
+/// Opens a server-initiated unidirectional stream (`3, 7, 11, ...`) on `conn_id`.
+pub fn Server.open_uni_stream(mut s: Server, conn_id: u64) -> StreamId needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].tx_dirty = true
+    s.peers[slot].conn.open_uni_stream()?
+}
+
+/// Queues `data` (and optional `fin`) on `stream_id` of `conn_id`.
+pub fn Server.stream_write(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+    data: [u8],
+    fin: bool,
+) -> u64 needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    let n = s.peers[slot].conn.stream_write(stream_id, data, fin)?
+    s.peers[slot].tx_dirty = true
+    n
+}
+
+/// Writes all of `data` (and optional `fin`) onto `stream_id` of `conn_id`, pumping until transmitted
+/// onto the socket (including past ngtcp2 pacing or flow-control windows).
+pub fn Server.stream_write_all(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+    data: [u8],
+    fin: bool,
+) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if data.len() == 0 {
+        if fin {
+            s.stream_finish(conn_id, stream_id)?
+            s.flush_all()?
+            loop {
+                let slot = s.slot_for(conn_id)?
+                if !s.peers[slot].conn.stream_has_unsent(stream_id) || s.peers[slot].conn.is_closed() {
+                    break
+                }
+                s.peers[slot].tx_dirty = true
+                s.drive_once(1)?
+            }
+        }
+        return
+    }
+    let off: u64 = 0
+    while off < data.len() {
+        let n = s.stream_write(conn_id, stream_id, data[off..data.len()], fin)?
+        off += n
+        if off < data.len() {
+            s.drive_once(1)?
+        } else {
+            s.flush_all()?
+        }
+    }
+    loop {
+        let slot = s.slot_for(conn_id)?
+        if !s.peers[slot].conn.stream_has_unsent(stream_id) || s.peers[slot].conn.is_closed() {
+            break
+        }
+        s.peers[slot].tx_dirty = true
+        s.drive_once(1)?
+    }
+}
+
+/// Half-closes the send side of `stream_id` on `conn_id`.
+pub fn Server.stream_finish(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+) needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.stream_finish(stream_id)?
+    s.peers[slot].tx_dirty = true
+}
+
+/// Reads up to `max_bytes` from `stream_id` on `conn_id`, appending to `out`.
+pub fn Server.stream_read(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+) -> StreamRead needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    let r = s.peers[slot].conn.stream_read(stream_id, mut out, max_bytes)?
+    if r.bytes_read > 0 { s.peers[slot].tx_dirty = true }
+    r
+}
+
+/// Drives the server until `stream_id` on `conn_id` reaches FIN (or `max_bytes` are read).
+pub fn Server.stream_read_to_end(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> u64 needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let start_len = out.len()
+    let deadline = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
+    loop {
+        let remaining = max_bytes - (out.len() - start_len)
+        let r = s.stream_read(conn_id, stream_id, mut out, remaining)?
+        if r.fin || (out.len() - start_len) >= max_bytes {
+            return out.len() - start_len
+        }
+        let .Some(wait_ms) = deadline_wait_ms(std.sys.Clock.now(), deadline, 20u64) else {
+            fail .Timeout
+        }
+        let step: Result<(), Error> = try { s.drive_once(wait_ms)?; .Ok(()) } catch { e => .Err(e) }
+        if step is .Err(e) {
+            if e is .Closed { .. } || e is .Draining {
+                let rem2 = max_bytes - (out.len() - start_len)
+                if (try s.stream_read(conn_id, stream_id, mut out, rem2)) is .Ok(r2) {
+                    if r2.fin || (out.len() - start_len) >= max_bytes {
+                        return out.len() - start_len
+                    }
+                }
+            }
+            fail e
+        }
+    }
+}
+
+/// Sends `RESET_STREAM(app_error_code)` on `stream_id` of `conn_id`.
+pub fn Server.stream_reset(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+    app_error_code: u64,
+) needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.stream_reset(stream_id, app_error_code)?
+    s.peers[slot].tx_dirty = true
+}
+
+/// Sends `STOP_SENDING(app_error_code)` on `stream_id` of `conn_id`.
+pub fn Server.stream_stop_sending(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+    app_error_code: u64,
+) needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.stream_stop_sending(stream_id, app_error_code)?
+    s.peers[slot].tx_dirty = true
+}
+
+/// Returns the negotiated ALPN protocol on `conn_id`.
+pub fn Server.negotiated_alpn(s: Server, conn_id: u64) -> Option<str> needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.negotiated_alpn()
+}
+
+/// Returns RFC 9002 transport statistics for `conn_id`.
+pub fn Server.conn_stats(s: Server, conn_id: u64) -> ConnStats needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.stats()
+}
+
+/// Sends a graceful `CONNECTION_CLOSE` to `conn_id` and removes the peer from the server.
+pub fn Server.close_conn(
+    mut s: Server,
+    conn_id: u64,
+    app_error_code: u64,
+    reason: str,
+) needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    let now = std.sys.Clock.now()
+    let close_buf = std.bytes.Bytes.new()
+    let remote = s.peers[slot].remote
+    let close_res: Result<(), Error> = try {
+        let n = s.peers[slot].conn.close(app_error_code, reason, mut close_buf, now)?
+        if n > 0 {
+            std.sys.Net.send_to(s.sock, remote, close_buf.view_of()[0..n]) catch { e => fail io_err(e) }
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match close_res { .Ok(()) => (), .Err(_) => () }
+    s.remove_slot(slot, false)
+}
+
+/// Gracefully closes all active connections and releases all server resources.
+pub fn Server.close(move s: Server) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let Server { sock, poller, tls, peers, tx_buf, .. } = move s
+    let now = std.sys.Clock.now()
+    while peers.len() > 0 {
+        let popped = try peers.pop()
+        match move popped {
+            .Err(_) => ()
+            .Ok(peer) => {
+                let ServerPeer { remote, conn, .. } = move peer
+                tx_buf.clear()
+                let close_res: Result<(), Error> = try {
+                    let n = conn.close(ERR_NO_ERROR, "server shutdown", mut tx_buf, now)?
+                    if n > 0 {
+                        std.sys.Net.send_to(sock, remote, tx_buf.view_of()[0..n]) catch { e => fail io_err(e) }
+                    }
+                    .Ok(())
+                } catch { e => .Err(e) }
+                match close_res { .Ok(()) => (), .Err(_) => () }
+                conn.destroy()
+            }
+        }
+    }
+    let empty_res = std.Vec.into_empty(move peers)
+    match move empty_res {
+        .Ok(()) => ()
+        .Err(rem) => {
+            while rem.len() > 0 {
+                if (try rem.pop()) is .Ok(p) {
+                    let ServerPeer { conn, .. } = move p
+                    conn.destroy()
+                }
+            }
+            std.Vec.drain_with(move rem) { move p => { let ServerPeer { conn, .. } = move p; conn.destroy() } }
+        }
+    }
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move sock)
+    tls.close()
+}
