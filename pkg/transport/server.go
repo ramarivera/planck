@@ -93,6 +93,9 @@ type ServerConfig struct {
 	// FECMinLoss keeps parity for at least this loss rate on clean paths.
 	FECMinLoss float64
 	Handlers   Handlers
+	// DeferControl holds application control messages until the host
+	// attaches the accepted session and calls EnableControl.
+	DeferControl bool
 	// AllowFiles snapshots host policy for both Hello and session handlers.
 	AllowFiles       func() bool
 	PingInterval     time.Duration
@@ -480,6 +483,18 @@ func (sv *Server) handshake(parent context.Context, conn *quic.Conn) (*Session, 
 		if err := wire.WriteMessage(ctrl, &wire.Profile{JSON: resolved.Profile}); err != nil {
 			udp.Close()
 			return nil, err
+		}
+	}
+	if sv.cfg.DeferControl && s.h.Control != nil {
+		ready := make(chan struct{})
+		s.enableControl = sync.OnceFunc(func() { close(ready) })
+		handle := s.h.Control
+		s.h.Control = func(m wire.Message) {
+			select {
+			case <-ready:
+				handle(m)
+			case <-s.done:
+			}
 		}
 	}
 	stop()
