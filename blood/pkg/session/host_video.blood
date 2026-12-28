@@ -30,6 +30,7 @@ pub enum VideoSourceMode {
 pub struct HostVideoParams {
     pub codec: planck.encode.Codec = .Hevc,
     pub chroma: planck.encode.Chroma = .Nv12,
+    pub hdr10: bool = false,
     pub width: u32 = 1920u32,
     pub height: u32 = 1080u32,
     pub fps: u32 = 60u32,
@@ -37,6 +38,19 @@ pub struct HostVideoParams {
     pub slices: u32 = 1u32,
     pub adapter_match: str = "",
     pub source: VideoSourceMode = .Synth,
+}
+
+/// Computes the next non-zero transmitted frame ID (wrapping past `0`).
+pub fn next_transmitted_frame_id(cur: u32) -> u32 {
+    let next = cur.wrapping_add(1u32)
+    if next == 0u32 { 1u32 } else { next }
+}
+
+/// Decides whether Windows DXGI capture + AMF encoding should convert to HDR10 PQ.
+/// Only active when the stream is 10-bit, the client negotiated HDR10, and the
+/// captured desktop output is in HDR mode.
+pub fn win_use_hdr10_pq(ten_bit: bool, negotiated_hdr10: bool, desktop_hdr: bool) -> bool {
+    ten_bit && negotiated_hdr10 && desktop_hdr
 }
 
 /// Converts a `wire.DisplayPhase` control message into a `phaselock.Report`.
@@ -113,6 +127,7 @@ pub linear struct HostVideoPipeline {
 
     priv encoder: HostVideoEncoder,
     priv ten_bit: bool,
+    priv win_pq: bool,
     priv synth_ring: Vec<std.bytes.Bytes>,
     priv live_source: Option<HostLiveSource>,
     priv enc_buf: std.bytes.Bytes,
@@ -196,6 +211,7 @@ pub fn HostVideoPipeline.open_synth(
     let eff_params = HostVideoParams {
         codec: params.codec,
         chroma: if ten_bit { .P010 } else { .Nv12 },
+        hdr10: false,
         width: eff_w,
         height: eff_h,
         fps: eff_fps,
@@ -216,6 +232,7 @@ pub fn HostVideoPipeline.open_synth(
         tracer: HostTracer.from_path(trace_path),
         encoder: move encoder,
         ten_bit,
+        win_pq: false,
         synth_ring: move synth_ring,
         live_source: .None,
         enc_buf: std.bytes.Bytes.with_capacity(2u64 * 1024u64 * 1024u64),
@@ -280,7 +297,7 @@ pub fn HostVideoPipeline.open(
     let src_fmt: planck.capture.Format = if ten_bit { .P010 } else { .Nv12 }
     let win_d3d: u64 = 0u64
     let win_adapter = planck.gpu.Adapter.empty()
-    let win_hdr = false
+    let win_pq = false
 
     let live_src: Option<HostLiveSource> = if is_darwin {
         let did_u32 = parse_darwin_display_id(display_id)?
@@ -304,10 +321,10 @@ pub fn HostVideoPipeline.open(
         }
         win_d3d = dxgi.device_handle()
         win_adapter = dxgi.adapter()
-        win_hdr = dxgi.hdr()
+        win_pq = win_use_hdr10_pq(ten_bit, params.hdr10, dxgi.hdr())
         let cap_fmt = dxgi.format()
         src_fmt = if cap_fmt is .Rgba16F {
-            if ten_bit && win_hdr { .Rgb10A2 } else { .Bgra8 }
+            if win_pq { .Rgb10A2 } else { .Bgra8 }
         } else {
             cap_fmt
         }
@@ -347,7 +364,7 @@ pub fn HostVideoPipeline.open(
             eff_fps,
             eff_kbps,
             eff_slices,
-            ten_bit && win_hdr,
+            win_pq,
         )
     } else {
         try open_vaapi_encoder(
@@ -377,6 +394,7 @@ pub fn HostVideoPipeline.open(
     let eff_params = HostVideoParams {
         codec: params.codec,
         chroma: if ten_bit { .P010 } else { .Nv12 },
+        hdr10: if is_windows { win_pq } else { params.hdr10 },
         width: eff_w,
         height: eff_h,
         fps: eff_fps,
@@ -397,6 +415,7 @@ pub fn HostVideoPipeline.open(
         tracer: HostTracer.from_path(trace_path),
         encoder: move encoder,
         ten_bit,
+        win_pq,
         synth_ring: [],
         live_source: move live_src,
         enc_buf: std.bytes.Bytes.with_capacity(2u64 * 1024u64 * 1024u64),
@@ -494,23 +513,16 @@ pub fn HostVideoPipeline.step_and_send(
         return false
     }
 
-    p.frame_id = p.frame_id.wrapping_add(1u32)
-    if p.frame_id == 0u32 {
-        p.frame_id = 1u32
-    }
-    let fid = p.frame_id
-    let phase_adj = p.phase.advance(fid)
-    let step_ns_i = p.period_ns.to_i64() + phase_adj
-    let step_ns = if step_ns_i > 1_000_000i64 { step_ns_i.to_u64() } else { p.period_ns }
-
-    if p.next_frame_ns == 0u64 {
-        p.next_frame_ns = now_ns + step_ns
+    // Advance the base cadence slot before capture so idle desktop timeouts do
+    // not busy-spin, while deferring `frame_id` allocation and phase steering
+    // until a frame is actually captured and encoded (zero gaps on static screens).
+    let base_next_ns = if p.next_frame_ns == 0u64 {
+        now_ns + p.period_ns
     } else {
-        p.next_frame_ns = p.next_frame_ns + step_ns
-        if now_ns > p.next_frame_ns + p.period_ns {
-            p.next_frame_ns = now_ns + step_ns
-        }
+        let candidate = p.next_frame_ns + p.period_ns
+        if now_ns > candidate + p.period_ns { now_ns + p.period_ns } else { candidate }
     }
+    p.next_frame_ns = base_next_ns
 
     let wait_start = now_ns.to_i64()
     let present = wait_start
@@ -608,8 +620,7 @@ pub fn HostVideoPipeline.step_and_send(
                         present = if cf.presented_ns > 0u64 { cf.presented_ns.to_i64() } else { acquired }
                         acquired = planck.transport_core.mono_ns().to_i64()
                         enc_start = acquired
-                        let pq = p.ten_bit && cf.hdr
-                        let conv_res = try dxgi_mut.convert(move cf, pq)
+                        let conv_res = try dxgi_mut.convert(move cf, p.win_pq)
                         let enc_res: Result<HostEncodedMeta, SessionError> = match move conv_res {
                             .Ok(conv_frame) => {
                                 if conv_frame.surface != 0u64 {
@@ -660,6 +671,14 @@ pub fn HostVideoPipeline.step_and_send(
     }
     p.force_idr = false
     p.recovery_next = false
+
+    let fid = next_transmitted_frame_id(p.frame_id)
+    p.frame_id = fid
+    let phase_adj = p.phase.advance(fid)
+    let adjusted_ns = base_next_ns.to_i64() + phase_adj
+    if adjusted_ns > now_ns.to_i64() + 1_000_000i64 {
+        p.next_frame_ns = adjusted_ns.to_u64()
+    }
 
     let vinfo = planck.wire.VideoInfo {
         frame_id: fid,
@@ -734,6 +753,7 @@ pub fn HostVideoPipeline.close(
         tracer,
         encoder,
         ten_bit: _,
+        win_pq: _,
         synth_ring: _,
         live_source,
         enc_buf: _,

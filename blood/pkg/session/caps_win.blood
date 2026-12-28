@@ -80,17 +80,39 @@ pub fn probe_win_link(fallback_wired: bool) -> planck.defaults.Link needs {
     planck.defaults.Link {}
 }
 
-/// Probes SudoVDA virtual display driver availability and protocol version.
+/// Probes SudoVDA virtual display driver metadata.
+/// Keeps `available: false` until session-owned virtual display creation,
+/// capture binding, and teardown are wired into `HostVideoPipeline` so profile
+/// negotiation never selects a virtual display that the session does not create.
 pub fn probe_win_vdd() -> planck.defaults.VDDCap needs { planck.vdd.Native } {
     match try planck.vdd.driver_info() {
         .Ok(info) => planck.defaults.VDDCap {
-            available: true,
+            available: false,
             protocol: info.protocol.format(),
-            can_set_render_adapter: true,
+            can_set_render_adapter: false,
             registry_gpu: info.registry_gpu_name.clone(),
         },
         .Err(_) => planck.defaults.VDDCap {},
     }
+}
+
+/// Filters AMF probe results down to codecs supported by `open_amf_live_encoder`
+/// and `open_amf_synth_encoder` (currently HEVC only).
+pub fn filter_win_amf_codecs(caps: [planck.encode_amf.CodecCaps]) -> Vec<planck.defaults.CodecCap> {
+    let codecs: Vec<planck.defaults.CodecCap> = []
+    for c in caps {
+        if !c.err.is_empty() || !(c.codec is .Hevc) {
+            continue
+        }
+        codecs.push(planck.defaults.CodecCap {
+            codec: codec_to_defaults(c.codec),
+            ten_bit: true,
+            chroma444: false,
+            max_width: c.max_width.to_i64(),
+            max_height: c.max_height.to_i64(),
+        })
+    }
+    codecs
 }
 
 priv fn probe_win_amf_adapter(
@@ -107,19 +129,7 @@ priv fn probe_win_amf_adapter(
     let probe_res = try planck.encode_amf.probe(dev.d3d)
     dev.close()
     let .Ok(caps) = probe_res else { return .None }
-    let codecs: Vec<planck.defaults.CodecCap> = []
-    for c in caps {
-        if !c.err.is_empty() {
-            continue
-        }
-        codecs.push(planck.defaults.CodecCap {
-            codec: codec_to_defaults(c.codec),
-            ten_bit: !(c.codec is .H264),
-            chroma444: false,
-            max_width: c.max_width.to_i64(),
-            max_height: c.max_height.to_i64(),
-        })
-    }
+    let codecs = filter_win_amf_codecs(caps.view_of())
     if codecs.is_empty() {
         return .None
     }
@@ -133,54 +143,16 @@ priv fn probe_win_amf_adapter(
     })
 }
 
-priv fn probe_win_vpl_adapter(
-    a: planck.gpu.Adapter,
-    drives: bool,
-) -> Option<planck.defaults.EncoderCap> needs { planck.encode_vpl.Native } {
-    if !planck.encode_vpl.runtime_available() {
-        return .None
-    }
-    let summary = match try planck.encode_vpl.probe_summary() {
-        .Ok(s) => s,
-        .Err(_) => return .None,
-    }
-    let codecs: Vec<planck.defaults.CodecCap> = []
-    if summary.contains("HEVC") {
-        codecs.push(planck.defaults.CodecCap {
-            codec: .HEVC,
-            ten_bit: true,
-            chroma444: true,
-        })
-    }
-    if summary.contains("AVC") || summary.contains("H264") {
-        codecs.push(planck.defaults.CodecCap {
-            codec: .H264,
-            ten_bit: false,
-            chroma444: false,
-        })
-    }
-    if summary.contains("AV1") {
-        codecs.push(planck.defaults.CodecCap {
-            codec: .AV1,
-            ten_bit: true,
-            chroma444: false,
-        })
-    }
-    if codecs.is_empty() {
-        return .None
-    }
-    .Some(planck.defaults.EncoderCap {
-        adapter: defaults_adapter_from_gpu(a),
-        api: planck.defaults.API_ONEVPL,
-        codecs: move codecs,
-        engines: 1i64,
-        sub_frame: false,
-        drives_display: drives,
-    })
+/// Reports whether the Intel oneVPL runtime DLL is present (diagnostic helper;
+/// oneVPL is not advertised to session negotiation until structured codec
+/// probing and oneVPL encoder dispatch are wired into `HostVideoPipeline`).
+pub fn win_vpl_runtime_available() -> bool needs { planck.encode_vpl.Native } {
+    planck.encode_vpl.runtime_available()
 }
 
-/// Probes Windows hardware video encoders per DXGI adapter (AMD AMF and Intel oneVPL),
-/// deduplicating multi-path adapter listings by name as in Go `caps_windows.go`.
+/// Probes Windows hardware video encoders per DXGI adapter that `HostVideoPipeline`
+/// can actually open (currently AMD AMF HEVC), deduplicating multi-path adapter
+/// listings by name as in Go `caps_windows.go`.
 pub fn probe_win_encoders(adapter_match: str) -> Vec<planck.defaults.EncoderCap> needs {
     planck.win.Native,
     planck.capture_win.Native,
@@ -191,6 +163,7 @@ pub fn probe_win_encoders(adapter_match: str) -> Vec<planck.defaults.EncoderCap>
     if !planck.encode_amf.is_windows() {
         return []
     }
+    let _ = win_vpl_runtime_available()
     let ads = match try planck.capture_win.adapters() {
         .Ok(list) => list,
         .Err(_) => return [],
@@ -213,10 +186,6 @@ pub fn probe_win_encoders(adapter_match: str) -> Vec<planck.defaults.EncoderCap>
         let drives = adapter_drives_physical_display(displays.view_of(), virtual, a.luid)
         if a.vendor == planck.gpu.Vendor.amd() {
             if probe_win_amf_adapter(a, drives) is .Some(ec) {
-                out.push(move ec)
-            }
-        } else if a.vendor == planck.gpu.Vendor.intel() {
-            if probe_win_vpl_adapter(a, drives) is .Some(ec) {
                 out.push(move ec)
             }
         }
@@ -316,10 +285,6 @@ pub fn probe_win_client_capabilities() -> planck.defaults.ClientCapabilities nee
             ten_bit: true,
         })
     }
-    decoders.push(planck.defaults.CodecCap {
-        codec: .PyroWave,
-        chroma444: true,
-    })
 
     let display = planck.defaults.ClientDisplay {}
     if (try planck.capture_win.displays()) is .Ok(ds) {
