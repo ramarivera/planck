@@ -380,7 +380,8 @@ int32_t planck_udp_recv_batch(
 #elif defined(_WIN32)
     int cap_i = slot_stride > (size_t)INT_MAX ? INT_MAX : (int)slot_stride;
     size_t got = 0;
-    for (size_t i = 0; i < max_pkts; i++) {
+    size_t skipped = 0;
+    while (got < max_pkts) {
         WSAPOLLFD pfd;
         pfd.fd = s;
         pfd.events = POLLRDNORM;
@@ -401,7 +402,12 @@ int32_t planck_udp_recv_batch(
         if (n == SOCKET_ERROR) {
             int err = WSAGetLastError();
             if (err == WSAEWOULDBLOCK || err == WSAETIMEDOUT || err == WSAEINTR) break;
-            if (err == WSAECONNRESET) continue;
+            if (err == WSAEMSGSIZE || err == WSAECONNRESET) {
+                /* Datagram was already consumed by WinSock (oversized/ICMP reset); drop and keep draining. */
+                if (++skipped >= PU_UDP_BATCH_MAX) break;
+                continue;
+            }
+            if (got > 0) break;
             return PU_ERR_IO;
         }
         lens_out[got] = (uint32_t)n;
@@ -417,6 +423,7 @@ int32_t planck_udp_recv_batch(
         ssize_t n = recvfrom(s, buf + i * slot_stride, slot_stride, MSG_DONTWAIT, (struct sockaddr *)&addrs[i], &alen);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+            if (got > 0) break;
             return PU_ERR_IO;
         }
         lens_out[got] = (uint32_t)n;
@@ -445,15 +452,20 @@ int32_t planck_udp_recv_blocking(
     pu_socklen_t slen = (pu_socklen_t)sizeof(ss);
 #ifdef _WIN32
     int cap_i = buf_cap > (size_t)INT_MAX ? INT_MAX : (int)buf_cap;
-    int n = recvfrom(s, (char *)buf, cap_i, 0, (struct sockaddr *)&ss, &slen);
-    if (n == SOCKET_ERROR) {
-        int err = WSAGetLastError();
-        if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAEINTR) return PU_ERR_TIMEOUT;
-        return PU_ERR_IO;
+    for (size_t attempt = 0; attempt < 16u; attempt++) {
+        slen = (pu_socklen_t)sizeof(ss);
+        int n = recvfrom(s, (char *)buf, cap_i, 0, (struct sockaddr *)&ss, &slen);
+        if (n == SOCKET_ERROR) {
+            int err = WSAGetLastError();
+            if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAEINTR) return PU_ERR_TIMEOUT;
+            if (err == WSAEMSGSIZE || err == WSAECONNRESET) continue;
+            return PU_ERR_IO;
+        }
+        pu_sockaddr_to_addr((const struct sockaddr *)&ss, slen, from_out);
+        *len_out = (size_t)n;
+        return PU_OK;
     }
-    pu_sockaddr_to_addr((const struct sockaddr *)&ss, slen, from_out);
-    *len_out = (size_t)n;
-    return PU_OK;
+    return PU_ERR_TIMEOUT;
 #else
     ssize_t n = recvfrom(s, buf, buf_cap, 0, (struct sockaddr *)&ss, &slen);
     if (n < 0) {
