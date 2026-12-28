@@ -128,6 +128,13 @@ func (f *fakeBackend) Settings() Settings      { defer f.lock()(); return f.sett
 func (f *fakeBackend) Pairing() PairState      { defer f.lock()(); return f.pair }
 func (f *fakeBackend) CancelPairing()          { defer f.mut()(); f.cancels++; f.pair = PairState{} }
 
+// The connecting label is drawn before the Connect goroutine has to run.
+func (f *fakeBackend) startedConnect() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.connects) != 0
+}
+
 func (f *fakeBackend) Connect(ctx context.Context, target string) error {
 	f.mu.Lock()
 	f.connects = append(f.connects, target)

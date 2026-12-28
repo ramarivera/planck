@@ -296,12 +296,12 @@ func New(opts Options) (s *Surface, err error) {
 	}
 	s = &Surface{hwnd: opts.Window}
 	s.timings.recs = make([]Timing, opts.Timings)
-	defer func() {
+	// Returning nil on error overwrites the named result before defers run.
+	defer func(partial *Surface) {
 		if err != nil {
-			s.Close()
-			s = nil
+			partial.Close()
 		}
-	}()
+	}(s)
 	if opts.Adapter == "" {
 		s.device, s.ctx, err = device.NewOnGPU()
 	} else {
