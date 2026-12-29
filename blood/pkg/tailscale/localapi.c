@@ -110,15 +110,12 @@ static int standalone(uint8_t *buf, size_t cap, uint32_t *port) {
 
 // Inspect the same user's IPNExtension vnode names directly, without
 // launching lsof or capturing unrelated process output.
-int32_t planck_ts_discover(uint8_t *buf, size_t cap, uint32_t *port, uint32_t ms) {
-    uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC) + ms * 1000000ULL;
-    int n = standalone(buf, cap, port);
-    if (n) return n;
+static int app_store(uint8_t *buf, size_t cap, uint32_t *port, uint64_t end) {
     pid_t pids[4096];
     int bytes = proc_listpids(PROC_UID_ONLY, getuid(), pids, sizeof pids);
     const char marker[] = ".tailscale.ipn.macos/sameuserproof-";
     for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
-        if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= end) return -2;
+        if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= end) return 0;
         char name[256] = {0};
         int pid = pids[i];
         if (pid <= 0 || proc_name(pid, name, sizeof name) <= 0 ||
@@ -126,7 +123,7 @@ int32_t planck_ts_discover(uint8_t *buf, size_t cap, uint32_t *port, uint32_t ms
         struct proc_fdinfo fds[1024];
         int size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, sizeof fds);
         for (int j = 0; j < size / (int)sizeof(*fds); j++) {
-            if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= end) return -2;
+            if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= end) return 0;
             if (fds[j].proc_fdtype != PROX_FDTYPE_VNODE) continue;
             struct vnode_fdinfowithpath info;
             if (proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDVNODEPATHINFO,
@@ -145,6 +142,14 @@ int32_t planck_ts_discover(uint8_t *buf, size_t cap, uint32_t *port, uint32_t ms
         }
     }
     return 0;
+}
+
+int32_t planck_ts_discover(uint8_t *buf, size_t cap, uint32_t *port, uint32_t ms) {
+    // An open proof identifies a running extension. Standalone files can
+    // survive shutdown. Reserve at least half the request for fallback and I/O.
+    uint64_t scan_ns = (ms > 200 ? 200 : ms) * 500000ULL;
+    int n = app_store(buf, cap, port, clock_gettime_nsec_np(CLOCK_MONOTONIC) + scan_ns);
+    return n ? n : standalone(buf, cap, port);
 }
 #else
 int32_t planck_ts_discover(uint8_t *b, size_t n, uint32_t *p, uint32_t ms) {
