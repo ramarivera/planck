@@ -219,6 +219,7 @@ priv fn Host.run_accepted_session(
     mode: CalibrationMode,
     resolved_profile: Option<planck.defaults.ResolvedProfile>,
 ) -> HostStats needs {
+    std.tasks.Tasks,
     planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     planck.darwin_io.Native, planck.win_io.Native,
     std.sys.Env,
@@ -256,7 +257,23 @@ priv fn Host.run_accepted_session(
         planck.gamepad.EvdevSys.Live, planck.input.XTestSys.Live, planck.input.PortalSys.Live,
         planck.input.UinputPadBus(std.sync.Shared.new_mutex(planck.gamepad.UinputPadPool.new())),
     } {
-        let result = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile)
+        let worker: Option<planck.transport.VideoWorker> = if video.params.source is .LiveDisplay { .. } && mode is .None {
+            sess.video_worker()
+        } else { .None }
+        let result = match move worker {
+            .Some(tx) => {
+                let start = tx.transfer()
+                let result = scope {
+                    let sender = fork { planck.transport.run_video_sender(start) }
+                    let streamed = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile)
+                    let _ = sender.join_ok()
+                    move streamed
+                }
+                for left in move start.into_vec() { left.close() }
+                move result
+            }
+            .None => try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile)
+        }
         input.flush(mut events, .ReleaseHeld)
         input.close(mut events)
         match move result {
@@ -314,6 +331,7 @@ priv fn Host.stream_video(
     let last_stats_sent_ns = start_ns
     let idle = InputIdle { last_ns: start_ns }
     let close_reason = "session finished"
+    let stream_error: Option<SessionError> = .None
     let peer_name = sess.peer_name.clone()
     let peer_addr = "${sess.remote_control_addr}"
     let path_str = discovery_path_str(sess.path)
@@ -336,13 +354,11 @@ priv fn Host.stream_video(
         let deadline_ns = std.u64.saturating_add(now_ns, wait_ns)
         let pump_res = try sess.pump_until(mut events, deadline_ns)
         if pump_res is .Err(te) {
-            if te.is_closed() {
-                break
+            if !te.is_closed() {
+                close_reason = "pump error"
+                stream_error = .Some(err_from_transport(te))
             }
-            video.close()
-            sess.close(.ProtocolError, "pump error")
-            h.clipboard.disconnected()
-            fail err_from_transport(te)
+            break
         }
 
         if sess.is_closed() || events.peer_closed || StopFlag.is_stopped() || KickFlag.is_kicked() { break }
@@ -350,13 +366,11 @@ priv fn Host.stream_video(
         input.flush(mut events, .Received)
         let flush_res = try flush_host_events(mut events, mut video, mut sess, h.clipboard)
         if flush_res is .Err(fe) {
-            if fe.kind is .Closed {
-                break
+            if !(fe.kind is .Closed) {
+                close_reason = fe.detail.clone()
+                stream_error = .Some(move fe)
             }
-            video.close()
-            sess.close(.ProtocolError, fe.detail)
-            h.clipboard.disconnected()
-            fail move fe
+            break
         }
 
         let step_now = planck.transport_core.mono_ns()
@@ -381,13 +395,11 @@ priv fn Host.stream_video(
         }
         let send_res = try video.step_and_send(mut sess, step_now)
         if send_res is .Err(se) {
-            if se.kind is .Closed {
-                break
+            if !(se.kind is .Closed) {
+                close_reason = se.detail.clone()
+                stream_error = .Some(move se)
             }
-            video.close()
-            sess.close(.ProtocolError, se.detail)
-            h.clipboard.disconnected()
-            fail move se
+            break
         }
 
         if step_now - last_stats_sent_ns >= HOST_STATS_INTERVAL_NS {
@@ -403,6 +415,20 @@ priv fn Host.stream_video(
         }
     }
 
+    // Every exit drains the last frame before closing its trace. Preserve
+    // the original cause if the send and a later capture both failed.
+    if (try video.finish_frame(mut sess)) is .Err(e) {
+        if stream_error.is_none() {
+            close_reason = e.detail.clone()
+            stream_error = .Some(move e)
+        }
+    }
+    if move stream_error is .Some(e) {
+        video.close()
+        sess.close(.ProtocolError, close_reason)
+        h.clipboard.disconnected()
+        fail move e
+    }
     let end_ns = planck.transport_core.mono_ns().to_i64()
     let (fps, sent_kbps) = video.rate.per(end_ns)
     let tstats = sess.stats()
@@ -449,6 +475,7 @@ pub fn Host.accept_and_serve_synth_cancellable(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    std.tasks.Tasks,
     planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     planck.darwin_io.Native, planck.win_io.Native,
     std.sys.Env,
@@ -507,6 +534,7 @@ pub fn Host.accept_and_serve_synth(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    std.tasks.Tasks,
     planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     planck.darwin_io.Native, planck.win_io.Native,
     std.sys.Env,
@@ -539,6 +567,7 @@ pub fn Host.accept_and_serve_one_observed(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    std.tasks.Tasks,
     planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     std.sys.Fs,
     std.sys.Env,
@@ -635,6 +664,7 @@ pub fn Host.accept_and_serve_one_cancellable(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    std.tasks.Tasks,
     planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     std.sys.Fs,
     std.sys.Env,
@@ -666,6 +696,7 @@ pub fn Host.accept_and_serve_one(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    std.tasks.Tasks,
     planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     std.sys.Fs,
     std.sys.Env,

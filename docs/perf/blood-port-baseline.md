@@ -219,11 +219,53 @@ with open(sys.argv[1]) as file:
 for start, end in [("present", "acquired"), ("encstart", "encend"), ("encend", "sendend")]:
     ms = [(int(r[end]) - int(r[start])) / 1e6 for r in rows if int(r[end]) and int(r[start])]
     print(start, end, len(ms), statistics.median(ms))
+pairs = list(zip(rows, rows[1:]))
+assert all(int(b["frame"]) == int(a["frame"]) + 1 for a, b in pairs)
+assert all(int(r["present"]) > 0 and int(r["acquired"]) > 0 and
+           0 < int(r["encend"]) <= int(r["sendend"]) for r in rows)
+print("pairs", len(pairs))
+print("early present", sum(int(b["present"]) < int(a["sendend"]) for a, b in pairs))
+print("source returned during prior send interval", sum(
+    int(a["encend"]) <= int(b["acquired"]) < int(a["sendend"]) for a, b in pairs))
+print("present gaps over 12.5 ms", sum(
+    int(b["present"]) - int(a["present"]) > 12_500_000 for a, b in pairs))
 PY
 ```
 
 After the last run stop the generator and Xvfb with
 `kill "$gpid" "$xpid"`. Keep raw logs, configs and JSON private.
+
+For a 120 fps comparison, set the following mode on the private Xvfb
+display after `xdpyinfo` succeeds and before starting GStreamer. The
+default Xvfb mode reports 0 Hz, so both hosts fall back to 60 Hz.
+
+```bash
+[[ $DISPLAY == :195 ]] && kill -0 "$xpid" || exit 1
+xrandr --newmode planck120 369.50 1920 2080 2288 2656 1080 1083 1088 1160 -hsync +vsync
+xrandr --addmode screen planck120
+xrandr --output screen --mode planck120
+xrandr --current | grep -E 'planck120 +119\.93\*' || exit 1
+```
+
+Set `framerate=120/1` on the source, pass `-fps 120` to both binaries
+and check for 120 in the profile below. Keep the 20 Mbps start and cap.
+To isolate the host change, keep one client for all six runs and alternate
+hosts in the order old, new, new, old, old, new. Sum the counts for each
+host across runs. Only pair consecutive frames within the same host CSV.
+
+The first count compares the next frame's source timestamp (`present`)
+with the previous frame's send completion (`sendend`). Blood's X11 source
+samples `present` just before requesting the image. Go estimates it by
+subtracting the X11 grab duration from the time the source returned.
+Other sources can supply a presentation timestamp that predates capture.
+
+For the second count, both hosts record `acquired` when the source returns.
+Count returns in the previous frame's interval from `encend` inclusive
+to `sendend` exclusive. This interval includes packet preparation and
+pacing. The trace can't show when an individual UDP write was in progress.
+The gap threshold between consecutive `present` values is 1.5 frame periods
+at 120 fps. A virtual display doesn't measure physical refresh or
+input-to-photon delay.
 
 Check the negotiated profile on every run. Compare trace bytes to the
 client's payload rate and use the entire session duration for throughput.

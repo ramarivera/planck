@@ -1,0 +1,152 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Only sealed bytes and the packet schedule leave the session thread. The two
+/// capacity-one channels shuttle a single allocation back and forth. Neither
+/// the encoder nor the sealer nor a borrow into the session crosses threads.
+namespace planck.transport
+
+struct VideoJob {
+    packets: VideoPackets,
+    remote: std.sys.SocketAddr,
+    pacer: planck.transport_core.Pacer,
+    info: VideoSendCompletion,
+    accepted: u64 = 0u64,
+    error: Option<Error> = .None,
+}
+
+pub linear struct VideoWorker {
+    priv socket: planck.transport_core.MediaUdpSender,
+    priv jobs: std.sync.Channel<VideoJob>,
+    priv done: std.sync.Sink<VideoJob>,
+}
+
+linear struct VideoDispatch {
+    jobs: std.sync.Sink<VideoJob>,
+    done: std.sync.Channel<VideoJob>,
+}
+
+fn VideoDispatch.close(move dispatch: VideoDispatch) {
+    let VideoDispatch { jobs, done } = move dispatch
+    jobs.close()
+    jobs.release()
+    done.close()
+    done.release()
+}
+
+pub fn VideoWorker.close(move worker: VideoWorker) needs { planck.transport_core.Native } {
+    let VideoWorker { socket, jobs, done } = move worker
+    done.close()
+    jobs.close()
+    done.release()
+    jobs.release()
+    socket.close()
+}
+
+/// Blood forks may only borrow shareable captures. Hand off this linear
+/// socket and its channels once, at session setup, through a bounded channel.
+pub fn VideoWorker.transfer(move worker: VideoWorker) -> std.sync.Channel<VideoWorker> needs {
+    planck.transport_core.Native,
+} {
+    let start = std.sync.Channel.new<VideoWorker>(1u64)
+    match start.send(move worker) {
+        .Ok(()) => {}
+        .Err(e) => match move e {
+            .Closed { item } => item.close()
+            .Full { item } => item.close()
+        }
+    }
+    start.close()
+    move start
+}
+
+pub fn run_video_sender(start: std.sync.Channel<VideoWorker>) needs { planck.transport_core.Native, std.sys.Clock } {
+    let .Ok(worker) = (try start.recv()) else { return }
+    defer worker.close()
+    worker.run()
+}
+
+priv fn VideoWorker.run(worker: VideoWorker) needs { planck.transport_core.Native, std.sys.Clock } {
+    loop {
+        let .Ok(job) = (try worker.jobs.recv()) else { return }
+        let sent = try job.packets.flush(worker.socket, job.remote, mut job.pacer, mut job.accepted)
+        match move sent {
+            .Ok(()) => job.info.send_end_ns = planck.transport_core.mono_ns()
+            .Err(e) => job.error = .Some(move e)
+        }
+        if worker.done.send(move job) is .Err(_) { return }
+    }
+}
+
+/// Start the worker only for a native Linux socket. Failure to acquire a
+/// separate descriptor leaves the original synchronous path intact.
+pub fn Session.video_worker(mut s: Session) -> Option<VideoWorker> needs {
+    planck.transport_core.Native, std.sys.Net,
+} {
+    if !(std.os.target() is .Linux) || s.closed || s.video_tx.is_some() ||
+        s.remote_media.is_none() || s.impairer.is_active() { return .None }
+    let .Ok(packets) = (try VideoPackets.new(s.max_datagram)) else { return .None }
+    let .Ok(socket) = (try s.media_sock.duplicate_sender()) else { return .None }
+    let jobs = std.sync.Channel.new<VideoJob>(1u64)
+    let done = std.sync.Channel.new<VideoJob>(1u64)
+    let tx = jobs.sink()
+    let reply = done.sink()
+    let prev = std.mem.replace(mut s.video_tx, .Some(VideoDispatch { jobs: move tx, done: move done }))
+    match move prev {
+        .Some(old) => old.close()
+        .None => {}
+    }
+    s.video_packets = move packets
+    .Some(VideoWorker { socket: move socket, jobs: move jobs, done: move reply })
+}
+
+fn Session.dispatch_video(
+    mut s: Session, remote: std.sys.SocketAddr, info: VideoSendCompletion,
+) fails { Error } {
+    let .Some(tx) = s.video_tx else { fail Error.Io { detail: "video sender unavailable" } }
+    let packets = std.mem.replace(mut s.video_packets, VideoPackets.empty())
+    let job = VideoJob { packets: move packets, remote, pacer: s.video_pacer.packets, info }
+    if tx.jobs.send(move job) is .Err(_) {
+        s.video_failed = true
+        fail Error.Io { detail: "video sender stopped" }
+    }
+    s.video_pending_id = info.frame_id
+}
+
+pub fn Session.video_pending(s: Session) -> bool { s.video_pending_id != 0u32 }
+
+/// Do not let a later UDP send overtake an in-flight batch. The explicit
+/// failure bit also propagates errors seen during best-effort ping replies.
+pub fn Session.finish_video_send(mut s: Session) fails { Error } {
+    if s.video_failed { fail Error.Io { detail: "video sender failed" } }
+    if !s.video_pending() { return }
+    let .Some(tx) = s.video_tx else { fail Error.Io { detail: "video sender unavailable" } }
+    let job = tx.done.recv() catch {
+        _ => {
+            s.video_failed = true
+            fail Error.Io { detail: "video sender stopped" }
+        }
+    }
+    s.accept_video_job(move job)?
+}
+
+fn Session.poll_video_send(mut s: Session) fails { Error } {
+    if s.video_failed { fail Error.Io { detail: "video sender failed" } }
+    if !s.video_pending() { return }
+    let .Some(tx) = s.video_tx else { fail Error.Io { detail: "video sender unavailable" } }
+    // There is one receiver. Once published, the completion stays queued
+    // until this session consumes it, even when the channel closes.
+    if tx.done.len() != 0u64 || tx.done.is_closed() { s.finish_video_send()? }
+}
+
+priv fn Session.accept_video_job(mut s: Session, move job: VideoJob) fails { Error } {
+    let VideoJob { packets, remote: _, pacer, info, accepted, error } = move job
+    s.video_pending_id = 0u32
+    s.video_pacer.packets = pacer
+    s.packets_sent += accepted
+    s.video_packets = move packets
+    if move error is .Some(err) {
+        s.video_failed = true
+        fail move err
+    }
+    let _ = s.apply_video_send_completion(info)
+}

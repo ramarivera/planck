@@ -125,6 +125,7 @@ pub linear struct HostVideoPipeline {
     pub encode_ms: LatencyWindow,
     pub rate: RateTracker,
     pub tracer: HostTracer,
+    priv pending_row: Option<HostTraceRow> = .None,
 
     priv encoder: HostVideoEncoder,
     priv ten_bit: bool,
@@ -656,10 +657,12 @@ pub fn HostVideoPipeline.step_and_send(
         recovery: is_recovery,
         epoch: sess.stream_epoch,
     }
-    let _ = sess.send_video_frame(vinfo, p.enc_buf.view_range(0u64, encoded_bytes)) catch {
+    // Pacing can overlap all capture and encoder work above. Keep the
+    // preceding completion until its trace and rate sample have been read.
+    p.finish_frame(mut sess)?
+    sess.submit_video_frame(vinfo, p.enc_buf.view_range(0u64, encoded_bytes)) catch {
         te => fail err_from_transport(te)
     }
-    let send_end = planck.transport_core.mono_ns().to_i64()
 
     p.frames_encoded += 1u64
     if pkt_meta.keyframe {
@@ -670,30 +673,27 @@ pub fn HostVideoPipeline.step_and_send(
     p.last_capture_us = (cap_ns / 1_000i64).to_u32()
     p.last_encode_us = (enc_ns / 1_000i64).to_u32()
     p.encode_ms.add(ns_to_ms(enc_ns))
-    p.rate.add(send_end, encoded_bytes)
-
-    if p.tracer.enabled() {
-        let _ = p.tracer.add(move HostTraceRow {
-            frame: fid,
-            key: pkt_meta.keyframe,
-            bytes: encoded_bytes,
-            wait_start,
-            present,
-            acquired,
-            enc_start,
-            enc_end,
-            first_slice: enc_end,
-            send_end,
-            accum: 0i64,
-            kbps: p.last_bitrate_kbps.to_i64(),
-            set_rate_ns: 0i64,
-            submit_ns: host_trace_submit_ns(p.encoder is .Vaapi(_), enc_ns),
-            query_ns: 0i64,
-            tries: 0i64,
-            phase_ns: phase_adj,
-        })
-    }
+    p.pending_row = .Some(HostTraceRow {
+        frame: fid, key: pkt_meta.keyframe, bytes: encoded_bytes,
+        wait_start, present, acquired, enc_start, enc_end, first_slice: enc_end,
+        kbps: p.last_bitrate_kbps.to_i64(),
+        submit_ns: host_trace_submit_ns(p.encoder is .Vaapi(_), enc_ns),
+        phase_ns: phase_adj,
+    })
+    if !sess.video_pending() { p.finish_frame(mut sess)? }
     true
+}
+
+/// Use the actual final-write timestamp even if the owner observed it a
+/// frame later. A failed send contributes neither a trace row nor a rate.
+fn HostVideoPipeline.finish_frame(
+    mut p: HostVideoPipeline, mut sess: planck.transport.Session,
+) fails { SessionError } {
+    let .Some(row) = p.pending_row.take() else { return }
+    sess.finish_video_send() catch { te => fail err_from_transport(te) }
+    row.send_end = sess.last_send_trace().send_end_ns.to_i64()
+    p.rate.add(row.send_end, row.bytes)
+    if p.tracer.enabled() { let _ = p.tracer.add(move row) }
 }
 
 /// VA-API exposes no separate submission duration. Keep the complete host
@@ -725,6 +725,7 @@ pub fn HostVideoPipeline.close(
         encode_ms: _,
         rate: _,
         tracer,
+        pending_row: _,
         encoder,
         ten_bit: _,
         win_pq: _,

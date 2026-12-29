@@ -11,6 +11,7 @@ priv const PU_ERR_INVALID_ARG: i32 = -1i32
 priv const PU_ERR_IO: i32 = -2i32
 priv const PU_ERR_TIMEOUT: i32 = -3i32
 priv const PU_ERR_WOULD_BLOCK: i32 = -4i32
+priv const PU_ERR_UNSUPPORTED: i32 = -5i32
 
 /// Maximum datagrams processed in a single batched UDP syscall.
 pub const UDP_BATCH_MAX: u64 = 64u64
@@ -39,6 +40,7 @@ pub enum UdpError {
     InvalidArgument { detail: str },
     Timeout,
     WouldBlock,
+    Unsupported,
 }
 
 @derive(Copy)
@@ -83,6 +85,13 @@ priv fn socket_addr_of_raw_udp(raw: RawUdpAddr) -> Option<std.sys.SocketAddr> {
 /// Narrow `extern service` binding the `planck_udp_*` symbols from `udp_media_shim.c`.
 /// Wire `provide { planck.transport_core.Native }` at a program root or test.
 pub shareable extern service Native {
+    priv fn dup_sender(
+        fd: u64,
+        mut copy_out: u64,
+    ) -> i32 = "planck_udp_dup_sender"
+
+    priv fn close_sender(fd: u64) = "planck_udp_close_sender"
+
     priv fn size_buffers(
         fd: u64,
         mut recv_out: u32,
@@ -145,6 +154,7 @@ priv fn map_udp_rc(rc: i32) -> UdpError {
     if rc == PU_ERR_INVALID_ARG { return .InvalidArgument { detail: "invalid UDP socket argument" } }
     if rc == PU_ERR_TIMEOUT { return .Timeout }
     if rc == PU_ERR_WOULD_BLOCK { return .WouldBlock }
+    if rc == PU_ERR_UNSUPPORTED { return .Unsupported }
     .Io { detail: "UDP socket syscall failed ($rc)" }
 }
 
@@ -209,6 +219,45 @@ pub linear struct MediaUdpSocket {
     priv sock: std.os.Fd,
     priv local: std.sys.SocketAddr,
     priv buffers: SocketBuffers,
+}
+
+/// Owns one duplicate of the bound socket. Move into the sender and defer close.
+pub linear struct MediaUdpSender {
+    priv descriptor: u64,
+}
+
+/// Only creation borrows the live socket. Both handles share the endpoint and options.
+pub fn MediaUdpSocket.duplicate_sender(
+    s: MediaUdpSocket,
+) -> MediaUdpSender needs { Native, std.sys.Net } fails { UdpError } {
+    if !(std.os.target() is .Linux) { fail UdpError.Unsupported }
+    if std.sys.Net.native_fd(s.sock) is .None { fail UdpError.Unsupported }
+    let copy = 0u64
+    let rc = with_udp_sock(s.sock.borrow()) { raw => Native.dup_sender(raw, mut copy) }
+    if rc != PU_OK { fail map_udp_rc(rc) }
+    MediaUdpSender { descriptor: copy }
+}
+
+/// Returns the native datagram count, including a possible short send.
+pub fn MediaUdpSender.send_batch(
+    s: MediaUdpSender,
+    remote: std.sys.SocketAddr,
+    buf: [u8],
+    lens: [u32],
+) -> u64 needs { Native } fails { UdpError } {
+    if lens.len() == 0u64 { return 0u64 }
+    let raddr = raw_udp_addr_of(remote)
+    let sent = std.ffi.CSize.from_u64(0u64)
+    let rc = Native.send_batch(
+        s.descriptor, mut raddr, buf, lens, std.ffi.CSize.from_u64(lens.len()), mut sent,
+    )
+    if rc != PU_OK { fail map_udp_rc(rc) }
+    sent.to_u64()
+}
+
+pub fn MediaUdpSender.close(move s: MediaUdpSender) needs { Native } {
+    let MediaUdpSender { descriptor } = move s
+    Native.close_sender(descriptor)
 }
 
 /// Binds a raw-UDP media socket on `local` (pass port `0` for an ephemeral port) and tunes

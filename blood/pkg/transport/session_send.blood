@@ -35,18 +35,33 @@ priv fn session_flush_train(
     }
 }
 
+/// Drain prior media before constructing time-sensitive datagrams.
+priv fn session_prepare_datagram(
+    mut s: Session,
+) -> std.sys.SocketAddr needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if s.closed { fail .Closed }
+    let .Some(remote) = s.remote_media else {
+        fail Error.Protocol { detail: "media peer address unknown" }
+    }
+    s.finish_video_send()?
+    session_flush_train(mut s)?
+    remote
+}
+
 /// Seals and immediately sends one small control/feedback/audio/input/rumble/ping/pong datagram.
 priv fn session_send_datagram_now(
     mut s: Session,
     plain: [u8],
 ) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
-    if s.closed { fail .Closed }
-    let .Some(remote) = s.remote_media else {
-        fail Error.Protocol { detail: "media peer address unknown" }
-    }
-    if !s.send_train.is_empty() {
-        session_flush_train(mut s)?
-    }
+    let remote = session_prepare_datagram(mut s)?
+    session_send_datagram_ready(mut s, remote, plain)?
+}
+
+priv fn session_send_datagram_ready(
+    mut s: Session,
+    remote: std.sys.SocketAddr,
+    plain: [u8],
+) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
     let need = plain.len() + planck.transport_core.AEAD_OVERHEAD
     if need <= 96u64 {
         let n = s.sealer.seal_into(plain, mut s.small_wire) catch { e => fail map_aead_err(move e) }
@@ -76,14 +91,51 @@ priv fn session_send_datagram_now(
     }
 }
 
-priv fn Session.record_sent_frame(mut s: Session, frame_id: u32, send_ts: i64, bytes: u64, accumulate: bool) {
+@derive(Copy, Eq, Show)
+struct VideoSendCompletion {
+    frame_id: u32,
+    slice_index: u64,
+    slice_count: u8,
+    sliced: bool,
+    encode_end_ns: u64,
+    send_end_ns: u64,
+    packets: u64,
+    wire_bytes: u64,
+    frame_bytes: u64,
+}
+
+/// Apply once on the session owner, in send order. Emission and flush already
+/// account for transport bytes and packets. Never resample the clock here.
+priv fn apply_video_send(
+    mut sent_frames: [SentFrameRecord; 256],
+    mut frames_sent: u64,
+    mut last_send_trace: SendTrace,
+    done: VideoSendCompletion,
+) -> u64 {
+    let frame_id = done.frame_id
     let idx = frame_id.to_u64() % SENT_FRAME_RING
-    if accumulate && s.sent_frames[idx].valid && s.sent_frames[idx].frame_id == frame_id {
-        s.sent_frames[idx].send_ts = send_ts
-        s.sent_frames[idx].bytes += bytes
-    } else {
-        s.sent_frames[idx] = SentFrameRecord { valid: true, frame_id, send_ts, bytes }
+    let send_ts = done.send_end_ns.to_i64()
+    let bytes = done.frame_bytes
+    if done.sliced && sent_frames[idx].valid && sent_frames[idx].frame_id == frame_id {
+        bytes += sent_frames[idx].bytes
     }
+    sent_frames[idx] = SentFrameRecord { valid: true, frame_id, send_ts, bytes }
+    if !done.sliced || done.slice_index + 1u64 == done.slice_count.to_u64() {
+        frames_sent += 1u64
+    }
+    last_send_trace = SendTrace {
+        frame_id,
+        slice_index: done.slice_index.to_u8(),
+        encode_end_ns: done.encode_end_ns,
+        send_end_ns: done.send_end_ns,
+        packets: done.packets,
+        bytes: done.wire_bytes,
+    }
+    done.packets
+}
+
+fn Session.apply_video_send_completion(mut s: Session, done: VideoSendCompletion) -> u64 {
+    apply_video_send(mut s.sent_frames, mut s.frames_sent, mut s.last_send_trace, done)
 }
 
 struct VideoPacer {
@@ -232,8 +284,25 @@ pub fn Session.send_video_frame_with_policy<P: planck.fec.ParityPolicy>(
     frame: [u8],
     policy: P,
 ) -> u64 needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    s.transmit_video_frame(info, frame, policy, false)?
+}
+
+/// The live host can start the next capture after queueing one sealed frame.
+/// Call finish_video_send before settling its trace or sending a later frame.
+pub fn Session.submit_video_frame(
+    mut s: Session, info: planck.wire.VideoInfo, frame: [u8],
+) needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    let policy = select_frame_policy(s.parity_profile, s.fec_policy.loss(), info)
+    let dispatch = s.video_tx.is_some() && !s.impairer.is_active()
+    let _ = s.transmit_video_frame(info, frame, policy, dispatch)?
+}
+
+priv fn Session.transmit_video_frame<P: planck.fec.ParityPolicy>(
+    mut s: Session, info: planck.wire.VideoInfo, frame: [u8], policy: P, dispatch: bool,
+) -> u64 needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    s.finish_video_send()?
     if s.closed { fail .Closed }
-    if s.remote_media is .None {
+    let .Some(remote) = s.remote_media else {
         fail Error.Protocol { detail: "media peer address unknown" }
     }
     let meta = info
@@ -255,6 +324,7 @@ pub fn Session.send_video_frame_with_policy<P: planck.fec.ParityPolicy>(
         meta.encode_ts = encode_end.to_i64()
     }
     let paced = s.configure_frame_pacer(meta, frame.len(), false)
+    if dispatch { s.video_packets.reset() }
     let fec_info = wire_to_fec_video_info(meta)
     let wire_bytes: u64 = 0u64
     let emit_err: Option<Error> = .None
@@ -262,7 +332,12 @@ pub fn Session.send_video_frame_with_policy<P: planck.fec.ParityPolicy>(
     let enc_res: Result<u64, planck.fec.Error> = try {
         .Ok(enc.encode_frame(fec_info, frame, policy) { mut pkt =>
             if emit_err is .None {
-                match try s.emit_paced_shard(pkt, paced) {
+                let result = if dispatch {
+                    try s.video_packets.seal_append(mut s.sealer, pkt)
+                } else {
+                    try s.emit_paced_shard(pkt, paced)
+                }
+                match move result {
                     .Ok(w) => { wire_bytes += w }
                     .Err(e) => { emit_err = .Some(move e) }
                 }
@@ -279,19 +354,25 @@ pub fn Session.send_video_frame_with_policy<P: planck.fec.ParityPolicy>(
     if emit_err is .Some(e) {
         fail move e
     }
-    session_flush_train(mut s)?
-    let send_end = planck.transport_core.mono_ns()
-    s.frames_sent += 1u64
-    s.record_sent_frame(meta.frame_id, send_end.to_i64(), frame.len(), false)
-    s.last_send_trace = SendTrace {
+    let done = VideoSendCompletion {
         frame_id: meta.frame_id,
-        slice_index: 0u8,
+        slice_index: 0u64,
+        slice_count: meta.slice_count,
+        sliced: false,
         encode_end_ns: encode_end,
-        send_end_ns: send_end,
+        send_end_ns: 0u64,
         packets: pkts,
-        bytes: wire_bytes,
+        wire_bytes,
+        frame_bytes: frame.len(),
     }
-    pkts
+    if dispatch {
+        s.dispatch_video(remote, done)?
+        s.bytes_sent += wire_bytes
+        return pkts
+    }
+    session_flush_train(mut s)?
+    done.send_end_ns = planck.transport_core.mono_ns()
+    s.apply_video_send_completion(done)
 }
 
 /// Sends one complete video frame using the session's active adaptive/floor `ParityProfile`.
@@ -314,6 +395,7 @@ pub fn Session.send_video_slice_with_policy<P: planck.fec.ParityPolicy>(
     data: [u8],
     policy: P,
 ) -> u64 needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    s.finish_video_send()?
     if s.closed { fail .Closed }
     if s.remote_media is .None {
         fail Error.Protocol { detail: "media peer address unknown" }
@@ -359,19 +441,17 @@ pub fn Session.send_video_slice_with_policy<P: planck.fec.ParityPolicy>(
     }
     session_flush_train(mut s)?
     let send_end = planck.transport_core.mono_ns()
-    s.record_sent_frame(meta.frame_id, send_end.to_i64(), data.len(), true)
-    if slice_index + 1u64 == meta.slice_count.to_u64() {
-        s.frames_sent += 1u64
-    }
-    s.last_send_trace = SendTrace {
+    s.apply_video_send_completion(VideoSendCompletion {
         frame_id: meta.frame_id,
-        slice_index: slice_index.to_u8(),
+        slice_index,
+        slice_count: meta.slice_count,
+        sliced: true,
         encode_end_ns: encode_end,
         send_end_ns: send_end,
         packets: pkts,
-        bytes: wire_bytes,
-    }
-    pkts
+        wire_bytes,
+        frame_bytes: data.len(),
+    })
 }
 
 /// Sends one encoded video slice using the session's active `ParityProfile`.
@@ -521,12 +601,31 @@ pub fn Session.send_ping(
     if s.closed { fail .Closed }
     s.next_ping_seq = s.next_ping_seq.wrapping_add(1u32)
     if s.next_ping_seq == 0u32 { s.next_ping_seq = 1u32 }
+    let remote = session_prepare_datagram(mut s) catch {
+        e => {
+            s.last_ping_sent_ns = planck.transport_core.mono_ns()
+            fail move e
+        }
+    }
     let now = planck.transport_core.mono_ns()
     s.last_ping_sent_ns = now
     let ping = planck.wire.Ping { seq: s.next_ping_seq, t0: now.to_i64() }
     ping.put(mut s.small_plain)
-    session_send_datagram_now(mut s, s.small_plain[0..planck.wire.PING_LEN])?
+    session_send_datagram_ready(mut s, remote, s.small_plain[0..planck.wire.PING_LEN])?
     ping.seq
+}
+
+/// Keep the original receive time and sample the reply time after prior media drains.
+priv fn session_send_pong(
+    mut s: Session,
+    p: planck.wire.Ping,
+    now_ns: u64,
+) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    let remote = session_prepare_datagram(mut s)?
+    let t2 = planck.transport_core.mono_ns().to_i64()
+    let pong = planck.wire.Pong { seq: p.seq, t0: p.t0, t1: now_ns.to_i64(), t2 }
+    pong.put(mut s.small_plain)
+    session_send_datagram_ready(mut s, remote, s.small_plain[0..planck.wire.PONG_LEN])?
 }
 
 /// Sends one `Ping` and pumps media until its matching `Pong` arrives, returning the measured

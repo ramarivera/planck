@@ -80,6 +80,78 @@ Both directions authenticate via mTLS QUIC + PIN, negotiate `ResolvedProfile` JS
 
 ## Linux to Windows over Tailscale
 
+### Linux capture while the previous frame is sending, 2026-12-29
+
+The Linux host can now capture and encode a frame while a sender finishes
+the preceding frame's paced UDP writes. At most one sealed frame is in
+flight. The host still waits before sending anything else on that socket.
+
+#### Fixed Blood client at 1080p120
+
+The [paired run](blood-port-baseline.md#repeat-the-paired-run) used the
+same headless Zeph client for all six sessions. The private X11 display
+on arch-cachy reported 119.93 Hz and every session negotiated 120 fps.
+All six profiles matched, including HEVC NV12, one slice, direct Tailscale,
+1,152-byte datagrams and 20 Mbps start and cap. The Linux hosts used
+VA-API. The Windows decoder reported an AMD Radeon 780M.
+
+| Three 12 s runs per host | Blood `9e68f0e` | With sender |
+|---|---:|---:|
+| Decoded pictures in each run | 1,432 / 1,434 / 1,444 | 1,448 / 1,447 / 1,433 |
+| Next `present` before prior `sendend` | 0 of 4,350 | 22 of 4,359 |
+| Next capture returned during prior send interval | 0 of 4,350 | 19 of 4,359 |
+| Gaps between consecutive `present` values over 12.5 ms | 12 | 5 |
+| Lost / dropped / partial frames, totals | 2 / 7 / 0 | 0 / 0 / 0 |
+| Median decoded pictures per elapsed second | 119.49 | 120.52 |
+| Median video payload, Mbps | 13.30 | 17.77 |
+| Median host CPU, % of one core | 7.72 | 7.19 |
+| Median of per-run p50 RTT, ms | 26.63 | 15.56 |
+
+All six host traces had contiguous frame IDs, and the six client traces
+matched all 8,638 decoded pictures. Neither client reported a sink error.
+Blood's X11 source records `present` just before the image request.
+In 19 of the 22 pairs, the host had also received the next image before
+the previous send finished (`previous.encend <= next.acquired < previous.sendend`).
+That interval includes packet preparation and pacing.
+Network delay and the adaptive bitrate varied enough to prevent attributing
+the throughput or loss differences to the sender alone.
+
+The SHA-256 prefixes for the original host, updated host and fixed client
+are `1ae85dd571ee`, `67b117d26b3e` and `0ece3a06195e`.
+
+#### Go and updated Blood on both endpoints at 1080p60
+
+The [paired run](blood-port-baseline.md#repeat-the-paired-run) used Go
+`4b022cd` and Blood 0.0.22 release builds. The updated Linux host and
+Windows client hashes start with `67b117d26b3e` and `11729f11e9f2`.
+The media settings matched across all six sessions. Go reported unknown
+link speed. Blood still reported a wired 1 Gbps link. Both clients
+decoded headlessly, so the timing ends before display.
+
+| Median of three runs | Go | Blood |
+|---|---:|---:|
+| Decoded pictures per elapsed second | 59.75 | 60.22 |
+| Video payload, Mbps | 24.52 | 24.43 |
+| Capture through encode p50, ms | 5.11 | 5.37 |
+| Decode p50, ms | 0.415 | 0.456 |
+| Estimated capture through decode p50 / p95, ms | 17.07 / 28.15 | 17.51 / 29.49 |
+| RTT p50, ms | 14.88 | 21.27 |
+| Host encode end to final datagram write p50, ms | 4.52 | 4.77 |
+| Host / client CPU, % of one core | 5.95 / 6.90 | 8.33 / 7.24 |
+| Host peak RSS / client peak working set, MiB | 96.76 / 62.82 | 73.00 / 56.45 |
+| Host ready with in-memory config, ms | 48.39 | 48.65 |
+| Host / client warm `-version` launch, ms | 2.57 / 33.78 | 3.45 / 29.29 |
+| Host / client executable, bytes | 27,698,990 / 39,423,488 | 3,040,296 / 3,912,192 |
+
+Go decoded 2,163 pictures, lost none and dropped nine. Blood decoded
+2,165 pictures, lost one and dropped three. The traces agreed with
+all six picture counts and payload rates. Both exceeded the configured
+20 Mbps cap. Neither reported a partial frame or a sink error.
+At 60 fps, `next.present < previous.sendend` held for 9 of 2,178 Go
+pairs and 8 of 2,179 Blood pairs. Both hosts recorded eight capture
+returns during the preceding frame's send interval. Blood used less
+memory but more CPU on both endpoints.
+
 ### Windows HEVC decoder and frame delivery, 2026-12-29
 
 On Zeph, the updated Blood client reduced median decode time by **19.7%**
@@ -140,10 +212,10 @@ Go decoded 723 frames each time. Blood decoded 717, 696 and 706.
 The traces matched all six counts. Neither client reported losses,
 drops, partial frames or sink errors. Both exceeded the requested bitrate.
 
-For adjacent host trace rows, compare the next X11 capture's `present`
-with the current frame's `sendend`. Go began the next capture while the
-previous send was still in progress 246 times out of 2,170 transitions.
-Blood did so zero times out of 2,132. The send interval includes FEC,
+For adjacent host trace rows, `next.present < previous.sendend` held
+for 246 of 2,170 Go pairs and 0 of 2,132 Blood pairs. The next capture
+returned during the previous frame's send interval in 151 Go pairs
+and no Blood pairs. The send interval includes FEC,
 encryption and pacing. It doesn't measure the spacing of individual
 datagrams. RTT and host load also varied, so the runs don't isolate the
 effect of serializing capture and send.
