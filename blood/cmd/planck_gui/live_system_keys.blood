@@ -1,0 +1,158 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+// Set on a queued edge that the system-key hook took (window_keys.h).
+const SYSTEM_EDGE: u32 = 0x20000000u32
+
+/// Immersive mode, as cmd/planck-client/syskeys.go runs it: while it is on, the
+/// stream has the focus and no menu is open, Alt+Tab, the Windows key, Cmd+Tab
+/// and the like go to the host instead of this computer.
+struct SystemKeys {
+    capturing: bool = false,
+    wanted: bool = false,
+    /// The system refused. Try again only once something changes.
+    failed: bool = false,
+    ready: bool = false,
+    never_send: Vec<str> = [],
+    hotkeys: Vec<(planck.ui_app.HotkeyAction, str)> = [],
+}
+
+/// Go's words for each answer of planck_gui_system_keys.
+fn system_keys_problem(answer: i32) -> str {
+    match answer {
+        -1 => "Allow Planck in System Settings › Privacy & Security › Accessibility"
+        -2 => "Allow Planck in System Settings › Privacy & Security › Accessibility and Input Monitoring"
+        -3 => "This compositor does not let apps capture system shortcuts (keyboard-shortcuts-inhibit)."
+        -4 => "Another app holds the keyboard."
+        _ => "The keyboard hook could not be installed."
+    }
+}
+
+/// The table sys.usage in syskeys.h describes.
+fn hook_usages(mac: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if mac {
+        for code in 0u16..128u16 { out.push((planck.input.hid_from_mac(code) ?? 0u16).to_u8()) }
+        return out
+    }
+    for i in 0u16..512u16 {
+        let usage = 0u16
+        for k in planck.input.WIN_KEYS {
+            if k.scan != 0u8 && k.scan.to_u16() == (i & 255u16) && k.extended == (i >= 256u16) { usage = k.usage; break }
+        }
+        out.push(usage.to_u8())
+    }
+    for i in 0u16..512u16 { out.push((planck.input.hid_from_windows(i & 255u16, i >= 256u16) ?? 0u16).to_u8()) }
+    out
+}
+
+priv fn add_hook_chord(mut out: Vec<u8>, raw: str) {
+    let c = planck.config.parse_chord(raw) catch { planck.config.BadChord { .. } => return }
+    if c.is_empty() { return }
+    let mods = (if c.ctrl { 1u8 } else { 0u8 }) | (if c.alt { 2u8 } else { 0u8 }) |
+        (if c.shift { 4u8 } else { 0u8 }) | (if c.meta { 8u8 } else { 0u8 })
+    for usage in 1u16..256u16 {
+        if planck.input.key_name(usage) == c.key { out.push(mods); out.push(usage.to_u8()) }
+    }
+}
+
+/// Pairs of modifiers and usage, for what stays_local keeps here.
+fn hook_chords(s: planck.ui_app.ClientSettings) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for entry in s.hotkeys {
+        let c = planck.config.parse_chord(entry.1) catch { planck.config.BadChord { .. } => continue }
+        if planck.ui_app.window_takes(c.key) && !entry.0.is_global() { add_hook_chord(mut out, entry.1) }
+    }
+    for raw in s.never_send { add_hook_chord(mut out, raw) }
+    out
+}
+
+fn StreamInput.wants_system_keys(s: StreamInput, app: LiveApp, streaming: bool) -> bool {
+    app.ui.client_settings.system_keys && streaming && s.focused && accepts_input(app) &&
+        !app.ui.telemetry.connecting && !app.ui.telemetry.reconnecting
+}
+
+/// Takes or returns the system's keys to match the settings and the focus.
+/// Returns whether to repaint.
+fn StreamInput.sync_system_keys(mut s: StreamInput, host: u64, mut app: LiveApp, streaming: bool) -> bool needs { NativePointer } {
+    let want = s.wants_system_keys(app, streaming)
+    if want != s.system.wanted {
+        s.system.wanted = want
+        s.system.failed = false
+    }
+    if !want || s.system.failed {
+        s.release_system_keys(host)
+        app.ui.bridge.system_keys_active = false
+        if app.ui.client_settings.system_keys || app.ui.bridge.system_keys_problem.is_empty() { return false }
+        app.ui.bridge.system_keys_problem = ""
+        return true
+    }
+    let settings = app.ui.client_settings
+    if !s.system.ready || s.system.never_send != settings.never_send || s.system.hotkeys != settings.hotkeys {
+        s.system.ready = true
+        s.system.never_send = settings.never_send.clone()
+        s.system.hotkeys = settings.hotkeys.clone()
+        let usages = hook_usages(s.mac)
+        let chords = hook_chords(settings)
+        NativePointer.system_keys_setup(usages.view_of(), chords.view_of())
+    }
+    s.system_keys_answer(mut app, NativePointer.system_keys(host, 1))
+}
+
+fn StreamInput.system_keys_answer(mut s: StreamInput, mut app: LiveApp, answer: i32) -> bool {
+    if answer > 0 {
+        // After a hang the system had the keyboard for a while.
+        if answer == 2 { s.pause() }
+        // The hook takes over, so what the window sent goes up first.
+        if !s.system.capturing { s.hand_over_keys() }
+        s.system.capturing = true
+        app.ui.bridge.system_keys_active = true
+        let told = !app.ui.bridge.system_keys_problem.is_empty()
+        app.ui.bridge.system_keys_problem = ""
+        return told
+    }
+    if s.system.capturing { s.hand_over_keys() }
+    s.system.capturing = false
+    app.ui.bridge.system_keys_active = false
+    if answer == 0 { return false }
+    s.system.failed = true
+    let problem = system_keys_problem(answer)
+    if problem == app.ui.bridge.system_keys_problem { return false }
+    app.ui.toast = planck.ui_app.ToastState {
+        visible: true, is_error: true,
+        message: "System keys stay on this ${if s.mac { "Mac" } else { "PC" }}. $problem",
+    }
+    app.ui.bridge.system_keys_problem = problem
+    true
+}
+
+fn StreamInput.release_system_keys(mut s: StreamInput, host: u64) needs { NativePointer } {
+    if !s.system.capturing { return }
+    let _ = NativePointer.system_keys(host, 0)
+    s.hand_over_keys()
+    s.system.capturing = false
+}
+
+/// On Linux the window reads the keys in both modes, so they carry on.
+fn StreamInput.hand_over_keys(mut s: StreamInput) {
+    if !s.mac && !s.windows { return }
+    for ev in s.held.release_keys() {
+        let out = ev
+        out.key.system_key_capture = s.system.capturing
+        s.pending.push(if s.swap { planck.input.swap_cmd_ctrl(out) } else { out })
+    }
+}
+
+fn StreamInput.system_key(mut s: StreamInput, app: LiveApp, code: u32) {
+    if !s.focused || !accepts_input(app) || !s.system.capturing { return }
+    let usage = (code & 255u32).to_u16()
+    let pressed = (code & EDGE_UP) == 0u32
+    s.active = true
+    s.update_swap(app)
+    // The window sees the other modifiers itself.
+    if usage == planck.input.KEY_LEFT_GUI || usage == planck.input.KEY_RIGHT_GUI {
+        let bit = 1u8 << (usage - planck.input.KEY_LEFT_CONTROL).to_u8()
+        if pressed { s.physical_mods |= bit } else { s.physical_mods &= (0xffu8 ^ bit) }
+    }
+    if s.held.key_down(usage) != pressed { s.send_key(usage, pressed) }
+}

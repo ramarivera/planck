@@ -1,0 +1,148 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+// Immersive mode on Linux, included in the pinned window shell. On Wayland the
+// compositor's shortcuts inhibitor passes its shortcuts to our surface. On X11
+// a keyboard grab keeps them from the window manager. Either way the window
+// reads the keys as it always does.
+#pragma once
+#include <pthread.h>
+#include <stdatomic.h>
+#include "keyboard-shortcuts-inhibit.h"
+#include "syskeys.h"
+
+static struct {
+    LinuxShell *owner;
+    struct zwp_keyboard_shortcuts_inhibit_manager_v1 *manager;
+    struct zwp_keyboard_shortcuts_inhibitor_v1 *inhibitor;
+    bool grabbed, watching;
+    // The guard thread's. It lets go of an X11 grab once the GUI hangs, as the
+    // server would leave the desktop without a keyboard.
+    pthread_t guard;
+    pthread_mutex_t mu;
+    pthread_cond_t wake;
+    bool stop, freed;
+    uint64_t alive_ns;
+} inhibit = { .mu = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
+
+static void *inhibit_guard(void *connection) {
+    xcb_connection_t *xcb = connection;
+    pthread_mutex_lock(&inhibit.mu);
+    while (!inhibit.stop) {
+        if (!inhibit.freed && mono_ns() - inhibit.alive_ns > SYS_HANG_NS) {
+            inhibit.freed = true;
+            xcb_ungrab_keyboard(xcb, XCB_CURRENT_TIME);
+            xcb_flush(xcb);
+        }
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += 200000000;
+        if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+        pthread_cond_timedwait(&inhibit.wake, &inhibit.mu, &until);
+    }
+    pthread_mutex_unlock(&inhibit.mu);
+    return NULL;
+}
+
+static bool grab_keyboard(LinuxShell *s) {
+    // owner_events: our window gets its keys as ever.
+    xcb_grab_keyboard_reply_t *r = xcb_grab_keyboard_reply(s->xcb,
+        xcb_grab_keyboard(s->xcb, 1, s->xwin, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC), NULL);
+    bool ok = r && r->status == XCB_GRAB_STATUS_SUCCESS;
+    free(r);
+    return ok;
+}
+
+static void inhibit_end(void) {
+    if (inhibit.watching) {
+        pthread_mutex_lock(&inhibit.mu);
+        inhibit.stop = true;
+        pthread_cond_signal(&inhibit.wake);
+        pthread_mutex_unlock(&inhibit.mu);
+        pthread_join(inhibit.guard, NULL);
+        inhibit.watching = false;
+    }
+    if (inhibit.grabbed) {
+        xcb_ungrab_keyboard(inhibit.owner->xcb, XCB_CURRENT_TIME);
+        xcb_flush(inhibit.owner->xcb);
+        inhibit.grabbed = false;
+    }
+    if (inhibit.inhibitor) zwp_keyboard_shortcuts_inhibitor_v1_destroy(inhibit.inhibitor);
+    if (inhibit.manager) zwp_keyboard_shortcuts_inhibit_manager_v1_destroy(inhibit.manager);
+    if ((inhibit.inhibitor || inhibit.manager) && inhibit.owner->wl_dpy) wl_display_flush(inhibit.owner->wl_dpy);
+    inhibit.inhibitor = NULL;
+    inhibit.manager = NULL;
+    inhibit.owner = NULL;
+}
+
+static void inhibit_global(void *data, struct wl_registry *registry, uint32_t name, const char *iface, uint32_t version) {
+    (void)data; (void)version;
+    if (!strcmp(iface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name) && !inhibit.manager)
+        inhibit.manager = wl_registry_bind(registry, name, &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
+}
+static void inhibit_global_gone(void *data, struct wl_registry *registry, uint32_t name) {
+    (void)data; (void)registry; (void)name;
+}
+
+static int32_t inhibit_wayland(LinuxShell *s) {
+    static const struct wl_registry_listener globals = {inhibit_global, inhibit_global_gone};
+    struct wl_registry *reg = wl_display_get_registry(s->wl_dpy);
+    if (!reg) return SYS_FAILED;
+    wl_registry_add_listener(reg, &globals, NULL);
+    int rc = wl_display_roundtrip(s->wl_dpy);
+    wl_registry_destroy(reg);
+    if (rc < 0) return SYS_FAILED;
+    // The roundtrip dispatches the seat too, and a keyboard can go in it.
+    if (!inhibit.manager || !s->wl_kbd || !s->wl_seat || !s->wl_surf) return SYS_NO_PROTOCOL;
+    inhibit.inhibitor = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(inhibit.manager, s->wl_surf, s->wl_seat);
+    wl_display_flush(s->wl_dpy);
+    return inhibit.inhibitor ? SYS_ON : SYS_FAILED;
+}
+
+static int32_t inhibit_x11(LinuxShell *s) {
+    if (!grab_keyboard(s)) return SYS_TAKEN;
+    inhibit.grabbed = true;
+    inhibit.stop = inhibit.freed = false;
+    inhibit.alive_ns = mono_ns();
+    // No grab without the guard.
+    if (pthread_create(&inhibit.guard, NULL, inhibit_guard, s->xcb)) return SYS_FAILED;
+    inhibit.watching = true;
+    return SYS_ON;
+}
+
+// The focus moves away from a grabbing window without the usual notice, and the
+// grab would go on. GTK, and so Go's viewer, lets go of it there too.
+static void inhibit_x11_event(LinuxShell *s, const xcb_generic_event_t *ev) {
+    if (s != inhibit.owner || !inhibit.grabbed || (ev->response_type & 0x7Fu) != XCB_FOCUS_OUT) return;
+    const xcb_focus_out_event_t *f = (const xcb_focus_out_event_t *)ev;
+    if (f->event != s->xwin || f->mode != XCB_NOTIFY_MODE_WHILE_GRABBED ||
+        f->detail == XCB_NOTIFY_DETAIL_POINTER || f->detail == XCB_NOTIFY_DETAIL_INFERIOR) return;
+    inhibit_end();
+    set_focus(s, false);
+}
+
+int32_t planck_gui_system_keys(uint64_t host, int32_t on) {
+    BORROW_SHELL(s, host);
+    if (!on || !s || s->dead || !s->focused || (inhibit.owner && inhibit.owner != s)) {
+        inhibit_end();
+        return SYS_OFF; // the GUI hears of a lost focus a moment later
+    }
+    if (!inhibit.owner) {
+        inhibit.owner = s;
+        int32_t result = s->xcb ? inhibit_x11(s) : s->wl_dpy ? inhibit_wayland(s) : SYS_FAILED;
+        if (result != SYS_ON) inhibit_end();
+        return result;
+    }
+    if (!inhibit.watching) return SYS_ON;
+    pthread_mutex_lock(&inhibit.mu);
+    bool freed = inhibit.freed;
+    inhibit.alive_ns = mono_ns();
+    pthread_mutex_unlock(&inhibit.mu);
+    if (!freed) return SYS_ON;
+    if (!grab_keyboard(s)) {
+        inhibit_end();
+        return SYS_TAKEN;
+    }
+    pthread_mutex_lock(&inhibit.mu);
+    inhibit.freed = false;
+    pthread_mutex_unlock(&inhibit.mu);
+    return SYS_AGAIN;
+}

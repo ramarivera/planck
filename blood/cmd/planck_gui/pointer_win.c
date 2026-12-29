@@ -223,6 +223,9 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
     return 1;
 }
 
+static SRWLOCK edge_mu = SRWLOCK_INIT;
+#define EDGE_LOCK() AcquireSRWLockExclusive(&edge_mu)
+#define EDGE_UNLOCK() ReleaseSRWLockExclusive(&edge_mu)
 #include "window_keys.h"
 
 static uint64_t edge_time_ns(void) {
@@ -263,7 +266,7 @@ static LRESULT CALLBACK key_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
     const WPARAM others = MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2;
     int down, button = button_message(msg, wp, &down);
     if (msg == WM_KILLFOCUS || msg == WM_NCDESTROY) {
-        edge_count = 0;
+        drop_edges();
         if (edge_mode) edge_mode = 2;
         if (msg == WM_NCDESTROY) {
             RemoveWindowSubclass(hwnd, key_proc, id);
@@ -302,11 +305,11 @@ int32_t planck_gui_keys_enable(uint64_t host, int32_t mode) {
             if (GetCapture() == key_owner && GetKeyState(VK_LBUTTON) >= 0) ReleaseCapture();
         }
         key_owner = NULL;
-        edge_count = 0;
+        drop_edges();
         if (hwnd && SetWindowSubclass(hwnd, key_proc, 2, 0)) key_owner = hwnd;
     }
     if (!key_owner) mode = 0;
-    if (!mode) edge_count = 0;
+    if (!mode) drop_edges();
     edge_mode = mode;
     key_host = host;
     return asked <= 0 || mode == asked;
@@ -324,3 +327,5 @@ int32_t planck_gui_buttons_down(uint64_t host) {
     }
     return held;
 }
+
+#include "syskeys_win.h"
