@@ -1,0 +1,159 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+// Pure mapping-editor regressions. No native controller or worker required.
+namespace planck.ui_app
+
+priv fn mapping_send(mut app: DesktopApp, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = desktop_on(mut app, move msg, move cmds)
+}
+
+test "mapping selects connected IDs and preserves preview and rumble" {
+    let app = DesktopApp.demo()
+    let preview = app.ui.gamepad_state
+    app.ui.gamepads.push(GamepadInfo {
+        id: "pad-1", name: "Second controller", slot: 1, connected: true,
+    })
+    app.ui.gamepads.push(GamepadInfo {
+        id: "offline", name: "Disconnected", slot: 2, connected: false,
+    })
+    mapping_send(mut app, .SelectMappingPad("pad-1"))
+    assert app.ui.pad_mapping.pad_id == "pad-1"
+    mapping_send(mut app, .SelectMappingPad("offline"))
+    assert app.ui.pad_mapping.pad_id == "pad-1"
+    mapping_send(mut app, .SelectMappingPad("missing"))
+    assert app.ui.pad_mapping.pad_id == "pad-1"
+    mapping_send(mut app, .TestGamepadRumble("pad-1"))
+    assert app.backend.rumble_calls == 1u64
+    assert app.ui.gamepad_state == preview
+    assert app.ui.take_pad_mapping() is .None
+}
+
+test "mapping targets wrap and unmap drains exactly once" {
+    let app = DesktopApp.demo()
+    mapping_send(mut app, .SelectMappingPad("pad-0"))
+    mapping_send(mut app, .StepMappingTarget(-1))
+    assert app.ui.pad_mapping.target == 20u64
+    mapping_send(mut app, .StepMappingTarget(1))
+    assert app.ui.pad_mapping.target == 0u64
+    mapping_send(mut app, .StepMappingTarget(1))
+    mapping_send(mut app, .UnmapMappingButton)
+    mapping_send(mut app, .LearnMappingButton)
+    mapping_send(mut app, .StepMappingTarget(1))
+    assert app.ui.pad_mapping.target == 1u64
+    match app.ui.take_pad_mapping() {
+        .Some(intent) => {
+            assert intent.action is .Unmap
+            assert intent.pad_id == "pad-0"
+            assert intent.target == "b"
+            assert intent.text == ""
+        }
+        .None => assert false
+    }
+    assert app.ui.take_pad_mapping() is .None
+    assert app.ui.pad_mapping.busy
+    mapping_send(mut app, .PadMappingFinished { serial: 1u64, error: "" })
+    assert !app.ui.pad_mapping.busy
+    assert app.ui.pad_mapping.note == "Unmapped B."
+}
+
+test "learn cancellation supersedes stale completion and survives disconnect" {
+    let app = DesktopApp.demo()
+    mapping_send(mut app, .SelectMappingPad("pad-0"))
+    mapping_send(mut app, .LearnMappingButton)
+    match app.ui.take_pad_mapping() {
+        .Some(intent) => {
+            assert intent.action is .Learn
+            assert intent.target == "a"
+            assert intent.serial == 1u64
+        }
+        .None => assert false
+    }
+    app.ui.gamepads.clear()
+    mapping_send(mut app, .CancelMappingLearn)
+    match app.ui.take_pad_mapping() {
+        .Some(intent) => {
+            assert intent.action is .CancelLearn
+            assert intent.cancel_serial == 1u64
+            assert intent.serial == 2u64
+            assert intent.pad_id == "pad-0"
+        }
+        .None => assert false
+    }
+    mapping_send(mut app, .PadMappingFinished { serial: 1u64, error: "" })
+    assert app.ui.pad_mapping.busy
+    mapping_send(mut app, .PadMappingFinished { serial: 2u64, error: "" })
+    assert !app.ui.pad_mapping.busy
+    assert app.ui.pad_mapping.note == "Learning cancelled."
+    mapping_send(mut app, .UnmapMappingButton)
+    assert app.ui.take_pad_mapping() is .None
+    assert !app.ui.pad_mapping.error.is_empty()
+}
+
+test "leaving Gamepad withdraws undrained learn and cancels drained learn" {
+    let app = DesktopApp.demo()
+    mapping_send(mut app, .Nav(.Settings))
+    mapping_send(mut app, .SelectSettingsTab(.Gamepad))
+    mapping_send(mut app, .SelectMappingPad("pad-0"))
+    mapping_send(mut app, .LearnMappingButton)
+    mapping_send(mut app, .SelectSettingsTab(.Audio))
+    assert app.ui.take_pad_mapping() is .None
+    assert !app.ui.pad_mapping.busy
+    mapping_send(mut app, .SelectSettingsTab(.Gamepad))
+    mapping_send(mut app, .LearnMappingButton)
+    assert app.ui.take_pad_mapping() is .Some(_)
+    mapping_send(mut app, .Nav(.Hosts))
+    match app.ui.take_pad_mapping() {
+        .Some(intent) => assert intent.action is .CancelLearn
+        .None => assert false
+    }
+}
+
+test "mapping reset requires confirmation and can be abandoned" {
+    let app = DesktopApp.demo()
+    mapping_send(mut app, .SelectMappingPad("pad-0"))
+    mapping_send(mut app, .ConfirmMappingReset(true))
+    assert app.ui.take_pad_mapping() is .None
+    mapping_send(mut app, .ConfirmMappingReset(false))
+    assert app.ui.pad_mapping.confirm_reset
+    mapping_send(mut app, .ConfirmMappingReset(false))
+    assert !app.ui.pad_mapping.confirm_reset
+    assert app.ui.take_pad_mapping() is .None
+    mapping_send(mut app, .ConfirmMappingReset(false))
+    mapping_send(mut app, .ConfirmMappingReset(true))
+    match app.ui.take_pad_mapping() {
+        .Some(intent) => assert intent.action is .Reset
+        .None => assert false
+    }
+    mapping_send(mut app, .PadMappingFinished { serial: 1u64, error: "" })
+    assert app.ui.pad_mapping.note == "Restored the default mapping."
+}
+
+test "SDL import rejects malformed text and retains failed drafts for retry" {
+    let app = DesktopApp.demo()
+    let line = "030000005e0400008e02000000000000,Example,a:b0,b:b1,"
+    mapping_send(mut app, .SelectMappingPad("pad-0"))
+    for bad in ["", "not SDL", "bad,Pad,a:b0,", "$line\n$line"] {
+        mapping_send(mut app, .MappingTextChanged(bad.clone()))
+        mapping_send(mut app, .ImportMappingText)
+        assert !app.ui.pad_mapping.error.is_empty()
+        assert app.ui.take_pad_mapping() is .None
+    }
+    mapping_send(mut app, .MappingTextChanged(line.clone()))
+    mapping_send(mut app, .ImportMappingText)
+    match app.ui.take_pad_mapping() {
+        .Some(intent) => {
+            assert intent.action is .ImportSDL
+            assert intent.text == line
+            assert intent.target == ""
+        }
+        .None => assert false
+    }
+    mapping_send(mut app, .PadMappingFinished { serial: 1u64, error: "Unsupported binding" })
+    assert app.ui.pad_mapping.error == "Unsupported binding"
+    assert app.ui.pad_mapping.draft == line
+    mapping_send(mut app, .ImportMappingText)
+    assert app.ui.take_pad_mapping() is .Some(_)
+    mapping_send(mut app, .PadMappingFinished { serial: 2u64, error: "" })
+    assert app.ui.pad_mapping.draft == ""
+    assert app.ui.pad_mapping.note == "Imported the SDL mapping."
+}

@@ -1,0 +1,132 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv fn choose_monitor(mut app: LiveApp, id: str) {
+    let _ = live_on(mut app, .SelectStreamDisplay(id.clone()), ui.Cmds.new<planck.ui_app.Msg>())
+}
+
+test "stream menu uses the live host and retains the stream on rejection" {
+    let app = LiveApp.from_backend(LiveBackend {})
+    app.ui.displays = [planck.ui_app.DisplayInfo { id: "local" }]
+    choose_monitor(mut app, "local")
+    assert app.ui.toast.is_error && app.ui.active_display_id.is_empty()
+    app.backend.video_started_ns = 1u64
+    app.backend.video_host_id = "studio"
+    app.ui.screen = .Stream
+    app.ui.telemetry.connected = true
+    let caps = planck.defaults.HostCapabilities { displays: [
+        planck.defaults.HostDisplay { id: "A", primary: true },
+        planck.defaults.HostDisplay { id: "B", name: "Desk" },
+    ] }
+    let profile = planck.defaults.ResolvedProfile { capture_display: "B" }
+    install_displays(mut app, planck.session.DisplaySelection.new(.Some(caps), .Some(profile), true))
+    assert app.ui.stream_displays.len() == 2u64 && app.ui.active_display_id == "B"
+    let _ = live_on(mut app, .SetStreamMenuSub(.Displays), ui.Cmds.new<planck.ui_app.Msg>())
+    choose_monitor(mut app, "local")
+    assert app.ui.toast.message == "Unknown host display"
+    assert app.ui.screen is .Stream && app.ui.telemetry.connected
+    assert app.ui.stream_menu_sub is .Displays && app.ui.active_display_id == "B"
+    assert !app.backend.disconnect_video && app.backend.video_dial.is_none()
+    choose_monitor(mut app, "A")
+    assert app.ui.active_display_id == "B" && app.ui.stream_menu_sub is .Main
+    let _ = live_on(mut app, .Disconnect, ui.Cmds.new<planck.ui_app.Msg>())
+    choose_monitor(mut app, "B")
+    assert app.ui.toast.message == "No active session"
+    install_displays(mut app, planck.session.DisplaySelection {})
+    assert app.ui.stream_displays.is_empty() && app.ui.active_display_id.is_empty()
+    assert app.ui.displays[0].id == "local"
+}
+
+test "a Mac viewer without a matching capture display sends only the window size" {
+    let other = planck.ui_app.DisplayInfo {
+        width: 3024, height: 1964, refresh_hz: 60, primary: false,
+    }
+    let main = planck.ui_app.DisplayInfo {
+        width: 3024, height: 1964, refresh_hz: 120, primary: true, hdr_capable: true,
+    }
+    assert window_monitor(3024, 1964, 2.0, true, [], true) == planck.defaults.ClientDisplay {}
+    assert window_monitor(3024, 1964, 2.0, true, [other.clone()], true) == planck.defaults.ClientDisplay {}
+    let exact = window_monitor(3024, 1964, 2.0, true, [other, main], true)
+    assert exact.width_px == 3024 && exact.scale == 2.0 && exact.hdr
+    assert exact.max_hz == 120 && exact.min_hz == 24
+}
+
+test "same-size secondary screens cannot supply each other's refresh rate or HDR" {
+    let slow = planck.ui_app.DisplayInfo {
+        id: "A", width: 2560, height: 1440, refresh_hz: 60, primary: false,
+    }
+    let fast = planck.ui_app.DisplayInfo {
+        id: "B", width: 2560, height: 1440, refresh_hz: 120, primary: false, hdr_capable: true,
+    }
+    for darwin in [true, false] {
+        let a = window_monitor(2560, 1440, 1.0, false, [slow.clone(), fast.clone()], darwin)
+        let b = window_monitor(2560, 1440, 1.0, false, [fast.clone(), slow.clone()], darwin)
+        assert a == planck.defaults.ClientDisplay {} && b == a
+        let one = window_monitor(2560, 1440, 1.0, false, [fast.clone()], darwin)
+        assert one.max_hz == 120 && one.hdr
+    }
+}
+
+test "a busy control queue retries an unchanged window and coalesces later sizes" {
+    let r = ViewResizer {}
+    let d = planck.defaults.ClientDisplay { view_width_px: 1280, view_height_px: 720 }
+    assert r.ready(d, false, 1)
+    r.retry(1)
+    assert !r.ready(d, false, 100_000_000)
+    assert r.ready(d, false, 100_000_001)
+    r.retry(100_000_001)
+    d.view_width_px = 1340
+    assert !r.ready(d, false, 200_000_001)
+    assert r.ready(d, false, 500_000_001)
+    assert !r.ready(d, false, 700_000_001)
+}
+
+test "window drag settles once after 300 ms and fullscreen supersedes pending sizes" {
+    let r = ViewResizer {}
+    let d = planck.defaults.ClientDisplay { view_width_px: 1280, view_height_px: 720 }
+    assert r.ready(d, false, 1)
+    d.view_width_px = 1300
+    assert !r.ready(d, false, 2)
+    d.view_width_px = 1360
+    assert !r.ready(d, false, 200_000_000)
+    assert !r.ready(d, false, 499_999_999)
+    assert r.ready(d, false, 500_000_000)
+    assert !r.ready(d, false, 500_000_001)
+    d.max_hz = 120
+    assert !r.ready(d, false, 501_000_000)
+    d.view_width_px = 1920
+    assert r.ready(d, true, 502_000_000)
+    assert !r.ready(d, true, 903_000_000)
+    assert !r.ready(planck.defaults.ClientDisplay {}, true, 904_000_000)
+}
+
+test "Windows uses the window device for HDR and the current mode for same-size monitor moves" {
+    let local: Vec<planck.ui_app.DisplayInfo> = [
+        planck.ui_app.DisplayInfo { id: "A", width: 2560, height: 1440, refresh_hz: 60, hdr_capable: true },
+        planck.ui_app.DisplayInfo { id: "B", width: 2560, height: 1440, refresh_hz: 60 },
+    ]
+    let viewport = ui.Size { w: 800.0, h: 480.0 }
+    let a = with_viewport(windows_monitor("A", 2560, 1440, 96, 60, local), viewport, 1.5)
+    let b = with_viewport(windows_monitor("B", 2560, 1440, 144, 144, local), viewport, 1.5)
+    assert a.hdr && !b.hdr && a.scale == 1.0 && b.scale == 1.5
+    assert b.width_px == 2560 && b.height_px == 1440 && b.min_hz == 144 && b.max_hz == 144
+    assert a.view_width_px == 1200 && a.view_height_px == 720
+    assert b.view_width_px == a.view_width_px && b.view_height_px == a.view_height_px
+    let r = ViewResizer {}
+    assert r.ready(a, false, 1)
+    assert !r.ready(b, false, 100_000_001)
+    assert !r.ready(b, false, 400_000_000)
+    assert r.ready(b, false, 400_000_001)
+    assert !r.ready(b, false, 500_000_001)
+    let wire = planck.session.resize_display_of(b)
+    assert wire.scale_milli == 1500 && wire.max_hz == 144 && !wire.hdr
+}
+
+test "Windows sends only the viewport when the monitor identity is missing or ambiguous" {
+    let hdr = planck.ui_app.DisplayInfo { id: "A", hdr_capable: true }
+    let unknown = windows_monitor("B", 3840, 2160, 144, 120, [hdr.clone()])
+    let duplicate = windows_monitor("A", 3840, 2160, 144, 120, [hdr.clone(), hdr])
+    assert duplicate == planck.defaults.ClientDisplay {} && unknown == duplicate
+    let offer = with_viewport(unknown, ui.Size { w: 640.0, h: 360.0 }, 2.0)
+    assert offer == planck.defaults.ClientDisplay { view_width_px: 1280, view_height_px: 720 }
+}

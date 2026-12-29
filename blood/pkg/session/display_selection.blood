@@ -1,0 +1,111 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// Returns the host's advertised `HostCapabilities` from the session handshake, if any.
+pub fn Client.host_capabilities(c: Client) -> Option<planck.defaults.HostCapabilities> {
+    match try parse_host_caps(c.session.peer_caps.view_of()) {
+        .Ok(caps) => caps,
+        .Err(_) => .None,
+    }
+}
+
+/// The active display follows the applied profile. A write alone cannot confirm a switch.
+pub struct DisplaySelection {
+    pub displays: Vec<planck.defaults.HostDisplay> = [],
+    pub active: str = "",
+    enabled: bool = false,
+    pinned: str = "",
+    pending: Option<str> = .None,
+    // The host can still apply this request after the user picks another
+    // display. Only a matching profile can confirm that it took effect.
+    sent: str = "",
+}
+
+fn DisplaySelection.knows(s: DisplaySelection, id: str) -> bool {
+    for d in s.displays {
+        if d.id == id { return true }
+    }
+    false
+}
+
+pub fn DisplaySelection.observe(mut s: DisplaySelection, profile: Option<planck.defaults.ResolvedProfile>) -> bool {
+    if profile is .Some(p) && !p.virtual_display {
+        if s.active == p.capture_display { return false }
+        s.active = p.capture_display.clone()
+        if s.active == s.sent { s.sent = "" }
+        return true
+    }
+    if s.active.is_empty() { return false }
+    s.active = ""
+    true
+}
+
+pub fn DisplaySelection.new(
+    caps: Option<planck.defaults.HostCapabilities>, profile: Option<planck.defaults.ResolvedProfile>,
+    enabled: bool,
+) -> DisplaySelection {
+    let s = DisplaySelection { enabled }
+    if caps is .Some(host) {
+        s.pinned = host.pinned_display.clone()
+        for d in host.displays {
+            if d.id.is_empty() || d.id.len() > planck.wire.MAX_STRING || s.knows(d.id) { continue }
+            s.displays.push(d.clone())
+        }
+    }
+    let _ = s.observe(profile)
+    move s
+}
+
+pub fn DisplaySelection.request(mut s: DisplaySelection, id: str) -> Option<str> {
+    if s.displays.is_empty() { return .Some("No host displays available") }
+    if !s.knows(id) { return .Some("Unknown host display") }
+    // An unsent change can be canceled locally. A request already on the
+    // control stream needs a second message to switch back.
+    if id == s.active && (s.sent.is_empty() || s.sent == id) {
+        s.pending = .None
+        return .None
+    }
+    if !s.enabled { return .Some("This host cannot switch displays") }
+    if !s.pinned.is_empty() && id != s.pinned { return .Some("The host pins another display") }
+    s.pending = .Some(id.clone())
+    .None
+}
+
+fn DisplaySelection.pending_control(s: DisplaySelection) -> Option<planck.wire.Message> {
+    let .Some(id) = s.pending else { return .None }
+    .Some(.SwitchDisplay(planck.wire.SwitchDisplay { display_id: id.clone() }))
+}
+
+fn DisplaySelection.finish_control(
+    mut s: DisplaySelection, move result: Result<bool, planck.transport.Error>,
+) fails { SessionError } {
+    match move result {
+        .Ok(false) => return
+        .Ok(true) => { if s.pending.take() is .Some(id) { s.sent = move id } }
+        .Err(e) => {
+            // The write may have accepted a prefix. Never replay it.
+            s.pending = .None
+            fail err_from_transport(e)
+        }
+    }
+}
+
+pub fn Client.display_selection(c: Client) -> DisplaySelection {
+    DisplaySelection.new(c.host_capabilities(), c.profile, c.session.peer_has_feature(planck.wire.FEATURE_SWITCH_DISPLAY))
+}
+
+/// Consume each host rejection once, even when two attempts fail for the same reason.
+pub fn Client.take_display_warning(mut c: Client) -> Option<str> {
+    c.events.display_warning.take()
+}
+
+pub fn Client.flush_display(mut c: Client, mut selection: DisplaySelection) needs {
+    planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} fails { SessionError } {
+    let .Some(msg) = selection.pending_control() else { return }
+    if !c.session.peer_has_feature(planck.wire.FEATURE_SWITCH_DISPLAY) {
+        selection.pending = .None
+        fail err(.Unsupported, "This host cannot switch displays")
+    }
+    selection.finish_control(try c.session.queue_client_control(msg))?
+}
