@@ -80,6 +80,54 @@ Both directions authenticate via mTLS QUIC + PIN, negotiate `ResolvedProfile` JS
 
 ## Linux to Windows over Tailscale
 
+### Frame pacing and live statistics, 2026-12-29
+
+The [paired run](blood-port-baseline.md#repeat-the-paired-run) used Go
+`4b022cd` and the Blood 0.0.22 release builds for the frame pacing change
+on top of `f86214e`. Both Windows clients discovered the same moving X11
+display on Linux by name. All six sessions used Tailscale direct, HEVC
+1080p60, 8-bit 4:2:0, one slice, 1,152-byte datagrams, 20,000 kbps start
+and cap, and adaptive parity of 5%, 25% and 30% for normal, key and
+critical frames. The Linux VA-API adapter matched. D3D11 didn't report the
+Windows decoder adapter. Blood reported a wired 1 Gbps link where Go
+reported an unknown speed. Both used default uncalibrated Tailscale pacing.
+
+Each column gives the median of three 12-second sessions. The clients
+sampled RTT every 100 ms. Capture through encode includes X11 acquisition
+and conversion. The last video timestamp is decoder completion. Physical
+display latency and scanout remain unmeasured.
+
+| Metric | Go | Blood |
+|---|---:|---:|
+| Decoded frames per elapsed second | 59.04 | 59.45 |
+| Video payload, Mbps | 23.55 | 24.31 |
+| Capture through encode p50, ms | 6.91 | 9.88 |
+| Decode p50, ms | 0.36 | 0.51 |
+| Estimated capture through decode p50 / p95, ms | 15.96 / 28.10 | 16.15 / 26.29 |
+| RTT p50, ms | 8.97 | 14.76 |
+| Host / client CPU, % of one core | 11.71 / 7.27 | 9.52 / 6.97 |
+| Host peak RSS / client peak working set, MiB | 92.92 / 62.55 | 74.35 / 55.93 |
+| Host ready with temporary in-memory config, ms | 119.42 | 126.56 |
+| Host / client warm `-version` launch, ms | 3.79 / 34.91 | 6.27 / 30.36 |
+| Host / client executable, bytes | 27,698,990 / 39,423,488 | 2,980,968 / 3,926,528 |
+
+Go decoded 710, 493 and 723 pictures. Its second run had a 2.50-second
+gap, two lost frames and 13 dropped frames. Blood decoded 714, 719 and
+705 pictures with no reported losses or drops. Its last run still had 13
+gaps over 33.33 ms. The client trace counts and payload rates matched
+the summaries. Neither client reported partial frames or sink errors.
+Both exceeded the requested bitrate. Blood still spent longer in capture
+through encode and in decode. Three pairs with changing RTT and one long
+stall don't establish latency parity.
+
+With normal disk-backed configs, earlier cold starts exceeded 25 seconds
+for Go and 150 seconds for Blood during heavy filesystem contention.
+No stream timings came from those attempts. The host-ready figures above
+include fresh identity creation on tmpfs, so they can't predict cold
+startup on disk.
+
+### Earlier run with Blood `0e5cd2b`
+
 On 2026-12-29, Go delivered **59.26 decoded fps** and Blood **58.26**
 across the same 1080p60 workload. Median delay through decode was 18.18 ms
 for Go and 19.68 ms for Blood. The largest timing gap within the video pipeline was the
@@ -88,8 +136,10 @@ host's capture-to-encode interval. Blood took 4.48 ms longer at p50 and
 and VA-API submission path together first. The timer covers that whole
 interval, so these runs can't isolate the encoder itself.
 
-[Repeat the runs](blood-port-baseline.md#repeat-the-paired-run) with Go
-`4b022cd` and Blood `0e5cd2b` in release mode. Each host paired with its
+This earlier set used Go `4b022cd` and Blood `0e5cd2b` in release mode.
+The [original instructions](https://github.com/ramarivera/planck/blob/f86214e/docs/perf/blood-port-baseline.md#repeat-the-paired-run)
+used the host's Tailscale IPv4 address with `-connect` and disk-backed
+configs. Each host paired with its
 own Windows client over a direct Tailscale route. The Linux machine
 arch-cachy encoded with VA-API on the Radeon 8060S. Zeph ran Windows 11
 build 26300 on a Ryzen 9 7940HS with Radeon 780M and RTX 4090 Laptop
@@ -103,7 +153,7 @@ driver or ran the built-in `-synth` generator. Clients decoded headlessly.
 Delay runs from the host capture timestamp to client decoder return, with
 clock offset correction. It excludes screen presentation and scanout.
 
-### Streaming results
+#### Streaming results
 
 Each pair ran three 12-second sessions. The table shows medians of the
 three per-session values, including medians of each reported percentile.
@@ -142,7 +192,7 @@ frames, sink errors, audio or microphone packets and input events.
 Network conditions varied, and both pairs' p99 delay ranges overlapped.
 Three runs per pair don't establish a repeatable tail latency advantage.
 
-### Resource use and startup
+#### Resource use and startup
 
 | Metric | Go | Blood | Blood minus Go |
 |---|---:|---:|---:|

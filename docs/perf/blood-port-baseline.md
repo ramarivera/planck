@@ -83,8 +83,8 @@ mkdir ($root | path join k65-perf)
 flock ($root | path join k65-linux.lock) systemd-run --user --scope -p MemoryMax=6G env BLOOD_JOBS=2 bash
 ```
 
-Build Go from `4b022cd` using Go 1.27.4 and Blood from `0e5cd2b` using
-Blood 0.0.22. Use separate clean source trees and install the executables in
+Build Go from `4b022cd` using Go 1.27.4 and the Blood revision under test
+using Blood 0.0.22. Use separate clean source trees and install the executables in
 the directories below. The host can cross-compile the Go client. Copy that
 executable to the Windows directory before running it.
 
@@ -138,48 +138,85 @@ gst-launch-1.0 -q videotestsrc is-live=true pattern=smpte horizontal-speed=4 \
 gpid=$!
 ```
 
-Check that the bars are moving on `:195` before starting.
-Use a new private six-digit pairing PIN and empty config directories for
-each run. Set `kind` to `go` or `blood` at both ends. On Windows set
-`$addr` to the host's Tailscale IPv4 address and `$pin` to the same PIN.
-Wait for `host.ready` in the host config directory before launching the client.
+Check that the bars are moving on `:195` before starting. Use a fresh
+six-digit PIN, a unique host name and empty config directories per run.
+Use the same `kind`, `tag` and private PIN at both ends. Select the host
+by its discovery name. Passing a MagicDNS hostname directly to `-connect`
+can make the Go client request LAN pacing and parity over a Tailscale
+connection. Checking only the path name won't catch that difference.
 
 ```bash
 kind=go
+tag="test-$(mcookie)"
 addr=$(tailscale ip -4)
 cfg=$(mktemp -d "$work/host.XXXXXX")
 read -rs -p 'Pairing PIN ' pin
 extra=()
 if [[ $kind == blood ]]; then extra=(-file-transfer=false); fi
-"$bin/$kind-host" -listen "$addr:41951" -media-port 41952 -discovery-port 0 \
-  -no-audio -no-input -no-telemetry -clipboard off -pin "$pin" -config "$cfg" \
+printf 'Discovery name %s\n' "$tag"
+bwrap --bind / / --dev-bind /dev /dev --tmpfs "$cfg" --die-with-parent \
+  --info-fd 3 -- "$bin/$kind-host" -name "$tag" -listen "$addr:41951" \
+  -media-port 41952 -discovery-port 41955 -no-audio -no-input -no-telemetry \
+  -mic-device off -clipboard off -pin "$pin" -config "$cfg" \
   -fps 60 -codec hevc -chroma nv12 -bitrate 20000 -bitrate-mbps 20 \
-  -slices 1 -vdd off "${extra[@]}" >"$cfg/host.log" 2>&1 &
-hpid=$!
+  -slices 1 -vdd off "${extra[@]}" 3>"$cfg/info" >"$cfg/host.log" 2>&1 &
+wrapper=$!
+while ! grep -q '}' "$cfg/info" 2>/dev/null; do
+  kill -0 "$wrapper" || exit 1
+  sleep 0.005
+done
+hpid=$(jq -er '."child-pid"' "$cfg/info")
+while [[ ! -f "/proc/$hpid/root$cfg/host.ready" ]]; do
+  kill -0 "$hpid" || exit 1
+  sleep 0.005
+done
 ```
+
+Only the disposable host config lives on the private tmpfs. The host log
+and process metadata remain in the outer directory. This isolates stream
+timing from slow identity writes. Measure normal disk startup separately.
+On Zeph set `$tag` to the printed name and `$pin` to the same PIN.
 
 ```powershell
 $kind = 'go'
+$addr = [Net.Dns]::GetHostAddresses('arch-cachy') |
+  Where-Object { $_.AddressFamily -eq 'InterNetwork' -and
+    $_.GetAddressBytes()[0] -eq 100 -and ($_.GetAddressBytes()[1] -band 192) -eq 64 } |
+  Select-Object -First 1
+if (!$addr) { throw 'No Tailscale IPv4 address for the host' }
 $cfg = "$HOME\dev\agentic-scratchpads\planck\k65-perf\$([guid]::NewGuid())"
 New-Item -ItemType Directory -Force $cfg | Out-Null
 $env:PLANCK_TRACE_CLIENT = "$cfg\client.csv"
-& "$bin\$kind-client.exe" -headless -json -connect "${addr}:41951" -pin $pin `
+& "$bin\$kind-client.exe" -headless -json -discover $tag -path-mode tailscale `
+  -discovery-addrs "$($addr.IPAddressToString):41955" -pin $pin `
   -res 1920x1080 -fps 60 -codec hevc -chroma nv12 -bitrate 20000 -bitrate-mbps 20 `
   -slices 1 -vdd off -no-audio -duration 12s -config $cfg > "$cfg\summary.json"
+if ($LASTEXITCODE) { throw "Client exited $LASTEXITCODE" }
 ```
 
 After each client exits, stop its host with `kill -TERM "$hpid"` and
-`wait "$hpid"`. After the last run stop the generator and Xvfb with
+`wait "$wrapper"`. After the last run stop the generator and Xvfb with
 `kill "$gpid" "$xpid"`. Keep raw logs, configs and JSON private.
 
-Use the client JSON for frame counters and latency percentiles. Use the same
-denominator for both clients and sum the trace's compressed frame sizes.
-Go computes its JSON bitrate from submitted video bytes. Blood counts
-received media datagrams, which include transport overhead.
+Check the negotiated profile on every run. Compare trace bytes to the
+client's payload rate and use the entire session duration for throughput.
+Earlier Blood builds counted transport overhead in their JSON bitrate.
 
 ```powershell
 $s = Get-Content "$cfg\summary.json" -Raw | ConvertFrom-Json
-$bytes = (Import-Csv "$cfg\client.csv" | Measure-Object bytes -Sum).Sum
+$p = $s.profile
+if ($s.path_kind -ne 'tailscale-direct' -or $p.route -ne 2 -or
+    $p.maxDatagram -ne 1152 -or $p.codec -ne 2 -or $p.bitDepth -ne 8 -or
+    $p.chroma444 -or $p.slices -ne 1 -or $p.width -ne 1920 -or
+    $p.height -ne 1080 -or $p.fps -ne 60 -or !$p.vsync -or
+    $p.bitrateKbps -ne 20000 -or $p.maxBitrateKbps -ne 20000 -or
+    !$p.fec.adaptive -or $p.fec.minParityPercent -ne 5 -or
+    $p.fec.keyframeParityPercent -ne 25 -or $p.fec.criticalParityPercent -ne 30) {
+    throw 'Negotiated profile differs'
+}
+$trace = Import-Csv "$cfg\client.csv" | Measure-Object bytes -Sum
+if ($trace.Count -ne $s.frames_decoded) { throw 'Check non-picture submissions' }
+$bytes = $trace.Sum
 $s.frames_decoded / $s.duration_s
 8 * $bytes / 1e6 / $s.duration_s
 $s | Select-Object encode_ms, decode_ms, e2e_ms, frames_lost, frames_dropped
