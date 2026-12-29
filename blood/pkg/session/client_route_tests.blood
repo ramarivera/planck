@@ -77,6 +77,66 @@ priv fn two_routes(
     2u64
 }
 
+@derive(Copy)
+priv struct Ride {
+    hidden: u64 = 0u64,
+    shown: u64 = 0u64,
+    moved_ns: u64 = 0u64,
+    went_on: bool = true,
+    ended: bool = false,
+}
+
+priv fn Client.ride_two_routes(
+    mut c: Client, quiet: std.tasks.CancelSource, finish: std.tasks.CancelSource,
+) -> Ride needs {
+    planck.gamepad.EvdevSys, std.sys.Fs, planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} fails { SessionError } {
+    let r = Ride {}
+    let start = planck.transport_core.mono_ns()
+    while planck.transport_core.mono_ns() - start < 300u64 * MS {
+        if !c.pump_once(2u64)? { r.went_on = false }
+        if c.reconnecting() { r.hidden += 1u64 }
+    }
+    quiet.cancel()
+    let dark = planck.transport_core.mono_ns()
+    while c.route_switches() == 0u64 && planck.transport_core.mono_ns() - dark < 5_000u64 * MS {
+        if !c.pump_once(2u64)? { r.went_on = false; break }
+        if c.reconnecting() { r.shown += 1u64 }
+    }
+    r.moved_ns = planck.transport_core.mono_ns() - dark
+    // The new session is live: it hears the host for longer than a stall.
+    let live = planck.transport_core.mono_ns()
+    while planck.transport_core.mono_ns() - live < 500u64 * MS {
+        if !c.pump_once(2u64)? || c.reconnecting() || c.route_switches() != 1u64 { r.went_on = false }
+    }
+    finish.cancel()
+    let end = planck.transport_core.mono_ns()
+    while planck.transport_core.mono_ns() - end < 2_000u64 * MS {
+        if !c.pump_once(2u64)? { r.ended = true; break }
+    }
+    r
+}
+
+priv fn ride_routes(
+    routes: RouteWorker, addr: std.sys.SocketAddr, cfg: ClientConfig,
+    quiet: std.tasks.CancelSource, finish: std.tasks.CancelSource,
+) -> Ride needs {
+    planck.linkinfo.RouteSys, planck.gamepad.EvdevSys, std.sys.Fs, std.sys.Env, std.sys.Random,
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+    planck.win.Native, planck.capture_win.Native,
+} fails { SessionError } {
+    let client = Client.connect(addr, cfg)?
+    client.attach_routes(routes, RouteTarget { addr: .Some(addr) }, planck.defaults.UserOverrides {},
+        RouteOptions { stall_timeout_ns: 300u64 * MS })
+    let ride = try client.ride_two_routes(quiet, finish)
+    client.close()
+    ride?
+}
+
 test "a stream whose route goes silent moves to a new session, and ends when the host says so" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
@@ -99,49 +159,17 @@ test "a stream whose route goes silent moves to a new session, and ends when the
             host_policy: planck.quic_mtls.HostPolicy.pinned(host.fingerprint()),
             calibrate: .Network, no_audio: true, handshake_timeout_ms: 5_000u64,
         }
-        let hidden = 0u64
-        let shown = 0u64
-        let moved_ns = 0u64
-        let went_on = true
-        let ended = false
-        let served = scope {
+        let (served, ride) = scope {
             let serving = fork { try two_routes(host, ports, quiet, finish) }
             errdefer { let _ = serving.join_ok() }
             let addr = std.sys.SocketAddr.localhost(ports.recv()?)
-            routes.with_worker() {
-                let client = Client.connect(addr, cfg)?
-                client.attach_routes(routes, RouteTarget { addr: .Some(addr) }, planck.defaults.UserOverrides {},
-                    RouteOptions { stall_timeout_ns: 300u64 * MS })
-                let start = planck.transport_core.mono_ns()
-                while planck.transport_core.mono_ns() - start < 300u64 * MS {
-                    if !client.pump_once(2u64)? { went_on = false }
-                    if client.reconnecting() { hidden += 1u64 }
-                }
-                quiet.cancel()
-                let dark = planck.transport_core.mono_ns()
-                while client.route_switches() == 0u64 && planck.transport_core.mono_ns() - dark < 5_000u64 * MS {
-                    if !client.pump_once(2u64)? { went_on = false; break }
-                    if client.reconnecting() { shown += 1u64 }
-                }
-                moved_ns = planck.transport_core.mono_ns() - dark
-                // The new session is live: it hears the host for longer than a stall.
-                let live = planck.transport_core.mono_ns()
-                while planck.transport_core.mono_ns() - live < 500u64 * MS {
-                    if !client.pump_once(2u64)? { went_on = false }
-                    if client.reconnecting() || client.route_switches() != 1u64 { went_on = false }
-                }
-                finish.cancel()
-                let end = planck.transport_core.mono_ns()
-                while planck.transport_core.mono_ns() - end < 2_000u64 * MS {
-                    if !client.pump_once(2u64)? { ended = true; break }
-                }
-                client.close()
-            }
-            serving.join_ok()
+            let ride = routes.with_worker() { try ride_routes(routes, addr, cfg, quiet, finish) }
+            (serving.join_ok(), move ride)
         }
         assert served is .Ok(n) && n == 2u64
-        assert hidden == 0u64 && shown > 0u64 && went_on
-        assert moved_ns >= 250u64 * MS && moved_ns < 4_000u64 * MS
-        assert ended
+        let ride = ride?
+        assert ride.hidden == 0u64 && ride.shown > 0u64 && ride.went_on
+        assert ride.moved_ns >= 250u64 * MS && ride.moved_ns < 4_000u64 * MS
+        assert ride.ended
     }
 }
