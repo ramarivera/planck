@@ -441,8 +441,8 @@ static IP_ADAPTER_ADDRESSES *fetch_adapters(uint32_t *win32_err_out, uint8_t *er
     return NULL;
 }
 
-int32_t planck_winio_link_probe_index(
-    uint32_t if_index, planck_winio_link_info_t *info_out,
+static int32_t probe_index_for_family(
+    uint32_t if_index, int family, planck_winio_link_info_t *info_out,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {
         *win32_err_out = 0;
@@ -456,7 +456,8 @@ int32_t planck_winio_link_probe_index(
     }
     int found = 0;
     for (IP_ADAPTER_ADDRESSES *a = list; a != NULL; a = a->Next) {
-        if (a->IfIndex == if_index || a->Ipv6IfIndex == if_index) {
+        if ((family != AF_INET6 && a->IfIndex == if_index) ||
+            (family != AF_INET && a->Ipv6IfIndex == if_index)) {
             fill_link_info(info_out, a);
             found = 1;
             break;
@@ -468,6 +469,12 @@ int32_t planck_winio_link_probe_index(
         return PLANCK_WIN_ERR_NOT_FOUND;
     }
     return PLANCK_WIN_OK;
+}
+
+int32_t planck_winio_link_probe_index(
+    uint32_t if_index, planck_winio_link_info_t *info_out,
+    uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
+    return probe_index_for_family(if_index, AF_UNSPEC, info_out, win32_err_out, err_ptr, err_len);
 }
 
 int32_t planck_winio_link_list_adapters(
@@ -539,7 +546,7 @@ int32_t planck_winio_link_route_for_addr(
         pl_write_win32_err(err_ptr, err_len, "GetBestInterfaceEx", rc);
         return PLANCK_WIN_ERR_WIN32;
     }
-    return planck_winio_link_probe_index(best_idx, info_out, win32_err_out, err_ptr, err_len);
+    return probe_index_for_family(best_idx, ss.ss_family, info_out, win32_err_out, err_ptr, err_len);
 }
 
 #else /* !_WIN32 */

@@ -94,7 +94,7 @@ int32_t planck_linkinfo_route_iface(
     int32_t out_len = -1;
     int saved_err = ENOENT;
     for (IP_ADAPTER_ADDRESSES *a = list; a != NULL; a = a->Next) {
-        if (a->IfIndex != best_idx && a->Ipv6IfIndex != best_idx) {
+        if (!best_idx || (is_v6 ? a->Ipv6IfIndex : a->IfIndex) != best_idx) {
             continue;
         }
         char utf8[256];
