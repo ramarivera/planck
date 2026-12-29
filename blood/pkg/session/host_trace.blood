@@ -1,0 +1,352 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// The host's input trace: what each mouse input did to the cursor, and where the
+/// cursor moved by itself. Port of internal/session/inputtrace.go. docs/input-trace.md
+/// describes the records.
+namespace planck.session
+
+/// How far the cursor moves, on either axis, with no input of the host's to move it,
+/// before the trace calls it a jump.
+priv const JUMP_PIXELS: i32 = 2i32
+
+/// The host's trace file. It outlives sessions, as in Go.
+pub struct HostTrace {
+    tracer: planck.inputtrace.Tracer,
+    /// `-input-trace` wants it for as long as the host runs.
+    forced: bool = false,
+    /// The streaming client traces its own input.
+    asked: bool = false,
+    flushed_ns: u64 = 0u64,
+    /// What the host's log should say next.
+    note: str = "",
+}
+
+fn HostTrace.new() -> HostTrace { HostTrace { tracer: planck.inputtrace.Tracer.new(.Host) } }
+
+/// Turns the trace on or off as `forced` and `asked` want.
+fn HostTrace.apply(mut t: HostTrace, config_dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let want = t.forced || t.asked
+    if want && !t.tracer.on() {
+        match try t.tracer.enable(planck.inputtrace.dir(config_dir)) {
+            .Ok(path) => t.note = "input trace in $path"
+            .Err(e) => { t.note = "input trace: $e"; return }
+        }
+    } else if !want && t.tracer.on() {
+        if (try t.tracer.disable()) is .Err(e) { t.note = "input trace: $e" }
+        return
+    }
+    if want { t.tracer.emit_json("trace_control", "{\"forced\":${t.forced},\"client_asked\":${t.asked}}") }
+}
+
+/// Takes the client's request, and the end of its stream as a request to stop.
+/// Returns true when the session must describe itself in a trace already running.
+fn HostTrace.ask(mut t: HostTrace, on: bool, config_dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    // Without a folder there is nowhere to write one.
+    let want = on && !config_dir.is_empty()
+    let again = want && !t.asked && t.tracer.on()
+    t.asked = want
+    t.apply(config_dir)
+    again
+}
+
+/// Takes what the session recorded since the last tick, and tells it whether to record.
+/// Returns true when a trace began, so that the session describes itself.
+fn HostTrace.sync(mut t: HostTrace, mut feed: TraceFeed, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !t.tracer.on() {
+        feed.set_epoch(0u32)
+        return false
+    }
+    for line in feed.lines { t.tracer.emit_json(line.kind, line.fields) }
+    feed.lines.clear()
+    if now - t.flushed_ns >= planck.inputtrace.FLUSH_EVERY_MS.to_u64() * 1_000_000u64 {
+        t.flushed_ns = now
+        t.tracer.flush()
+    }
+    feed.set_epoch(t.tracer.epoch())
+}
+
+fn HostTrace.close(move t: HostTrace) needs { std.sys.Fs, std.sys.Clock } {
+    let HostTrace { tracer, .. } = move t
+    let _ = try tracer.disable()
+    planck.inputtrace.Tracer.close(move tracer)
+}
+
+/// The path of the trace being written, or why there is none, once per change.
+pub fn Host.take_trace_note(mut h: Host) -> str { std.mem.replace(mut h.itrace.note, "") }
+
+@derive(Copy, Eq, Show, std.Json)
+struct TracePoint { x: i32, y: i32 }
+
+@derive(Copy, Eq, Show, std.Json)
+struct TraceRect { x: i32, y: i32, w: i32, h: i32 }
+
+priv fn trace_rect(r: planck.capture_linux.CursorRect) -> TraceRect { TraceRect { x: r.x, y: r.y, w: r.w, h: r.h } }
+priv fn input_rect(r: planck.input.Rect) -> TraceRect { TraceRect { x: r.x, y: r.y, w: r.w, h: r.h } }
+
+priv fn moved(a: TracePoint, b: TracePoint) -> bool {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx > JUMP_PIXELS || dx < -JUMP_PIXELS || dy > JUMP_PIXELS || dy < -JUMP_PIXELS
+}
+
+struct TraceLine { kind: str, fields: str }
+
+/// A poll of the cursor, what the client hears of it, and what became of the report.
+struct TracedPoll {
+    state: planck.capture_linux.CursorState,
+    injects: u32 = 0u32,
+    sent: planck.wire.CursorState,
+    warped: bool,
+    act: ReportAction,
+}
+
+/// What a session records on its own thread, until HostTrace.sync writes it.
+struct TraceFeed {
+    /// The trace recording now, 0 while off.
+    epoch: u32 = 0u32,
+    /// This Linux host has an X11 cursor to read.
+    x11: bool = false,
+    lines: Vec<TraceLine> = [],
+    // Places in pending_input that came from the client, with their wire sequence.
+    seqs: Vec<(u64, u32)> = [],
+    tracker: planck.capture_linux.CursorTracker = planck.capture_linux.CursorTracker.new(),
+    // The cursor after the last injection, and how many there were.
+    after: Option<TracePoint> = .None,
+    injects: u32 = 0u32,
+    // The last poll, and the point the next is compared with.
+    last: Option<planck.capture_linux.CursorState> = .None,
+    base: Option<TracePoint> = .None,
+    polled: u32 = 0u32,
+    seen: Option<TracedPoll> = .None,
+}
+
+/// A cursor the host moved while the trace was off is no jump, so a new trace
+/// starts without any place to compare with. Returns true when one began.
+fn TraceFeed.set_epoch(mut f: TraceFeed, epoch: u32) -> bool {
+    if f.epoch == epoch { return false }
+    f.epoch = epoch
+    f.lines.clear()
+    f.seqs.clear()
+    f.after = .None
+    f.last = .None
+    f.base = .None
+    f.polled = f.injects
+    f.seen = .None
+    epoch != 0u32
+}
+
+fn TraceFeed.on(f: TraceFeed) -> bool { f.epoch != 0u32 }
+
+fn TraceFeed.read_cursor(mut f: TraceFeed) -> planck.capture_linux.CursorState needs {
+    planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native,
+} fails { SessionError } {
+    if planck.capture_win.is_windows() {
+        let s = planck.capture_win.read_cursor() catch { e => fail err(.Capture, e.detail.clone()) }
+        return windows_cursor_state(s)
+    }
+    if !f.x11 { fail err(.Capture, "cursor: not supported on this platform") }
+    f.tracker.read_x11() catch { e => fail err(.Capture, e.detail.clone()) }
+}
+
+priv fn TraceFeed.point(mut f: TraceFeed) -> Option<TracePoint> needs {
+    planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native,
+} {
+    match try f.read_cursor() { .Ok(s) => .Some(TracePoint { x: s.x, y: s.y }), .Err(_) => .None }
+}
+
+/// One mouse input from the client as the host took it.
+struct TracedInput {
+    seq: u32,
+    ev: planck.input.Event,
+    before: Option<TracePoint>,
+}
+
+/// Begins the trace of the mouse input at `index` of pending_input. Keys, and the
+/// releases the host makes by itself, are never traced.
+fn TraceFeed.begin(mut f: TraceFeed, index: u64, ev: planck.input.Event) -> Option<TracedInput> needs {
+    planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native,
+} {
+    if !f.on() || !(ev.kind is .MouseMoveAbs | .MouseMoveRel | .MouseButton | .MouseWheel) { return .None }
+    for (at, seq) in f.seqs {
+        if at == index { return .Some(TracedInput { seq, ev, before: f.point() }) }
+    }
+    .None
+}
+
+fn TraceFeed.end(
+    mut f: TraceFeed, traced: Option<TracedInput>, injected: bool, error: str, sent: [planck.input.SentMouse],
+) needs { planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native } {
+    let .Some(t) = traced else { return }
+    let after = f.point()
+    if f.after is .Some(prev) && t.before is .Some(before) && moved(prev, before) {
+        f.jump("input_gap", prev, before)
+    }
+    f.after = after
+    f.injects = f.injects.wrapping_add(1u32)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("seq", t.seq.to_u64())
+    let (dx, dy) = match t.ev.kind {
+        .MouseMoveAbs => {
+            w.field_str("type", "mouse_abs")
+            w.field_u64("x", t.ev.mouse_abs.x.to_u64())
+            w.field_u64("y", t.ev.mouse_abs.y.to_u64())
+            (0i16, 0i16)
+        }
+        .MouseMoveRel => { w.field_str("type", "mouse_rel"); (t.ev.mouse_rel.dx, t.ev.mouse_rel.dy) }
+        .MouseWheel => { w.field_str("type", "wheel"); (t.ev.wheel.dx, t.ev.wheel.dy) }
+        _ => {
+            w.field_str("type", "button")
+            w.field_str("button", match t.ev.button.button {
+                .Left => "left", .Right => "right", .Middle => "middle", .X1 => "x1", .X2 => "x2", .Unknown(_) => "unknown",
+            })
+            if t.ev.button.pressed { w.field_bool("pressed", true) }
+            (0i16, 0i16)
+        }
+    }
+    if dx != 0i16 { w.field_i64("dx", dx.to_i64()) }
+    if dy != 0i16 { w.field_i64("dy", dy.to_i64()) }
+    w.field_bool("injected", injected)
+    if !error.is_empty() { w.field_str("err", error) }
+    if !sent.is_empty() {
+        let calls: Vec<TraceSent> = []
+        for m in sent {
+            calls.push(TraceSent { flags: m.flags, dx: m.dx, dy: m.dy, mouse_data: m.mouse_data, err: m.err.clone() })
+        }
+        w.field("sent", calls)
+    }
+    if t.before is .Some(p) { w.field("before", p) }
+    if after is .Some(p) { w.field("after", p) }
+    w.end_object()
+    f.lines.push(TraceLine { kind: "host_input", fields: w.finish() })
+}
+
+/// A call the injector made, as the system took it.
+priv struct TraceSent { flags: u32, dx: i32, dy: i32, mouse_data: u32, err: str }
+
+impl std.Json for TraceSent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("flags", x.flags.to_u64())
+        w.field_i64("dx", x.dx.to_i64())
+        w.field_i64("dy", x.dy.to_i64())
+        w.field_u64("mouse_data", x.mouse_data.to_u64())
+        if !x.err.is_empty() { w.field_str("err", x.err) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(_bytes: [u8], mut at: u64) -> TraceSent fails { std.json.Bad } {
+        fail std.json.Bad { at, field: .None, expected: "nothing: written only", found: .Null }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TraceSent fails { std.json.Bad } {
+        std.Json.from_json<TraceSent>(bytes, mut at)?
+    }
+    fn absent() -> TraceSent fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "nothing: written only", found: .Null }
+    }
+}
+
+priv fn TraceFeed.jump(mut f: TraceFeed, source: str, from: TracePoint, to: TracePoint) {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("source", source)
+    w.field("from", from)
+    w.field("to", to)
+    w.field_i64("dx", (to.x - from.x).to_i64())
+    w.field_i64("dy", (to.y - from.y).to_i64())
+    w.end_object()
+    f.lines.push(TraceLine { kind: "cursor_jump", fields: w.finish() })
+}
+
+/// Traces a poll of the cursor when it changed or the report did something, and a
+/// jump where the cursor moved with no injection since the last poll.
+fn TraceFeed.poll(mut f: TraceFeed) needs { planck.capture_win.Native } {
+    let .Some(p) = f.seen.take() else { return }
+    if !f.on() { return }
+    let s = p.state
+    let m = p.sent
+    let action = match p.act {
+        .Same => "same"
+        .Emit => "emit"
+        .SendFailed => "emit_failed"
+        .HoldHide => "hold_hide"
+        .DropFlicker => "drop_flicker"
+    }
+    if f.last != .Some(s) || !(p.act is .Same) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("visible", s.visible)
+        w.field_bool("captured", s.captured)
+        w.field_i64("cursor_x", s.x.to_i64())
+        w.field_i64("cursor_y", s.y.to_i64())
+        w.field_u64("hcursor", s.handle)
+        w.field("clip_rect", trace_rect(s.clip))
+        w.field("virtual_screen", trace_rect(s.desktop))
+        w.field_bool("sent_visible", m.visible)
+        w.field_bool("sent_captured", m.captured)
+        w.field_u64("sent_x", m.x.to_u64())
+        w.field_u64("sent_y", m.y.to_u64())
+        w.field_bool("sent_has_pos", m.has_pos)
+        w.field_bool("warp_captured", p.warped)
+        w.field_str("action", action)
+        let c = planck.capture_win.cursor_context(s.x, s.y)
+        if c.window != 0u64 { w.field_u64("foreground_hwnd", c.window) }
+        if c.pid != 0u32 { w.field_u64("foreground_pid", c.pid.to_u64()) }
+        w.end_object()
+        f.lines.push(TraceLine { kind: "cursor_poll", fields: w.finish() })
+    }
+    f.last = .Some(s)
+    // The reader runs beside the stream. A reading from before the last injection,
+    // or during it, says nothing about a jump. The next one is compared instead.
+    if p.injects != f.injects { return }
+    if f.injects != f.polled {
+        f.polled = f.injects
+        f.base = f.after
+    }
+    let at = TracePoint { x: s.x, y: s.y }
+    if f.base is .Some(base) && moved(base, at) { f.jump("poll", base, at) }
+    f.base = .Some(at)
+}
+
+/// Writes what the host's coordinates mean: the display captured and the desktop
+/// absolute moves cover, with the system's own view.
+fn TraceFeed.describe(mut f: TraceFeed, video: HostVideoPipeline, path: str) needs {
+    planck.capture_linux.Native, planck.capture_win.Native, planck.capture_darwin.Native, planck.win.Native,
+} {
+    if !f.on() { return }
+    let source = "synthetic"
+    let area = (planck.input.Rect {}, planck.input.Rect {})
+    if video.params.source is .LiveDisplay { display_id: id } {
+        source = "display $id"
+        let found: Vec<planck.capture.Display> = if planck.capture_win.is_windows() {
+            planck.capture_win.displays() ?? []
+        } else if f.x11 {
+            planck.capture_linux.x11_displays() ?? []
+        } else {
+            planck.capture_darwin.displays() ?? []
+        }
+        area = input_bounds(found.view_of(), id) ?? area
+    }
+    let os = match std.os.target() { .Windows => "windows", .MacOs => "darwin", _ => "linux" }
+    let arch = match std.os.host_cpu() { .X86_64 => "amd64", .Aarch64 => "arm64" }
+    let state = try f.read_cursor()
+    let s = if state is .Ok(s) { s } else { planck.capture_linux.CursorState {} }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("platform", "$os/$arch")
+    w.field_u64("video_w", video.params.width.to_u64())
+    w.field_u64("video_h", video.params.height.to_u64())
+    w.field_u64("fps", video.params.fps.to_u64())
+    w.field_str("source", source)
+    w.field_str("path", path)
+    w.field("capture_display", input_rect(area.0))
+    w.field("input_desktop", input_rect(area.1))
+    w.field("virtual_screen", trace_rect(s.desktop))
+    w.field("clip_rect", trace_rect(s.clip))
+    if state.is_ok() { w.field("cursor", TracePoint { x: s.x, y: s.y }) }
+    w.field_i64("dpi", if state.is_ok() { planck.capture_win.cursor_context(s.x, s.y).dpi.to_i64() } else { 0i64 })
+    if state is .Err(e) { w.field_str("cursor_err", e.detail) }
+    w.end_object()
+    f.lines.push(TraceLine { kind: "host_meta", fields: w.finish() })
+}
