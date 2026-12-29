@@ -48,14 +48,31 @@ static uint64_t edge_time_ns(void) {
 // sendEvent: or a local NSEvent monitor would see them. Observe only events
 // dequeued for Planck's active key window during a streaming poll.
 static __weak NSWindow *key_owner;
-@interface PlanckApplication : NSApplication
-@end
-@implementation PlanckApplication
-- (NSEvent *)nextEventMatchingMask:(NSEventMask)mask untilDate:(NSDate *)until
-                           inMode:(NSRunLoopMode)mode dequeue:(BOOL)dequeue {
-    NSEvent *e = [super nextEventMatchingMask:mask untilDate:until inMode:mode dequeue:dequeue];
-    if (!dequeue || !e || !key_owner || !self.active || self.keyWindow != key_owner ||
-        (e.window != key_owner && !(e.type == NSEventTypeFlagsChanged && !e.window))) return e;
+static uint64_t key_host;
+extern float blood_ui_ui_scale(uint64_t host);
+
+// The toolkit drops the buttons past the left and every drag but the left's.
+static BOOL mouse_edge(NSEvent *e) {
+    BOOL right = e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeRightMouseDragged || e.type == NSEventTypeRightMouseUp;
+    BOOL down = e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeOtherMouseDown;
+    BOOL drag = e.type == NSEventTypeRightMouseDragged || e.type == NSEventTypeOtherMouseDragged;
+    if (!right && !down && !drag && e.type != NSEventTypeOtherMouseUp) return NO;
+    // AppKit calls some right buttons 0.
+    NSInteger n = right ? 1 : e.buttonNumber;
+    if (n < 1 || n > 4) return YES;
+    // The toolkit's view is flipped, so its y runs down as the scene's does.
+    NSView *view = key_owner.contentView;
+    NSPoint p = [view convertPoint:e.locationInWindow fromView:nil];
+    if (!view.flipped) p.y = NSHeight(view.bounds) - p.y;
+    float ui = blood_ui_ui_scale(key_host);
+    double unit = 16 / (ui > 0 ? ui : 1);
+    button_edge(drag ? 0 : (uint32_t)n + 1, down || drag, (int32_t)lround(p.x * unit), (int32_t)lround(p.y * unit));
+    return YES;
+}
+
+static void observe_edge(NSEvent *e) {
+    if (!key_owner || !NSApp.active || NSApp.keyWindow != key_owner ||
+        (e.window != key_owner && !(e.type == NSEventTypeFlagsChanged && !e.window)) || mouse_edge(e)) return;
     if (e.type == NSEventTypeKeyDown || e.type == NSEventTypeKeyUp) {
         if (e.type == NSEventTypeKeyUp || !e.isARepeat) window_edge(e.keyCode, e.type == NSEventTypeKeyDown);
     } else if (e.type == NSEventTypeFlagsChanged) {
@@ -71,16 +88,34 @@ static __weak NSWindow *key_owner;
             window_edge(e.keyCode, (e.modifierFlags & bits[e.keyCode - 0x36]) != 0);
         }
     }
+}
+
+@interface PlanckApplication : NSApplication
+@end
+@implementation PlanckApplication
+- (NSEvent *)nextEventMatchingMask:(NSEventMask)mask untilDate:(NSDate *)until
+                           inMode:(NSRunLoopMode)mode dequeue:(BOOL)dequeue {
+    NSEvent *e = [super nextEventMatchingMask:mask untilDate:until inMode:mode dequeue:dequeue];
+    if (dequeue && e) observe_edge(e);
     return e;
 }
 @end
 
-int32_t planck_gui_keys_enable(int32_t enable) {
-    if (enable < 0) return [[PlanckApplication sharedApplication] isKindOfClass:PlanckApplication.class];
-    NSWindow *next = enable && NSApp.active ? NSApp.keyWindow : nil;
+int32_t planck_gui_keys_enable(uint64_t host, int32_t mode) {
+    if (mode < 0) return [[PlanckApplication sharedApplication] isKindOfClass:PlanckApplication.class];
+    // A right click doesn't bring a window to the front here, so mode 2 has nothing to hear.
+    NSWindow *next = mode == 1 && NSApp.active ? NSApp.keyWindow : nil;
     if (key_owner != next || !next) edge_count = 0;
     key_owner = next;
-    return !enable || next != nil;
+    key_host = host;
+    edge_mode = next ? 1 : 0;
+    return mode != 1 || next != nil;
+}
+
+// The buttons down now, as 1 << planck.input.Button.
+int32_t planck_gui_buttons_down(uint64_t host) {
+    (void)host;
+    return (int32_t)((NSEvent.pressedMouseButtons & 0x1f) << 1);
 }
 
 // The Blood host handle is opaque. As in planck_gui_pointer, use the key window.
