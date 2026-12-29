@@ -245,6 +245,8 @@ pub linear struct ClientVideoDecoder {
     priv picture_ready: bool = false,
     priv picture_failed: bool = false,
     priv recovery: RefRecovery,
+    priv key_only: bool = false,
+    priv loss_pli: bool = false,
     priv phase: planck.phaselock.Estimator,
     priv last_pli_ns: u64,
 }
@@ -386,17 +388,6 @@ pub fn ClientVideoDecoder.open_null(
     }
 }
 
-/// Records FEC/reassembler frame loss statistics from `SessionHandler.on_frame_stats`.
-pub fn ClientVideoDecoder.on_frame_stats(mut v: ClientVideoDecoder, stats: planck.fec.FrameStats) {
-    if !stats.complete {
-        v.frames_lost += 1u64
-        v.need_pli = true
-    }
-    if stats.slices_recovered > 0u64 {
-        v.slices_recovered += stats.slices_recovered
-    }
-}
-
 @derive(Copy, Eq)
 priv enum DecodeOutcome {
     Frame { width: u32, height: u32 },
@@ -422,7 +413,7 @@ pub fn ClientVideoDecoder.decode_frame(
     }
 
     let dequeue_ns = planck.transport_core.mono_ns().to_i64()
-    let adm = v.recovery.admit(meta.info, dequeue_ns)
+    let adm = v.admit_video(meta, !data.is_empty(), dequeue_ns)
     if adm.invalidate {
         v.has_pending_inv = true
         v.pending_inv_from = adm.invalid_from
@@ -594,7 +585,7 @@ priv fn record_decode_outcome(
         .Error => {
             decode_err = true
             v.sink_errors += 1u64
-            v.need_pli = true
+            v.lost_reference()
         }
     }
     decode_err
@@ -649,9 +640,7 @@ pub fn ClientVideoDecoder.flush_recovery(
         v.has_pending_inv = false
         sess.send_ref_invalidate(from_id, through_id) catch { e => fail err_from_transport(e) }
     }
-    if (waiting_key || v.need_pli) && (v.last_pli_ns == 0u64 || now_ns - v.last_pli_ns >= CLIENT_PLI_MIN_INTERVAL_NS) {
-        v.need_pli = false
-        v.last_pli_ns = now_ns
+    if v.take_pli(now_ns, waiting_key) {
         sess.send_pli() catch { e => fail err_from_transport(e) }
     }
 }
@@ -692,7 +681,7 @@ pub fn ClientVideoDecoder.close(
         has_pending_inv: _,
         decoder,
         desktop: _, rgba: _, picture_ready: _, picture_failed: _,
-        recovery: _,
+        recovery: _, key_only: _, loss_pli: _,
         phase: _,
         last_pli_ns: _,
     } = move v
