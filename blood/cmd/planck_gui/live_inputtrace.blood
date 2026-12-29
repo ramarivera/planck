@@ -1,0 +1,102 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+// Owned by one viewer window. The recorder owns the file and bounded queue.
+struct StreamTrace {
+    recorder: planck.inputtrace.Tracer,
+    recorded: u64 = 0u64,
+    last_flush_ns: i64 = 0i64,
+    // Events queued earlier in the current poll predate consent.
+    skip: u64 = 0u64,
+}
+
+@derive(Copy, std.Json)
+priv struct TraceDelta {
+    pub dx: i16,
+    pub dy: i16,
+}
+
+fn StreamTrace.configure(
+    mut trace: StreamTrace, mut app: LiveApp, enabled: bool, queued: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if enabled && !trace.recorder.on() {
+        match try trace.recorder.enable(planck.inputtrace.dir(app.backend.config_dir)) {
+            .Ok(_) => {
+                trace.skip = queued
+                trace.last_flush_ns = std.sys.Clock.now().to_i64()
+            }
+            .Err(e) => {
+                app.ui.toast = planck.ui_app.ToastState {
+                    visible: true, is_error: true, message: "Couldn't start input trace: $e",
+                }
+            }
+        }
+    } else if !enabled && trace.recorder.on() {
+        if (try trace.recorder.disable()) is .Err(e) {
+            app.ui.toast = planck.ui_app.ToastState {
+                visible: true, is_error: true, message: "Couldn't finish input trace: $e",
+            }
+        }
+        trace.recorded = 0u64
+        trace.skip = 0u64
+    }
+    app.ui.input_trace = planck.ui_app.InputTraceStatus {
+        enabled: trace.recorder.on(), path: trace.recorder.path(), events_recorded: trace.recorded,
+    }
+    app.ui.client_settings.input_trace = trace.recorder.on()
+}
+
+// Stop even if saving the opt-out failed. A stale preference after a failed
+// stop or open must never start recording on an unrelated settings edit.
+fn StreamTrace.reconcile(
+    mut trace: StreamTrace, mut app: LiveApp, requested: bool, queued: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let enabled = requested && app.backend.client.input_trace
+    if enabled != trace.recorder.on() {
+        trace.configure(mut app, enabled, queued)
+    } else {
+        app.ui.client_settings.input_trace = enabled
+        app.ui.input_trace.enabled = enabled
+    }
+}
+
+// Only successful stream sends reach here. Tracer timestamps each record.
+// Never serialize a whole event, key, button value or absolute position.
+fn StreamTrace.sent(mut trace: StreamTrace, index: u64, ev: planck.input.Event) needs { std.sys.Clock } {
+    if !trace.recorder.on() || index < trace.skip { return }
+    let dropped = trace.recorder.dropped()
+    match ev.kind {
+        .MouseMoveRel => trace.recorder.emit("mouse_rel", TraceDelta { dx: ev.mouse_rel.dx, dy: ev.mouse_rel.dy })
+        .MouseMoveAbs => trace.recorder.emit("mouse_abs", planck.inputtrace.EmptyFields {})
+        .MouseWheel => trace.recorder.emit("mouse_wheel", planck.inputtrace.EmptyFields {})
+        .MouseButton => trace.recorder.emit("mouse_button", planck.inputtrace.EmptyFields {})
+        _ => return
+    }
+    if trace.recorder.dropped() == dropped { trace.recorded += 1u64 }
+}
+
+// Flush after delivery, outside input routing. Rotation can change the path.
+fn StreamTrace.refresh(mut trace: StreamTrace, mut app: LiveApp) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !trace.recorder.on() { return false }
+    let now = std.sys.Clock.now().to_i64()
+    if now - trace.last_flush_ns < planck.inputtrace.FLUSH_EVERY_MS * 1_000_000i64 { return false }
+    trace.last_flush_ns = now
+    trace.recorder.flush()
+    if trace.recorder.write_failed() {
+        trace.configure(mut app, false, 0u64)
+        return true
+    }
+    let path = trace.recorder.path()
+    let changed = app.ui.input_trace.events_recorded != trace.recorded || app.ui.input_trace.path != path
+    app.ui.input_trace.events_recorded = trace.recorded
+    app.ui.input_trace.path = move path
+    changed && (app.ui.screen is .Settings || app.ui.stream_menu_open)
+}
+
+fn StreamTrace.close(move trace: StreamTrace) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let StreamTrace { recorder, .. } = move trace
+    if (try recorder.disable()) is .Err(e) {
+        std.sys.Stdio.eprintln("planck-gui: couldn't finish input trace: $e")
+    }
+    planck.inputtrace.Tracer.close(move recorder)
+}
