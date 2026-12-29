@@ -9,6 +9,10 @@ static struct {
     LinuxShell *owner;
     double x, y;
     uint8_t opcode;
+    xcb_window_t bounds;
+    xcb_rectangle_t picture;
+    struct wl_pointer *pointer;
+    struct zwp_confined_pointer_v1 *confined;
     struct zwp_pointer_constraints_v1 *constraints;
     struct zwp_relative_pointer_manager_v1 *manager;
     struct zwp_locked_pointer_v1 *lock;
@@ -21,7 +25,7 @@ static void pointer_global(void *data, struct wl_registry *registry, uint32_t na
     (void)data; (void)version;
     if (!strcmp(iface, "zwp_pointer_constraints_v1"))
         grab.constraints = wl_registry_bind(registry, name, &zwp_pointer_constraints_v1_interface, 1);
-    if (!strcmp(iface, "zwp_relative_pointer_manager_v1"))
+    if (!grab.picture.width && !strcmp(iface, "zwp_relative_pointer_manager_v1"))
         grab.manager = wl_registry_bind(registry, name, &zwp_relative_pointer_manager_v1_interface, 1);
 }
 static void pointer_remove(void *data, struct wl_registry *registry, uint32_t name) {
@@ -45,6 +49,16 @@ static void pointer_delta(void *data, struct zwp_relative_pointer_v1 *p,
     grab.y += wl_fixed_to_double(raw_y);
 }
 
+static void pointer_confined(void *data, struct zwp_confined_pointer_v1 *p) {
+    (void)data;
+    if (p == grab.confined) grab.active = true;
+}
+static void pointer_unconfined(void *data, struct zwp_confined_pointer_v1 *p) {
+    (void)data;
+    // A persistent constraint can reactivate on the next pointer enter.
+    if (p == grab.confined) grab.active = false;
+}
+
 static bool lock_wayland(LinuxShell *s) {
     static const struct wl_registry_listener globals = {pointer_global, pointer_remove};
     static const struct zwp_locked_pointer_v1_listener locked = {pointer_locked, pointer_unlocked};
@@ -55,7 +69,25 @@ static bool lock_wayland(LinuxShell *s) {
     wl_registry_add_listener(reg, &globals, NULL);
     int rc = wl_display_roundtrip(s->wl_dpy);
     wl_registry_destroy(reg);
-    if (rc < 0 || !grab.manager || !grab.constraints || !s->wl_ptr || !s->focused) return false;
+    if (rc < 0 || !grab.constraints || !s->wl_ptr || !s->wl_surf || !s->focused) return false;
+    grab.pointer = s->wl_ptr;
+    if (grab.picture.width) {
+        static const struct zwp_confined_pointer_v1_listener listener = {
+            pointer_confined, pointer_unconfined
+        };
+        if (!s->wl_comp) return false;
+        struct wl_region *r = wl_compositor_create_region(s->wl_comp);
+        if (!r) return false;
+        wl_region_add(r, grab.picture.x, grab.picture.y, grab.picture.width, grab.picture.height);
+        grab.confined = zwp_pointer_constraints_v1_confine_pointer(grab.constraints, s->wl_surf,
+            s->wl_ptr, r, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        wl_region_destroy(r);
+        if (!grab.confined || zwp_confined_pointer_v1_add_listener(grab.confined, &listener, NULL) < 0)
+            return false;
+        wl_display_flush(s->wl_dpy);
+        return !wl_display_get_error(s->wl_dpy);
+    }
+    if (!grab.manager) return false;
     grab.relative = zwp_relative_pointer_manager_v1_get_relative_pointer(grab.manager, s->wl_ptr);
     grab.lock = zwp_pointer_constraints_v1_lock_pointer(grab.constraints, s->wl_surf,
         s->wl_ptr, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
@@ -74,6 +106,27 @@ static bool select_motion(LinuxShell *s, uint32_t bits) {
     if (!error) return true;
     free(error);
     return false;
+}
+
+// An input-only child supplies confine_to without covering the video. Send
+// ordinary motion and button events to the parent in its own coordinates.
+// XCB_NONE leaves the cursor set by the toolkit or the remote cursor bridge.
+static bool confine_x11(LinuxShell *s) {
+    xcb_rectangle_t r = grab.picture;
+    xcb_window_t bounds = xcb_generate_id(s->xcb);
+    if (!cursor_request(s->xcb, xcb_create_window_checked(s->xcb, 0, bounds, s->xwin,
+            r.x, r.y, r.width, r.height, 0, XCB_WINDOW_CLASS_INPUT_ONLY,
+            XCB_COPY_FROM_PARENT, 0, NULL))) return false;
+    grab.bounds = bounds;
+    xcb_map_window(s->xcb, bounds);
+    uint16_t mask = XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_BUTTON_PRESS |
+                    XCB_EVENT_MASK_BUTTON_RELEASE;
+    xcb_grab_pointer_reply_t *reply = xcb_grab_pointer_reply(s->xcb,
+        xcb_grab_pointer(s->xcb, 0, s->xwin, mask, XCB_GRAB_MODE_ASYNC,
+                         XCB_GRAB_MODE_ASYNC, bounds, XCB_NONE, XCB_CURRENT_TIME), NULL);
+    grab.active = reply && reply->status == XCB_GRAB_STATUS_SUCCESS;
+    free(reply);
+    return grab.active;
 }
 
 static bool lock_x11(LinuxShell *s) {
@@ -107,11 +160,17 @@ static void planck_x11_motion(LinuxShell *s, xcb_generic_event_t *ev) {
 }
 
 static void release_native_pointer(void) {
+    if (grab.bounds) {
+        if (grab.active) xcb_ungrab_pointer(grab.owner->xcb, XCB_CURRENT_TIME);
+        xcb_destroy_window(grab.owner->xcb, grab.bounds);
+        xcb_flush(grab.owner->xcb);
+    }
     if (grab.opcode && grab.owner->xcb) {
         select_motion(grab.owner, 0);
         xcb_ungrab_pointer(grab.owner->xcb, XCB_CURRENT_TIME);
         xcb_flush(grab.owner->xcb);
     }
+    if (grab.confined) zwp_confined_pointer_v1_destroy(grab.confined);
     if (grab.lock) {
         zwp_locked_pointer_v1_destroy(grab.lock);
         planck_wc_reset(grab.owner);
@@ -119,7 +178,33 @@ static void release_native_pointer(void) {
     if (grab.relative) zwp_relative_pointer_v1_destroy(grab.relative);
     if (grab.constraints) zwp_pointer_constraints_v1_destroy(grab.constraints);
     if (grab.manager) zwp_relative_pointer_manager_v1_destroy(grab.manager);
+    if (grab.owner && grab.owner->wl_dpy) wl_display_flush(grab.owner->wl_dpy);
     memset(&grab, 0, sizeof(grab));
+}
+
+int32_t planck_gui_confine(uint64_t host, int32_t enable, double vw, double vh,
+                           double x, double y, double w, double h) {
+    BORROW_SHELL(s, host);
+    if (!enable || !s || s->dead || !s->focused || !(vw > 0 && vh > 0 && w > 0 && h > 0))
+        goto fail;
+    // XCB uses physical pixels, Wayland uses surface coordinates.
+    double scale = s->xcb ? effective_scale(s) : ui_scale_of(s);
+    double left = ceil(fmax(0, x) * scale), top = ceil(fmax(0, y) * scale);
+    double right = ceil(fmin(vw, x + w) * scale), bottom = ceil(fmin(vh, y + h) * scale);
+    if (!(left < right && top < bottom && right <= INT16_MAX && bottom <= INT16_MAX))
+        goto fail;
+    xcb_rectangle_t r = {(int16_t)left, (int16_t)top, (uint16_t)(right-left), (uint16_t)(bottom-top)};
+    if (grab.owner && (grab.owner != s || memcmp(&grab.picture, &r, sizeof(r)) ||
+        (grab.pointer && grab.pointer != s->wl_ptr))) release_native_pointer();
+    if (!grab.owner) {
+        grab.owner = s;
+        grab.picture = r;
+        if (!(s->xcb ? confine_x11(s) : s->wl_dpy && lock_wayland(s))) goto fail;
+    }
+    return grab.active ? 1 : 2;
+fail:
+    release_native_pointer();
+    return 0;
 }
 
 int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy) {
