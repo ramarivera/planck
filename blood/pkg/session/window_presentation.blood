@@ -1,0 +1,103 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+// Separate the decoder token from the wrapping wire ID and the DXGI counter.
+// Keep enough input history for delayed decode plus the 64 pending presents.
+priv const DISPLAY_SLOTS: u64 = 256u64
+
+@derive(Copy)
+struct DisplaySlot {
+    id: i64 = 0i64,
+    frame: u32 = 0u32,
+    captured: i64 = 0i64,
+    row: i64 = -1i64,
+    start: i64 = 0i64,
+}
+
+struct DisplayHistory {
+    serial: i64 = 0i64,
+    slots: Vec<DisplaySlot> = Vec.filled<DisplaySlot>(DISPLAY_SLOTS, DisplaySlot {}),
+    glass: LatencyWindow = LatencyWindow.new(LATENCY_WINDOW),
+    e2e_glass: LatencyWindow = LatencyWindow.new(LATENCY_WINDOW),
+}
+
+fn DisplayHistory.clear(mut h: DisplayHistory) {
+    // Never rewind the sequence while old samples or feedback can still arrive.
+    for slot in mut h.slots { slot = DisplaySlot {} }
+    h.glass.reset()
+    h.e2e_glass.reset()
+}
+
+fn DisplayHistory.reserve(mut h: DisplayHistory, frame: u32, captured: i64) -> i64 {
+    // Zero disables tracking on exhaustion, without disabling presentation.
+    if h.serial == std.i64.MAX { return 0i64 }
+    h.serial += 1i64
+    let id = h.serial
+    h.slots[id.to_u64() % DISPLAY_SLOTS] = DisplaySlot { id, frame, captured }
+    id
+}
+
+fn DisplayHistory.bind(mut h: DisplayHistory, id: i64, row: i64) {
+    let i = id.to_u64() % DISPLAY_SLOTS
+    if id > 0i64 && h.slots[i].id == id { h.slots[i].row = row }
+}
+
+fn DisplayHistory.ready(h: DisplayHistory, id: i64) -> bool {
+    if id <= 0i64 { return false }
+    let slot = h.slots[id.to_u64() % DISPLAY_SLOTS]
+    slot.id == id && slot.start == 0i64
+}
+
+@derive(Copy)
+struct PresentCall {
+    id: i64 = 0i64,
+    start: i64 = 0i64,
+    end_ns: i64 = 0i64,
+}
+
+fn DisplayHistory.presented(
+    mut h: DisplayHistory, call: PresentCall, mut win: LatencyWindow, mut trace: ClientTracer,
+) {
+    if !h.ready(call.id) || call.start <= 0i64 || call.end_ns < call.start { return }
+    let i = call.id.to_u64() % DISPLAY_SLOTS
+    h.slots[i].start = call.start
+    let elapsed = call.end_ns - call.start
+    win.add(ns_to_ms(elapsed))
+    trace.update_present(h.slots[i].row, call.start, elapsed)
+}
+
+fn DisplayHistory.refresh(
+    mut h: DisplayHistory, id: u64, ticks: i64, freq: i64, now: i64,
+    mut trace: ClientTracer, mut phase: planck.phaselock.Estimator,
+) {
+    let i = id % DISPLAY_SLOTS
+    let slot = h.slots[i]
+    if slot.start <= 0i64 || slot.id.to_u64() != id { return }
+    // Blood's Windows mono_ns and DXGI use the same QPC epoch. Bound both
+    // products in the quotient/remainder conversion before converting.
+    if ticks <= 0i64 || freq <= 0i64 || freq.to_u64() > std.u64.MAX / 1_000_000_000u64 { return }
+    if ticks / freq >= std.i64.MAX / 1_000_000_000i64 { return }
+    let at = planck.win_io.qpc_ticks_to_ns(ticks.to_u64(), freq.to_u64())
+    if at < slot.start || at > now { return }
+    h.glass.add(ns_to_ms(at - slot.start))
+    if slot.captured > 0i64 && slot.captured <= slot.start {
+        h.e2e_glass.add(ns_to_ms(at - slot.captured))
+    }
+    trace.update_glass(slot.row, at)
+    // One refresh establishes neither a period nor a GPU completion time.
+    phase.observe(planck.phaselock.Sample {
+        frame: slot.frame, ready: slot.start, glass: at,
+    }, planck.phaselock.Grid {})
+    h.slots[i] = DisplaySlot {}
+}
+
+// GetFrameStatistics snapshots only the last displayed frame. A single
+// nonblocking poll also covers idle pumps after the final submission.
+fn ClientVideoDecoder.poll_window(mut v: ClientVideoDecoder) needs { planck.win_io.Native } {
+    if v.window.surface is .Some(s) {
+        if s.poll_presentation() is .Some(f) {
+            v.window.history.refresh(f.frame_id, f.refresh_qpc, f.qpc_frequency,
+                planck.transport_core.mono_ns().to_i64(), mut v.tracer, mut v.phase)
+        }
+    }
+}

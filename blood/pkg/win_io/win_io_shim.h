@@ -309,6 +309,17 @@ int32_t planck_winio_player_present_slice(
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len);
 
+int32_t planck_winio_player_present_tracked(
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
+    uint64_t frame_id, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len);
+
+/* OK means one new observation. Positive means no usable observation.
+ * The timestamp and frequency are signed 64-bit performance-counter values. */
+int32_t planck_winio_player_poll_presentation(
+    void *ctx, uint64_t *frame_id_out, int64_t *refresh_qpc_out,
+    int64_t *qpc_frequency_out);
+
 int32_t planck_winio_player_resize(
     void *ctx, uint32_t width, uint32_t height,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len);

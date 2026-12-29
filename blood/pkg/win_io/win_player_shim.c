@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "win_player_blit.h"
+#include "win_player_feedback_map.h"
 
 typedef struct com_obj {
     void **vtbl;
@@ -147,7 +148,10 @@ typedef struct win_player_ctx {
     uint32_t composite;
     BOOL follows_window;
     player_processor video;
+    p_fb_map feedback;
 } win_player_ctx;
+
+#include "win_player_feedback_win.h"
 
 static void read_client_wh(HWND hwnd, uint32_t *w_out, uint32_t *h_out) {
     RECT r;
@@ -361,9 +365,10 @@ void *planck_winio_player_open_video(uint64_t hwnd, uint64_t device,
     return open_player(hwnd, 1, info, NULL, NULL, NULL, 0, (ID3D11Device *)(uintptr_t)device);
 }
 
-int32_t planck_winio_player_present_slice(
+static int32_t p_present_slice(
     void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
+    int tracked, uint64_t frame_id,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     if (hr_out) {
         *hr_out = 0;
@@ -403,12 +408,32 @@ int32_t planck_winio_player_present_slice(
     }
 
     typedef uint32_t (WINAPI *pfn_pres)(com_obj *, uint32_t, uint32_t);
+    p_fb_before before = p_feedback_begin(p, tracked);
     hr = ((pfn_pres)p->swapchain->vtbl[VT_SC_PRESENT])(p->swapchain, sync_interval, present_flags);
+    p_feedback_end(p, before, hr, frame_id);
     if (hr_is_err(hr)) {
         p_set_hr(hr_out, err_ptr, err_len, "IDXGISwapChain::Present", hr);
         return PLANCK_WIN_ERR_HRESULT;
     }
     return PLANCK_WIN_OK;
+}
+
+int32_t planck_winio_player_present_slice(
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
+    uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
+    return p_present_slice(ctx, texture_ptr, subresource_slice, width, height,
+                           sync_interval, present_flags, 0, 0,
+                           hr_out, err_ptr, err_len);
+}
+
+int32_t planck_winio_player_present_tracked(
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
+    uint64_t frame_id, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
+    return p_present_slice(ctx, texture_ptr, subresource_slice, width, height,
+                           sync_interval, present_flags, 1, frame_id,
+                           hr_out, err_ptr, err_len);
 }
 
 int32_t planck_winio_player_resize(
@@ -426,6 +451,7 @@ int32_t planck_winio_player_resize(
     if (w == 0 || h == 0) {
         read_client_wh(p->hwnd, &w, &h);
     }
+    p_fb_invalidate(&p->feedback);
     player_reset_processor(&p->video);
     typedef uint32_t (WINAPI *pfn_rb)(com_obj *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     uint32_t hr = ((pfn_rb)p->swapchain->vtbl[VT_SC_RESIZE_BUFFERS])(p->swapchain, 0u, w, h, FMT_BGRA8, p->swap_flags);
