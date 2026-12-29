@@ -30,4 +30,11 @@ int32_t planck_gui_window_fullscreen(uint64_t host) {
     if (!style && GetLastError()) return -1;
     return (style & WS_OVERLAPPEDWINDOW) == 0;
 }
+
+/* The video has a swapchain of its own, presented at interval 0 like Go's,
+ * which has no refresh times on Windows and so ignores VSync there. */
+int32_t planck_gui_present_now(uint64_t host, int32_t now) {
+    (void)host;
+    return now != 0;
+}
 #endif
