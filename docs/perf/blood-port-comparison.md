@@ -301,6 +301,20 @@ RTT and bitrate changed across the runs. Blood's Windows decoder still
 took longer. The similar median throughput doesn't establish latency
 parity. These headless sessions omit physical presentation and scanout.
 
+### Negotiated link after the route lookup fix
+
+The other runs on this page used a Blood host that always offered a wired
+1 Gbps link. Blood now asks the kernel which interface routes to the peer,
+as Go does. Six 12-second 1080p60 sessions between the same Linux host and
+Windows client then negotiated the same link over direct Tailscale. All
+three Go and all three Blood profiles had `linkMbps: 0` and
+`wired: false`, because the Tailscale interface reports no speed.
+
+Those builds predate the overlapping sender. Blood decoded 52.2 to 58.0
+fps and Go 59.9 to 60.2, so this set shows matching link selection and not
+matching throughput. On a LAN, both versions still pace an unknown speed as
+1 Gbps.
+
 ### Earlier statistics run with mismatched sender pacing
 
 The [paired run](blood-port-baseline.md#repeat-the-paired-run) used Go
