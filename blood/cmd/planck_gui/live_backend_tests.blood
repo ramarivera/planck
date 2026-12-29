@@ -333,6 +333,7 @@ test "native: live PIN pairing persists the authenticated peer and reconnect clo
             assert check_ports(bound, local.ui.hosting).ok()
             b.hosts = merge_hosts(b.client, b.replies, b.status)
             let app = LiveApp.from_backend(move b)
+            send_live(mut app, .SetDeviceName("Initial PIN name"))
             send_live(mut app, .StartPair(host_id.clone()))
             assert app.ui.pair.status is .WaitingPin
             assert app.ui.pair.host_id == host_id && app.ui.pair.fingerprint == fp
@@ -351,7 +352,9 @@ test "native: live PIN pairing persists the authenticated peer and reconnect clo
             let saved = planck.config.load_client_config(client_dir)?
             assert saved.pinned_hosts.lookup(host_id) is .Some(p) && p.host_id == host_id && p.cert_fingerprint == fp && p.last_addr == "127.0.0.1:$port"
             let next = LiveApp.from_backend(LiveBackend.open(client_dir)?)
+            send_live(mut next, .SetDeviceName(""))
             send_live(mut next, .ConnectHost(host_id.clone()))
+            assert host_saw_name(updates, planck.config.hostname())
             assert next.backend.last_probe is .Some(stats) && stats.identity == fp
             assert next.ui.connect_error.contains("verified and closed")
             assert next.ui.screen is .Hosts && !next.ui.telemetry.connected && !next.ui.hosts[0].connected
@@ -361,12 +364,14 @@ test "native: live PIN pairing persists the authenticated peer and reconnect clo
             let events = std.sync.Channel.unbounded<WorkerEvent>()
             defer events.release()
             next.backend.worker_attached = true
+            send_live(mut next, .SetDeviceName("  Calibration Bench  "))
             send_live(mut next, .OpenCalibration { host_id: host_id.clone(), host_name: "studio" })
             let revision = next.backend.calibration_revision
             let generation = std.sync.Atomic.new(revision)
             schedule_calibration(mut next, jobs)
             jobs.close()
             calibration_worker(jobs, generation, events)
+            assert host_saw_name(updates, "Calibration Bench")
             let steps = 0u64
             while events.try_recv() is .Ok(ev) {
                 if ev is .Progress { .. } { steps += 1u64 }
@@ -463,7 +468,7 @@ test "native: Quick Connect resolves hostnames via DNS, discovery probes pinned 
     let jobs = std.sync.Channel.unbounded<CalibrationJob>()
     defer jobs.release()
     let _ = live_on(mut app, .OpenCalibration { host_id: "studio", host_name: "Studio" }, ui.Cmds.new<planck.ui_app.Msg>())
-    schedule_calibration(mut app, jobs)
+    provide { std.sys.Host } { schedule_calibration(mut app, jobs) }
     let .Ok(job) = jobs.try_recv() else { fail CliError { message: "Expected relay calibration job" } }
     assert job.route == "tailscale-derp"
     let relay_res = sample_calibration()
@@ -472,7 +477,7 @@ test "native: Quick Connect resolves hostnames via DNS, discovery probes pinned 
     app.backend.client.apply_calibration("studio", relay_res.link.route, relay_res.stored())?
     assert app.backend.client.calibration("studio", "tailscale-direct") is .Some(d) && d.overrides.bitrate_mbps == 45
     assert app.backend.client.calibration("studio", "tailscale-derp") is .Some(r) && r.overrides.bitrate_mbps == 30
-    let dial = dial_options(app.backend, relay_addr, "studio", TEST_FP)?
+    let dial = provide { std.sys.Host } { dial_options(app.backend, relay_addr, "studio", TEST_FP)? }
     assert dial.overrides.bitrate_mbps == 18
 }
 
@@ -540,6 +545,8 @@ test "native: Quick Connect probes unpaired hostname, host reports connected cli
         config.listen_addr = std.sys.SocketAddr.localhost(0u16)
         config.media_port = 0u16
         config.name = "studio-qc"
+        config.inject_input = false
+        config.no_audio = true
         config.synth = true
         config.clipboard = planck.clipboard.ClipboardConfig {}
         let hosts = std.sync.Channel.unbounded<HostJob>()
@@ -582,6 +589,7 @@ test "native: Quick Connect probes unpaired hostname, host reports connected cli
             // 1. Unpaired manual Quick Connect using a hostname resolves via DNS, probes
             // the live certificate, and opens the inline pairing sheet.
             let qc_app = LiveApp.from_backend(LiveBackend.open(client_dir)?)
+            send_live(mut qc_app, .SetDeviceName("  Pairing Desk  "))
             send_live(mut qc_app, .QuickConnectChanged("localhost:$port"))
             send_live(mut qc_app, .QuickConnectSubmit)
             assert qc_app.ui.pair.status is .WaitingPin
@@ -600,6 +608,8 @@ test "native: Quick Connect probes unpaired hostname, host reports connected cli
             assert qc_app.ui.connect_error.is_empty() && qc_app.ui.hosts[0].online
             let saved = planck.config.load_client_config(client_dir)?
             assert saved.pinned_hosts.lookup(fp) is .Some(p) && p.cert_fingerprint == fp
+            local.backend.read_clients(.None)
+            assert local.backend.paired.len() == 1 && local.backend.paired[0].name == "Pairing Desk"
             // Drain host events from the pairing verification session (which closed on its own -> locked once).
             let saw_locked = false
             for _ in 0u64..8u64 {
@@ -616,8 +626,8 @@ test "native: Quick Connect probes unpaired hostname, host reports connected cli
 
             // 2. Active session reports connected_client; kicking ends the session without
             // locking the workstation or restarting the listener.
+            send_live(mut qc_app, .SetDeviceName("guest-session"))
             let dial_cfg = dial_options(qc_app.backend, host_addr, fp, fp)?
-            dial_cfg.name = "guest-session"
             dial_cfg.calibrate = .Network
             {
                 let live_client = planck.session.Client.connect(host_addr, dial_cfg)?
@@ -680,6 +690,16 @@ test "native: Quick Connect probes unpaired hostname, host reports connected cli
                 }
             }
             assert saw_second_lock
+
+            qc_app.backend.worker_attached = true
+            send_live(mut qc_app, .SetDeviceName("  Stream Desk  "))
+            send_live(mut qc_app, .ConnectHost(fp.clone()))
+            let .Some(dial) = qc_app.backend.video_dial.take() else { fail CliError { message: "Expected stream dial" } }
+            assert dial.cfg.calibrate is .None
+            dial.cfg.gamepad.enabled = false
+            // The host observes Hello before either side opens a hardware codec.
+            if (try planck.session.Client.connect(dial.address, dial.cfg)) is .Ok(c) { c.close() }
+            assert host_saw_name(updates, "Stream Desk")
 
             send_live(mut local, .ToggleHosting)
             hgen.store(local.backend.host_revision, .Release)
