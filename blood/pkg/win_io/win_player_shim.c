@@ -10,10 +10,12 @@
 #define _WIN32_WINNT 0x0601
 #endif
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "win_player_blit.h"
 
 typedef struct com_obj {
     void **vtbl;
@@ -46,8 +48,6 @@ enum {
     VT_SC_PRESENT = 8,
     VT_SC_GET_BUFFER = 9,
     VT_SC_RESIZE_BUFFERS = 13,
-    VT_CTX_COPY_SUBRES = 46,
-    VT_CTX_FLUSH = 111,
     VT_DCOMP_COMMIT = 3,
     VT_DCOMP_CREATE_TARGET = 6,
     VT_DCOMP_CREATE_VISUAL = 7,
@@ -145,6 +145,8 @@ typedef struct win_player_ctx {
     uint32_t height;
     uint32_t swap_flags;
     uint32_t composite;
+    BOOL follows_window;
+    player_processor video;
 } win_player_ctx;
 
 static void read_client_wh(HWND hwnd, uint32_t *w_out, uint32_t *h_out) {
@@ -159,9 +161,10 @@ static void read_client_wh(HWND hwnd, uint32_t *w_out, uint32_t *h_out) {
     }
 }
 
-void *planck_winio_player_open(
+static void *open_player(
     uint64_t hwnd_u64, uint32_t composite, planck_winio_player_info_t *info_out,
-    int32_t *err_code_out, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
+    int32_t *err_code_out, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len,
+    ID3D11Device *decoder_device) {
     ensure_papi();
     if (info_out) {
         memset(info_out, 0, sizeof(*info_out));
@@ -169,7 +172,7 @@ void *planck_winio_player_open(
     if (hr_out) {
         *hr_out = 0;
     }
-    if (!g_papi.d3d11_create) {
+    if (!decoder_device && !g_papi.d3d11_create) {
         if (err_code_out) {
             *err_code_out = PLANCK_WIN_ERR_BACKEND;
         }
@@ -187,13 +190,23 @@ void *planck_winio_player_open(
     }
     p->hwnd = (HWND)(uintptr_t)hwnd_u64;
     p->composite = composite ? 1u : 0u;
+    p->follows_window = decoder_device != NULL;
     read_client_wh(p->hwnd, &p->width, &p->height);
 
     uint32_t levels[2] = {0xb100u, 0xb000u};
     uint32_t got_level = 0;
-    uint32_t hr = g_papi.d3d11_create(
-        NULL, 1u /* D3D_DRIVER_TYPE_HARDWARE */, NULL, 0x20u /* BGRA_SUPPORT */,
-        levels, 2u, 7u /* D3D11_SDK_VERSION */, &p->device, &got_level, &p->context);
+    uint32_t hr = 0;
+    if (decoder_device) {
+        ID3D11DeviceContext *context = NULL;
+        ID3D11Device_AddRef(decoder_device);
+        ID3D11Device_GetImmediateContext(decoder_device, &context);
+        p->device = (com_obj *)decoder_device;
+        p->context = (com_obj *)context;
+    } else {
+        hr = g_papi.d3d11_create(
+            NULL, 1u /* HARDWARE */, NULL, 0x20u /* BGRA_SUPPORT */,
+            levels, 2u, 7u /* D3D11_SDK_VERSION */, &p->device, &got_level, &p->context);
+    }
     if (hr_is_err(hr) || !p->device || !p->context) {
         p_set_hr(hr_out, err_ptr, err_len, "D3D11CreateDevice", hr);
         goto fail_open;
@@ -210,7 +223,9 @@ void *planck_winio_player_open(
         p_set_hr(hr_out, err_ptr, err_len, "QueryInterface(IDXGIDevice1)", hr);
         goto fail_open;
     }
-    (void)((pfn_ml)dxgi_dev->vtbl[VT_DXGI_DEV_SET_MAX_LAT])(dxgi_dev, 1u);
+    if (!decoder_device) {
+        (void)((pfn_ml)dxgi_dev->vtbl[VT_DXGI_DEV_SET_MAX_LAT])(dxgi_dev, 1u);
+    }
 
     com_obj *adapter = NULL;
     com_obj *factory = NULL;
@@ -261,8 +276,8 @@ void *planck_winio_player_open(
     scd.sample_count = 1u;
     scd.buffer_usage = USAGE_RENDER_TARGET;
     scd.buffer_count = 3u;
-    scd.swap_effect = SWAP_EFFECT_FLIP_DISCARD;
-    scd.alpha_mode = p->composite ? 1u /* PREMULTIPLIED */ : 3u /* IGNORE */;
+    scd.swap_effect = p->composite ? 3u /* FLIP_SEQUENTIAL */ : SWAP_EFFECT_FLIP_DISCARD;
+    scd.alpha_mode = p->composite && !decoder_device ? 1u /* PREMULTIPLIED */ : 3u /* IGNORE */;
     scd.flags = p->swap_flags;
 
     if (p->composite) {
@@ -306,7 +321,7 @@ void *planck_winio_player_open(
     }
     c_rel(&factory);
     c_rel(&dxgi_dev);
-    if (hr_is_err(hr) || !p->swapchain) {
+    if (hr_is_err(hr) || !p->swapchain || (p->composite && !p->dcomp_visual)) {
         p_set_hr(hr_out, err_ptr, err_len, "CreateSwapChain", hr);
         goto fail_open;
     }
@@ -327,6 +342,25 @@ fail_open:
     return NULL;
 }
 
+void *planck_winio_player_open(
+    uint64_t hwnd, uint32_t composite, planck_winio_player_info_t *info,
+    int32_t *code, uint32_t *hr, uint8_t *err, size_t len) {
+    return open_player(hwnd, composite, info, code, hr, err, len, NULL);
+}
+
+static BOOL owns_window(HWND hwnd) {
+    DWORD pid = 0;
+    return GetWindowThreadProcessId(hwnd, &pid) == GetCurrentThreadId()
+        && pid == GetCurrentProcessId();
+}
+
+void *planck_winio_player_open_video(uint64_t hwnd, uint64_t device,
+                                    planck_winio_player_info_t *info) {
+    HWND window = (HWND)(uintptr_t)hwnd;
+    if (!device || !owns_window(window)) return NULL;
+    return open_player(hwnd, 1, info, NULL, NULL, NULL, 0, (ID3D11Device *)(uintptr_t)device);
+}
+
 int32_t planck_winio_player_present_slice(
     void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
@@ -338,6 +372,18 @@ int32_t planck_winio_player_present_slice(
         return PLANCK_WIN_ERR_INVALID;
     }
     win_player_ctx *p = (win_player_ctx *)ctx;
+    if (p->follows_window) {
+        RECT rect;
+        if (!owns_window(p->hwnd) || !GetClientRect(p->hwnd, &rect)) {
+            return PLANCK_WIN_ERR_INVALID;
+        }
+        LONG w = rect.right - rect.left;
+        LONG h = rect.bottom - rect.top;
+        if (w > 0 && h > 0 && ((uint32_t)w != p->width || (uint32_t)h != p->height)) {
+            int32_t rc = planck_winio_player_resize(ctx, (uint32_t)w, (uint32_t)h, hr_out, err_ptr, err_len);
+            if (rc != PLANCK_WIN_OK) return rc;
+        }
+    }
     com_obj *back = NULL;
     typedef uint32_t (WINAPI *pfn_gb)(com_obj *, uint32_t, const d_guid *, void **);
     uint32_t hr = ((pfn_gb)p->swapchain->vtbl[VT_SC_GET_BUFFER])(p->swapchain, 0u, &IID_ID3D11TEX2D, (void **)&back);
@@ -345,13 +391,16 @@ int32_t planck_winio_player_present_slice(
         p_set_hr(hr_out, err_ptr, err_len, "GetBuffer(0)", hr);
         return PLANCK_WIN_ERR_HRESULT;
     }
-    struct {
-        uint32_t left, top, front, right, bottom, back;
-    } box = {0u, 0u, 0u, (width < p->width ? width : p->width), (height < p->height ? height : p->height), 1u};
-    typedef void (WINAPI *pfn_copy)(com_obj *, com_obj *, uint32_t, uint32_t, uint32_t, uint32_t, com_obj *, uint32_t, const void *);
-    ((pfn_copy)p->context->vtbl[VT_CTX_COPY_SUBRES])(
-        p->context, back, 0u, 0u, 0u, 0u, (com_obj *)(uintptr_t)texture_ptr, subresource_slice, &box);
+    hr = (uint32_t)player_blit(&p->video, (ID3D11Device *)p->device,
+        (ID3D11DeviceContext *)p->context, (ID3D11Texture2D *)(uintptr_t)texture_ptr,
+        subresource_slice, width, height, (ID3D11Texture2D *)back);
     c_rel(&back);
+    if (hr_is_err(hr)) {
+        p_set_hr(hr_out, err_ptr, err_len, "D3D11 frame blit", hr);
+        if (hr == (uint32_t)E_INVALIDARG) return PLANCK_WIN_ERR_INVALID;
+        if (hr == (uint32_t)DXGI_ERROR_UNSUPPORTED) return PLANCK_WIN_ERR_FORMAT;
+        return PLANCK_WIN_ERR_HRESULT;
+    }
 
     typedef uint32_t (WINAPI *pfn_pres)(com_obj *, uint32_t, uint32_t);
     hr = ((pfn_pres)p->swapchain->vtbl[VT_SC_PRESENT])(p->swapchain, sync_interval, present_flags);
@@ -377,6 +426,7 @@ int32_t planck_winio_player_resize(
     if (w == 0 || h == 0) {
         read_client_wh(p->hwnd, &w, &h);
     }
+    player_reset_processor(&p->video);
     typedef uint32_t (WINAPI *pfn_rb)(com_obj *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     uint32_t hr = ((pfn_rb)p->swapchain->vtbl[VT_SC_RESIZE_BUFFERS])(p->swapchain, 0u, w, h, FMT_BGRA8, p->swap_flags);
     if (hr_is_err(hr)) {
@@ -408,6 +458,13 @@ void planck_winio_player_close(void *ctx) {
         return;
     }
     win_player_ctx *p = (win_player_ctx *)ctx;
+    player_reset_processor(&p->video);
+    if (p->dcomp_target && p->dcomp_dev) {
+        typedef uint32_t (WINAPI *pfn_sr)(com_obj *, com_obj *);
+        typedef uint32_t (WINAPI *pfn_cm)(com_obj *);
+        (void)((pfn_sr)p->dcomp_target->vtbl[VT_DCOMP_TARGET_SET_ROOT])(p->dcomp_target, NULL);
+        (void)((pfn_cm)p->dcomp_dev->vtbl[VT_DCOMP_COMMIT])(p->dcomp_dev);
+    }
     c_rel(&p->dcomp_visual);
     c_rel(&p->dcomp_target);
     c_rel(&p->dcomp_dev);
