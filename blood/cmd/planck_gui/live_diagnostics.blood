@@ -1,0 +1,161 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+// Port of diagnosticsText in internal/ui/statistics.go. People paste this
+// report in public, so it never names the host, its address or a device.
+// A reading without a sample says N/A instead of a default.
+namespace planck.gui_cli
+
+priv const NO_READING: str = "N/A"
+
+// The peer supplies these labels. Copy only the ones Planck defines.
+priv fn report_codec(codec: str) -> str {
+    match codec {
+        "pyrowave" | "PyroWave" | "hevc" | "HEVC" | "h265" | "av1" | "AV1" | "h264" | "H.264" => planck.ui_app.codec_label(codec)
+        _ => NO_READING
+    }
+}
+
+priv fn report_route(path: str) -> str {
+    let kind = route_path(path)
+    if kind is .Unknown { NO_READING } else { planck.ui_app.path_label(kind) }
+}
+
+priv fn report_size(width: u32, height: u32) -> str {
+    if width > 0u32 && height > 0u32 { "${width}x${height}" } else { NO_READING }
+}
+
+/// `measured` separates a real zero from a reading nobody took.
+priv fn reading(value: f64, unit: str, measured: bool) -> str {
+    if !measured || !std.f64.is_finite(value) || value < 0.0 { return NO_READING }
+    "${planck.ui_app.format_fixed(value, 2u64)}$unit"
+}
+
+priv fn stage_p50(l: planck.session.Latency) -> str {
+    reading(l.p50, " ms", l.samples > 0u64)
+}
+
+// The decoder's label carries both facts. A host profile overrides the depth.
+priv fn report_format(s: planck.session.ClientStats) -> str {
+    let (chroma, depth) = match s.chroma {
+        "NV12" => ("4:2:0", 8i64)
+        "P010" => ("4:2:0", 10i64)
+        "YUV444" => ("4:4:4", 8i64)
+        "YUV444P10" => ("4:4:4", 10i64)
+        _ => (NO_READING, 0i64)
+    }
+    let target = NO_READING
+    let slices = NO_READING
+    if s.profile is .Some(p) {
+        if p.bit_depth > 0 { depth = p.bit_depth }
+        if p.fps > 0 { target = "${p.fps} FPS" }
+        if p.slices > 0 { slices = "${p.slices}" }
+    }
+    let bits = if depth > 0i64 { "${depth}-bit" } else { NO_READING }
+    "Format: ${report_size(s.width, s.height)}, chroma: $chroma, depth: $bits, target: $target, slices: $slices"
+}
+
+// A GPU model identifies a product, but the host sends it as free text. Keep
+// a name that starts like a GPU's, and fall back to the PCI vendor.
+priv fn report_gpu(a: planck.defaults.Adapter) -> str {
+    let name = a.name.trim()
+    if name.len() <= 64u64 {
+        for prefix in ["NVIDIA ", "GeForce ", "AMD ", "Radeon ", "Intel ", "Intel(R) ", "Apple "] {
+            if name.starts_with(prefix) && !name.contains("\n") && !name.contains("\r") { return name.clone() }
+        }
+    }
+    match a.vendor {
+        planck.defaults.VENDOR_NVIDIA | planck.defaults.VENDOR_AMD | planck.defaults.VENDOR_INTEL | planck.defaults.VENDOR_APPLE =>
+            planck.defaults.vendor_name(a.vendor)
+        _ => NO_READING
+    }
+}
+
+priv fn report_encoder(s: planck.session.ClientStats) -> str {
+    let .Some(p) = s.profile else { return "Encoder: N/A" }
+    let known: Vec<str> = [
+        planck.defaults.API_NVENC, planck.defaults.API_AMF, planck.defaults.API_ONEVPL,
+        planck.defaults.API_VAAPI, planck.defaults.API_VIDEOTOOLBOX, planck.defaults.API_PYROWAVE,
+    ]
+    let api = if known.contains(p.encoder_api) { p.encoder_api.clone() } else { NO_READING }
+    let split = if p.split { ", NVENC split on" } else { "" }
+    "Encoder: ${report_gpu(p.encode_adapter)}, API: $api$split"
+}
+
+// Refresh timestamps drive all three facts. Platforms without them say so.
+priv fn report_display(s: planck.session.ClientStats, mode: str) -> str {
+    let scanout = match mode {
+        "direct" => "direct (estimated)"
+        "composited" => "composited, +1 refresh (estimated)"
+        _ => NO_READING
+    }
+    let hz = s.phase.refresh_hz()
+    let refresh = reading(hz, " Hz", s.phase.valid && hz > 0.0)
+    let phase = if !s.phase.valid { NO_READING } else if s.phase.locked { "locked" } else {
+        let ms = s.phase.error_ns.to_f64() / 1_000_000.0
+        let sign = if ms >= 0.0 { "+" } else { "" }
+        "$sign${planck.ui_app.format_fixed(ms, 1u64)} ms"
+    }
+    "Scan-out: $scanout, refresh: $refresh, phase: $phase"
+}
+
+priv fn report_latency(s: planck.session.ClientStats, timing: planck.session.DisplayTiming) -> str {
+    let scope = if timing.through_decode_only { "Capture to decode" } else { "Capture to refresh" }
+    let l = timing.total
+    let some = l.samples > 0u64
+    let p95 = reading(l.p95, " ms", some)
+    let p99 = reading(l.p99, " ms", some)
+    let total = "$scope: p50 ${stage_p50(l)}, p95 $p95, p99 $p99 (${l.samples} frames)"
+    // A host that times its own stages splits capture from encode. Without
+    // that report the frame timestamps cover both together.
+    let host = if s.capture_ms > 0.0 || s.host_encode_ms > 0.0 {
+        "capture ${reading(s.capture_ms, " ms", s.capture_ms > 0.0)}, encode ${reading(s.host_encode_ms, " ms", s.host_encode_ms > 0.0)}"
+    } else { "capture and encode ${stage_p50(s.encode)}" }
+    let client = "network ${stage_p50(s.network)}, decode ${stage_p50(s.decode)}, present call ${stage_p50(s.present)}"
+    let refresh = reading(timing.present_to_refresh_ms ?? 0.0, " ms", timing.present_to_refresh_ms.is_some())
+    "$total\nStages p50: $host, $client\nPresent to refresh: $refresh, RTT: ${reading(s.rtt_ms, " ms", s.rtt_ms > 0.0)}"
+}
+
+priv fn report_frames(s: planck.session.ClientStats, t: planck.ui_app.Telemetry) -> str {
+    let decoded = s.frames_decoded > 0u64
+    let arrived = s.frames_received > 0u64
+    let counts = "received: ${s.frames_received}, dropped: ${s.frames_dropped}, lost: ${s.frames_lost}, keyframes: ${s.keyframes}"
+    let paced = !t.frame_ms_history.is_empty()
+    let pacing = "Frame time: ${reading(t.frame_mean_ms, " ms", paced)}, jitter p95: ${reading(t.frame_jitter_p95_ms, " ms", paced)}"
+    let cap = reading(s.max_bitrate_kbps.to_f64() / 1000.0, " Mbps", s.max_bitrate_kbps > 0i64)
+    let loss = reading(s.loss_pct, "%", arrived || s.frames_lost > 0u64)
+    let rate = "Bitrate: ${reading(s.kbps / 1000.0, " Mbps", decoded)}, cap: $cap, frame loss: $loss"
+    let fec = "FEC parity: ${reading(s.fec_parity_pct, "%", arrived)}, slices repaired: ${s.slices_recovered}"
+    "FPS: ${reading(s.fps, "", decoded)}, $counts\n$pacing\n$rate\n$fec"
+}
+
+priv fn report_audio(s: planck.session.ClientStats) -> str {
+    if s.audio_decoded == 0u64 { return "Audio buffer: N/A" }
+    "Audio buffer: ${reading(s.audio_buffer_ms, " ms", true)}, underruns: ${s.audio_underruns}"
+}
+
+/// Everything Go's Statistics page copies, less the host's name.
+fn stream_report(s: planck.session.ClientStats, t: planck.ui_app.Telemetry) -> str {
+    let timing = s.display_timing()
+    let cipher = match s.cipher {
+        "aes128gcm" => "AES-128-GCM"
+        "chacha20poly1305" => "ChaCha20-Poly1305"
+        _ => NO_READING
+    }
+    let datagram = if s.datagram_bytes > 0u64 { "${s.datagram_bytes} B" } else { NO_READING }
+    let link = "Route: ${report_route(s.path)}, datagrams: $datagram, cipher: $cipher"
+    let video = "Codec: ${report_codec(s.codec)}\n${report_format(s)}\n${report_encoder(s)}\n${report_display(s, timing.estimated_mode)}"
+    "Verified live session\n$link\n$video\n${report_latency(s, timing)}\n${report_frames(s, t)}\n${report_audio(s)}"
+}
+
+priv fn idle_report(probe: Option<planck.session.ClientStats>) -> str {
+    let last = if probe is .Some(p) {
+        let rtt = reading(p.rtt_ms, " ms", p.rtt_ms > 0.0)
+        "Last handshake: ${report_route(p.path)}, ${report_codec(p.codec)}, ${report_size(p.width, p.height)}, RTT $rtt"
+    } else { "No verified handshake" }
+    "Not streaming\n$last"
+}
+
+fn LiveBackend.diagnostics_report(b: LiveBackend, t: planck.ui_app.Telemetry) -> str {
+    let body = if t.connected && b.stream_stats is .Some(s) { stream_report(s, t) } else { idle_report(b.last_probe) }
+    let network = "Tailscale: ${b.tailnet.connected}, usage telemetry: ${b.client.telemetry_on()}"
+    "${version_line()} on ${b.os}\n$body\n$network"
+}
