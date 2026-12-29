@@ -1,0 +1,151 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+test "input sync rejects stale transitions per control including sequence wrap" {
+    let h = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    h.forward_input = true
+    h.order.enabled = true
+    let a = planck.wire.Input { kind: .Key, code: planck.input.KEY_A, seq: 0u32 }
+    let b = planck.wire.Input { kind: .MouseButton, button: 1u8, seq: 5u32 }
+    planck.transport.SessionHandler.on_input(mut h, a)
+    planck.transport.SessionHandler.on_input(mut h, b)
+    a.seq = 0xffffffffu32
+    a.down = true
+    b.seq = 4u32
+    b.down = true
+    planck.transport.SessionHandler.on_input(mut h, a)
+    planck.transport.SessionHandler.on_input(mut h, b)
+    assert h.pending_input.len() == 2u64
+    a.code = planck.input.KEY_B
+    b.button = 2u8
+    planck.transport.SessionHandler.on_input(mut h, a)
+    planck.transport.SessionHandler.on_input(mut h, b)
+    assert h.pending_input.len() == 4u64
+    a.seq = 1u32
+    a.down = false
+    planck.transport.SessionHandler.on_input(mut h, a)
+    assert h.pending_input.len() == 5u64 && !h.pending_input[4].key.pressed
+}
+
+test "input sync reconciles across reordered QUIC and UDP in the same pump" {
+    let h = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    let snap = planck.wire.InputState { seq: 5u32, keys: [planck.input.KEY_W, planck.input.KEY_LEFT_CONTROL], buttons: 2u8 }
+    h.reconcile_input(snap)
+    h.forward_input = true
+    h.reconcile_input(snap)
+    assert h.pending_input.is_empty()
+    h.order.enabled = true
+    let a = planck.wire.Input { kind: .Key, code: planck.input.KEY_A, seq: 7u32, down: true }
+    planck.transport.SessionHandler.on_input(mut h, a)
+    planck.transport.SessionHandler.on_control(mut h, .InputState(snap.clone()))
+    assert h.pending_input.len() == 4u64
+    assert h.pending_input[1].button.pressed
+    assert h.pending_input[2].key.usage == planck.input.KEY_LEFT_CONTROL
+    assert h.pending_input[3].key.usage == planck.input.KEY_W && h.pending_input[3].key.modifiers == 1u8
+    h.reconcile_input(planck.wire.InputState { seq: 6u32 })
+    assert h.pending_input.len() == 7u64
+    assert !h.pending_input[4].button.pressed
+    assert h.pending_input[5].key.usage == planck.input.KEY_W && !h.pending_input[5].key.pressed
+    assert h.pending_input[6].key.usage == planck.input.KEY_LEFT_CONTROL && h.pending_input[6].key.modifiers == 0u8
+    h.reconcile_input(snap)
+    a.code = planck.input.KEY_W
+    a.seq = 4u32
+    planck.transport.SessionHandler.on_input(mut h, a)
+    assert h.pending_input.len() == 7u64
+    h.reconcile_input(planck.wire.InputState { seq: 8u32 })
+    assert h.pending_input.len() == 8u64 && h.pending_input[7].key.usage == planck.input.KEY_A
+}
+
+test "input sync recovers a missing UDP release over authenticated QUIC" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native } {
+        let host_id = planck.quic_mtls.Identity.generate("input-host")?
+        let client_id = planck.quic_mtls.Identity.generate("input-client")?
+        let host_fp = host_id.fingerprint()
+        let client_fp = client_id.fingerprint()
+        let port = std.sync.Channel.new<u64>(1u64)
+        defer port.release()
+        let result: Result<bool, planck.transport.Error> = scope {
+            let server = fork {
+                let tx = port.sink()
+                defer tx.release()
+                let config = planck.transport.ServerConfig {
+                    identity: host_id.clone(), name: "input-host", trusted_fingerprints: [client_fp],
+                }
+                let res: Result<bool, planck.transport.Error> = try {
+                    let listener = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), config) catch {
+                        e => { let _ = tx.send(std.u64.MAX); fail move e }
+                    }
+                    defer listener.close()
+                    let _ = tx.send(listener.local_addr().port().to_u64())
+                    let sess = listener.accept(5_000u64)?
+                    defer sess.close(.Normal, "host done")
+                    let ev = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+                    ev.forward_input = true
+                    ev.order.enabled = sess.negotiated_feature(planck.wire.FEATURE_INPUT_SYNC)
+                    let end = planck.transport_core.mono_ns() + 5_000_000_000u64
+                    while planck.transport_core.mono_ns() < end && !ev.peer_closed {
+                        let _ = sess.pump(mut ev, 5u64)?
+                        if ev.pending_input.len() == 1u64 && !ev.held.any_key_down() {
+                            let down = ev.pending_input[0]
+                            ev.pending_input.clear()
+                            note_injection(mut ev, down, true, .Received)
+                            sess.send_control(.Pli)?
+                        }
+                        if ev.order.barrier.set { break }
+                    }
+                    ev.held.key_down(planck.input.KEY_W) && ev.order.barrier.seq == 2u32 &&
+                        ev.pending_input.len() == 1u64 && ev.pending_input[0].key.usage == planck.input.KEY_W &&
+                        !ev.pending_input[0].key.pressed
+                }
+                res
+            }
+            errdefer { let _ = server.join_ok() }
+            let n = port.recv()?
+            assert n != std.u64.MAX
+            let client = planck.transport.dial(std.sys.SocketAddr.localhost(n.to_u16()), planck.transport.ClientConfig {
+                identity: client_id.clone(), name: "input-client", host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                session_config: planck.wire.SessionConfig { width: 1280u16, height: 720u16, fps: 60u16, bitrate_kbps: 8000u32, slices: 1u8 },
+            })?
+            defer client.close(.Normal, "client done")
+            let ev = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+            let sync = InputSync {}
+            let key = planck.input.Event { kind: .Key, key: planck.input.KeyEvent { usage: planck.input.KEY_W, pressed: true } }
+            sync.note(key, 1u64)
+            assert sync.due_ns == 150_000_001u64 && sync.snapshot().keys.len() == 1u64
+            client.send_input(key.to_wire()?)?
+            let end = planck.transport_core.mono_ns() + 4_000_000_000u64
+            while ev.plis == 0u64 && planck.transport_core.mono_ns() < end {
+                let _ = client.pump(mut ev, 5u64)?
+            }
+            assert ev.plis == 1u64
+            // No UDP key-up. Only the reliable focus boundary reaches the host.
+            key.key.pressed = false
+            sync.note(key, 2u64)
+            assert sync.due_ns == 12_000_002u64
+            sync.flush(mut client, 3u64, true)?
+            assert sync.due_ns == 0u64
+            server.join_ok()
+        }
+        assert result?
+    }
+}
+
+test "input sync dispatches Windows secure attention once and never as ordinary Delete" {
+    let events = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    let chord = planck.input.ctrl_alt_del(0u8)
+    for i in 0u64..chord.len() {
+        let ev = chord[i]
+        let action = windows_action(mut events, ev)
+        if i == 2u64 {
+            assert action is .SecureAttention
+            assert windows_action(mut events, ev) is .Ignore
+        } else if i == 3u64 {
+            assert action is .ReleaseAttention
+        } else {
+            assert action is .Inject
+        }
+    }
+    assert !events.sas_down
+    let del = planck.input.Event { kind: .Key, key: planck.input.KeyEvent { usage: planck.input.KEY_DELETE, pressed: true } }
+    assert windows_action(mut events, del) is .Inject
+}
