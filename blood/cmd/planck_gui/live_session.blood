@@ -89,25 +89,39 @@ priv fn push_candidate(mut t: planck.session.RouteTarget, id: str, addr: std.sys
     })
 }
 
+/// The routes the route setting leaves. Where it rules out the card's address,
+/// the one last used on the allowed network takes its place, so a host that
+/// does not answer discovery can still be dialed.
+fn allowed_target(
+    b: LiveBackend, id: str, addr: std.sys.SocketAddr,
+) -> planck.session.RouteTarget fails { planck.session.SessionError } {
+    let policy = b.client.overrides_for(id).route_policy
+    let t = route_target(b, id, addr)
+    if b.client.pinned_hosts.get_view(id) is .Some(pin) {
+        let on_lan = planck.session.kind_of(addr.ip()) is .LanDirect
+        let saved = if policy == "lan" && !on_lan {
+            pin.last_lan_addr.clone()
+        } else if policy == "tailscale" && on_lan { pin.last_tailscale_addr.clone() } else { "" }
+        if planck.session.socket_address(saved) is .Some(a) { t.addr = .Some(a) }
+    }
+    t.allowed(policy)?
+}
+
 /// The control address Auto-tune measures: the card's, or the first one the
 /// route setting leaves. A candidate's own port only answers discovery.
 fn calibration_target(
     b: LiveBackend, id: str, card: std.sys.SocketAddr,
 ) -> std.sys.SocketAddr fails { planck.session.SessionError } {
-    let t = route_target(b, id, card).allowed(b.client.overrides_for(id).route_policy)?
-    if t.addr is .Some(a) { return a }
+    let t = allowed_target(b, id, card)?
+    if t.addr == .Some(card) { return card }
+    if t.candidates.is_empty() { return t.addr ?? card }
     let to = t.candidates[0].addr
     for r in b.replies {
         if r.addr == to && r.beacon.control_port != 0u16 {
             return std.sys.SocketAddr.from_ip(to.ip(), r.beacon.control_port)
         }
     }
-    if b.client.pinned_hosts.get_view(id) is .Some(pin) {
-        for raw in [pin.last_lan_addr.clone(), pin.last_tailscale_addr.clone()] {
-            if (try std.sys.SocketAddr.parse(raw)) is .Ok(a) && a.ip() == to.ip() { return a }
-        }
-    }
-    std.sys.SocketAddr.from_ip(to.ip(), card.port())
+    t.addr ?? std.sys.SocketAddr.from_ip(to.ip(), card.port())
 }
 
 /// A stream from a paired host over whichever allowed route answers first.
@@ -122,7 +136,7 @@ fn stream_dial(
     cfg.overrides = overrides.clone()
     cfg.saved_route = .None
     if b.client.desktop is .Some(d) { cfg.relay_cap_mbps = d.derp_cap_mbps }
-    let target = route_target(b, id, addr).allowed(overrides.route_policy) catch {
+    let target = allowed_target(b, id, addr) catch {
         e => fail CliError { message: e.detail.clone() }
     }
     VideoDial { host_id: id.clone(), address: target.addr ?? addr, cfg: move cfg, target: move target, overrides: move overrides }
@@ -218,7 +232,7 @@ fn check_connection(b: LiveBackend, raw: str, id: str, cancel: std.tasks.CancelS
         return .Error("Pair this host before connecting")
     }
     if b.worker_attached {
-        if (try route_target(b, key, addr).allowed(b.client.overrides_for(key).route_policy)) is .Err(e) {
+        if (try allowed_target(b, key, addr)) is .Err(e) {
             return .NoRoute(e.detail.clone())
         }
         return match try stream_dial(b, key, addr, pin.cert_fingerprint) {
