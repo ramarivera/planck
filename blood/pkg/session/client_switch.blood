@@ -1,0 +1,102 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+// Match Go profileVideoConfig. The wire config carries the ceiling, while
+// bitrateKbps in the resolved profile is the encoder's starting rate.
+priv fn stream_config(
+    p: planck.defaults.ResolvedProfile,
+    current: planck.wire.SessionConfig,
+) -> planck.wire.SessionConfig fails { SessionError } {
+    if p.codec is .None || p.width <= 0i64 || p.width > 65535i64 || p.height <= 0i64 || p.height > 65535i64
+        || p.fps <= 0i64 || p.fps > 65535i64 || p.slices < 0i64 || p.slices > 255i64
+        || p.bitrate_kbps < 0i64 || p.bitrate_kbps > 4294967295i64
+        || p.max_bitrate_kbps < 0i64 || p.max_bitrate_kbps > 4294967295i64
+        || (p.bit_depth != 8i64 && p.bit_depth != 10i64) || (p.hdr10 && p.bit_depth != 10i64) {
+        fail err(.InvalidArgument, "session: invalid stream parameters")
+    }
+    if p.codec is .PyroWave {
+        fail err(.Unsupported, "session: hardware decoder does not support PyroWave")
+    }
+    let cfg = planck.transport.session_config_from_profile(p, current)
+    cfg.bitrate_kbps = p.max_bitrate_kbps.to_u32()
+    cfg.slices = std.num.max(1i64, p.slices).to_u8()
+    cfg.sub_frame = p.sub_frame && p.slices > 1i64
+    cfg
+}
+
+fn ClientVideoDecoder.switch_stream(
+    mut v: ClientVideoDecoder,
+    stream: planck.wire.Stream,
+    current: planck.wire.SessionConfig,
+    adapter: str,
+) -> (planck.defaults.ResolvedProfile, planck.wire.SessionConfig) needs {
+    std.sys.Fs, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_vt.Native,
+    planck.decode_d3d11.Native, planck.win.Native,
+} fails { SessionError } {
+    // No unread picture can survive a control boundary, even on failure.
+    v.picture_ready = false
+    v.picture_failed = false
+    let p = match parse_profile(stream.profile.view_of())? {
+        .Some(profile) => profile,
+        .None => fail err(.InvalidArgument, "session: empty stream profile"),
+    }
+    let cfg = stream_config(p, current)?
+    let codec = codec_from_defaults(p.codec)
+    let chroma = stream_chroma(p)
+    let width = cfg.width.to_u32()
+    let height = cfg.height.to_u32()
+    let fps = cfg.fps.to_u32()
+
+    // VA-API consumes synchronously and rebuilds its context from new
+    // parameter sets. Replace buffered decoders to discard delayed output.
+    let reuse = v.decoder is .Vaapi(_) && codec == v.codec && chroma == v.chroma
+    if !(v.decoder is .None) && !reuse {
+        let next = open_client_decoder(codec, chroma, width, height, fps, adapter)?
+        put_back_client_decoder(mut v.decoder, move next)
+    }
+    v.codec = codec
+    v.chroma = chroma
+    v.width = width
+    v.height = height
+    v.fps = fps
+    v.recovery = RefRecovery.new()
+    v.has_pending_inv = false
+    v.need_pli = false
+    v.phase.reset()
+    v.phase.set_nominal_period((1_000_000_000u64 / fps.to_u64()).to_i64())
+    (move p, cfg)
+}
+
+// Keep finalized counts even when a switch fails. FrameStats carries no
+// epoch, so only losses after the last control can ask for a new key.
+fn ClientSessionEvents.apply_frame_stats(mut h: ClientSessionEvents, mut v: ClientVideoDecoder) {
+    v.frames_dropped += std.mem.replace(mut h.dropped_before_key, 0u64)
+    if h.pending_frame_stats.is_empty() { return }
+    let stats = std.mem.replace(mut h.pending_frame_stats, [])
+    let old = std.mem.replace(mut h.old_frame_stats, 0u64)
+    for i in 0u64..stats.len() {
+        v.on_frame_stats(stats[i])
+        if i + 1u64 == old { v.need_pli = false }
+    }
+}
+
+fn Client.apply_stream(mut c: Client) needs {
+    std.sys.Fs, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_vt.Native,
+    planck.decode_d3d11.Native, planck.win.Native,
+} fails { SessionError } {
+    defer c.events.apply_frame_stats(mut c.video)
+    let pending = std.mem.replace(mut c.events.pending_stream, .None)
+    if pending is .Some(stream) {
+        let (profile, cfg) = c.video.switch_stream(stream, c.session.config, c.cfg.adapter) catch {
+            e => {
+                c.events.video_epoch = .None
+                c.events.waiting_key = false
+                c.events.discard_video()
+                fail move e
+            }
+        }
+        c.session.config = cfg
+        c.session.set_partial_video(cfg.codec is .PyroWave)
+        c.profile = .Some(move profile)
+    }
+}
