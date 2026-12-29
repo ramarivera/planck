@@ -121,6 +121,19 @@ static void test_x11(pid_t crashed) {
     assert(alt_tab() == 1);
     assert(planck_gui_system_keys(host, 1) == SYS_OFF);
 
+    // The server repeats a held key. It goes up once, when it does.
+    focus(shell.xwin);
+    (void)our_tabs(NULL);
+    xcb_test_fake_input(wm, XCB_KEY_PRESS, TAB, XCB_CURRENT_TIME, XCB_NONE, 0, 0, 0);
+    sync_x(wm);
+    for (int i = 0; i < 60; i++) {
+        sleep_ms(20);
+        assert(our_tabs(NULL) == 0);
+    }
+    xcb_test_fake_input(wm, XCB_KEY_RELEASE, TAB, XCB_CURRENT_TIME, XCB_NONE, 0, 0, 0);
+    sync_x(wm);
+    assert(our_tabs(NULL) == 1);
+
     // A window manager holding the keyboard moves the focus away and back, as its Alt+Tab does.
     focus(shell.xwin);
     (void)our_tabs(NULL);

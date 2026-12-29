@@ -121,6 +121,26 @@ static void focus_x11_event(LinuxShell *s, const xcb_generic_event_t *ev) {
     set_focus(s, type == XCB_FOCUS_IN);
 }
 
+// X11 repeats a held key as a release and a press at the same instant. Hold each
+// release until the next event shows it isn't one of those, or the host and the
+// local chords would take a held key for many.
+static struct { bool waiting; xcb_keycode_t key; xcb_timestamp_t at; } x11_up;
+
+static void x11_key_up(const xcb_key_release_event_t *e) {
+    x11_up.waiting = true;
+    x11_up.key = e->detail;
+    x11_up.at = e->time;
+}
+
+// Before each event, and with none once the queue is empty.
+static void x11_settle_key_up(LinuxShell *s, const xcb_generic_event_t *ev) {
+    if (!x11_up.waiting) return;
+    x11_up.waiting = false;
+    const xcb_key_press_event_t *k = (const xcb_key_press_event_t *)ev;
+    if (ev && (ev->response_type & 0x7Fu) == XCB_KEY_PRESS && k->detail == x11_up.key && k->time == x11_up.at) return;
+    ui_linux_push(s, (HostEvent){ .kind = UI_EV_KEY_UP, .b = (int32_t)x11_up.key - 8, .t_ns = mono_ns() });
+}
+
 // The usage of what the queued key types in the active layout, or 0.
 int32_t planck_gui_key_layout(uint64_t host, uint32_t code) {
     BORROW_SHELL(s, host);
