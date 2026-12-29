@@ -87,6 +87,7 @@ int main(void) {
     // Num Lock and Pause share a scan code, and the right Shift comes flagged as extended.
     CHECK(!press(VK_NUMLOCK, 0x45, true, true) && next() == (EDGE_SYSTEM | NUM));
     CHECK(!press(VK_PAUSE, 0x45, false, true) && next() == (EDGE_SYSTEM | PAUSE));
+    CHECK(!press(VK_NUMLOCK, 0x45, true, false) && next() && !press(VK_PAUSE, 0x45, false, false) && next());
     CHECK(press(VK_RSHIFT, 0x36, true, true) && next() == (EDGE_SYSTEM | RSHIFT));
     CHECK(press(VK_RSHIFT, 0x36, true, false) && next() == (EDGE_SYSTEM | EDGE_UP | RSHIFT));
     // The Shift Windows makes up, typed text and unknown keys are no keys.
