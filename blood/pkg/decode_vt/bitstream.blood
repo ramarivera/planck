@@ -428,13 +428,78 @@ pub struct HevcPictureInfo {
     pub height: u32,
 }
 
+// Sorted, disjoint, non-adjacent runs of full POCs since the last IDR.
+@derive(Copy)
+struct PocRun {
+    first: i32,
+    last: i32,
+}
+
+struct DecodedPocs {
+    runs: Vec<PocRun>,
+}
+
+fn DecodedPocs.new() -> DecodedPocs {
+    DecodedPocs { runs: [] }
+}
+
+// First run ending at or after poc, or runs.len() for forward progress.
+priv fn DecodedPocs.lower_bound(d: DecodedPocs, poc: i32) -> u64 {
+    let lo = 0u64
+    let hi = d.runs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if d.runs[mid].last < poc {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn DecodedPocs.contains(d: DecodedPocs, poc: i32) -> bool {
+    let i = d.lower_bound(poc)
+    i < d.runs.len() && d.runs[i].first <= poc
+}
+
+fn DecodedPocs.insert(mut d: DecodedPocs, poc: i32) {
+    let i = d.lower_bound(poc)
+    if i < d.runs.len() && d.runs[i].first <= poc {
+        return
+    }
+
+    // Widen before checking adjacency at either signed POC limit.
+    let left = i > 0u64 && d.runs[i - 1u64].last.to_i64() + 1i64 == poc.to_i64()
+    let right = i < d.runs.len() && poc.to_i64() + 1i64 == d.runs[i].first.to_i64()
+    if left {
+        if right {
+            let next = d.runs.remove(i) catch { NotFound => return }
+            d.runs[i - 1u64].last = next.last
+        } else {
+            d.runs[i - 1u64].last = poc
+        }
+    } else if right {
+        d.runs[i].first = poc
+    } else {
+        let j = d.runs.len()
+        let single = PocRun { first: poc, last: poc }
+        d.runs.push(single)
+        while j > i {
+            d.runs[j] = d.runs[j - 1u64]
+            j -= 1u64
+        }
+        d.runs[i] = single
+    }
+}
+
 /// Stateful pure-Blood HEVC parameter-set, POC, and short-term RPS tracker used
 /// to detect IDR pictures, missing references, and encoder reference invalidation.
 pub struct HevcRefTracker {
     priv sps_map: Map<u32, planck.codec_hevc.Sps>,
     priv pps_map: Map<u32, planck.codec_hevc.Pps>,
     priv poc: planck.codec_hevc.PocTracker,
-    priv decoded_pocs: Set<i32>,
+    decoded_pocs: DecodedPocs,
     priv last_poc: i32,
     priv has_last: bool,
     priv picture_count: u32,
@@ -445,7 +510,7 @@ pub fn HevcRefTracker.new() -> HevcRefTracker {
         sps_map: Map.new(),
         pps_map: Map.new(),
         poc: planck.codec_hevc.PocTracker.new(),
-        decoded_pocs: Set.new(),
+        decoded_pocs: DecodedPocs.new(),
         last_poc: 0i32,
         has_last: false,
         picture_count: 0u32,
@@ -460,6 +525,30 @@ pub fn HevcRefTracker.picture_count(t: HevcRefTracker) -> u32 {
 /// updates POC state, and verifies all short-term references against previously
 /// seen pictures.
 pub fn HevcRefTracker.inspect_au(mut t: HevcRefTracker, au: [u8]) -> HevcPictureInfo fails { Error } {
+    let spans = split_annex_b_spans(au)
+    t.inspect_au_spans(au, spans.view_of())?
+}
+
+/// Pass the complete split_annex_b_spans result for this unchanged AU.
+/// Check ranges before touching tracker state. Consecutive start codes
+/// can produce empty spans, which inspect_au has always skipped.
+pub fn HevcRefTracker.inspect_au_spans(
+    mut t: HevcRefTracker,
+    au: [u8],
+    spans: [planck.codec_hevc.NalSpan],
+) -> HevcPictureInfo fails { Error } {
+    let prev_end = 0u64
+    for sp in spans {
+        if sp.start < prev_end || sp.start > sp.end || sp.end > au.len() {
+            fail Error {
+                kind: .Bitstream,
+                status: 0i32,
+                detail: "vt: invalid HEVC NAL span",
+            }
+        }
+        prev_end = sp.end
+    }
+
     let prev_slice: Option<planck.codec_hevc.SliceHeader> = .None
     let found_pic = false
     let pic_nal_type: u8 = 0u8
@@ -469,7 +558,7 @@ pub fn HevcRefTracker.inspect_au(mut t: HevcRefTracker, au: [u8]) -> HevcPicture
     let ref_pocs: Vec<i32> = []
     let missing_refs: Vec<i32> = []
 
-    for sp in split_annex_b_spans(au) {
+    for sp in spans {
         let nal = au[sp.start..sp.end]
         if nal.len() < 2u64 {
             continue
@@ -535,7 +624,7 @@ pub fn HevcRefTracker.inspect_au(mut t: HevcRefTracker, au: [u8]) -> HevcPicture
                 let is_idr_pic = planck.codec_hevc.is_idr(h.nal_type)
                 let cur_poc = t.poc.next(h, s_view, is_idr_pic || !t.poc.seen())
                 if is_idr_pic {
-                    t.decoded_pocs = Set.new()
+                    t.decoded_pocs = DecodedPocs.new()
                 }
                 for i in 0u32..h.short_term.num_negative {
                     if h.short_term.used_s0[i.to_u64()] {
@@ -582,7 +671,7 @@ pub fn HevcRefTracker.inspect_au(mut t: HevcRefTracker, au: [u8]) -> HevcPicture
         && ref_pocs.len() > 0u64
         && missing_refs.len() == 0u64
 
-    let _ = t.decoded_pocs.insert(pic_poc)
+    t.decoded_pocs.insert(pic_poc)
     t.last_poc = pic_poc
     t.has_last = true
     t.picture_count += 1u32

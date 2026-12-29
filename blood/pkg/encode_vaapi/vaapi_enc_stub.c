@@ -94,9 +94,11 @@ int32_t planck_va_enc_submit_hevc(
     const uint8_t *packed_slices, size_t packed_slices_len,
     const uint32_t *packed_slice_offsets, size_t packed_slice_offsets_len,
     const uint32_t *packed_slice_lens, size_t packed_slice_lens_len,
+    uint8_t *dst, size_t dst_len,
     size_t *out_len,
     uint8_t *err_buf, size_t err_cap
 ) {
+    (void)dst; (void)dst_len;
     (void)handle; (void)params; (void)params_len; (void)slice_starts; (void)slice_starts_len;
     (void)packed_ps; (void)packed_ps_len; (void)packed_slices; (void)packed_slices_len;
     (void)packed_slice_offsets; (void)packed_slice_offsets_len;
@@ -116,9 +118,11 @@ int32_t planck_va_enc_submit_h264(
     const uint32_t *packed_slice_offsets, size_t packed_slice_offsets_len,
     const uint32_t *packed_slice_byte_lens, size_t packed_slice_byte_lens_len,
     const uint32_t *packed_slice_bit_lens, size_t packed_slice_bit_lens_len,
+    uint8_t *dst, size_t dst_len,
     size_t *out_len,
     uint8_t *err_buf, size_t err_cap
 ) {
+    (void)dst; (void)dst_len;
     (void)handle; (void)params; (void)params_len; (void)slice_starts; (void)slice_starts_len;
     (void)packed_sps; (void)packed_sps_len; (void)packed_pps; (void)packed_pps_len;
     (void)packed_slices; (void)packed_slices_len;

@@ -20,6 +20,7 @@ pub struct Encoder {
     priv h264_sps_annex_b: Vec<u8>,
     priv h264_pps_annex_b: Vec<u8>,
     priv cached_ps: Vec<u8>,
+    priv slice_writer: planck.codec_hevc.BitWriter,
     priv scratch_slice_bytes: std.bytes.Bytes,
     priv scratch_slice_offsets: Vec<u32>,
     priv scratch_slice_byte_lens: Vec<u32>,
@@ -200,6 +201,7 @@ priv fn open_nodes(nodes: [planck.gpu.RenderNode], cfg: Config) -> Encoder needs
                 h264_sps_annex_b,
                 h264_pps_annex_b,
                 cached_ps,
+                slice_writer: planck.codec_hevc.BitWriter.new(),
                 scratch_slice_bytes: std.bytes.Bytes.with_capacity(256u64),
                 scratch_slice_offsets: Vec.with_capacity(ns.to_u64()),
                 scratch_slice_byte_lens: Vec.with_capacity(ns.to_u64()),
@@ -290,7 +292,7 @@ pub fn Encoder.encode_bgra_into(
     mut out: std.bytes.Bytes,
 ) -> PacketMeta needs { Native } fails { Error } {
     e.ensure_open()?
-    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_buf = [0u8; 512]
     let rc = Native.upload_bgra(
         e.handle,
         planck.capture.FOURCC_XRGB8888,
@@ -298,10 +300,10 @@ pub fn Encoder.encode_bgra_into(
         stride,
         width,
         height,
-        mut err_buf.slice_mut(0u64, 512u64),
+        mut err_buf,
     )
     if rc != 0i32 {
-        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf) }
     }
     e.submit_current(force_key, mut out)?
 }
@@ -319,7 +321,7 @@ pub fn Encoder.encode_nv12_into(
     mut out: std.bytes.Bytes,
 ) -> PacketMeta needs { Native } fails { Error } {
     e.ensure_open()?
-    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_buf = [0u8; 512]
     let rc = Native.upload_yuv(
         e.handle,
         0u32,
@@ -329,10 +331,10 @@ pub fn Encoder.encode_nv12_into(
         uv_stride,
         width,
         height,
-        mut err_buf.slice_mut(0u64, 512u64),
+        mut err_buf,
     )
     if rc != 0i32 {
-        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf) }
     }
     e.submit_current(force_key, mut out)?
 }
@@ -350,7 +352,7 @@ pub fn Encoder.encode_p010_into(
     mut out: std.bytes.Bytes,
 ) -> PacketMeta needs { Native } fails { Error } {
     e.ensure_open()?
-    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_buf = [0u8; 512]
     let rc = Native.upload_yuv(
         e.handle,
         1u32,
@@ -360,10 +362,10 @@ pub fn Encoder.encode_p010_into(
         uv_stride,
         width,
         height,
-        mut err_buf.slice_mut(0u64, 512u64),
+        mut err_buf,
     )
     if rc != 0i32 {
-        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf) }
     }
     e.submit_current(force_key, mut out)?
 }
@@ -380,10 +382,7 @@ pub fn Encoder.encode_dmabuf_into(
     if !dmabuf.has_fds() {
         fail Error { kind: .InvalidConfig, detail: "vaapi: DmaBuf has no live file descriptors" }
     }
-    let fds: Vec<i32> = [dmabuf.fds[0u64], dmabuf.fds[1u64], dmabuf.fds[2u64], dmabuf.fds[3u64]]
-    let offsets: Vec<u32> = [dmabuf.offsets[0u64], dmabuf.offsets[1u64], dmabuf.offsets[2u64], dmabuf.offsets[3u64]]
-    let pitches: Vec<u32> = [dmabuf.pitches[0u64], dmabuf.pitches[1u64], dmabuf.pitches[2u64], dmabuf.pitches[3u64]]
-    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_buf = [0u8; 512]
     let rc = Native.import_dmabuf(
         e.handle,
         dmabuf.fourcc,
@@ -391,14 +390,14 @@ pub fn Encoder.encode_dmabuf_into(
         dmabuf.width,
         dmabuf.height,
         dmabuf.planes,
-        fds.view_of(),
-        offsets.view_of(),
-        pitches.view_of(),
+        dmabuf.fds,
+        dmabuf.offsets,
+        dmabuf.pitches,
         dmabuf.serial,
-        mut err_buf.slice_mut(0u64, 512u64),
+        mut err_buf,
     )
     if rc != 0i32 {
-        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+        fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf) }
     }
     e.submit_current(force_key, mut out)?
 }
@@ -476,8 +475,9 @@ priv fn Encoder.submit_current(mut e: Encoder, force_key: bool, mut out: std.byt
     let key = force_key || e.force_idr_next || !e.have_ref
     e.force_idr_next = false
 
+    let writable_len = out.len()
     let coded_len = std.ffi.CSize.from_u64(0u64)
-    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_buf = [0u8; 512]
 
     match e.cfg.codec {
         .Hevc => {
@@ -517,15 +517,18 @@ priv fn Encoder.submit_current(mut e: Encoder, force_key: bool, mut out: std.byt
                         sao_chroma: e.hevc_stream.sao,
                         temporal_mvp: e.hevc_stream.temporal_mvp,
                     }
-                    let hdr = e.hevc_stream.slice_header(sl)
-                    let off = e.scratch_slice_bytes.len().to_u32()
+                    let off = e.scratch_slice_bytes.len()
                     e.scratch_slice_bytes.push_byte(0u8)
                     e.scratch_slice_bytes.push_byte(0u8)
                     e.scratch_slice_bytes.push_byte(0u8)
                     e.scratch_slice_bytes.push_byte(1u8)
-                    e.scratch_slice_bytes.push_bytes(hdr.view_of())
-                    e.scratch_slice_offsets.push(off)
-                    e.scratch_slice_byte_lens.push((4u64 + hdr.len()).to_u32())
+                    e.hevc_stream.append_slice_header(
+                        sl,
+                        mut e.slice_writer,
+                        mut e.scratch_slice_bytes,
+                    )
+                    e.scratch_slice_offsets.push(off.to_u32())
+                    e.scratch_slice_byte_lens.push((e.scratch_slice_bytes.len() - off).to_u32())
                 }
             }
 
@@ -540,7 +543,7 @@ priv fn Encoder.submit_current(mut e: Encoder, force_key: bool, mut out: std.byt
             if e.hevc_stream.cu_qp_delta { ff = ff | (1u32 << 7u32) }
             if e.hevc_stream.loop_filter_across_slices { ff = ff | (1u32 << 8u32) }
 
-            let params: Vec<u32> = [
+            let params: [u32; 21] = [
                 if key { 1u32 } else { 0u32 },
                 if e.send_rc { 1u32 } else { 0u32 },
                 if e.have_ref { 1u32 } else { 0u32 },
@@ -566,17 +569,18 @@ priv fn Encoder.submit_current(mut e: Encoder, force_key: bool, mut out: std.byt
 
             let rc = Native.submit_hevc(
                 e.handle,
-                params.view_of(),
+                params,
                 e.slice_starts.view_of(),
                 e.hevc_ps_annex_b.view_of(),
                 e.scratch_slice_bytes.view_of(),
                 e.scratch_slice_offsets.view_of(),
                 e.scratch_slice_byte_lens.view_of(),
+                mut out.slice_mut(0u64, writable_len),
                 mut coded_len,
-                mut err_buf.slice_mut(0u64, 512u64),
+                mut err_buf,
             )
             if rc != 0i32 {
-                fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+                fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf) }
             }
         }
         .H264 => {
@@ -598,22 +602,23 @@ priv fn Encoder.submit_current(mut e: Encoder, force_key: bool, mut out: std.byt
             if e.packed {
                 let ns = e.slice_starts.len() - 1u64
                 for si in 0u64..ns {
-                    let ps = e.h264_stream.packed_slice_header(
+                    let off = e.scratch_slice_bytes.len().to_u32()
+                    let bits = e.h264_stream.append_packed_slice_header(
+                        mut e.slice_writer,
+                        mut e.scratch_slice_bytes,
                         key,
                         e.slice_starts[si],
                         e.frame_num,
                         e.poc,
                         e.idr_pic_id,
                     )
-                    let off = e.scratch_slice_bytes.len().to_u32()
-                    e.scratch_slice_bytes.push_bytes(ps.bytes.view_of())
                     e.scratch_slice_offsets.push(off)
-                    e.scratch_slice_byte_lens.push(ps.bytes.len().to_u32())
-                    e.scratch_slice_bit_lens.push(ps.bit_length)
+                    e.scratch_slice_byte_lens.push(e.scratch_slice_bytes.len().to_u32() - off)
+                    e.scratch_slice_bit_lens.push(bits)
                 }
             }
 
-            let params: Vec<u32> = [
+            let params: [u32; 12] = [
                 if key { 1u32 } else { 0u32 },
                 if e.send_rc { 1u32 } else { 0u32 },
                 if e.have_ref { 1u32 } else { 0u32 },
@@ -630,7 +635,7 @@ priv fn Encoder.submit_current(mut e: Encoder, force_key: bool, mut out: std.byt
 
             let rc = Native.submit_h264(
                 e.handle,
-                params.view_of(),
+                params,
                 e.slice_starts.view_of(),
                 e.h264_sps_annex_b.view_of(),
                 e.h264_pps_annex_b.view_of(),
@@ -638,11 +643,12 @@ priv fn Encoder.submit_current(mut e: Encoder, force_key: bool, mut out: std.byt
                 e.scratch_slice_offsets.view_of(),
                 e.scratch_slice_byte_lens.view_of(),
                 e.scratch_slice_bit_lens.view_of(),
+                mut out.slice_mut(0u64, writable_len),
                 mut coded_len,
-                mut err_buf.slice_mut(0u64, 512u64),
+                mut err_buf,
             )
             if rc != 0i32 {
-                fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf.view_of()) }
+                fail Error { kind: .Vaapi, detail: cstr_buf_to_str(err_buf) }
             }
             e.ref_frame_num = e.frame_num
             e.ref_poc = e.poc
@@ -652,17 +658,19 @@ priv fn Encoder.submit_current(mut e: Encoder, force_key: bool, mut out: std.byt
     e.send_rc = false
 
     let clen = coded_len.to_u64()
-    out.clear()
+    // Shrinking preserves bytes written directly during submit. Growth means
+    // the native shim staged the complete packet before unmapping it.
     out.resize(clen, 0u8)
-    if clen > 0u64 {
+    if clen > writable_len {
         let crc = Native.copy_coded(e.handle, mut out.slice_mut(0u64, clen))
         if crc != 0i32 {
+            out.clear()
             fail Error { kind: .Vaapi, detail: "vaapi: failed to copy coded buffer" }
         }
     }
 
     if key {
-        e.ensure_keyframe_parameter_sets(mut out)
+        ensure_keyframe_headers(e.cfg.codec, mut e.cached_ps, mut out)
     }
 
     e.cur = 1u32 - e.cur
@@ -676,81 +684,46 @@ priv fn Encoder.submit_current(mut e: Encoder, force_key: bool, mut out: std.byt
     }
 }
 
-/// Ensures every keyframe carries parameter sets at the front, recording the
-/// driver's parameter sets when present or prepending cached ones if omitted.
-priv fn Encoder.ensure_keyframe_parameter_sets(mut e: Encoder, mut out: std.bytes.Bytes) {
-    match e.cfg.codec {
-        .Hevc => {
-            let ps: Vec<u8> = []
-            let view = out.view_of()
-            for sp in planck.codec_hevc.nal_spans(view) {
-                let nal = view[sp.start..sp.end]
+/// Cache the driver headers in encounter order. H.264 requires both SPS and
+/// PPS before replacing a complete cache. HEVC accepts any in-band parameter set.
+fn ensure_keyframe_headers(codec: Codec, mut cached_ps: Vec<u8>, mut out: std.bytes.Bytes) {
+    let ps: Vec<u8> = []
+    let sps = false
+    let pps = false
+    let view = out.view_of()
+    for sp in planck.codec_hevc.nal_spans(view) {
+        if sp.end == sp.start { continue }
+        let nal = view[sp.start..sp.end]
+        match codec {
+            .Hevc => {
                 let t = planck.codec_hevc.nal_type(nal)
                 if t == planck.codec_hevc.NAL_VPS || t == planck.codec_hevc.NAL_SPS || t == planck.codec_hevc.NAL_PPS {
                     append_annex_b_nal(mut ps, nal)
                 }
             }
-            if !ps.is_empty() {
-                e.cached_ps = ps
-                return
-            }
-            if !e.cached_ps.is_empty() {
-                prepend_bytes(mut out, e.cached_ps.view_of())
+            .H264 => {
+                let t = nal[0u64] & 0x1fu8
+                if t == 7u8 || t == 8u8 {
+                    sps = sps || t == 7u8
+                    pps = pps || t == 8u8
+                    append_annex_b_nal(mut ps, nal)
+                }
             }
         }
-        .H264 => {
-            let view = out.view_of()
-            if h264_has_parameter_sets(view) {
-                let ps: Vec<u8> = []
-                for sp in planck.codec_hevc.nal_spans(view) {
-                    if sp.end > sp.start {
-                        let t = view[sp.start] & 0x1fu8
-                        if t == 7u8 || t == 8u8 {
-                            append_annex_b_nal(mut ps, view[sp.start..sp.end])
-                        }
-                    }
-                }
-                if !ps.is_empty() {
-                    e.cached_ps = ps
-                }
-                return
-            }
-            if !e.cached_ps.is_empty() {
-                prepend_bytes(mut out, e.cached_ps.view_of())
-            }
-        }
+    }
+    if !ps.is_empty() && (codec == .Hevc || (sps && pps)) {
+        cached_ps = move ps
+    } else if !cached_ps.is_empty() {
+        prepend_bytes(mut out, cached_ps.view_of())
     }
 }
 
 /// Ensures a keyframe carries parameter sets (exported helper for unit tests).
 pub fn ensure_hevc_parameter_sets(mut cached_ps: Vec<u8>, au: [u8]) -> Vec<u8> {
-    let ps: Vec<u8> = []
-    for sp in planck.codec_hevc.nal_spans(au) {
-        let nal = au[sp.start..sp.end]
-        let t = planck.codec_hevc.nal_type(nal)
-        if t == planck.codec_hevc.NAL_VPS || t == planck.codec_hevc.NAL_SPS || t == planck.codec_hevc.NAL_PPS {
-            append_annex_b_nal(mut ps, nal)
-        }
-    }
-    if !ps.is_empty() {
-        cached_ps.clear()
-        for b in ps {
-            cached_ps.push(b)
-        }
-        let copy: Vec<u8> = Vec.with_capacity(au.len())
-        for b in au {
-            copy.push(b)
-        }
-        return copy
-    }
-    let out: Vec<u8> = Vec.with_capacity(cached_ps.len() + au.len())
-    for b in cached_ps {
-        out.push(b)
-    }
-    for b in au {
-        out.push(b)
-    }
-    out
+    let data = au.to_vec()
+    let out = std.bytes.Bytes.from_vec(move data)
+    ensure_keyframe_headers(.Hevc, mut cached_ps, mut out)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn append_annex_b_nal(mut dst: Vec<u8>, nal: [u8]) {
