@@ -1,0 +1,83 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+test "host file permission requires a trusted negotiated session" {
+    let cfg = HostConfig {}
+    let files = planck.wire.FEATURE_FILE_TRANSFER
+    assert !cfg.permits_files(.None, true, files)
+    cfg.file_transfer = true
+    assert cfg.permits_files(.None, true, files)
+    assert !cfg.permits_files(.None, false, files)
+    assert !cfg.permits_files(.None, true, 0)
+    assert !cfg.permits_files(.Network, true, files)
+    assert !cfg.permits_files(.Video, true, files)
+    cfg.allow_all = true
+    assert !cfg.permits_files(.None, true, files)
+    let h = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    planck.transport.SessionHandler.on_control(mut h, .FileOffer(storage_offer("file")))
+    assert h.pending_controls[0] is .FileDecision(d) && !d.accepted && d.reason == FILES_DISABLED_MSG
+    assert h.files.active_offer.is_none()
+    assert !valid_file_path("CONOUT$.dat")
+}
+
+test "host cancellation only releases the matching offer and goodbye revokes permission" {
+    let h = HostSessionEvents.new(true, "", GamepadHostSettings {}, "")
+    planck.transport.SessionHandler.on_control(mut h, .FileOffer(storage_offer("file")))
+    assert h.pending_controls[0] is .FileDecision(d) && d.accepted && d.destination == FILE_DESTINATION
+    h.file_wait_ns = .Some(0)
+    planck.transport.SessionHandler.on_control(mut h, .FileCancel(planck.wire.FileCancel { transfer_id: 16 }))
+    assert h.files.active_offer.is_some() && h.file_wait_ns.is_some()
+    planck.transport.SessionHandler.on_control(mut h, .FileCancel(planck.wire.FileCancel { transfer_id: 17 }))
+    assert h.files.active_offer.is_none() && h.file_wait_ns.is_none()
+    planck.transport.SessionHandler.on_control(mut h, .FileOffer(storage_offer("next")))
+    assert h.pending_controls[1] is .FileDecision(d) && d.accepted
+    planck.transport.SessionHandler.on_goodbye(mut h, planck.wire.Goodbye {})
+    assert !h.files.allowed && h.files.active_offer.is_none()
+}
+
+test "file body spans reads and remains private until the complete digest and FIN" {
+    provide { std.sys.Host, FileStorageNative } {
+        let dir = std.r#test.TempDir.with_prefix("planck-chunks-")?
+        defer { let _ = try dir.close() }
+        let rx = IncomingFileState.new(true, dir.path())
+        assert rx.handle_offer(storage_offer("notes")).accepted
+        let file = StagedFile {}
+        defer file.close()
+        assert file.begin(rx, storage_file(0).header)
+        let body = FileBody {}
+        let digest = std.crypto.sha256(b"new")
+        body.chunk.push_bytes(b"ne")
+        assert body.consume(file, 3, false)
+        body.chunk.clear()
+        body.chunk.push_bytes(b"w")
+        body.chunk.push_bytes(digest[0..17])
+        assert body.consume(file, 3, false)
+        body.chunk.clear()
+        body.chunk.push_bytes(digest[17..32])
+        assert body.consume(file, 3, false)
+        assert !std.sys.Fs.exists(std.path.join(dir.path(), "notes"))?
+        body.chunk.clear()
+        assert body.consume(file, 3, true)
+        assert file.finish(true)
+        assert std.sys.Fs.read_text(std.path.join(dir.path(), "notes"))? == "new"
+    }
+}
+
+test "reject short corrupt and overlong streams and discard their partial files" {
+    provide { std.sys.Host, FileStorageNative } {
+        let dir = std.r#test.TempDir.with_prefix("planck-bad-file-")?
+        defer { let _ = try dir.close() }
+        let rx = IncomingFileState.new(true, dir.path())
+        assert rx.handle_offer(storage_offer("notes")).accepted
+        for n in 31u64..=33u64 {
+            let file = StagedFile {}
+            defer file.close()
+            assert file.begin(rx, storage_file(0).header)
+            let body = FileBody {}
+            body.chunk.push_bytes(b"new")
+            for _ in 0u64..n { body.chunk.push_byte(0) }
+            assert !body.consume(file, 3, true)
+        }
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}

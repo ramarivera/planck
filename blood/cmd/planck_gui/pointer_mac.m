@@ -2,6 +2,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <string.h>
+#include <math.h>
 
 int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy) {
     static id monitor;
@@ -167,5 +168,48 @@ int32_t planck_gui_cursor(uint64_t host, int32_t mode, uint64_t revision,
     }
     // AppKit can replace our cursor during event dispatch on the same revision.
     if (NSCursor.currentCursor != stream_cursor) [stream_cursor set];
+    return 1;
+}
+
+extern void *blood_mac_nswindow(uint64_t host);
+
+// AppKit has no ClipCursor. Like the Go viewer, keep the cursor associated
+// and correct escapes in screen points. Polling also catches motion outside
+// the key window where a local NSEvent monitor receives no mouse movement.
+int32_t planck_gui_confine(uint64_t host, int32_t enable, double vw, double vh,
+                           double x, double y, double w, double h) {
+    if (!enable || !NSApp.active) return 0;
+    NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
+    if (!window || window != NSApp.keyWindow) return 0;
+    NSView *view = window.contentView;
+    if (!view || !window.visible || window.miniaturized ||
+        window.inLiveResize || !(vw > 0 && vh > 0 && w > 0 && h > 0)) return 0;
+    NSRect content = [window convertRectToScreen:[view convertRect:view.bounds toView:nil]];
+    NSScreen *primary = NSScreen.screens.firstObject;
+    if (!primary || NSIsEmptyRect(content)) return 0;
+    CGFloat sx = NSWidth(content) / vw, sy = NSHeight(content) / vh;
+    // Cocoa has a bottom-left origin. Quartz uses the primary screen's top left.
+    CGFloat left = NSMinX(content) + x * sx;
+    CGFloat top = NSMaxY(primary.frame) - NSMaxY(content) + y * sy;
+    NSPoint pos = NSEvent.mouseLocation;
+    CGFloat py = NSMaxY(primary.frame) - pos.y;
+    CGPoint target = CGPointMake(fmax(left, fmin(pos.x, left + w * sx - 1)),
+                                 fmax(top, fmin(py, top + h * sy - 1)));
+    if (target.x == pos.x && target.y == py) return 1;
+    CGError moved = CGWarpMouseCursorPosition(target);
+    CGError associated = CGAssociateMouseAndMouseCursorPosition(true);
+    if (moved != kCGErrorSuccess || associated != kCGErrorSuccess) return 0;
+    // Quartz warps don't generate motion. Route the corrected point through
+    // this window's event queue so overlay hit testing and a held drag still
+    // work when the user stops moving at the edge of the picture.
+    NSPoint screen = NSMakePoint(target.x, NSMaxY(primary.frame) - target.y);
+    NSEventType type = (NSEvent.pressedMouseButtons & 1)
+        ? NSEventTypeLeftMouseDragged : NSEventTypeMouseMoved;
+    NSEvent *event = [NSEvent mouseEventWithType:type
+        location:[window convertPointFromScreen:screen]
+        modifierFlags:NSEvent.modifierFlags timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0];
+    if (!event) return 0;
+    [NSApp postEvent:event atStart:NO];
     return 1;
 }

@@ -1,0 +1,78 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.transport
+
+// The streaming host pulls one chunk at a time after it has processed the
+// control stream. Other SessionHandlers still get the complete on_file callback.
+pub fn Session.use_file_reader(mut s: Session) {
+    s.file_reader = true
+}
+
+// STOP_SENDING is best effort. FIN or reset may already have retired the
+// stream, and an individual transfer failure must not tear down video.
+fn ControlConn.stop_file(mut c: ControlConn, id: planck.quic_mtls.StreamId) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    if !std.Vec.is_empty_linear(c.clients) {
+        let _ = try c.clients[0].stream_stop_sending(id, 1)
+    } else if !std.Vec.is_empty_linear(c.hubs) {
+        let conn_id = c.conn_id
+        std.sync.Shared.with_mutex(c.hubs[0]) { mut h =>
+            let _ = try h.server.stream_stop_sending(conn_id, id, 1)
+        }
+    }
+}
+
+pub fn Session.discard_files(mut s: Session) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    for stream in s.file_rx { s.control.stop_file(stream.id) }
+    s.file_rx.clear()
+}
+
+@derive(Copy)
+pub enum FileRead {
+    Waiting,
+    Chunk { fin: bool },
+    Failed,
+}
+
+// Read only the fixed header until we can match a stream to the exact offer.
+// A canceled transfer's late stream must never substitute for the next file.
+pub fn Session.read_file_chunk(
+    mut s: Session, expected: planck.wire.FileHeader, mut out: std.bytes.Bytes,
+) -> FileRead needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    out.clear()
+    if s.file_rx.is_empty() { return .Waiting }
+    let id = s.file_rx[0].id
+    let need = planck.wire.FILE_STREAM_PREFIX_LEN - s.file_rx[0].buf.len()
+    if need > 0 {
+        let .Ok(read) = (try s.control.stream_read(id, mut s.file_rx[0].buf, need)) else {
+            s.discard_files()
+            return .Waiting
+        }
+        if read.bytes_read < need {
+            if read.fin { s.discard_files() }
+            return .Waiting
+        }
+        let .Ok(header) = (try planck.wire.parse_file_stream_header(s.file_rx[0].buf.view_of())) else {
+            s.discard_files()
+            return .Waiting
+        }
+        if header.transfer_id != expected.transfer_id || header.file_index != expected.file_index {
+            s.discard_files()
+            return .Waiting
+        }
+        if read.fin || header.declared_size != expected.declared_size {
+            s.discard_files()
+            return .Failed
+        }
+    }
+    if std.Vec.is_empty_linear(s.control.hubs) { return .Failed }
+    let conn_id = s.control.conn_id
+    let result = std.sync.Shared.with_mutex(s.control.hubs[0]) { mut h =>
+        try h.server.read_file_data(conn_id, id, mut out, 65_536)
+    }
+    let .Ok(read) = result else {
+        s.discard_files()
+        return .Failed
+    }
+    if read.fin { s.file_rx.clear() }
+    if read.bytes_read == 0 && !read.fin { return .Waiting }
+    .Chunk { fin: read.fin }
+}
