@@ -24,7 +24,9 @@ ngtcp2_sha=85174d674e7f8fd911a827c6e483fd417b21b1f54d7853dac464cee446c8d35f
 opus=1.6.1
 opus_sha=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
 wgpu=29.0.1.1
+# shellcheck disable=SC2034
 wgpu_sha_x86_64=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+# shellcheck disable=SC2034
 wgpu_sha_aarch64=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a
 macos_min=14.0 # LSMinimumSystemVersion in packaging/macos/Info.plist
 

@@ -54,7 +54,8 @@ deps_root=${PLANCK_DEPS_ROOT:-"$HOME/.local/share/toolbox/planck"}
 mkdir -p "$deps_root" "$work/scratch"
 # Fetch the locked packages here, so the container needs no Git credentials.
 blood pkg fetch
-compile=(env PLANCK_STAMP="$commit $build_date" BLOOD_JOBS="${BLOOD_JOBS:-4}")
+# BLOOD_NO_RELR: the packed relocations of newer linkers need glibc 2.36.
+compile=(env BLOOD_NO_RELR=1 PLANCK_STAMP="$commit $build_date" BLOOD_JOBS="${BLOOD_JOBS:-4}")
 # shellcheck disable=SC2016
 steps='set -e; PLANCK_DEPS=$(scripts/build-blood-deps.sh); export PLANCK_DEPS
   scripts/build-blood-gui-linux.sh "$1/planck-client"; cp "$PLANCK_DEPS"/licenses/* "$2/"'
@@ -87,6 +88,7 @@ for program in planck-client planck-host; do
   file="$root/bin/$program"
   dynamic=$(LC_ALL=C readelf -dW "$file")
   if grep -E 'RPATH|RUNPATH' <<<"$dynamic"; then die "$program looks for libraries in a private folder"; fi
+  if LC_ALL=C readelf -VW "$file" | grep -q GLIBC_ABI_DT_RELR; then die "$program has packed relocations, which need glibc 2.36"; fi
   while read -r lib; do
     [[ " ${system//$'\n'/ } " == *" $lib "* ]] || die "$program needs $lib, which is not in the tarball"
   done < <(sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' <<<"$dynamic")

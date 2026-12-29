@@ -55,21 +55,11 @@ deps=$(scripts/build-blood-deps.sh "$machine")
 work=$(mktemp -d "$out/.build.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/src" "$work/bin"
-# The locale tables and Metal shaders are read from these folders.
-mkdir -p "$work/src/pkg/decode/vt" "$work/src/pkg/pyrowave/shaders"
-cp -R blood assets workspace.blood package.lock "$work/src/"
-cp -R pkg/decode/vt/testdata "$work/src/pkg/decode/vt/"
-cp -R pkg/pyrowave/shaders/msl "$work/src/pkg/pyrowave/shaders/"
+cp -R blood workspace.blood package.lock "$work/src/"
 scripts/stamp-blood-version.sh "$work/src" "$commit" "$build_date"
-# Link the pinned static libraries instead of Homebrew's shared ones.
-for package in audio quic_mtls; do
-  file="$work/src/blood/pkg/$package/package.blood"
-  sed -e 's|, "-Wl,-rpath,/opt/homebrew/lib"||' \
-      -e "s|/opt/homebrew/include/planck-openssl|$deps/include|g" -e "s|/opt/homebrew/lib/planck-openssl|$deps/lib|g" \
-      -e "s|/opt/homebrew|$deps|g" -e 's|, "-[IL]/usr/local[^"]*"||g' "$file" > "$file.new"
-  mv "$file.new" "$file"
-  if grep -n 'macos: Link' -A 5 "$file" | grep -E '/opt/homebrew|/usr/local'; then die "$file still names Homebrew's folders"; fi
-done
+# Link the pinned static libraries instead of Homebrew's shared ones. The
+# compiler wrapper does that, so Blood must not call the linker itself.
+export PLANCK_DEPS=$deps BLOOD_CC="$PWD/scripts/blood-macos-cc.sh" BLOOD_DIRECT_LD=0
 (cd "$work/src"
   blood pkg fetch
   blood build --release --target "$target" blood/cmd/planck_gui -o "$work/bin/planck-client"
