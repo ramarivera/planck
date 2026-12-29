@@ -1,0 +1,405 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Brings clients to the streaming loop. While one streams, an acceptor task
+/// keeps handshaking the others, so a paired device can take the stream over.
+/// Port of Go `Host.acceptLoop`, `preempt` and `takeover`.
+namespace planck.session
+
+linear struct HostArrival {
+    sess: planck.transport.Session,
+    hooks: HostServerHooks,
+}
+
+fn HostArrival.close(move a: HostArrival, reason: str) needs {
+    planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    let HostArrival { sess, hooks: _ } = move a
+    sess.close(.Normal, reason)
+}
+
+fn Host.trusts(h: Host, fp: [u8; 32]) -> bool {
+    std.sync.Shared.with_mutex(h.trust) { mut t => t.pairing.is_trusted(fp) }
+}
+
+fn Host.make_hooks(h: Host) -> HostServerHooks {
+    HostServerHooks {
+        host_caps: h.capabilities.clone(),
+        policy_only: h.cfg.policy.clone(),
+        privacy_mode: h.cfg.privacy_mode,
+        no_audio: h.cfg.no_audio,
+        forced_codec: h.cfg.codec,
+        forced_chroma: h.cfg.chroma,
+        forced_width: h.cfg.width,
+        forced_height: h.cfg.height,
+        forced_fps: h.cfg.fps,
+        forced_bitrate_kbps: h.cfg.bitrate_kbps,
+        forced_slices: h.cfg.slices,
+        forced_sub_frame: h.cfg.sub_frame,
+    }
+}
+
+priv fn Host.accept_idle(
+    mut h: Host, accept_timeout_ms: u64,
+) -> HostArrival needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.linkinfo.RouteSys,
+    planck.darwin_io.Native, planck.win_io.Native,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, SessionObserver,
+} fails { SessionError } {
+    let hooks = h.make_hooks()
+    let turn = std.sync.Shared.new_mutex(StreamTurn { idle: true })
+    defer std.sync.Shared.release_mutex(move turn)
+    let accepted: Result<planck.transport.Session, planck.transport.Error> = provide { SessionPeerLink, HostGate(h.trust, turn) } {
+        std.sync.Shared.with_mutex(h.server) { mut s =>
+            try { .Ok(s.accept_with_peer_link(mut hooks, accept_timeout_ms)?) } catch { e => .Err(move e) }
+        }
+    }
+    match move accepted {
+        .Ok(sess) => HostArrival { sess: move sess, hooks: move hooks }
+        .Err(e) => fail err_from_transport(e)
+    }
+}
+
+/// Runs beside a stream until that stream ends or gives way to a new client.
+/// Handshakes still in progress then carry on in the next accept.
+priv fn accept_beside(
+    server: std.sync.Shared<std.sync.Mutex<planck.transport.Server>>,
+    trust: std.sync.Shared<std.sync.Mutex<HostTrust>>,
+    turn: std.sync.Shared<std.sync.Mutex<StreamTurn>>,
+    move hooks: HostServerHooks,
+    next: std.sync.Channel<HostArrival>,
+) needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.linkinfo.RouteSys,
+    planck.darwin_io.Native, planck.win_io.Native,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, SessionObserver,
+} {
+    let accepted: Result<planck.transport.Session, planck.transport.Error> = provide { SessionPeerLink, HostGate(trust, turn) } {
+        std.sync.Shared.with_mutex(server) { mut s =>
+            try { .Ok(s.accept_beside_session(mut hooks)?) } catch { e => .Err(move e) }
+        }
+    }
+    if move accepted is .Ok(sess) {
+        // The channel is new, holds one item and closes after this task ends.
+        match next.try_send(HostArrival { sess: move sess, hooks: move hooks }) {
+            .Ok(()) => {}
+            .Err(e) => match move e {
+                .Closed { item } => item.close("")
+                .Full { item } => item.close("")
+            }
+        }
+    }
+}
+
+/// Serves the client that took the last stream over, or waits for one.
+priv fn Host.serve_next(
+    mut h: Host, accept_timeout_ms: u64, synth: bool,
+) -> HostStats needs {
+    std.tasks.Tasks,
+    planck.linkinfo.RouteSys,
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
+    planck.win.Native, FileStorageNative,
+    StopFlag, KickFlag, SessionObserver,
+} fails { SessionError } {
+    let arrival = match std.mem.replace(mut h.arrival, .None) {
+        .Some(a) => move a
+        .None => h.accept_idle(accept_timeout_ms)?
+    }
+    // Revoked between its handshake and here. The caller simply waits again.
+    let fp = arrival.sess.peer_fingerprint
+    let trusted = std.sync.Shared.with_mutex(h.trust) { mut t => t.still_trusts(fp) }
+    if !trusted {
+        arrival.close("")
+        fail err(.Timeout, "session: client revoked during its handshake")
+    }
+    h.sessions_served += 1u64
+
+    let turn = std.sync.Shared.new_mutex(StreamTurn {})
+    defer std.sync.Shared.release_mutex(move turn)
+    let server = std.sync.Shared.share(h.server)
+    defer std.sync.Shared.release_mutex_with(move server) { move s => s.close() }
+    let trust = std.sync.Shared.share(h.trust)
+    defer std.sync.Shared.release_mutex(move trust)
+    let offer = h.make_hooks()
+    let next = std.sync.Channel.new<HostArrival>(1u64)
+    let served = scope {
+        let acceptor = fork { accept_beside(server, trust, turn, offer.duplicate(), next) }
+        let served = provide { KickFlag.Turn(turn) } { try h.serve_arrival(move arrival, synth) }
+        std.sync.Shared.with_mutex(turn) { mut t => t.gone = true }
+        acceptor.join_ok()
+        move served
+    }
+    for a in move std.sync.Channel.into_vec(move next) {
+        let none = std.mem.replace(mut h.arrival, .Some(move a))
+        if move none is .Some(stale) { stale.close("") }
+    }
+    match move served {
+        .Ok(stats) => stats
+        .Err(e) => fail move e
+    }
+}
+
+priv fn Host.serve_arrival(
+    mut h: Host, move arrival: HostArrival, synth: bool,
+) -> HostStats needs {
+    std.tasks.Tasks,
+    planck.linkinfo.RouteSys,
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
+    planck.win.Native, FileStorageNative,
+    StopFlag, KickFlag, SessionObserver,
+} fails { SessionError } {
+    let HostArrival { sess, hooks } = move arrival
+    if hooks.calibrate_mode is .None && !h.cfg.allow_all && sess.negotiated_feature(planck.wire.FEATURE_CLIPBOARD) { h.clipboard.connected(sess.peer_fingerprint) }
+
+    let client_fp = planck.quic_mtls.fingerprint_hex(sess.peer_fingerprint)
+    let client_name = if sess.peer_name.is_empty() { client_fp.clone() } else { sess.peer_name.clone() }
+    let client_addr = "${sess.remote_control_addr}"
+    SessionObserver.on_session_start(client_name, client_fp, client_addr, sess.local_media_addr().port())
+
+    if hooks.calibrate_mode is .Network {
+        let res = try h.run_network_calibration_session(move sess, hooks.resolved_profile)
+        SessionObserver.on_session_end(client_name, client_fp, StopFlag.is_stopped() || KickFlag.is_kicked())
+        return match move res {
+            .Ok(st) => st
+            .Err(e) => fail move e
+        }
+    }
+
+    let force_synth = synth || hooks.calibrate_mode is .Video
+    let vparams = h.build_video_params(sess, hooks, force_synth)
+    let trace_path = if hooks.calibrate_mode is .None { h.cfg.trace_host_path.clone() } else { "" }
+    let display = SessionDisplay {}
+    let active = hooks.resolved_profile.clone()
+    let opened = if synth {
+        try HostVideoPipeline.open_synth(vparams, trace_path)
+    } else {
+        try display.open_video(
+            h.cfg, h.capabilities, vparams, hooks.viewer_scale, hooks.automatic_display, trace_path, mut active, mut sess,
+        )
+    }
+    let video = match move opened {
+        .Ok(v) => move v
+        .Err(e) => {
+            let removed = try display.close()
+            sess.close(.ProtocolError, e.detail)
+            h.clipboard.disconnected()
+            SessionObserver.on_session_end(client_name, client_fp, true)
+            if removed is .Err(cleanup) { fail cleanup.clone() }
+            fail move e
+        }
+    }
+    let muted = mute_for_stream(h.cfg.mute_speakers && !force_synth) catch {
+        e => {
+            video.close()
+            let removed = try display.close()
+            sess.close(.ProtocolError, e.detail)
+            h.clipboard.disconnected()
+            SessionObserver.on_session_end(client_name, client_fp, true)
+            if removed is .Err(cleanup) { fail cleanup.clone() }
+            fail move e
+        }
+    }
+    let res = try h.run_accepted_session(move sess, move video, hooks.calibrate_mode, active, mut display)
+    let removed = try display.close()
+    let restore = try muted.restore()
+    SessionObserver.on_session_end(client_name, client_fp, StopFlag.is_stopped() || KickFlag.is_kicked())
+    if removed is .Err(e) { fail e.clone() }
+    if restore is .Err(e) { fail e.clone() }
+    match move res {
+        .Ok(st) => st
+        .Err(e) => fail move e
+    }
+}
+
+/// Accepts one client connection, notifies `SessionObserver` as soon as the
+/// client authenticates and again when the session finishes, and serves until
+/// disconnect, `StopFlag`, `KickFlag`, a takeover, or configured limits.
+///
+/// After a takeover the new client is already connected: the next call serves
+/// it at once.
+pub fn Host.accept_and_serve_one_observed(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.tasks.Tasks,
+    planck.linkinfo.RouteSys,
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
+    planck.win.Native, FileStorageNative,
+    StopFlag, KickFlag, SessionObserver,
+} fails { SessionError } {
+    h.serve_next(accept_timeout_ms, false)?
+}
+
+/// `accept_and_serve_one_observed` without an operator's kick or an observer.
+pub fn Host.accept_and_serve_one_cancellable(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.tasks.Tasks,
+    planck.linkinfo.RouteSys,
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
+    planck.win.Native, FileStorageNative,
+    StopFlag,
+} fails { SessionError } {
+    provide { KickFlag.Never, SessionObserver.None } {
+        h.serve_next(accept_timeout_ms, false)?
+    }
+}
+
+/// Accepts one client connection and streams until the client disconnects or limits hit.
+pub fn Host.accept_and_serve_one(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.tasks.Tasks,
+    planck.linkinfo.RouteSys,
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
+    planck.win.Native, FileStorageNative,
+} fails { SessionError } {
+    provide { StopFlag.Never } {
+        h.accept_and_serve_one_cancellable(accept_timeout_ms)?
+    }
+}
+
+/// Accepts and serves one synthetic-source client session (or network calibration session),
+/// polling `StopFlag.is_stopped()` on every loop tick.
+pub fn Host.accept_and_serve_synth_cancellable(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.tasks.Tasks,
+    planck.linkinfo.RouteSys,
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
+    planck.win.Native, FileStorageNative,
+    StopFlag,
+} fails { SessionError } {
+    provide { KickFlag.Never, SessionObserver.None } {
+        h.serve_next(accept_timeout_ms, true)?
+    }
+}
+
+/// Accepts and serves one synthetic-source client session without requiring
+/// `StopFlag` (safe to invoke directly inside `fork` tasks).
+pub fn Host.accept_and_serve_synth(
+    mut h: Host,
+    accept_timeout_ms: u64,
+) -> HostStats needs {
+    std.tasks.Tasks,
+    planck.linkinfo.RouteSys,
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
+    planck.win.Native, FileStorageNative,
+} fails { SessionError } {
+    provide { StopFlag.Never } {
+        h.accept_and_serve_synth_cancellable(accept_timeout_ms)?
+    }
+}

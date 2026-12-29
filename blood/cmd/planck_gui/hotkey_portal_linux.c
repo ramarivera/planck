@@ -68,7 +68,7 @@ struct PlanckHotkeyPortal {
 };
 
 static void complain(const char *what, const char *why) {
-    fprintf(stderr, "planck-gui: desktop shortcuts: %s: %s\n", what, why);
+    fprintf(stderr, "planck-client: desktop shortcuts: %s: %s\n", what, why);
 }
 
 // NULL after complaining, unless quiet. Takes the message.
