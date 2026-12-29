@@ -39,12 +39,9 @@ fn probe_targets(o: ClientCliOptions, st: planck.tailscale.Status) -> Vec<std.sy
     if !(o.path_mode is .Lan) && st.backend_state == "Running" {
         for p in st.peers {
             if !p.online { continue }
-            let preferred: Option<std.sys.IpAddr> = .None
             for ip in p.tailscale_ips {
-                preferred = .Some(ip)
-                if ip is .V4(_) { break }
+                addrs.push(std.sys.SocketAddr.from_ip(ip, o.discovery_port))
             }
-            if preferred is .Some(ip) { addrs.push(std.sys.SocketAddr.from_ip(ip, o.discovery_port)) }
         }
     }
     addrs
@@ -70,7 +67,7 @@ fn matches_host(o: ClientCliOptions, b: planck.discovery.Beacon) -> bool {
 // All probes share a deadline. Give other paths to the same host up to 300 ms
 // to reply, without letting a different machine with the same name join the race.
 priv fn collect_paths(
-    o: ClientCliOptions, st: planck.tailscale.Status, deadline: u64,
+    o: ClientCliOptions, deadline: u64,
     replies: std.sync.Channel<planck.discovery.Announcement>,
 ) -> Vec<planck.discovery.Announcement> needs { std.sys.Clock, std.tasks.Tasks } {
     let until = deadline
@@ -80,15 +77,8 @@ priv fn collect_paths(
         if now >= until { break }
         let .Ok(a) = replies.recv_timeout(until - now) else { break }
         if !matches_host(o, a.beacon) { continue }
-        let path = path_for(a.addr.ip(), st)
+        let path = planck.ratectl.classify_addr(a.addr.ip())
         if !path_allowed(o.path_mode, planck.session.discovery_path_str(path)) { continue }
-        a.kind = match path {
-            // Go races non-tailnet candidates in the first tier. Public
-            // addresses still negotiate a WAN profile and the smaller MTU.
-            .LAN | .Unknown => .LanDirect,
-            .TailscaleDirect => .TailscaleDirect,
-            .TailscaleRelay => .TailscaleDerp,
-        }
         if paths.is_empty() {
             until = std.num.min(deadline, std.sys.Clock.now() + 300_000_000u64)
         } else if a.beacon.host_id != paths[0u64].beacon.host_id
@@ -102,6 +92,34 @@ priv fn collect_paths(
         if !duplicate { paths.push(move a) }
     }
     paths
+}
+
+// UDP discovery can establish a direct endpoint for an idle peer. Use the
+// same post-probe snapshot for the race tiers and the selected stream profile.
+@inline
+fn refresh_routes(
+    mut paths: Vec<planck.discovery.Announcement>, mut st: planck.tailscale.Status,
+    remaining_ms: u64, query: u64 -> planck.tailscale.Status,
+) {
+    if remaining_ms > 0u64 {
+        for a in paths {
+            if planck.ratectl.classify_addr(a.addr.ip()) is .TailscaleDirect {
+                let fresh = query(remaining_ms)
+                if fresh.backend_state == "Running" { st = move fresh }
+                break
+            }
+        }
+    }
+    for i in 0u64..paths.len() {
+        let path = path_for(paths[i].addr.ip(), st)
+        paths[i].kind = match path {
+            // Go races non-tailnet candidates in the first tier. Public
+            // addresses still negotiate a WAN profile and the smaller MTU.
+            .LAN | .Unknown => .LanDirect,
+            .TailscaleDirect => .TailscaleDirect,
+            .TailscaleRelay => .TailscaleDerp,
+        }
+    }
 }
 
 priv fn scan(
@@ -140,7 +158,7 @@ priv fn scan(
                 }
             }
         }
-        let found = collect_paths(o, st, deadline, replies)
+        let found = collect_paths(o, deadline, replies)
         cancel.cancel()
         let probes = active.join_ok()
         let _ = passive.join_ok()
@@ -172,6 +190,9 @@ fn resolve_target(o: ClientCliOptions) -> Target needs {
     if needs_tailnet_status(o) { st = local_status(timeout) }
     let paths = scan(o, st, deadline)?
     if paths.is_empty() { fail CliError { message: "discovery did not find host \"${o.discover}\"" } }
+    let after_scan = std.sys.Clock.now()
+    let remaining_ms = if after_scan < deadline { (deadline - after_scan) / 1_000_000u64 } else { 0u64 }
+    refresh_routes(mut paths, mut st, remaining_ms) { ms => local_status(ms) }
     let first = paths[0u64].clone()
     let fp = planck.quic_mtls.parse_fingerprint_hex(first.beacon.cert_fingerprint) catch {
         _ => fail CliError { message: "invalid discovery fingerprint" }
