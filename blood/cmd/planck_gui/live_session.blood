@@ -59,17 +59,22 @@ fn dial_options(
 /// addresses it was last reached at, and `addr` itself.
 fn route_target(b: LiveBackend, id: str, addr: std.sys.SocketAddr) -> planck.session.RouteTarget {
     let t = planck.session.RouteTarget { addr: .Some(addr), host_id: id.clone() }
-    // With only an address saved, a race could not tell this host from
-    // another one that answers discovery there.
-    if id.is_empty() || id.starts_with("addr:") { return move t }
+    let .Some(pin) = b.client.pinned_hosts.get_view(id) else { return move t }
+    // A host paired by address is saved under that address or its
+    // certificate. Only discovery then knows the ID it answers with.
+    let answers_as = if id.starts_with("addr:") || std.text.eq_fold(id, pin.cert_fingerprint) { "" } else { id.clone() }
     for r in b.replies {
-        if r.beacon.host_id != id { continue }
-        push_candidate(mut t, id, r.addr)
+        if r.beacon.host_id != id && !std.text.eq_fold(r.beacon.cert_fingerprint, pin.cert_fingerprint) { continue }
+        if r.beacon.host_id.is_empty() { continue }
+        if answers_as.is_empty() { answers_as = r.beacon.host_id.clone() }
+        push_candidate(mut t, r.beacon.host_id, r.addr)
     }
-    if b.client.pinned_hosts.get_view(id) is .Some(pin) {
+    // Without that ID a race could not tell this host from another one
+    // that answers discovery at the same address.
+    if !answers_as.is_empty() {
         for raw in [pin.last_lan_addr.clone(), pin.last_tailscale_addr.clone()] {
             let .Ok(a) = (try std.sys.SocketAddr.parse(raw)) else { continue }
-            push_candidate(mut t, id, std.sys.SocketAddr.from_ip(a.ip(), planck.config.DEFAULT_DISCOVERY_PORT))
+            push_candidate(mut t, answers_as, std.sys.SocketAddr.from_ip(a.ip(), planck.config.DEFAULT_DISCOVERY_PORT))
         }
     }
     t
@@ -82,15 +87,22 @@ priv fn push_candidate(mut t: planck.session.RouteTarget, id: str, addr: std.sys
     })
 }
 
+/// A stream from a paired host over whichever allowed route answers first.
+/// What it was calibrated to, and the relay's cap, follow from that route.
 fn stream_dial(
-    b: LiveBackend, id: str, addr: std.sys.SocketAddr, move cfg: planck.session.ClientConfig,
-) -> VideoDial {
+    b: LiveBackend, id: str, addr: std.sys.SocketAddr, fingerprint: str,
+) -> VideoDial needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    let cfg = dial_options(b, addr, id, fingerprint)?
+    let overrides = b.client.overrides_for(id)
     // Pairing and headless checks never start a file worker.
     cfg.disable_files = false
-    VideoDial {
-        host_id: id.clone(), address: addr, cfg: move cfg,
-        target: route_target(b, id, addr), overrides: b.client.overrides_for(id),
+    cfg.overrides = overrides.clone()
+    cfg.saved_route = .None
+    if b.client.desktop is .Some(d) { cfg.relay_cap_mbps = d.derp_cap_mbps }
+    let target = route_target(b, id, addr).allowed(overrides.route_policy) catch {
+        e => fail CliError { message: e.detail.clone() }
     }
+    VideoDial { host_id: id.clone(), address: target.addr ?? addr, cfg: move cfg, target: move target, overrides: move overrides }
 }
 
 /// Probe identity without opening a decoder for PIN pairing and headless checks.
@@ -129,6 +141,19 @@ fn needs_network(b: LiveBackend, raw: str, id: str) -> bool {
     (try connection_key(b, raw, id, addr)) is .Ok(key) && key.is_empty()
 }
 
+/// The ID a host at a typed address gives to discovery, which its other
+/// routes answer with too. Another host may hold the discovery port there,
+/// so the certificate and the control port must both be the ones dialed.
+priv fn identify(addr: std.sys.SocketAddr, fp: str, cancel: std.tasks.CancelSource) -> Option<str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+} {
+    let at = std.sys.SocketAddr.from_ip(addr.ip(), planck.config.DEFAULT_DISCOVERY_PORT)
+    let .Ok((beacon, _)) = (try planck.discovery.probe(at, 500_000_000u64, cancel)) else { return .None }
+    if beacon.host_id.is_empty() || beacon.control_port != addr.port()
+        || !std.text.eq_fold(beacon.cert_fingerprint, fp) { return .None }
+    .Some(beacon.host_id.clone())
+}
+
 fn check_connection(b: LiveBackend, raw: str, id: str, cancel: std.tasks.CancelSource) -> DialOutcome needs {
     planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
     planck.gamepad.EvdevSys,
@@ -157,7 +182,7 @@ fn check_connection(b: LiveBackend, raw: str, id: str, cancel: std.tasks.CancelS
         if key.is_empty() {
             let display_name = if probed_name.is_empty() { addr.text() } else { probed_name }
             return .OpenPair(planck.ui_app.PairState {
-                host_id: fp_hex.clone(),
+                host_id: identify(addr, fp_hex, cancel) ?? fp_hex.clone(),
                 host_name: display_name,
                 address: addr.text(),
                 fingerprint: fp_hex,
@@ -169,11 +194,14 @@ fn check_connection(b: LiveBackend, raw: str, id: str, cancel: std.tasks.CancelS
     let .Some(pin) = b.client.pinned_hosts.lookup(key) else {
         return .Error("Pair this host before connecting")
     }
+    if b.worker_attached {
+        return match try stream_dial(b, key, addr, pin.cert_fingerprint) {
+            .Ok(dial) => .Stream(move dial)
+            .Err(e) => .Error(e.message.clone())
+        }
+    }
     let cfg = dial_options(b, addr, key, pin.cert_fingerprint) catch {
         CliError { message } => return .Error(message)
-    }
-    if b.worker_attached {
-        return .Stream(stream_dial(b, key, addr, move cfg))
     }
     let stats = verify_session(addr, cfg, cancel) catch { e => return .Error("${addr.text()}: ${e.detail}") }
     .Verified(move stats)

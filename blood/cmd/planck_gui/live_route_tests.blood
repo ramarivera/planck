@@ -1,0 +1,77 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv const TWO_WAY_FP: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn two_way_host(id: str) -> LiveBackend {
+    let c = planck.config.default_client_config()
+    c.pinned_hosts.insert(id.clone(), planck.config.PinnedHost {
+        host_id: id.clone(), name: "Studio", cert_fingerprint: TWO_WAY_FP, last_addr: "192.168.1.9:41001",
+        last_lan_addr: "192.168.1.9:41001", last_tailscale_addr: "100.64.0.9:41001",
+    })
+    LiveBackend { client: move c, worker_attached: true }
+}
+
+priv fn heard(id: str, at: str) -> planck.discovery.Announcement {
+    planck.discovery.Announcement {
+        addr: std.sys.SocketAddr.parse(at) catch { _ => std.sys.SocketAddr.unspecified(0u16) },
+        beacon: planck.discovery.Beacon { host_id: id.clone(), cert_fingerprint: TWO_WAY_FP, control_port: 41001u16 },
+    }
+}
+
+test "a paired host is dialed on every route it was heard on or last reached at" {
+    let addr = std.sys.SocketAddr.parse("192.168.1.9:41001")?
+    let b = two_way_host("studio")
+    b.replies = [heard("studio", "192.168.1.9:41000"), heard("studio", "192.168.1.20:41000"), heard("other", "192.168.1.30:41000")]
+    b.replies[2].beacon.cert_fingerprint = "ff"
+    let t = route_target(b, "studio", addr)
+    assert t.addr == .Some(addr) && t.candidates.len() == 3u64
+    for c in t.candidates { assert c.host_id == "studio" && c.addr.port() == 41000u16 }
+    assert t.candidates[2].kind is .TailscaleDirect && t.candidates[0].kind is .LanDirect
+
+    // Saved under its address, nobody knows the ID it answers with yet.
+    let typed = two_way_host("addr:192.168.1.9:41001")
+    assert route_target(typed, "addr:192.168.1.9:41001", addr).candidates.is_empty()
+    typed.replies = [heard("studio", "192.168.1.9:41000")]
+    let known = route_target(typed, "addr:192.168.1.9:41001", addr)
+    assert known.candidates.len() == 2u64
+    for c in known.candidates { assert c.host_id == "studio" }
+}
+
+test "the route setting picks the dial's routes, and a relay keeps its bitrate cap" {
+    provide { std.sys.Host } {
+        let addr = std.sys.SocketAddr.parse("192.168.1.9:41001")?
+        let b = two_way_host("studio")
+        b.client.desktop = .Some(planck.config.DesktopPreferences { derp_cap_mbps: 18 })
+        let both = stream_dial(b, "studio", addr, TWO_WAY_FP)?
+        assert both.target.candidates.len() == 2u64 && both.cfg.relay_cap_mbps == 18 && both.cfg.overrides.bitrate_mbps == 0
+        assert !both.cfg.disable_files
+        b.client.host_overrides.insert("studio", planck.defaults.UserOverrides { route_policy: "tailscale" })
+        let tail = stream_dial(b, "studio", addr, TWO_WAY_FP)?
+        assert tail.target.addr is .None && tail.target.candidates.len() == 1u64
+        assert tail.target.candidates[0].addr.text() == "100.64.0.9:41000"
+        let .Some(pin) = b.client.pinned_hosts.lookup("studio") else { assert false; return }
+        pin.last_tailscale_addr = ""
+        b.client.pinned_hosts.insert("studio", move pin)
+        assert (try stream_dial(b, "studio", addr, TWO_WAY_FP)) is .Err(e)
+            && e.message == "the route setting is tailscale, and the host has no Tailscale route"
+    }
+}
+
+test "the route a stream was reached by is saved once, for the certificate it was paired with" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("planck-route-")?
+        defer { let _ = try dir.close() }
+        let b = two_way_host("studio")
+        b.config_dir = dir.path().clone()
+        planck.config.save_client_config(dir.path(), b.client)?
+        b.video_host_id = "studio"
+        b.remember_route(std.sys.SocketAddr.parse("100.64.0.9:41001")?)
+        let saved = planck.config.load_client_config(dir.path())?
+        assert saved.pinned_hosts.lookup("studio") is .Some(p) && p.last_addr == "100.64.0.9:41001"
+            && p.last_lan_addr == "192.168.1.9:41001" && p.last_tailscale_addr == "100.64.0.9:41001"
+        b.remember_route(std.sys.SocketAddr.parse("192.168.1.77:41001")?)
+        assert b.client.pinned_hosts.lookup("studio") is .Some(q) && q.last_addr == "192.168.1.77:41001"
+            && q.last_lan_addr == "192.168.1.77:41001"
+    }
+}
