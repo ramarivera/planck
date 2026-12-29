@@ -1,0 +1,202 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+// Port of Dir from pkg/config/config.go, plus the one-time copy of what
+// earlier Blood builds kept in ~/.config/planck on macOS and Windows.
+namespace planck.config
+
+/// Marks an unfinished copy, so a start after a crash finishes it.
+priv const COPYING_MARKER: str = ".copying-earlier-settings"
+/// Marks a finished copy, so it never runs twice.
+priv const COPIED_MARKER: str = ".copied-earlier-settings"
+
+/// Planck's user config directory, the one Go's os.UserConfigDir names:
+/// `%AppData%\planck` on Windows, `~/Library/Application Support/planck` on macOS,
+/// `$XDG_CONFIG_HOME/planck` or `~/.config/planck` elsewhere.
+pub fn dir() -> str needs { std.sys.Env } fails { ConfigError } {
+    dir_on(std.os.target())?
+}
+
+/// [[dir]], after copying the files an earlier Blood build left in its old folder.
+/// Programs open their default folder through this.
+pub fn open_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    open_dir_on(std.os.target())?
+}
+
+priv fn flavor_on(os: std.os.Os) -> std.path.PathFlavor {
+    if os is .Windows { .Windows } else { .Posix }
+}
+
+fn dir_on(os: std.os.Os) -> str needs { std.sys.Env } fails { ConfigError } {
+    let flavor = flavor_on(os)
+    match os {
+        .Windows => {
+            let Option.Some(base) = std.sys.Env.var_non_empty("AppData") else {
+                fail ConfigError.NoConfigDir { message: "%AppData% is not defined" }
+            }
+            std.path.join_in(flavor, base, "planck")
+        }
+        .MacOs => {
+            let Option.Some(home) = std.sys.Env.var_non_empty("HOME") else {
+                fail ConfigError.NoConfigDir { message: "$$HOME is not defined" }
+            }
+            std.path.join_in(flavor, home, "Library/Application Support/planck")
+        }
+        _ => {
+            if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+                if !std.path.is_abs_in(flavor, xdg) {
+                    fail ConfigError.NoConfigDir { message: "path in $$XDG_CONFIG_HOME is relative" }
+                }
+                return std.path.join_in(flavor, xdg, "planck")
+            }
+            let Option.Some(home) = std.sys.Env.var_non_empty("HOME") else {
+                fail ConfigError.NoConfigDir { message: "neither $$XDG_CONFIG_HOME nor $$HOME are defined" }
+            }
+            std.path.join_in(flavor, home, ".config/planck")
+        }
+    }
+}
+
+/// Where earlier Blood builds kept their files on `os`, in the order they looked.
+/// They read HOME on Windows, which only some shells set, always to the profile folder.
+fn earlier_dirs(os: std.os.Os) -> Vec<str> needs { std.sys.Env } {
+    let flavor = flavor_on(os)
+    let out: Vec<str> = []
+    if !(os is .Windows || os is .MacOs) { return out }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        out.push(std.path.join_in(flavor, xdg, "planck"))
+    }
+    for name in ["HOME", "USERPROFILE"] {
+        if std.sys.Env.var_non_empty(name) is .Some(home) {
+            out.push(std.path.join_in(flavor, std.path.join_in(flavor, home, ".config"), "planck"))
+        }
+    }
+    out
+}
+
+fn open_dir_on(os: std.os.Os) -> str needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let to = dir_on(os)?
+    let from = earlier_dirs(os)
+    try {
+        copy_earlier(from, to, flavor_on(os))?
+    } catch {
+        std.sys.IoError { kind, path } => fail ConfigError.Io {
+            path, message: "cannot copy the settings of an earlier version to ${to}: ${kind}",
+        }
+    }
+    to
+}
+
+/// Every file Planck keeps settings, identities or pairings in.
+priv fn state_files() -> Vec<str> {
+    [
+        HOST_CONFIG_FILE, CLIENT_CONFIG_FILE, GAMEPAD_CONFIG_FILE,
+        "host-cert.pem", "host-key.pem", "client-cert.pem", "client-key.pem",
+        "paired-clients.json", "telemetry.json",
+    ]
+}
+
+priv fn has_state(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in state_files() {
+        if std.sys.Fs.exists(std.path.join(dir, name))? { return true }
+    }
+    false
+}
+
+/// Copies the first folder in `from` that holds Planck files to `to`, unless `to` holds some.
+/// Starts running at the same time each finish the copy, and none replaces a file in `to`.
+fn copy_earlier(from: Vec<str>, to: str, flavor: std.path.PathFlavor) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let copying = std.path.join(to, COPYING_MARKER)
+    let copied = std.path.join(to, COPIED_MARKER)
+    if std.sys.Fs.exists(copied)? { return }
+    if !std.sys.Fs.exists(copying)? && has_state(to)? { return }
+    for old in from {
+        if old == to || !has_state(old)? { continue }
+        make_private_dir(to)?
+        std.sys.Fs.write(copying, [])?
+        copy_state(old, to, flavor)?
+        std.sys.Fs.rename(copying, copied) catch {
+            // Another start finished first.
+            e => if !(e.kind is .NotFound && std.sys.Fs.exists(copied)?) { fail e }
+        }
+        return
+    }
+}
+
+priv fn copy_state(old: str, to: str, flavor: std.path.PathFlavor) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = state_files()
+    if read_if_present(std.path.join(old, HOST_CONFIG_FILE))? is .Some(host) {
+        let (moved, own) = move_identity_paths(host, old, to, flavor)
+        copy_new(std.path.join(to, HOST_CONFIG_FILE), moved)?
+        for name in own {
+            if !names.contains(name) { names.push(name.clone()) }
+        }
+    }
+    for name in names {
+        if name == HOST_CONFIG_FILE { continue }
+        if read_if_present(std.path.join(old, name))? is .Some(data) {
+            copy_new(std.path.join(to, name), data)?
+        }
+    }
+}
+
+priv fn read_if_present(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        e => if e.kind is .NotFound { .None } else { fail e }
+    }
+}
+
+/// Writes a whole private file at `path`, or leaves the one already there.
+priv fn copy_new(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(parent) { make_private_dir(parent)? }
+    let staged = std.sys.AtomicFile.create(path, 384u32)?
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    defer { let _ = try std.sys.Fs.remove_os(tmp) }
+    let written = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail std.sys.io(e.kind, path) }
+    // A link shows the synced file whole or not at all, and never replaces one.
+    std.sys.Fs.link_os(tmp, std.path.OsPath.from_str(path)) catch {
+        e => if !(e.kind is .Exists) { fail e }
+    }
+}
+
+/// host.json names its certificate and key by absolute path. Points the ones inside
+/// `old` at `to`, and returns their names there. Anything else stays byte for byte.
+fn move_identity_paths(data: [u8], old: str, to: str, flavor: std.path.PathFlavor) -> (Vec<u8>, Vec<str>) {
+    let text = bytes_of(data)
+    let own: Vec<str> = []
+    for key in ["certPath", "keyPath"] {
+        let found: Option<(str, std.bytes.Bytes)> = try {
+            let field = std.json.Cursor.new(text.view_of()).field(key)?
+            (field.as_str()?, bytes_of(field.raw()?))
+        }
+        let Option.Some((path, raw)) = found else { continue }
+        if !std.path.is_under_in(flavor, path, old) { continue }
+        let name = std.path.relative_in(flavor, old, path)
+        let now: [u8] = text
+        let at = std.bytes.find(now, 0u64, now.len(), raw.view_of())
+        let next = bytes_of(now[0u64..at])
+        std.json.push_str_with(mut next, std.path.join_in(flavor, to, name), std.json.PutStrOptions {})
+        next.push_bytes(now[at + raw.len()..now.len()])
+        text = move next
+        own.push(name)
+    }
+    (std.bytes.Bytes.into_vec(move text), own)
+}
+
+priv fn bytes_of(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    out
+}
+
+/// Makes `path` and any missing parent readable by their owner alone, as Go does.
+pub fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || std.sys.Fs.exists(path)? { return }
+    if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(parent) && parent != path { make_private_dir(parent)? }
+    std.sys.Fs.create_dir_mode(path, 448u32) catch {
+        e => if !(e.kind is .Exists) { fail e }
+    }
+}
