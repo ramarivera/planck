@@ -1,0 +1,215 @@
+# Build the Windows release files of the Blood port in dist\blood\, under the
+# names of scripts\bundle-windows.ps1:
+#   planck-<version>-windows-x64.zip         the portable app folder
+#   planck-<version>-windows-x64-setup.exe   with -Installer (Inno Setup 6)
+#   planck-<version>-windows-x64.msi         with -Installer (WiX 5)
+# each with its .sha256.
+#
+#   powershell -ExecutionPolicy Bypass -File scripts\bundle-blood-windows.ps1 [-Installer]
+#
+# blood\cmd\planck_gui ships as planck-client.exe and holds the command line
+# too, so there is one client, as with Go. The programs need nothing that is
+# not part of Windows: scripts\build-blood-deps-windows.ps1's libraries and
+# Microsoft's vcruntime are linked in, and this script fails on any other DLL.
+#
+# -Commit and -BuildDate replace git's commit and the time now. Signing works
+# as in bundle-windows.ps1. PLANCK_DIST_DIR changes the output folder.
+# BLOOD_JOBS sets the compile jobs (default 4, or 1 with under 8 GB free).
+param(
+    [switch]$Installer,
+    [string]$Commit,
+    [string]$BuildDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'),
+    [string]$SignCert = $env:PLANCK_SIGN_CERT,
+    [string]$SignPassword = $env:PLANCK_SIGN_PASSWORD
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+. (Join-Path $PSScriptRoot 'blood-windows-env.ps1')
+
+function Invoke-Checked([string]$what, [scriptblock]$block) {
+    Write-Host "==> $what"
+    & $block | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "$what failed (exit $LASTEXITCODE)" }
+}
+function Write-Sha256([string]$path) {
+    $hash = (Get-FileHash -Algorithm SHA256 $path).Hash.ToLower()
+    Set-Content -Encoding ascii -NoNewline -Path "$path.sha256" -Value "$hash  $(Split-Path -Leaf $path)`n"
+}
+
+# What Windows 10 2004 has: its API sets and these system libraries.
+$windowsDlls = @'
+advapi32 avrt bcrypt cfgmgr32 comctl32 comdlg32 crypt32 d3d11 d3d12 d3dcompiler_47 dcomp dwmapi dwrite dxgi
+gdi32 imm32 iphlpapi kernel32 ntdll ole32 oleaut32 powrprof propsys rpcrt4 setupapi shcore shell32 shlwapi
+user32 userenv uxtheme version winmm ws2_32 wtsapi32 xinput1_4
+'@ -split '\s+' | ForEach-Object { "$_.dll" }
+function Assert-OnlyWindowsDlls([string]$exe) {
+    $dlls = dumpbin.exe /nologo /dependents $exe | ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $matches[1].ToLower() } }
+    if (-not $dlls) { throw "could not read what $exe loads" }
+    $other = $dlls | Where-Object { $_ -notlike 'api-ms-win-*' -and $_ -notin $windowsDlls }
+    if ($other) { throw "$(Split-Path -Leaf $exe) needs $($other -join ', '), which Windows does not have" }
+    Write-Host "    $(Split-Path -Leaf $exe) loads $(@($dlls).Count) DLLs, all part of Windows"
+}
+
+$version = (Select-String -Path internal\version\version.go -Pattern '^var Version = "(.+)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+if (-not $version) { throw 'no version in internal\version\version.go' }
+if (-not (Select-String -Path blood\pkg\version\version.blood -SimpleMatch "pub fn version() -> str { `"$version`" }" -Quiet)) {
+    throw "blood\pkg\version\version.blood does not have $version, the version in internal\version\version.go"
+}
+if (-not $Commit) { $Commit = try { git rev-parse --short=12 HEAD 2>$null } catch { } }
+if (-not $Commit) { $Commit = 'unknown' }
+if ($Commit -notmatch '^[0-9A-Za-z._-]+$') { throw "bad commit '$Commit'" }
+if ($BuildDate -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') { throw "bad build date '$BuildDate'" }
+if ($env:PLANCK_TELEMETRY_APP_ID -or $env:PLANCK_OFFICIAL_BUILD) {
+    Write-Warning 'The Blood programs have no telemetry sender yet, so PLANCK_TELEMETRY_APP_ID and PLANCK_OFFICIAL_BUILD do nothing.'
+}
+$blood = (Get-Command blood.exe -ErrorAction SilentlyContinue).Source
+if (-not $blood) { throw 'blood is not on PATH; workspace.blood names the version' }
+# blood.exe is in <toolchain>\bin, or straight in <toolchain>.
+$toolchain = Split-Path -Parent $blood
+if (-not (Test-Path (Join-Path $toolchain 'LICENSE'))) { $toolchain = Split-Path -Parent $toolchain }
+
+$deps = & (Join-Path $PSScriptRoot 'build-blood-deps-windows.ps1') | Select-Object -Last 1
+Import-VisualStudio
+
+$dist = if ($env:PLANCK_DIST_DIR) { $env:PLANCK_DIST_DIR } else { Join-Path $root 'dist\blood' }
+New-Item -ItemType Directory -Force $dist | Out-Null
+$dist = (Resolve-Path $dist).Path
+$stage = Join-Path $dist 'windows-x64'
+$app = Join-Path $stage 'Planck'
+if (Test-Path $app) { Remove-Item -Recurse -Force $app }
+New-Item -ItemType Directory -Force $app, "$app\licenses" | Out-Null
+$work = Join-Path $dist ('.windows-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory $work, "$work\crt" | Out-Null
+
+$client = Join-Path $app 'planck-client.exe'
+$hostExe = Join-Path $app 'planck-host.exe'
+$helper = Join-Path $stage 'service-setup.exe'
+$saved = @{}
+foreach ($n in 'INCLUDE', 'CPATH', 'LIB', '_LINK_', 'BLOOD_JOBS') { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
+try {
+    # Stamp a copy, never the checkout: Blood has no -ldflags -X. The twin of
+    # scripts/stamp-blood-version.sh.
+    $src = Join-Path $work 'src'
+    foreach ($p in 'blood', 'assets', 'workspace.blood', 'package.lock', 'pkg\decode\vt\testdata', 'pkg\pyrowave\shaders\msl\decode.metal') {
+        New-Item -ItemType Directory -Force (Split-Path -Parent (Join-Path $src $p)) | Out-Null
+        Copy-Item -Recurse $p (Join-Path $src $p)
+    }
+    $stamp = Join-Path $src 'blood\pkg\version\stamp.blood'
+    $text = [IO.File]::ReadAllText($stamp)
+    foreach ($pair in @(@('COMMIT', $Commit), @('BUILD_DATE', $BuildDate))) {
+        $line = "(?m)^const $($pair[0]): str = `".*`"(?=\r?$)"
+        if (-not [regex]::IsMatch($text, $line)) { throw "$stamp has no $($pair[0]) line to stamp" }
+        $text = [regex]::Replace($text, $line, "const $($pair[0]): str = `"$($pair[1])`"")
+    }
+    [IO.File]::WriteAllText($stamp, $text)
+    $full = "$version ($Commit, $BuildDate)"
+
+    $env:INCLUDE = "$deps\include;$deps\include\opus;$env:INCLUDE"
+    $env:CPATH = "$deps\include;$deps\include\opus"
+    $env:LIB = "$deps\lib;$env:LIB"
+    if (-not $env:BLOOD_JOBS) {
+        $env:BLOOD_JOBS = if ((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory -gt 8MB) { '4' } else { '1' }
+    }
+    # Blood names vcruntime.lib, whose DLL is not part of Windows. The static
+    # one under that name comes first; the rest of the C runtime is Windows's.
+    Copy-Item (Join-Path $env:VCToolsInstallDir 'lib\x64\libvcruntime.lib') "$work\crt\vcruntime.lib"
+    $env:LIB = "$work\crt;$env:LIB"
+
+    # The linker reads extra options from _LINK_; Blood takes none for them.
+    function Build-Program([string]$what, [string]$entry, [string]$out, [string]$link) {
+        Push-Location $src
+        try {
+            $env:_LINK_ = $link
+            Invoke-Checked $what { & $blood build --release $entry -o $out }
+        } finally {
+            $env:_LINK_ = $null
+            Pop-Location
+        }
+        Assert-OnlyWindowsDlls $out
+    }
+    Push-Location $src
+    try { Invoke-Checked 'fetch the locked packages' { & $blood pkg fetch } } finally { Pop-Location }
+    $winres = Join-Path $work 'winres.exe'
+    Build-Program 'resource tool' 'blood/cmd/planck_winres' $winres ''
+    Invoke-Checked 'icon and version resources' { cmd.exe /d /c "`"$winres`" generate assets\planck-windows.ico `"$work`" 2>&1" }
+    # What a static OpenSSL uses of Windows. A window program has no console.
+    $openssl = 'crypt32.lib advapi32.lib user32.lib'
+    $noConsole = '/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup'
+    Build-Program "planck-client $version" 'blood/cmd/planck_gui' $client "`"$work\planck-client.syso`" $openssl $noConsole"
+    Build-Program "planck-host $version" 'blood/cmd/planck_host' $hostExe "`"$work\planck-host.syso`" $openssl"
+    Invoke-Checked 'check the resources' { cmd.exe /d /c "`"$winres`" check `"$client`" `"$hostExe`" 2>&1" }
+    if ($Installer) { Build-Program 'service setup' 'blood/cmd/planck_service_setup' $helper $noConsole }
+    foreach ($exe in $client, $hostExe) {
+        $name = [IO.Path]::GetFileNameWithoutExtension($exe)
+        $said = "$(cmd.exe /d /c "`"$exe`" -version")"
+        if ($said -ne "$name $full") { throw "$name -version is wrong: $said" }
+    }
+} finally {
+    foreach ($n in $saved.Keys) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) }
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Copy-Item LICENSE (Join-Path $app 'LICENSE.txt')
+Copy-Item THIRD_PARTY_NOTICES.md $app
+# The twin of scripts/blood-licenses.sh.
+Copy-Item "$deps\licenses\*" "$app\licenses"
+foreach ($pair in @(
+        @("$toolchain\LICENSE", 'Blood.txt'), @("$toolchain\THIRD-PARTY-NOTICES.md", 'Blood-third-party-notices.md'),
+        @("$toolchain\UNICODE-LICENSE.txt", 'Blood-Unicode.txt'), @('third_party\mygo\LICENSE', 'MyGo.txt'),
+        @('assets\fonts\OFL-Archivo.txt', 'Archivo-font.txt'), @('assets\fonts\OFL-MartianMono.txt', 'Martian-Mono-font.txt'))) {
+    Copy-Item $pair[0] (Join-Path "$app\licenses" $pair[1])
+}
+
+$signtool = $null
+if ($SignCert) {
+    if (-not (Test-Path $SignCert)) { throw "the signing certificate $SignCert does not exist" }
+    $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
+    if (-not $signtool) { throw 'a signing certificate was given, but signtool.exe was not found' }
+} else {
+    Write-Warning 'No signing certificate: the executables and installers are not signed, and SmartScreen will warn.'
+}
+function Sign-File([string]$path) {
+    if (-not $signtool) { return }
+    Invoke-Checked "sign $(Split-Path -Leaf $path)" {
+        & $signtool sign /f $SignCert /p $SignPassword /fd sha256 /tr http://timestamp.digicert.com /td sha256 $path
+    }
+}
+Sign-File $client
+Sign-File $hostExe
+
+$name = "planck-$version-windows-x64"
+$zip = Join-Path $dist "$name.zip"
+$folder = Join-Path $stage $name
+if (Test-Path $folder) { Remove-Item -Recurse -Force $folder }
+Copy-Item -Recurse $app $folder
+if (Test-Path $zip) { Remove-Item -Force $zip }
+Write-Host "==> $zip"
+Compress-Archive -Path $folder -DestinationPath $zip
+Remove-Item -Recurse -Force $folder
+Write-Sha256 $zip
+
+if ($Installer) {
+    Sign-File $helper
+    $numeric = ($version -split '-', 2)[0]
+    $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+    if (-not $iscc) {
+        $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    }
+    if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) was not found. Install it, or leave out -Installer.' }
+    Invoke-Checked 'installer (Inno Setup)' {
+        & $iscc /Qp "/DAppVersion=$version" "/DAppVersionNumeric=$numeric" "/DSourceDir=$app" "/DOutputDir=$dist" '/DLicensesDir=licenses' packaging\windows\Planck.iss
+    }
+    $setup = Join-Path $dist "$name-setup.exe"
+    Sign-File $setup
+    Write-Sha256 $setup
+
+    $msi = Join-Path $dist "$name.msi"
+    Invoke-Checked 'installer (WiX)' {
+        wix build -arch x64 -pdbtype none -d "AppVersionNumeric=$numeric" -d "SourceDir=$app" -d 'LicensesDir=licenses' -o $msi packaging\windows\Planck.wxs
+    }
+    Sign-File $msi
+    Write-Sha256 $msi
+}
+Get-ChildItem $dist -File | Format-Table Name, Length | Out-Host

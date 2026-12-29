@@ -54,6 +54,9 @@ param(
     [string]$SignCert = $env:PLANCK_SIGN_CERT,
     [string]$SignPassword = $env:PLANCK_SIGN_PASSWORD
 )
+# scripts\install-blood-windows.ps1 names the app folder it built here; then
+# nothing is built and the programs come from there.
+$prebuilt = $env:PLANCK_APP_DIR
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -202,6 +205,7 @@ if ($Uninstall) {
     foreach ($f in @('planck-client.exe', 'planck-host.exe', 'run-host.cmd', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.md')) {
         Remove-Item (Join-Path $InstallDir $f) -Force -ErrorAction SilentlyContinue
     }
+    Remove-Item (Join-Path $InstallDir 'licenses') -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path $ServiceDir) {
         Remove-Item (Join-Path $ServiceDir 'planck-host.exe') -Force -ErrorAction SilentlyContinue
         if (-not (Get-ChildItem $ServiceDir -Force)) { Remove-Item $ServiceDir -Force }
@@ -236,9 +240,11 @@ $env:CGO_ENABLED = '0'
 $env:GOOS = 'windows'
 $env:GOARCH = 'amd64'
 
-$syso = @('cmd\planck-client\rsrc_windows_amd64.syso', 'cmd\planck-host\rsrc_windows_amd64.syso')
-if ($RegenerateResources -or ($syso | Where-Object { -not (Test-Path $_) })) {
-    Invoke-Checked 'icon and version resources' { go run .\scripts\winres generate }
+if (-not $prebuilt) {
+    $syso = @('cmd\planck-client\rsrc_windows_amd64.syso', 'cmd\planck-host\rsrc_windows_amd64.syso')
+    if ($RegenerateResources -or ($syso | Where-Object { -not (Test-Path $_) })) {
+        Invoke-Checked 'icon and version resources' { go run .\scripts\winres generate }
+    }
 }
 
 $signtool = $null
@@ -256,10 +262,15 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 try {
     $client = Join-Path $stage 'planck-client.exe'
     $hostExe = Join-Path $stage 'planck-host.exe'
-    Invoke-Checked "planck-client $version" { go build -trimpath -tags mygo_noinspector "-ldflags=$ldflags -H=windowsgui" -o $client .\cmd\planck-client }
-    Invoke-Checked "planck-host $version" { go build -trimpath "-ldflags=$ldflags" -o $hostExe .\cmd\planck-host }
-    Invoke-Checked 'check planck-client resources' { go run .\scripts\winres check -version $version $client }
-    Invoke-Checked 'check planck-host resources' { go run .\scripts\winres check -version $version $hostExe }
+    if ($prebuilt) {
+        Copy-Item (Join-Path $prebuilt 'planck-client.exe') $client
+        Copy-Item (Join-Path $prebuilt 'planck-host.exe') $hostExe
+    } else {
+        Invoke-Checked "planck-client $version" { go build -trimpath -tags mygo_noinspector "-ldflags=$ldflags -H=windowsgui" -o $client .\cmd\planck-client }
+        Invoke-Checked "planck-host $version" { go build -trimpath "-ldflags=$ldflags" -o $hostExe .\cmd\planck-host }
+        Invoke-Checked 'check planck-client resources' { go run .\scripts\winres check -version $version $client }
+        Invoke-Checked 'check planck-host resources' { go run .\scripts\winres check -version $version $hostExe }
+    }
     if ($signtool) {
         foreach ($f in @($client, $hostExe)) {
             Invoke-Checked "sign $(Split-Path -Leaf $f)" {
@@ -282,6 +293,9 @@ try {
     if ($HostMode -ne 'service') { Copy-Item $hostExe $InstallDir -Force }
     Copy-Item LICENSE (Join-Path $InstallDir 'LICENSE.txt') -Force
     Copy-Item THIRD_PARTY_NOTICES.md $InstallDir -Force
+    # Go's programs have no licenses folder; do not leave one from a Blood build.
+    Remove-Item (Join-Path $InstallDir 'licenses') -Recurse -Force -ErrorAction SilentlyContinue
+    if ($prebuilt) { Copy-Item (Join-Path $prebuilt 'licenses') $InstallDir -Recurse }
 
     if ($HostMode -eq 'service') {
         # The legacy task and its files stay until the service's worker
