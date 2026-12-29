@@ -1,0 +1,144 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+fn install_displays(mut app: LiveApp, move selection: planck.session.DisplaySelection) {
+    app.backend.selection = move selection
+    app.ui.active_display_id = app.backend.selection.active.clone()
+    app.ui.stream_displays.clear()
+    app.ui.stream_menu_sub = .Main
+    app.backend.resizer = ViewResizer {}
+    for d in app.backend.selection.displays {
+        let number = app.ui.stream_displays.len() + 1u64
+        let fallback = if d.primary { "Display $number · main" } else { "Display $number" }
+        app.ui.stream_displays.push(planck.ui_app.DisplayInfo {
+            id: d.id.clone(), name: if d.name.is_empty() { fallback } else { d.name.clone() },
+            width: d.width, height: d.height, refresh_hz: d.refresh_hz,
+            primary: d.primary, hdr_capable: d.hdr,
+        })
+    }
+}
+
+fn window_monitor(
+    w: i64, h: i64, scale: f64, primary: bool, local: Vec<planck.ui_app.DisplayInfo>, darwin: bool,
+) -> planck.defaults.ClientDisplay {
+    let d = planck.defaults.ClientDisplay { width_px: w, height_px: h, scale }
+    // Blood's window metrics have geometry and primary status but no display
+    // ID. Two matching screens can have different refresh rates or HDR.
+    let matched = false
+    for mode in local {
+        if mode.width != w || mode.height != h || mode.primary != primary { continue }
+        if matched { return planck.defaults.ClientDisplay {} }
+        matched = true
+        d.max_hz = mode.refresh_hz
+        d.hdr = mode.hdr_capable
+    }
+    // ScreenCaptureKit can be unavailable to a viewer. A size-only offer
+    // keeps the independently probed display mode at dial and on resize.
+    if darwin && d.max_hz <= 0 { return planck.defaults.ClientDisplay {} }
+    d.min_hz = if darwin { std.num.min(24i64, d.max_hz) } else { d.max_hz }
+    d
+}
+
+// Window.pixel_size only reads offscreen targets on Linux. Use the same
+// logical viewport and backing scale as the native window renderer.
+fn window_display(
+    sh: ui.Window, viewport: ui.Size, local: Vec<planck.ui_app.DisplayInfo>,
+) -> planck.defaults.ClientDisplay needs { ui.WindowHost, planck.win_io.Native, planck.decode_vt.Native } {
+    let d = planck.defaults.ClientDisplay {}
+    let scale = 1.0f32
+    if sh.window_display() is .Some(m) {
+        if m.scale > 0.0 { scale = m.scale }
+        // Like Go on Windows, leave monitor metadata to the primary
+        // display probe while still measuring the window at its own DPI.
+        if !planck.win_io.is_windows() {
+            let frame = m.frame_rect()
+            d = window_monitor(
+                std.f32.round(frame.w * scale).to_i64(), std.f32.round(frame.h * scale).to_i64(),
+                scale.to_f64(), m.is_primary(), local, planck.decode_vt.is_darwin(),
+            )
+        }
+    }
+    let factor = scale * sh.ui_scale()
+    d.view_width_px = std.f32.round(viewport.w * factor).to_i64()
+    d.view_height_px = std.f32.round(viewport.h * factor).to_i64()
+    d
+}
+
+struct ViewResizer {
+    last: Option<planck.defaults.ClientDisplay> = .None,
+    fullscreen: bool = false,
+    due_ns: u64 = 0,
+    probe_ns: u64 = 0,
+    viewport: ui.Size = ui.Size { w: 0.0, h: 0.0 },
+}
+
+fn ViewResizer.ready(mut r: ViewResizer, d: planck.defaults.ClientDisplay, fullscreen: bool, now: u64) -> bool {
+    if d.view_width_px <= 0 || d.view_height_px <= 0 {
+        r.due_ns = 0
+        r.last = .None
+        return false
+    }
+    if r.last.is_none() || r.fullscreen != fullscreen {
+        r.last = .Some(d)
+        r.fullscreen = fullscreen
+        r.due_ns = 0
+        return true
+    }
+    if r.last != .Some(d) {
+        r.last = .Some(d)
+        r.due_ns = now + 300_000_000u64
+    }
+    if r.due_ns == 0 || now < r.due_ns { return false }
+    r.due_ns = 0
+    true
+}
+
+fn ViewResizer.retry(mut r: ViewResizer, now: u64) {
+    // last tracks the observed size for debouncing. Only the client stores
+    // the accepted offer. Recheck the latest window when the queue drains.
+    r.due_ns = now + 100_000_000u64
+}
+
+fn ViewResizer.update(
+    mut r: ViewResizer, mut client: planck.session.Client, sh: ui.Window, viewport: ui.Size, s: planck.ui_app.AppState,
+) needs {
+    ui.WindowHost, planck.win_io.Native, planck.decode_vt.Native, planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.transport_core.Native,
+} fails { planck.session.SessionError } {
+    if !client.follows_window() { return }
+    let now = planck.transport_core.mono_ns()
+    // A monitor change can leave the viewport unchanged. Querying the native
+    // display requires several X11 round trips, so keep it off the frame path.
+    if r.viewport.w == viewport.w && r.viewport.h == viewport.h && now < r.probe_ns
+        && (r.due_ns == 0 || now < r.due_ns) { return }
+    r.probe_ns = now + 100_000_000u64
+    r.viewport = viewport
+    let d = window_display(sh, viewport, s.displays)
+    if r.ready(d, s.bridge.fullscreen, now) && !client.resize_on(d)? { r.retry(now) }
+}
+
+fn apply_display_controls(
+    mut app: LiveApp, mut client: planck.session.Client, sh: ui.Window, viewport: ui.Size,
+) -> bool needs {
+    ui.WindowHost, planck.win_io.Native, planck.decode_vt.Native, planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.transport_core.Native,
+} {
+    let changed = app.backend.selection.observe(client.profile)
+    if changed {
+        app.ui.active_display_id = app.backend.selection.active.clone()
+        if app.ui.toast.is_error && app.ui.toast.message.starts_with("Display unchanged: ") {
+            app.ui.toast.visible = false
+        }
+    }
+    if client.take_display_warning() is .Some(warning) {
+        app.ui.toast = planck.ui_app.ToastState { visible: true, is_error: true, message: move warning }
+        changed = true
+    }
+    let result = try {
+        client.flush_display(mut app.backend.selection)?
+        app.backend.resizer.update(mut client, sh, viewport, app.ui)?
+    }
+    if result is .Err(e) {
+        app.ui.toast = planck.ui_app.ToastState { visible: true, is_error: true, message: e.detail.clone() }
+        return true
+    }
+    changed
+}
