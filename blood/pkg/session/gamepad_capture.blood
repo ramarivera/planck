@@ -8,20 +8,8 @@ pub struct GamepadClientSettings {
     pub mappings: Vec<planck.gamepad.Mapping> = [],
 }
 
-pub fn desktop_client_pads(d: planck.config.DesktopPreferences) -> GamepadClientSettings {
-    GamepadClientSettings {
-        enabled: d.gamepad_enabled,
-        calibration: planck.gamepad.Calibration {
-            left_deadzone: std.num.clamp(d.left_deadzone_pct, 0i64, 50i64).to_i32(),
-            right_deadzone: std.num.clamp(d.right_deadzone_pct, 0i64, 50i64).to_i32(),
-            trigger_threshold: std.num.clamp(d.trigger_threshold_pct, 0i64, 50i64).to_i32(),
-            invert_right_y: d.invert_y,
-            rumble_off: !d.rumble,
-            rumble_strength: 100i32,
-        },
-        mappings: planck.gamepad.parse_sdl_db(d.sdl_mapping),
-    }
-}
+@derive(Copy, Eq)
+priv struct PadMotors { large: u8 = 0u8, small: u8 = 0u8 }
 
 pub linear struct ClientPads {
     priv linux: Option<planck.gamepad.EvdevCapture> = .None,
@@ -30,6 +18,10 @@ pub linear struct ClientPads {
     priv ids: [i32; 4] = [-1i32; 4],
     priv learning: GamepadBindingRequest = GamepadBindingRequest {},
     priv playing: [bool; 4] = [false; 4],
+    // What each slot's motors were last told, and whether the host still
+    // wants its last rumble played there.
+    priv motors: [PadMotors; 4] = [PadMotors {}; 4],
+    priv rumbling: [bool; 4] = [false; 4],
     priv stop_ns: [u64; 4] = [0u64; 4],
     priv poll_ns: u64 = 0u64,
     priv scan_ns: u64 = 0u64,
@@ -63,7 +55,7 @@ pub fn ClientPads.close(move p: ClientPads) needs { planck.gamepad.EvdevSys, pla
     for slot in 0u64..4u64 {
         if p.playing[slot] { let _ = p.motor(p.ids[slot], 0u8, 0u8) }
     }
-    let ClientPads { windows, linux, controllers: _, ids: _, learning: _, states: _, playing: _, stop_ns: _, poll_ns: _, scan_ns: _ } = move p
+    let ClientPads { windows, linux, controllers: _, ids: _, learning: _, states: _, playing: _, motors: _, rumbling: _, stop_ns: _, poll_ns: _, scan_ns: _ } = move p
     if linux is .Some(cap) { cap.close() }
     match move windows {
         .Some(win) => win.close()
@@ -124,10 +116,13 @@ needs { std.sys.Clock, std.sys.Fs, planck.gamepad.EvdevSys, planck.win_io.Native
         let sample: Option<(i32, planck.gamepad.State)> = if cfg.enabled { p.sample(cfg, slot, now) } else { .None }
         let (id, st) = sample ?? (-1i32, planck.gamepad.State {})
         let changed = id != p.ids[slot]
-        if p.playing[slot] && (changed || cfg.calibration.rumble_off || (p.stop_ns[slot] != 0u64 && now >= p.stop_ns[slot])) {
+        let expired = p.stop_ns[slot] != 0u64 && now >= p.stop_ns[slot]
+        if p.playing[slot] && (changed || cfg.calibration.rumble_off || expired) {
             let _ = p.motor(p.ids[slot], 0u8, 0u8)
             p.playing[slot] = false
+            p.motors[slot] = PadMotors {}
         }
+        if changed || expired { p.rumbling[slot] = false }
         p.ids[slot] = id
         p.states[slot] = st
     }
@@ -163,15 +158,20 @@ fn ClientPads.pump(
                 sent += 1u64
             }
         }
-        if !state.pending_rumble[slot] { continue }
+        let fresh = state.pending_rumble[slot]
         state.pending_rumble[slot] = false
-        if id < 0i32 || cfg.calibration.rumble_off { continue }
+        if id < 0i32 || (!fresh && !p.rumbling[slot]) { continue }
         let r = state.last_rumble[slot]
-        let (large, small) = cfg.calibration.scale_rumble(r.low, r.high)
-        if p.motor(id, large, small) {
-            p.playing[slot] = large != 0u8 || small != 0u8
+        if fresh {
+            p.rumbling[slot] = true
             p.stop_ns[slot] = if r.duration_ms == 0u16 { 0u64 } else { now + r.duration_ms.to_u64() * 1_000_000u64 }
         }
+        // A new strength reaches a rumble that is already playing.
+        let (large, small) = cfg.calibration.scale_rumble(r.low, r.high)
+        let unchanged = !fresh && p.motors[slot] == PadMotors { large, small }
+        p.motors[slot] = PadMotors { large, small }
+        if unchanged || (!p.playing[slot] && large == 0u8 && small == 0u8) { continue }
+        if p.motor(id, large, small) { p.playing[slot] = large != 0u8 || small != 0u8 }
     }
     sent
 }
@@ -214,7 +214,7 @@ pub fn ClientPads.default_mapping(p: ClientPads, info: planck.gamepad.Controller
     planck.gamepad.default_mapping(info.guid, info.name)
 }
 
-/// Run a short, user-requested pulse on the selected device. Match its ID
+/// Run a short pulse on the selected device at the saved strength. Match its ID
 /// again at dispatch because hotplug can change the slot under the button.
 pub fn ClientPads.test_rumble(mut p: ClientPads, cfg: GamepadClientSettings, id: str) -> bool
 needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Native } {
@@ -222,9 +222,12 @@ needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Nat
     for slot in 0u64..4u64 {
         let device = p.ids[slot]
         if device < 0i32 || "${device}" != id { continue }
-        if !p.motor(device, 96u8, 64u8) { return false }
+        let (large, small) = cfg.calibration.scale_rumble(0xFFFFu16, 0xFFFFu16)
+        if !p.motor(device, large, small) { return false }
         p.playing[slot] = true
-        p.stop_ns[slot] = planck.transport_core.mono_ns() + 200_000_000u64
+        p.motors[slot] = PadMotors { large, small }
+        p.rumbling[slot] = false
+        p.stop_ns[slot] = planck.transport_core.mono_ns() + 400_000_000u64
         return true
     }
     false
