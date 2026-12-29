@@ -31,3 +31,15 @@ func TestDeclarationReadableByScripts(t *testing.T) {
 		t.Fatalf("version.go has no line var Version = \"X.Y.Z\" matching Version %q", Version)
 	}
 }
+
+// The Blood port keeps the version in its own source; the two must agree.
+func TestBloodVersion(t *testing.T) {
+	src, err := os.ReadFile("../../blood/pkg/version/version.blood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^pub fn version\(\) -> str \{ "([^"]+)" \}\r?$`).FindSubmatch(src)
+	if m == nil || string(m[1]) != Version {
+		t.Fatalf("blood/pkg/version/version.blood does not have version() %q", Version)
+	}
+}
