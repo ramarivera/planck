@@ -1,18 +1,12 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.session
 
-pub fn desktop_host_pads(d: planck.config.DesktopPreferences) -> GamepadHostSettings {
-    let settings = gamepad_host_settings(true, d.virtual_type)
-    settings.allow_guest_pads = d.allow_guest_pads
-    settings
-}
-
 fn HostConfig.permits_gamepads(cfg: HostConfig, mode: CalibrationMode, trusted: bool) -> bool {
-    mode is .None && cfg.inject_input && cfg.gamepad.allow && (!cfg.allow_all || trusted)
+    mode is .None && cfg.inject_input && (!cfg.allow_all || trusted)
 }
 
 fn GamepadHostSettings.permits(s: GamepadHostSettings, index: u8) -> bool {
-    s.allow && index < 4u8 && (index == 0u8 || s.allow_guest_pads)
+    s.allow && index < 4u8
 }
 
 // The transport's replay window admits reordered datagrams. An older full
@@ -111,7 +105,15 @@ needs { planck.gamepad.EvdevSys, planck.win_io.Native } {
 
 fn HostPadDevices.flush(mut dev: HostPadDevices, mut h: HostSessionEvents, mut sess: planck.transport.Session, slots: HostGamepadSlots)
 needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Native, std.sys.Net } {
-    if !h.gamepads.settings.allow || h.peer_closed { return }
+    if h.peer_closed { return }
+    if h.gamepads.changed_policy(slots) is .Some(next) {
+        let before = h.gamepads.slots()
+        provide { NativePadBus(dev, next.pad_type, planck.transport_core.mono_ns()) } {
+            h.apply_gamepad_policy(next, slots)
+        }
+        h.stop_unplugged(mut sess, before)
+    }
+    if !h.gamepads.settings.allow { return }
     if !dev.attempted && !h.gamepads.pending.is_empty() {
         dev.attempted = true
         if dev.is_windows {
@@ -120,9 +122,11 @@ needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Nat
     }
     let typ = h.gamepads.settings.pad_type
     let now = planck.transport_core.mono_ns()
+    let before = h.gamepads.slots()
     provide { NativePadBus(dev, typ, now) } {
         h.flush_gamepad_slots(slots)
     }
+    h.stop_unplugged(mut sess, before)
     if !dev.attempted { return }
     if dev.windows is .Some(bus) {
         for slot in 0u64..4u64 {
@@ -156,6 +160,21 @@ needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Nat
         let updates = dev.linux.with { mut pool => pool.poll_rumble() }
         for (id, large, small, duration) in updates {
             h.send_pad_rumble(mut sess, id, large, small, duration)
+        }
+    }
+}
+
+// A game's stop can't reach an unplugged controller. Tell the clients whose
+// pads left their slots, or a rumble without an end would keep playing.
+priv fn HostSessionEvents.stop_unplugged(
+    mut h: HostSessionEvents, mut sess: planck.transport.Session, before: [i32; 4],
+) needs { planck.transport_core.Native, std.sys.Net } {
+    let now = h.gamepads.slots()
+    for pad in before {
+        if pad < 0i32 || pad == now[0] || pad == now[1] || pad == now[2] || pad == now[3] { continue }
+        for _ in 0u32..PAD_REPEATS {
+            let stop = h.gamepads.make_rumble(pad.to_u8(), 0u8, 0u8)
+            if (try sess.send_rumble(stop)).is_err() { h.input_errors += 1u64 }
         }
     }
 }

@@ -1,54 +1,87 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.gui_cli
 
-test "gamepad learn edits the latest file and the next session sends the saved button" {
+priv const PAD: str = "030000004c050000c405000000010000"
+
+test "gamepad learn edits the latest gamepad.json and the next session sends the saved button" {
     provide { std.sys.MemFs() } {
-        let info = planck.gamepad.ControllerInfo { name: "USB Pad", guid: "030000004c050000c405000000010000" }
-        let other = "03000000de2800000112000001000000,Other,b:b7,"
+        let info = planck.gamepad.ControllerInfo { name: "USB Pad", guid: PAD }
+        let steam = "03000000de2800000112000001000000"
         let b = LiveBackend { config_dir: "/viewer" }
-        let disk = planck.config.default_client_config()
-        disk.device_name = "Other window"
-        disk.desktop = .Some(planck.config.DesktopPreferences {
-            sdl_mapping: "$other\n${info.guid},USB Pad,a:b0,x:b1,platform:Linux,",
-            left_deadzone_pct: 12,
-        })
-        planck.config.save_client_config(b.config_dir, disk)?
+        // Go, or another window, saved these after this viewer opened.
+        let disk = planck.config.GamepadConfig { left_deadzone: 12, rumble_strength: 30 }
+        disk.set_mapping(steam, "$steam,Other,b:b7,")
+        disk.set_mapping(PAD, "$PAD,USB Pad,a:b0,x:b1,platform:Linux,")
+        planck.config.save_gamepad_config(b.config_dir, disk)?
         let editor = planck.ui_app.PadMappingEditor { action: .Learn }
         let fallback = planck.gamepad.default_mapping(info.guid, info.name)
         let button = planck.gamepad.Binding { kind: .Button, index: 2u32 }
         assert persist_mapping(mut b, info, fallback, editor, .Some(button)) == ""
-        let loaded = planck.config.load_client_config(b.config_dir)?
-        assert loaded == b.client && loaded.device_name == "Other window"
-        let cfg = planck.session.desktop_client_pads(loaded.desktop ?? planck.config.DesktopPreferences {})
+        let loaded = planck.config.load_gamepad_config(b.config_dir)?
+        assert loaded == b.gamepad && loaded.rumble_strength == 30 && b.pad_settings_changed
+        let cfg = b.client_pads()
         assert cfg.calibration.left_deadzone == 12i32 && cfg.mappings.len() == 2u64
-        assert cfg.mappings[0].format_sdl() == other
-        assert cfg.mappings[1].format_sdl() == "${info.guid},USB Pad,a:b2,x:b1,platform:Linux,"
+        assert loaded.mappings.get_cloned(steam) == .Some("$steam,Other,b:b7,")
+        assert loaded.mappings.get_cloned(PAD) == .Some("$PAD,USB Pad,a:b2,x:b1,platform:Linux,")
         let raw = planck.gamepad.RawState { buttons: [false, false, true] }
-        let mapped = cfg.calibration.apply(cfg.mappings[1].apply(raw))
+        let .Some(at) = cfg.saved_mapping(PAD) else { fail std.NotFound {} }
+        let mapped = cfg.calibration.apply(cfg.mappings[at].apply(raw))
         assert mapped.input_active(0u64) && !mapped.input_active(1u64)
         let tx = planck.session.GamepadClientState.new()
         assert tx.poll_send(0u64, mapped, 1u64) is .Some(ev) && ev.to_wire()?.buttons == planck.gamepad.BUTTON_A
         editor.action = .Unmap
         assert persist_mapping(mut b, info, fallback, editor, .None) == ""
-        assert client_settings(b.client).gamepad.sdl_mapping == "$other\n${info.guid},USB Pad,x:b1,platform:Linux,"
+        assert b.gamepad.mappings.get_cloned(PAD) == .Some("$PAD,USB Pad,x:b1,platform:Linux,")
         editor.action = .Reset
         assert persist_mapping(mut b, info, fallback, editor, .None) == ""
-        assert client_settings(b.client).gamepad.sdl_mapping == "$other\n"
+        assert !b.gamepad.mappings.contains(PAD) && b.gamepad.mappings.contains(steam)
+        assert !(std.sys.Fs.exists("/viewer/client.json")?)
     }
 }
 
 test "gamepad invalid import keeps the active config and the saved file unchanged" {
     provide { std.sys.MemFs() } {
-        let info = planck.gamepad.ControllerInfo { name: "USB Pad", guid: "030000004c050000c405000000010000" }
-        let b = LiveBackend { config_dir: "/viewer", client: planck.config.default_client_config() }
-        planck.config.save_client_config(b.config_dir, b.client)?
-        let before = b.client.clone()
+        let info = planck.gamepad.ControllerInfo { name: "USB Pad", guid: PAD }
+        let b = LiveBackend { config_dir: "/viewer", gamepad: planck.config.GamepadConfig { left_deadzone: 3 } }
+        planck.config.save_gamepad_config(b.config_dir, b.gamepad)?
         let editor = planck.ui_app.PadMappingEditor {
-            action: .ImportSDL, draft: "${info.guid},USB Pad,a:b0,a:b1,",
+            action: .ImportSDL, draft: "$PAD,USB Pad,a:b0,a:b1,",
         }
         let error = persist_mapping(mut b, info, planck.gamepad.Mapping {}, editor, .None)
-        assert error.contains("twice")
-        assert b.client == before
-        assert planck.config.load_client_config(b.config_dir)? == before
+        assert error.contains("twice") && b.error.is_empty()
+        assert b.gamepad == planck.config.GamepadConfig { left_deadzone: 3 }
+        assert planck.config.load_gamepad_config(b.config_dir)? == b.gamepad
+    }
+}
+
+test "a gamepad setting is saved to gamepad.json alone and keeps what Go wrote there" {
+    provide { std.sys.MemFs() } {
+        let b = LiveBackend { config_dir: "/viewer", client: planck.config.default_client_config() }
+        let prev = b.settings()
+        planck.config.save_gamepad_config("/viewer", planck.config.GamepadConfig { trigger_threshold: 7 })?
+        let next = prev.clone()
+        next.gamepad.rumble_strength_pct = 35
+        next.gamepad.invert_left_y = true
+        assert b.save_settings(prev, next).is_none() && b.error.is_empty()
+        assert planck.config.load_gamepad_config("/viewer")? == planck.config.GamepadConfig {
+            trigger_threshold: 7, rumble_strength: 35, invert_left_y: true,
+        }
+        assert !(std.sys.Fs.exists("/viewer/client.json")?)
+        assert b.pad_settings_changed && !b.host_pads_changed
+        assert b.client_pads().calibration.rumble_strength == 35i32 && b.client_pads().calibration.invert_left_y
+        // Hosting settings go to the running host without a restart.
+        let shown = b.settings()
+        let edit = shown.clone()
+        edit.gamepad.virtual_type = "ds4"
+        edit.gamepad.enabled = false
+        let revision = b.host_revision
+        assert b.save_settings(shown, edit).is_none() && b.host_pads_changed && b.host_revision == revision
+        assert !b.client_pads().enabled
+        assert planck.config.load_client_config("/viewer")?.desktop is .Some(d) && !d.gamepad_enabled && d.rumble.is_none()
+        // A refused value leaves the file and the shown settings as they were.
+        let bad = b.settings()
+        bad.gamepad.virtual_type = "wiimote"
+        let _ = b.save_settings(b.settings(), bad)
+        assert b.error.contains("unknown virtualType") && b.settings().gamepad.virtual_type == "ds4"
     }
 }

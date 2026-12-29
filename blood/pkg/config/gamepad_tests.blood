@@ -1,0 +1,155 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+// Port of pkg/config/gamepad_test.go, plus the carry-over from client.json.
+namespace planck.config
+
+priv const PS4_GUID: str = "030000004c050000c405000000010000"
+priv const PS4_UPPER: str = "030000004C050000C405000000010000"
+priv const STEAM_GUID: str = "03000000de2800000112000001000000"
+
+// SaveGamepadConfig in Go wrote this text.
+priv const GO_FILE: str = """
+{
+  "leftDeadzone": 12,
+  "rightDeadzone": 50,
+  "triggerThreshold": 5,
+  "invertLeftY": true,
+  "invertRightY": true,
+  "rumbleEnabled": false,
+  "rumbleStrength": 40,
+  "mappings": {
+    "030000004c050000c405000000010000": "030000004c050000c405000000010000,PS4 Controller,a:b1,b:b2,platform:Mac OS X,",
+    "03000000de2800000112000001000000": "03000000de2800000112000001000000,Steam,a:b0,"
+  },
+  "virtualType": "ds4",
+  "allowGuestGamepads": false
+}
+"""
+
+priv fn put_gamepad(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/cfg")?
+    std.sys.write_text("/cfg/gamepad.json", text)?
+}
+
+priv fn load_message(text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_gamepad(text)?
+    match try load_gamepad_config("/cfg") {
+        .Ok(_) => "accepted"
+        .Err(e) => e.format_message()
+    }
+}
+
+test "gamepad.json has Go's defaults and doesn't touch the other files" {
+    provide { std.sys.MemFs() } {
+        let c = load_gamepad_config("/cfg")?
+        assert c == GamepadConfig {} && c.rumble_enabled && c.rumble_strength == 100
+        assert c.left_deadzone == 0 && c.right_deadzone == 0 && c.trigger_threshold == 0
+        assert c.virtual_type == "xbox360" && c.allow_guest_gamepads && c.mappings.len() == 0
+        assert !(std.sys.Fs.exists("/cfg/gamepad.json")?)
+        let saved = update_gamepad_config("/cfg") { mut g => g.set_mapping(PS4_UPPER, "$PS4_UPPER,Pad,a:b1,") }?
+        assert load_gamepad_config("/cfg")? == saved && saved.mappings.contains(PS4_GUID)
+        saved.set_mapping(PS4_GUID, "")
+        assert saved.mappings.len() == 0
+        assert !(std.sys.Fs.exists("/cfg/client.json")?) && !(std.sys.Fs.exists("/cfg/host.json")?)
+    }
+}
+
+test "a file written by Go loads and saves back byte for byte" {
+    provide { std.sys.MemFs() } {
+        put_gamepad(GO_FILE.trim())?
+        let c = load_gamepad_config("/cfg")?
+        assert c.left_deadzone == 12 && c.right_deadzone == 50 && c.trigger_threshold == 5
+        assert c.invert_left_y && c.invert_right_y && !c.rumble_enabled && c.rumble_strength == 40
+        assert c.virtual_type == "ds4" && !c.allow_guest_gamepads && c.mappings.len() == 2
+        // Insertion order doesn't leak into the file.
+        let again = GamepadConfig { mappings: Map.new<str, str>(), ..c.clone() }
+        for guid in [STEAM_GUID, PS4_GUID] { again.set_mapping(guid, c.mappings.get_cloned(guid) ?? "") }
+        save_gamepad_config("/cfg", again)?
+        std.test.assert_eq("file", std.sys.Fs.read_text("/cfg/gamepad.json")?.trim(), GO_FILE.trim())
+    }
+}
+
+test "missing, null and differently cased keys read as in Go" {
+    provide { std.sys.MemFs() } {
+        put_gamepad("{\"LeftDeadZone\": 8, \"rumbleStrength\": null, \"virtualType\": null, \"rumbleEnabled\": null, \"mappings\": null, \"later\": {\"x\": [1]}}")?
+        let c = load_gamepad_config("/cfg")?
+        assert c == GamepadConfig { left_deadzone: 8 }
+        put_gamepad("null")?
+        assert load_gamepad_config("/cfg")? == GamepadConfig {}
+        for text in ["", "{", "{} x", "[]", "{\"leftDeadzone\": 8.5}", "{\"leftDeadzone\": \"8\"}", "{\"rumbleEnabled\": 1}"] {
+            assert load_message(text)?.starts_with("config: /cfg/gamepad.json: ")
+        }
+    }
+}
+
+test "invalid settings are refused with Go's messages, on load and on save" {
+    let cases: Vec<(str, str)> = [
+        ("\"leftDeadzone\": 51", "leftDeadzone 51: want 0 to 50"),
+        ("\"rightDeadzone\": -1", "rightDeadzone -1: want 0 to 50"),
+        ("\"triggerThreshold\": 60", "triggerThreshold 60: want 0 to 50"),
+        ("\"rumbleStrength\": 101", "rumbleStrength 101: want 0 to 100"),
+        ("\"virtualType\": \"wiimote\"", "unknown virtualType \"wiimote\" (want one of [xbox360 ds4 dualsense])"),
+        ("\"virtualType\": \"\"", "unknown virtualType \"\" (want one of [xbox360 ds4 dualsense])"),
+        ("\"mappings\": {\"xyz\": \"xyz,Pad,a:b0\"}", "mapping key \"xyz\": want a lower-case 32-digit SDL GUID"),
+        ("\"mappings\": {\"$PS4_UPPER\": \"$PS4_GUID,Pad,\"}", "mapping key \"$PS4_UPPER\": want a lower-case 32-digit SDL GUID"),
+        ("\"mappings\": {\"$PS4_GUID\": \"$STEAM_GUID,Pad,a:b0\"}", "mapping for $PS4_GUID starts with GUID \"$STEAM_GUID\""),
+        ("\"mappings\": {\"$PS4_GUID\": \"$PS4_GUID\"}", "mapping for $PS4_GUID: gamepad: mapping \"$PS4_GUID\": want GUID,name,bindings"),
+        ("\"mappings\": {\"$PS4_GUID\": \"$PS4_GUID,Pad,a:b0,a:b1,\"}", "mapping for $PS4_GUID: gamepad: mapping binds a twice"),
+    ]
+    provide { std.sys.MemFs() } {
+        for row in cases {
+            std.test.assert_eq("message", load_message("{${row.0}}")?, "config: gamepad: ${row.1}")
+        }
+        assert load_message("{\"mappings\": {\"$PS4_GUID\": \"$PS4_GUID,Pad,a:garbage,\"}}")?.starts_with("config: gamepad: mapping for $PS4_GUID: gamepad: ")
+        put_gamepad("{\"leftDeadzone\": 3}")?
+        let refused = try update_gamepad_config("/cfg") { mut g => g.rumble_strength = 200 }
+        assert refused is .Err(.Validation { .. })
+        assert std.sys.Fs.read_text("/cfg/gamepad.json")? == "{\"leftDeadzone\": 3}"
+    }
+}
+
+test "settings saved in client.json carry over once and the rest of the block stays" {
+    let block = "{\"mic_enabled\": true, \"relative_mouse\": false, \"lan_discovery\": false, \"derp_cap_mbps\": 9, \"gamepad_enabled\": false, \"rumble\": false, \"left_deadzone_pct\": 12, \"right_deadzone_pct\": 8, \"trigger_threshold_pct\": 5, \"invert_y\": true, \"virtual_type\": \"ds4\", \"allow_guest_pads\": false, \"sdl_mapping\": \"# mine\\n$PS4_UPPER,Mine,a:b3,\\nbroken\\n$PS4_GUID,Shadowed,a:b9,\\n$STEAM_GUID,Steam,a:b0,\"}"
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/client.json", "{\"desktop\": $block}")?
+        let before = std.sys.Fs.read_text("/cfg/client.json")?
+        let c = open_gamepad_config("/cfg")?
+        assert !c.rumble_enabled && c.left_deadzone == 12 && c.right_deadzone == 8 && c.trigger_threshold == 5
+        assert c.invert_right_y && !c.invert_left_y && c.rumble_strength == 100
+        assert c.virtual_type == "ds4" && !c.allow_guest_gamepads && c.mappings.len() == 2
+        assert c.mappings.get_cloned(PS4_GUID) == .Some("$PS4_GUID,Mine,a:b3,")
+        assert load_gamepad_config("/cfg")? == c
+        assert std.sys.Fs.read_text("/cfg/client.json")? == before
+        // Later opens read gamepad.json only, whatever client.json still says.
+        let _ = update_gamepad_config("/cfg") { mut g => g.left_deadzone = 0 }?
+        assert open_gamepad_config("/cfg")?.left_deadzone == 0
+        // Another client.json edit keeps every field of the block.
+        let old = load_client_config("/cfg")?
+        update_client_config("/cfg") { mut x => x.device_name = "Desk" }?
+        let after = load_client_config("/cfg")?
+        assert after.desktop == old.desktop && after.desktop is .Some(d) && d.mic_enabled && !d.relative_mouse
+            && !d.lan_discovery && d.derp_cap_mbps == 9 && !d.gamepad_enabled && d.left_deadzone_pct == .Some(12)
+    }
+}
+
+test "nothing carries over without saved gamepad settings or over an existing file" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/client.json", "{\"desktop\": {\"lan_discovery\": false}}")?
+        assert open_gamepad_config("/cfg")? == GamepadConfig {}
+        assert !(std.sys.Fs.exists("/cfg/gamepad.json")?)
+        // A new block has no legacy keys to find next time.
+        update_client_config("/cfg") { mut x => x.desktop = .Some(DesktopPreferences { mic_enabled: true }) }?
+        let text = std.sys.Fs.read_text("/cfg/client.json")?
+        assert text.contains("gamepad_enabled") && !text.contains("deadzone") && !text.contains("sdl_mapping")
+        std.sys.write_text("/cfg/client.json", "{\"desktop\": {\"left_deadzone_pct\": 99, \"virtual_type\": \"wiimote\"}}")?
+        put_gamepad("{\"leftDeadzone\": 1}")?
+        assert open_gamepad_config("/cfg")? == GamepadConfig { left_deadzone: 1 }
+        std.sys.Fs.remove("/cfg/gamepad.json")?
+        assert open_gamepad_config("/cfg")? == GamepadConfig { left_deadzone: 50 }
+        // An invalid file is reported, never replaced.
+        put_gamepad("{\"leftDeadzone\": 99}")?
+        assert (try open_gamepad_config("/cfg")).is_err()
+        assert std.sys.Fs.read_text("/cfg/gamepad.json")? == "{\"leftDeadzone\": 99}"
+    }
+}
