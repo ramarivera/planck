@@ -383,16 +383,7 @@ static DWORD WINAPI sink_render_thread(LPVOID param) {
         SetEvent(s->ready_ev);
         return 0;
     }
-    int unmuted = 0;
     size_t idl = strlen(s->device_id);
-    if (s->is_mic && idl > 0) {
-        planck_winio_endpoint_state_t st;
-        if (read_endpoint_locked((const uint8_t *)s->device_id, idl, &st, NULL, NULL, 0) == PLANCK_WIN_OK && st.muted) {
-            if (set_mute_locked((const uint8_t *)s->device_id, idl, 0u, NULL, NULL, 0) == PLANCK_WIN_OK) {
-                unmuted = 1;
-            }
-        }
-    }
     float gain = (s->is_mic && s->input_gain_db > 0.0f) ? (float)pow(10.0, -(double)s->input_gain_db / 20.0) : 1.0f;
     com_obj *dev = open_mm_device(W_E_RENDER, (const uint8_t *)s->device_id, idl, &s->open_hr, (uint8_t *)s->open_err, sizeof(s->open_err));
     com_obj *client = dev ? activate_iface(dev, &IID_AUDIO_CLIENT, &s->open_hr, (uint8_t *)s->open_err, sizeof(s->open_err)) : NULL;
@@ -512,9 +503,6 @@ static DWORD WINAPI sink_render_thread(LPVOID param) {
 sink_exit:
     InterlockedExchange(&s->stopped, 1);
     com_rel(&client);
-    if (unmuted) {
-        (void)set_mute_locked((const uint8_t *)s->device_id, idl, 1u, NULL, NULL, 0);
-    }
     com_end(need_uninit);
     if (!s->ready_ok) {
         SetEvent(s->ready_ev);
