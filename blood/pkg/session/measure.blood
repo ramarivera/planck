@@ -1,0 +1,135 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+pub const ENCODER_MEASURE_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const MEASURE_WARMUP: u64 = 15u64
+// One second of empty submissions at the measurement cadence.
+priv const MEASURE_EMPTY_LIMIT: u64 = 120u64
+
+priv fn measure_params(adapter: str, luid: u64) -> HostVideoParams {
+    HostVideoParams {
+        source: .Synth,
+        adapter_match: adapter.clone(),
+        encoder_luid: luid,
+        codec: .Hevc,
+        chroma: .Nv12,
+        width: 1920u32,
+        height: 1080u32,
+        fps: 120u32,
+        bitrate_kbps: 50_000u32,
+        slices: 1u32,
+    }
+}
+
+// VideoToolbox has no device selector. Only attribute its output to a
+// requested GPU when the machine has a single, matching hardware adapter.
+priv fn check_measure_mac(gpus: [planck.darwin_io.MetalGpu], want: str, luid: u64) fails { SessionError } {
+    if want.is_empty() && luid == 0u64 { return }
+    if gpus.len() == 1u64 && !gpus[0u64].adapter.software {
+        let a = gpus[0u64].adapter
+        if luid != 0u64 && a.luid.raw != luid {
+            fail err(.Unsupported, "session: selected Metal GPU changed")
+        }
+        if matches_adapter(a, want) { return }
+        // Go and VideoToolbox also advertise Apple silicon as "Apple GPU".
+        let label = "apple gpu"
+        if a.vendor == planck.gpu.Vendor.apple() && label.contains(ascii_lower_str(want)) {
+            return
+        }
+    }
+    fail err(.Unsupported, "session: cannot select VideoToolbox adapter $want")
+}
+
+priv struct EncoderMeasurement {
+    attempts: u64 = 0u64,
+    empty: u64 = 0u64,
+    samples: LatencyWindow,
+}
+
+priv fn record_measurement(
+    mut m: EncoderMeasurement,
+    bytes_written: u64,
+    present_ns: u64,
+    packet_ns: u64,
+) fails { SessionError } {
+    // Go counts attempts during warmup, but only packets toward the result.
+    m.attempts += 1u64
+    if bytes_written == 0u64 {
+        m.empty += 1u64
+        if m.empty >= MEASURE_EMPTY_LIMIT {
+            fail err(.Timeout, "session: encoder produced no packets for $MEASURE_EMPTY_LIMIT frames")
+        }
+        return
+    }
+    m.empty = 0u64
+    if m.attempts > MEASURE_WARMUP {
+        m.samples.add(ns_to_ms((packet_ns - present_ns).to_i64()))
+    }
+}
+
+priv fn check_measure_stop() needs { StopFlag } fails { SessionError } {
+    if StopFlag.is_stopped() {
+        fail err(.Closed, "session: encoder measurement canceled")
+    }
+}
+
+/// Synthetic present-to-packet latency in milliseconds. StopFlag cancels
+/// between synchronous submissions. No transport session or display is opened.
+pub fn measure_encoder(adapter: str, luid: u64, frames: u64) -> Latency needs {
+    StopFlag,
+    std.sys.Clock,
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.darwin_io.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.win.Native,
+} fails { SessionError } {
+    check_measure_stop()?
+    if frames == 0u64 || frames > LATENCY_WINDOW {
+        fail err(.InvalidArgument, "session: encoder measurement needs 1 to $LATENCY_WINDOW frames")
+    }
+    // open_synth already selects and verifies the filtered VA-API node
+    // or AMD DXGI device. Its VideoToolbox path ignores adapter_match.
+    if (!adapter.is_empty() || luid != 0u64) && planck.encode_vt.is_darwin() {
+        let gpus = planck.darwin_io.list_metal_gpus() catch {
+            _ => fail err(.Unsupported, "session: cannot verify VideoToolbox adapter $adapter")
+        }
+        check_measure_mac(gpus.view_of(), adapter, luid)?
+    }
+    let cutoff = planck.transport_core.mono_ns() + ENCODER_MEASURE_TIMEOUT_NS
+    let p = HostVideoPipeline.open_synth(measure_params(adapter, luid), "")?
+    defer p.close()
+    let m = EncoderMeasurement { samples: LatencyWindow.new(frames) }
+    let deadline = planck.transport_core.mono_ns()
+    while m.samples.len() < frames {
+        planck.transport_core.sleep_until_mono(deadline)
+        check_measure_stop()?
+        if planck.transport_core.mono_ns() >= cutoff { fail err(.Timeout, "Encoder measurement timed out") }
+        // AMF owns its texture ring. VA-API reuses the previous packet storage.
+        let empty: [u8; 0] = []
+        let pixels: [u8] = if p.synth_ring.is_empty() {
+            empty[0u64..0u64]
+        } else {
+            p.synth_ring[m.attempts % p.synth_ring.len()].view_of()
+        }
+        if !(p.encoder is .Vaapi(_)) { p.enc_buf.clear() }
+        let present = planck.transport_core.mono_ns()
+        let packet = host_encoder_encode_synth(
+            mut p.encoder, pixels, p.params.width, p.params.height,
+            p.ten_bit, m.attempts == 0u64, mut p.enc_buf,
+        )?
+        let done = planck.transport_core.mono_ns()
+        check_measure_stop()?
+        if done >= cutoff { fail err(.Timeout, "Encoder measurement timed out") }
+        record_measurement(mut m, packet.bytes_written, present, done)?
+        // Match synthPattern.Next's cadence reset after a long stall.
+        if present > deadline + 4u64 * p.period_ns { deadline = present }
+        deadline += p.period_ns
+    }
+    m.samples.summary()
+}
