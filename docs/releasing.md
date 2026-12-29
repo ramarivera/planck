@@ -158,6 +158,22 @@ The custom Finder background is `packaging/macos/background.tiff`: 600×400 at 7
 
 **Install:** Drag `Planck.app` to Applications. No `.pkg` or system driver is required for normal streaming. On the host, grant Screen & System Audio Recording for ScreenCaptureKit and system audio, and Accessibility for remote input. Audio capture uses a Core Audio process tap when available and falls back to ScreenCaptureKit. On the client, allow Microphone if forwarding voice. To present that voice as an input to other apps on a Mac host, install a compatible virtual audio device separately. The experimental `drivers/audio/darwin` plug-in is not in the DMG. An installer would not replace the user's macOS privacy grants.
 
+### Build the Blood release files
+
+The Blood port has the same Linux and macOS files under the same names, in `dist/blood/`. No workflow builds them.
+
+```sh
+scripts/bundle-blood-linux.sh                                   # on Linux, for its own architecture
+scripts/release-blood-macos.sh --skip-sign --skip-notarize      # on an Apple silicon Mac
+scripts/test-blood-bundle.sh <folder with both programs>        # versions, headless window, a 5 s loopback stream
+```
+
+- **Names.** `planck_gui` is installed as `planck-client`. It holds the command line of `planck_client` too, so there is one program, as with Go. Any argument that isn't a flag of the window goes to the command line.
+- **Version.** `scripts/stamp-blood-version.sh <source copy>` writes the commit and build date into `blood/pkg/version/stamp.blood` of a copy of the source, since Blood has no `-ldflags -X`. `-version` prints the same text as Go. Change the version in `internal/version/version.go` and `blood/pkg/version/version.blood` together; a Go test compares them.
+- **Libraries.** `scripts/build-blood-deps.sh` builds OpenSSL, ngtcp2 and Opus from pinned sources as static libraries, and takes wgpu-native's published one for Linux. The programs then load only what the system provides, and the bundle scripts fail on anything else. The licences go in `licenses/` (`Contents/Resources/licenses` on macOS). When an OpenSSL, ngtcp2 or Opus security fix comes out, change its version and SHA-256 there and release again. After a wgpu-native change, regenerate `packaging/licenses/wgpu-native-*.txt` too.
+- **Linux.** The programs are compiled in a Debian 12 container (`packaging/linux/blood-build.Dockerfile`), so they run with glibc 2.35 or later. They need the system's display, sound and graphics libraries, which `packaging/linux/README-blood.txt` lists, and AVX2 on x86_64. An aarch64 tarball has to be built on an aarch64 machine; nobody has done that yet.
+- **macOS.** `PLANCK_SIGN_IDENTITY`, notarization and the skip flags work as above. Blood 0.0.22 can't compile Planck for Intel Macs.
+
 ### Windows deployment
 
 Without `-Installer` the script builds just the portable zip. With it, each of the three outputs gets a local `.sha256` after signing. CI publishes one combined `SHA256SUMS.txt`, not the sidecars.
