@@ -197,6 +197,15 @@
 +    struct wl_cursor_theme *planck_theme;
      uint32_t              wl_comp_ver;
      int32_t               wl_buffer_scale;
+--- pkg/ui/linux/ui_linux.h
++++ pkg/ui/linux/ui_linux.h
+@@ -209,4 +209,6 @@
+ // Called once after the native backend chooses an alpha-capable window, before first present.
+ void     ui_gpu_enable_transparency(UiGpu *g);
++bool     ui_gpu_present_now(UiGpu *g, bool now);
++bool     ui_gpu_unsynced(const UiGpu *g);
+ void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
+ // The next frame builds a new swapchain, even at the same size.
 --- pkg/ui/linux/shell_linux.c
 +++ pkg/ui/linux/shell_linux.c
 @@ -1189,4 +1189,5 @@
@@ -205,29 +214,41 @@
 +    pk_poll(s);
      if (!s->dead && s->kind == UI_SURFACE_XCB) {
          pump_x11(s);
-@@ -1767,5 +1768,5 @@
+@@ -1659,6 +1660,9 @@
+         // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
+         uint32_t w = s->w_pt, h = s->h_pt;
+-        if (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h) return 0;
+-        wayland_request_frame(s);
++        // An unsynced stream replaces the commit the compositor has not shown yet.
++        // Keep one callback pending, so a return to Fifo still has a refresh to wait for.
++        bool now = ui_gpu_unsynced(s->gpu);
++        if (!now && (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h)) return 0;
++        if (!s->frame_cb) wayland_request_frame(s);
+     }
+     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
+@@ -1767,5 +1771,5 @@
  uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
      BORROW_SHELL(s, host);
 -    if (!s || !s->gpu || image > UINT32_MAX || w > UINT32_MAX || h > UINT32_MAX) return 0;
 +    if (!s || s->dead || !s->gpu || image > UINT32_MAX || w > UINT32_MAX || h > UINT32_MAX) return 0;
      return ui_gpu_upload_image(s->gpu, (uint32_t)image, rgba, rgba_len, (uint32_t)w, (uint32_t)h);
  }
-@@ -1844,4 +1845,6 @@
+@@ -1844,4 +1848,6 @@
      pthread_mutex_unlock(&g_linux_a11y_mu);
  #endif
 +    pd_disable(s);
 +    pk_close(s);
      ui_gpu_destroy(s->gpu);
      teardown_wayland(s);
-@@ -1882,5 +1884,5 @@
+@@ -1882,5 +1888,5 @@
  #endif
  #if UI_LINUX_HAS_WGPU
 -    uint64_t caps = UI_CAP_UI_SCALE;
 +    uint64_t caps = UI_CAP_UI_SCALE | UI_CAP_HOTKEYS;
      // Before open, only an X11-only session guarantees positioning. Window.open
      // also probes the selected backend in case Wayland falls back to X11.
-@@ -2245,8 +2247,4 @@
- 
+@@ -2245,8 +2251,4 @@
+
  // Capability-gated hooks (return 0 cleanly while their UI_CAP_* bits are unset on Linux).
 -uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code, uint64_t mods) {
 -    (void)host; (void)id; (void)key_code; (void)mods; return 0u;
@@ -237,22 +258,53 @@
      (void)host; (void)knobs; (void)count; return 0u;
 --- pkg/ui/linux/wgpu_linux.c
 +++ pkg/ui/linux/wgpu_linux.c
-@@ -36,4 +36,5 @@
+@@ -36,4 +36,7 @@
  #include <string.h>
  #include <time.h>
++#include <poll.h>
++#include <wayland-client-core.h>
 +#include <xcb/xcb.h>
  #include <webgpu/webgpu.h>
  #include <webgpu/wgpu.h>
-@@ -93,4 +94,6 @@
+@@ -93,4 +96,7 @@
      WGPUInstance        instance;
      WGPUSurface         surface;
 +    xcb_connection_t   *xcb;
 +    xcb_window_t        xwin;
++    struct wl_display  *wl;
      WGPUAdapter         adapter;
      WGPUDevice          device;
-@@ -478,4 +481,12 @@
+@@ -140,4 +146,6 @@
+     WGPUCompositeAlphaMode alpha_mode;
+     WGPUCompositeAlphaMode panel_alpha_mode;
++    WGPUPresentMode     present_mode;
++    WGPUPresentMode     now_mode;
+     bool                surface_ok;
+     bool                surface_configured;
+@@ -322,4 +330,5 @@
+ static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
+     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
++    g->present_mode = g->now_mode = WGPUPresentMode_Fifo;
+     if (wgpuSurfaceGetCapabilities(g->surface, g->adapter, &caps) != WGPUStatus_Success) return;
+     WGPUTextureFormat pick = WGPUTextureFormat_Undefined;
+@@ -349,4 +358,12 @@
+         }
+     }
++    // Mailbox replaces a frame still waiting for its refresh, so it neither
++    // queues nor tears. Immediate can tear and is only for lack of Mailbox.
++    for (size_t i = 0; i < caps.presentModeCount; i++) {
++        WGPUPresentMode mode = caps.presentModes[i];
++        if (mode == WGPUPresentMode_Mailbox || (mode == WGPUPresentMode_Immediate && g->now_mode == WGPUPresentMode_Fifo)) {
++            g->now_mode = mode;
++        }
++    }
+     wgpuSurfaceCapabilitiesFreeMembers(caps);
+ }
+@@ -477,5 +494,19 @@
+     cfg.viewFormats = &g->view_fmt;
      cfg.alphaMode = g->alpha_mode;
-     cfg.presentMode = WGPUPresentMode_Fifo;
+-    cfg.presentMode = WGPUPresentMode_Fifo;
++    cfg.presentMode = g->present_mode;
 +    // A resize or lost-surface retry can precede the shell's DestroyNotify.
 +    // Check only on configuration, never on a steady-state frame.
 +    if (g->xcb) {
@@ -261,12 +313,50 @@
 +        if (!attrs) return false;
 +        free(attrs);
 +    }
++    // wgpu aborts on a surface whose compositor is gone. An unsynced frame does
++    // not wait for the callback that would have noticed the hangup.
++    if (g->wl) {
++        struct pollfd fd = { .fd = wl_display_get_fd(g->wl), .events = POLLOUT };
++        if (wl_display_get_error(g->wl) || poll(&fd, 1, 0) < 0 || (fd.revents & (POLLHUP | POLLERR | POLLNVAL))) return false;
++    }
      wgpuSurfaceConfigure(g->surface, &cfg);
      g->px_w = pw; g->px_h = ph;
-@@ -760,4 +771,6 @@
+@@ -756,8 +787,11 @@
+             wl.display = surf->display;
+             wl.surface = surf->wl_surface;
++            g->wl = surf->display;
+             sd.nextInChain = &wl.chain;
+         } else if (surf->kind == UI_SURFACE_XCB && surf->display && surf->xcb_window != 0u) {
              xcb.connection = surf->display;
              xcb.window = surf->xcb_window;
 +            g->xcb = surf->display;
 +            g->xwin = surf->xcb_window;
              sd.nextInChain = &xcb.chain;
          } else {
+@@ -865,4 +899,19 @@
+ }
+
++// The next frame configures the surface again, and only when the mode changes.
++bool ui_gpu_present_now(UiGpu *g, bool now) {
++    if (!g || g->headless) return false;
++    WGPUPresentMode mode = now ? g->now_mode : WGPUPresentMode_Fifo;
++    if (mode != g->present_mode) {
++        g->present_mode = mode;
++        g->surface_ok = false;
++    }
++    return mode != WGPUPresentMode_Fifo;
++}
++
++bool ui_gpu_unsynced(const UiGpu *g) {
++    return g && !g->headless && g->present_mode != WGPUPresentMode_Fifo;
++}
++
+ uint32_t ui_gpu_max_dim(const UiGpu *g) {
+     return g ? g->max_dim : UI_MAX_IMAGE_DIM;
+@@ -1989,4 +2038,6 @@
+
+ void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
++bool ui_gpu_present_now(UiGpu *g, bool now) { (void)g; (void)now; return false; }
++bool ui_gpu_unsynced(const UiGpu *g) { (void)g; return false; }
+
+ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
