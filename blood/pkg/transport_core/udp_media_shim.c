@@ -270,7 +270,9 @@ int32_t planck_udp_send_batch(
         int n = sendmmsg(s, hdrs + *sent_out,
                          (unsigned int)(count - *sent_out), MSG_DONTWAIT);
         if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK ||
+            /* Preserve sendmmsg's short success across retries. The caller
+             * counts the accepted prefix and drops the remaining suffix. */
+            if (*sent_out != 0 || errno == EAGAIN || errno == EWOULDBLOCK ||
                 errno == ENOBUFS || errno == EINTR) return PU_OK;
             return PU_ERR_IO;
         }

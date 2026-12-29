@@ -70,7 +70,10 @@ int main(void) {
     check_batch(4, 6, (int[]){2, -ENOBUFS}, 2, PU_OK, 2);
     check_batch(4, 6, (int[]){3, -EINTR}, 2, PU_OK, 3);
     check_batch(4, 6, (int[]){-EMSGSIZE}, 1, PU_ERR_IO, 0);
-    check_batch(4, 6, (int[]){1, -EMSGSIZE}, 2, PU_ERR_IO, 1);
+    // A hard error after progress has sendmmsg's short-success semantics.
+    check_batch(4, 6, (int[]){1, -EMSGSIZE}, 2, PU_OK, 1);
+    check_batch(4, 6, (int[]){2, 1, -EIO}, 3, PU_OK, 3);
+    check_batch(4, 6, (int[]){-EIO}, 1, PU_ERR_IO, 0);
     for (size_t i = 0; i < 64; ++i) lengths[i] = 2;
     lengths[64] = UINT32_MAX;
     check_batch(65, sizeof(payload), (int[]){63, 1}, 2, PU_OK, 64);
