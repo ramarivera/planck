@@ -23,6 +23,8 @@ struct CalibrationJob {
 
 enum WorkerEvent {
     Discovered(DiscoveryResult)
+    Heard(planck.discovery.Announcement)
+    Tailnet(planck.tailscale.Status)
     PadStatus(planck.gamepad.PadDriverStatus)
     Hosting { revision: u64, state: planck.ui_app.HostingState }
     Progress { revision: u64, snapshot: CalibrationProgress }
@@ -72,8 +74,22 @@ fn schedule_calibration(mut app: LiveApp, jobs: std.sync.Channel<CalibrationJob>
     app.ui.calibration = move s
 }
 
-fn apply_event(mut app: LiveApp, move ev: WorkerEvent) needs { std.sys.Fs } {
+/// True when the window must be drawn again.
+fn apply_event(mut app: LiveApp, move ev: WorkerEvent) -> bool needs { std.sys.Fs } {
     match move ev {
+        // Beacons come every two seconds from every host, mostly unchanged.
+        .Heard(reply) => {
+            let b = std.mem.replace(mut app.backend, LiveBackend {})
+            let changed = b.hear(mut app.ui, reply)
+            app.backend = move b
+            return changed
+        }
+        .Tailnet(status) => {
+            let b = std.mem.replace(mut app.backend, LiveBackend {})
+            b.take_status(mut app.ui, move status)
+            b.rebuild_hosts(mut app.ui)
+            app.backend = move b
+        }
         .Discovered(result) => {
             let b = std.mem.replace(mut app.backend, LiveBackend {})
             b.finish_discovery(mut app.ui, move result)
@@ -87,7 +103,7 @@ fn apply_event(mut app: LiveApp, move ev: WorkerEvent) needs { std.sys.Fs } {
             }
         }
         .Hosting { revision, state } => {
-            if revision != app.backend.host_revision { return }
+            if revision != app.backend.host_revision { return false }
             if !state.error.is_empty() {
                 app.ui.toast = planck.ui_app.ToastState { visible: true, is_error: true, message: state.error.clone() }
             }
@@ -100,11 +116,11 @@ fn apply_event(mut app: LiveApp, move ev: WorkerEvent) needs { std.sys.Fs } {
             app.backend.hosting = move state
         }
         .Progress { revision, snapshot } => {
-            if !accept_calibration_event(app, revision) { return }
+            if !accept_calibration_event(app, revision) { return false }
             update_calibration_progress(mut app.ui.calibration, move snapshot)
         }
         .Finished { revision, result } => {
-            if !accept_calibration_event(app, revision) { return }
+            if !accept_calibration_event(app, revision) { return false }
             app.ui.calibration.measurements = planck.ui_app.CalibrationMeasurements {}
             match move result {
                 .Ok(r) => {
@@ -124,6 +140,7 @@ fn apply_event(mut app: LiveApp, move ev: WorkerEvent) needs { std.sys.Fs } {
             }
         }
     }
+    true
 }
 
 fn calibration_worker(
@@ -190,6 +207,11 @@ fn run_live_window(
     defer dials.close_drain { move job => job.close() }
     defer dialer.close()
     defer dialed.release()
+    let wanted = std.sync.Atomic.new(false)
+    let own_beacon = std.sync.Shared.new_mutex<Option<planck.discovery.Beacon>>(.None)
+    defer std.sync.Shared.release_mutex(move own_beacon)
+    let announced = false
+    let browse_port = app.backend.discovery_port
     let discoveries = std.sync.Channel.new<DiscoveryJob>(1u64)
     let cancel = std.tasks.CancelSource.new()
     defer discoveries.release()
@@ -223,6 +245,7 @@ fn run_live_window(
     app.backend.discovery.request()
     helpers.routes.with_worker() { helpers.files.with_worker() { helpers.clipboard.with_worker() { scope {
         let discovering = fork { discovery_worker(discoveries, events, cancel) }
+        let browsing = fork { beacon_worker(browse_port, wanted, own_beacon, events, cancel) }
         let dialing = fork {
             provide { std.sys.Env.Fixed(env.clone()) } { dial_worker(dials, dialed) }
         }
@@ -288,9 +311,16 @@ fn run_live_window(
                     scene.invalidate()
                 }
             }
+            app.backend.now_ns = planck.transport_core.mono_ns()
+            wanted.store((app.backend.client.desktop ?? planck.config.DesktopPreferences {}).lan_discovery, .Release)
             while events.try_recv() is .Ok(event) {
-                apply_event(mut app, move event)
-                scene.invalidate()
+                if apply_event(mut app, move event) { scene.invalidate() }
+            }
+            if app.backend.expire_hosts(mut app.ui) { scene.invalidate() }
+            if announced != app.backend.hosting.running {
+                announced = app.backend.hosting.running
+                let beacon = app.backend.own_beacon()
+                std.sync.Shared.with_mutex(own_beacon) { mut b => b = beacon.clone() }
             }
             shortcuts.sync(mut sh, app.backend)
             if tick_encoder(mut app.ui, active.is_some() || app.backend.video_dial.is_some() || app.backend.dialing.is_some(),
@@ -401,7 +431,7 @@ fn run_live_window(
                         match try take_host_job(mut app.backend) {
                             .Ok(job) => { let _ = hosts.try_send(move job) }
                             .Err(e) => {
-                                apply_event(mut app, .Hosting {
+                                let _ = apply_event(mut app, .Hosting {
                                     revision: hgen.load(.Acquire),
                                     state: planck.ui_app.HostingState { error: e.format_message() },
                                 })
@@ -449,6 +479,7 @@ fn run_live_window(
         hosts.close()
         calibrations.close()
         audio_jobs.close()
+        let _ = browsing.join_ok()
         let _ = dialing.join_ok()
         let _ = redialing.join_ok()
         let _ = hosting.join_ok()

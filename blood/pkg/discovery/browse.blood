@@ -1,0 +1,108 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// Hears hosts announce themselves on a discovery port that a host on this
+/// machine may be using too. Port of Go's shared `Port.Listen`.
+namespace planck.discovery
+
+/// How often the port is looked at again: interfaces come and go.
+priv const BROWSE_REFRESH_NS: u64 = 10_000_000_000u64
+/// How often a port without a host hands its unicast traffic to another process.
+priv const YIELD_EVERY_NS: u64 = 5_000_000_000u64
+priv const BROWSE_WAIT_NS: u64 = 100_000_000u64
+
+// Linux gives a unicast probe to one of the sockets on a port, so a wildcard
+// socket here would swallow probes meant for a host in another process. One
+// bound to the broadcast address hears the beacons and nothing else. macOS
+// and Windows have no such binding, but always pick the oldest socket.
+priv fn browse_addrs(port: u16) -> Vec<std.sys.SocketAddr> needs { DiscSys } {
+    if !(std.os.target() is .Linux) { return [std.sys.SocketAddr.unspecified(port)] }
+    let out: Vec<std.sys.SocketAddr> = []
+    for addr in broadcast_addrs(port) {
+        let seen = for a in out { if a == addr { break true } } else { false }
+        if !seen { out.push(addr) }
+    }
+    out
+}
+
+priv enum Browsed { Stop, Reopen }
+
+/// Reports every beacon `port` hears while `keep` says so. `local` is the
+/// beacon of a host in this process: where this socket gets the probes meant
+/// for that host, it answers them.
+pub fn browse(
+    port: u16, keep: () -> bool, local: () -> Option<Beacon>, on_found: Announcement -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, DiscSys } {
+    let yielded = 0u64
+    while keep() {
+        let at = browse_addrs(port)
+        let next = match try browse_on(at, port, mut yielded, keep, local, on_found) {
+            .Ok(n) => n
+            // Another program holds the port alone. Probes still find hosts.
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.millis(200i64))
+                Browsed.Reopen
+            }
+        }
+        if next is .Stop { return }
+    }
+}
+
+priv fn browse_on(
+    at: Vec<std.sys.SocketAddr>, port: u16, mut yielded: u64,
+    keep: () -> bool, local: () -> Option<Beacon>, on_found: Announcement -> (),
+) -> Browsed needs { std.sys.Net, std.sys.Poll, std.sys.Clock, DiscSys } fails { DiscoveryError } {
+    let poller = std.sys.Poll.open() catch { e => fail DiscoveryError.Io { message: "discovery: browse poll open: $e" } }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let sockets: Vec<std.os.Fd> = Vec.new_linear()
+    defer close_probes(move sockets)
+    for addr in at {
+        let .Ok(fd) = (try open_browser(addr, mut poller, POLL_TOKEN_UDP + sockets.len())) else { continue }
+        sockets.push_linear(move fd)
+    }
+    if sockets.len() == 0u64 { fail DiscoveryError.Io { message: "discovery: no socket on port $port" } }
+
+    let linux = std.os.target() is .Linux
+    let opened = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let buf = std.bytes.Bytes.with_capacity(MAX_MESSAGE_LEN + 64)
+    while keep() {
+        for i in 0u64..sockets.len() {
+            // Return to `keep` even on a busy port.
+            for _ in 0u64..64u64 {
+                buf.clear()
+                let .Ok(info) = (try std.sys.Net.recv_from(sockets[i], mut buf, MAX_MESSAGE_LEN + 1)) else { break }
+                let .Ok(m) = (try decode_message(buf.view_of())) else { continue }
+                if m.kind is .Beacon && m.beacon is .Some(b) {
+                    on_found(Announcement { beacon: b, addr: unmap_socket_addr(info.addr) })
+                }
+                if !(m.kind is .Probe) || linux { continue }
+                let now = std.sys.Clock.now()
+                if local() is .Some(own) {
+                    let reply = encode_message(Message { kind: .Reply, nonce: m.nonce, beacon: .Some(own) })?
+                    let _ = try std.sys.Net.send_to(sockets[i], info.addr, reply)
+                } else if now - yielded >= YIELD_EVERY_NS {
+                    // Bound anew, this socket is the youngest, and a host in
+                    // another process gets the next probe.
+                    yielded = now
+                    return .Reopen
+                }
+            }
+        }
+        if linux && std.sys.Clock.now() - opened >= BROWSE_REFRESH_NS && browse_addrs(port) != at { return .Reopen }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(BROWSE_WAIT_NS))
+    }
+    .Stop
+}
+
+priv fn open_browser(addr: std.sys.SocketAddr, mut poller: std.sys.Poller, token: u64) -> std.os.Fd needs {
+    std.sys.Net, std.sys.Poll, DiscSys,
+} fails { DiscoveryError } {
+    let fd = open_udp(addr, UdpOptions { reuse: true })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: prepare browser socket: $e" },
+    }
+    move fd
+}

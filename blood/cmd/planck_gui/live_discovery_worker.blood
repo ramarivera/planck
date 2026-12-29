@@ -1,6 +1,12 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.gui_cli
 
+/// Go's finder: probe every 10 s, listen 2 s for the answers, and count a
+/// host as online for 15 s after it was last heard.
+priv const SCAN_EVERY_NS: u64 = 10_000_000_000u64
+priv const PROBE_FOR_NS: u64 = 2_000_000_000u64
+const ONLINE_FOR_NS: u64 = 15_000_000_000u64
+
 // The window owns this queue. A superseded job keeps its slot until we
 // drain the reply. A burst of Refresh clicks needs only one follow-up.
 @derive(Copy)
@@ -22,6 +28,7 @@ fn DiscoveryQueue.request(mut q: DiscoveryQueue) {
 
 struct DiscoveryJob {
     revision: u64,
+    port: u16,
     cfg: planck.config.ClientConfig,
 }
 
@@ -49,9 +56,12 @@ fn LiveBackend.request_discovery(mut b: LiveBackend, mut s: planck.ui_app.AppSta
 }
 
 fn LiveBackend.schedule_discovery(mut b: LiveBackend, jobs: std.sync.Channel<DiscoveryJob>) {
-    if b.discovery.running.is_some() || !b.discovery.requested { return }
-    let job = DiscoveryJob { revision: b.discovery.revision, cfg: b.client.clone() }
+    if b.discovery.running.is_some() { return }
+    if b.next_scan_ns != 0u64 && b.now_ns >= b.next_scan_ns { b.discovery.requested = true }
+    if !b.discovery.requested { return }
+    let job = DiscoveryJob { revision: b.discovery.revision, port: b.discovery_port, cfg: b.client.clone() }
     if jobs.try_send(move job).is_err() { return }
+    b.next_scan_ns = b.now_ns + SCAN_EVERY_NS
     b.discovery.requested = false
     b.discovery.running = .Some(b.discovery.revision)
 }
@@ -93,25 +103,96 @@ fn LiveBackend.finish_discovery(
         }
         return
     }
-    if (try b.sync_pin_routes(result.routes)) is .Err(e) {
-        s.toast = planck.ui_app.ToastState {
-            visible: true, is_error: true, message: "Remember host routes: ${e.format_message()}",
-        }
-    }
+    b.remember_routes(mut s, result.routes)
     if result.status.take() is .Some(st) {
-        b.tailnet = if st.backend_state.is_empty() { planck.ui_app.TailnetStatus {} } else { tailnet_status(st) }
-        b.status = move st
-        s.tailnet = b.tailnet.clone()
+        b.take_status(mut s, move st)
     } else if b.tailnet.connected {
         // A failed status request left the peer targets unscanned.
         if result.replies.is_empty() { return }
         retain_unscanned_peers(mut result.replies, b.replies, b.status)
     }
-    b.replies = move result.replies
+    // One lost answer is no reason to call a host gone: it has until
+    // ONLINE_FOR_NS to be heard again, by a beacon or the next scan.
+    let known = std.mem.replace(mut b.replies, [])
+    for reply in result.replies { b.upsert_reply(reply) }
+    for old in known {
+        let at = old.addr.text()
+        let recent = b.heard.lookup(at) is .Some(seen) && b.now_ns - seen < ONLINE_FOR_NS
+        if recent && b.reply_at(old.addr).is_none() { b.replies.push(old.clone()) }
+    }
     b.rebuild_hosts(mut s)
 }
 
-fn scan_discovery(job: DiscoveryJob, cancel: std.tasks.CancelSource) -> DiscoveryResult needs {
+fn LiveBackend.remember_routes(
+    mut b: LiveBackend, mut s: planck.ui_app.AppState, routes: Map<str, PinRoutes>,
+) needs { std.sys.Fs } {
+    if (try b.sync_pin_routes(routes)) is .Err(e) {
+        s.toast = planck.ui_app.ToastState {
+            visible: true, is_error: true, message: "Remember host routes: ${e.format_message()}",
+        }
+    }
+}
+
+fn LiveBackend.take_status(mut b: LiveBackend, mut s: planck.ui_app.AppState, move st: planck.tailscale.Status) {
+    b.tailnet = if st.backend_state.is_empty() { planck.ui_app.TailnetStatus {} } else { tailnet_status(st) }
+    b.status = move st
+    s.tailnet = b.tailnet.clone()
+}
+
+priv fn LiveBackend.reply_at(b: LiveBackend, addr: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0u64..b.replies.len() { if b.replies[i].addr == addr { return .Some(i) } }
+    .None
+}
+
+/// True when the reply shows something the list did not.
+priv fn LiveBackend.upsert_reply(mut b: LiveBackend, reply: planck.discovery.Announcement) -> bool {
+    let next = reply.clone()
+    b.heard.insert(reply.addr.text(), b.now_ns)
+    let .Some(i) = b.reply_at(reply.addr) else {
+        b.replies.push(move next)
+        return true
+    }
+    // A beacon has no round trip. Keep the last probe's.
+    if next.rtt_ns == 0u64 { next.rtt_ns = b.replies[i].rtt_ns }
+    let changed = b.replies[i].beacon != next.beacon
+    b.replies[i] = move next
+    changed
+}
+
+/// Takes one host heard on the LAN or answering a probe, as it comes in.
+/// True when the list changed.
+fn LiveBackend.hear(
+    mut b: LiveBackend, mut s: planck.ui_app.AppState, reply: planck.discovery.Announcement,
+) -> bool needs { std.sys.Fs } {
+    if reply.beacon.host_id.is_empty() || b.is_self(reply.beacon.host_id, reply.beacon.cert_fingerprint) { return false }
+    let next = reply.clone()
+    next.kind = planck.session.kind_of(reply.addr.ip())
+    if !b.upsert_reply(next) { return false }
+    b.remember_routes(mut s, plan_pin_routes(b.client, [move next]))
+    b.rebuild_hosts(mut s)
+    true
+}
+
+/// Drops the hosts not heard for a while. A paired one stays, offline.
+fn LiveBackend.expire_hosts(mut b: LiveBackend, mut s: planck.ui_app.AppState) -> bool {
+    let kept: Vec<planck.discovery.Announcement> = []
+    for r in b.replies {
+        let at = r.addr.text()
+        if b.heard.lookup(at) is .Some(seen) && b.now_ns - seen >= ONLINE_FOR_NS {
+            let _ = b.heard.remove(at)
+            continue
+        }
+        kept.push(r.clone())
+    }
+    if kept.len() == b.replies.len() { return false }
+    b.replies = move kept
+    b.rebuild_hosts(mut s)
+    true
+}
+
+fn scan_discovery(
+    job: DiscoveryJob, events: std.sync.Channel<WorkerEvent>, cancel: std.tasks.CancelSource,
+) -> DiscoveryResult needs {
     std.sys.Clock, std.sys.Net, std.sys.Unix, planck.tailscale.LocalApiNative, std.sys.Poll, std.sys.Random,
     planck.discovery.DiscSys,
 } {
@@ -125,12 +206,15 @@ fn scan_discovery(job: DiscoveryJob, cancel: std.tasks.CancelSource) -> Discover
         .Err(_) => .None
     }
     if cancel.is_cancelled() { return move result }
+    // Show what is known while the probes are still out.
+    if result.status is .Some(st) { let _ = events.try_send(.Tailnet(st.clone())) }
     let prefs = job.cfg.desktop ?? planck.config.DesktopPreferences {}
     let bcasts = if prefs.lan_discovery {
-        planck.discovery.broadcast_addrs(planck.config.DEFAULT_DISCOVERY_PORT)
+        planck.discovery.broadcast_addrs(job.port)
     } else { [] }
-    let targets = discovery_targets(job.cfg, result.status ?? planck.tailscale.Status {}, bcasts)
-    let scan = try planck.discovery.probe_all(targets.view_of(), 250_000_000u64, cancel) { a =>
+    let targets = discovery_targets(job.cfg, result.status ?? planck.tailscale.Status {}, bcasts, job.port)
+    let scan = try planck.discovery.probe_all(targets.view_of(), PROBE_FOR_NS, cancel) { a =>
+        let _ = events.try_send(.Heard(a.clone()))
         result.replies.push(a.clone())
     }
     if scan is .Err(e) { result.error = "Discovery: $e" }
@@ -147,7 +231,33 @@ fn discovery_worker(
     loop {
         let .Ok(job) = (try jobs.recv()) else { break }
         if cancel.is_cancelled() { break }
-        let result = scan_discovery(job, cancel)
+        let result = scan_discovery(job, events, cancel)
         if events.try_send(.Discovered(move result)).is_err() { break }
+    }
+}
+
+/// The beacon this app's own host answers discovery with, none while it does
+/// not host.
+fn LiveBackend.own_beacon(b: LiveBackend) -> Option<planck.discovery.Beacon> needs { std.sys.Env, std.sys.Fs } {
+    if !b.hosting.running || b.hosting.bound_ports.control == 0u16 { return .None }
+    .Some(planck.discovery.Beacon {
+        host_id: b.host.host_id.clone(),
+        name: if b.host.name.is_empty() { planck.config.hostname() } else { b.host.name.clone() },
+        control_port: b.hosting.bound_ports.control, cert_fingerprint: b.hosting.fingerprint.clone(),
+        os: match std.os.target() { .Windows => "windows", .MacOs => "darwin", _ => "linux" },
+    })
+}
+
+/// Listens for hosts announcing themselves, while LAN discovery is on.
+fn beacon_worker(
+    port: u16, wanted: std.sync.Atomic<bool>, own: std.sync.Shared<std.sync.Mutex<Option<planck.discovery.Beacon>>>,
+    events: std.sync.Channel<WorkerEvent>, cancel: std.tasks.CancelSource,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, planck.discovery.DiscSys } {
+    while !cancel.is_cancelled() {
+        planck.discovery.browse(port, || -> bool { !cancel.is_cancelled() && wanted.load(.Acquire) },
+            || -> Option<planck.discovery.Beacon> { std.sync.Shared.with_mutex(own) { mut b => b.clone() } }) { a =>
+            let _ = events.try_send(.Heard(a.clone()))
+        }
+        std.sys.Clock.sleep(std.time.millis(200i64))
     }
 }
