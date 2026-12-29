@@ -80,6 +80,44 @@ Both directions authenticate via mTLS QUIC + PIN, negotiate `ResolvedProfile` JS
 
 ## Linux to Windows over Tailscale
 
+### Linux packet pacing and decoded pictures, 2026-12-29
+
+The Linux sender now sleeps until the last 50 µs of each pacing interval
+and checks the original deadline again after waking. Windows and macOS
+keep their 200 µs spin window.
+
+The [paired run](blood-port-baseline.md#repeat-the-paired-run) used the
+same headless Windows client on Zeph with two Linux hosts on arch-cachy.
+The host SHA-256 prefixes were `67b117d26b3e` and `7bc3ff0860aa`. The client
+was `bc798c94d6c5`. At each frame rate the hosts alternated in the order
+old, new, new, old, old, new. Each run used a moving X11 source, VA-API
+HEVC NV12, direct Tailscale, a 20 Mbps target and a 12 s client timer.
+
+| Three runs per host and rate | 60 fps, 200 µs | 60 fps, 50 µs | 120 fps, 200 µs | 120 fps, 50 µs |
+|---|---:|---:|---:|---:|
+| Median host CPU, % of one core | 7.61 | 4.69 | 9.30 | 8.29 |
+| Median decoded pictures per elapsed second | 60.30 | 60.23 | 120.55 | 120.38 |
+| Median payload, Mbps | 17.65 | 24.44 | 11.54 | 19.35 |
+| Median of per-run p50 RTT, ms | 25.68 | 27.51 | 40.40 | 15.92 |
+| Decoded pictures, total | 2,144 | 2,278 | 4,297 | 4,333 |
+| Lost / dropped frames, totals | 6 / 21 | 1 / 5 | 5 / 12 | 2 / 7 |
+
+All 13,053 client trace rows reconciled with 13,052 pictures, one
+submission without a picture and zero decoder errors. The last 60 fps
+run drained a startup backlog. The host sent 860 frames over 14.32 s,
+while the client counted 838 pictures in its 12.01 s window. That
+69.78 fps sample stays in the median and doesn't represent steady-state
+throughput. RTT and payload varied, so the stream runs alone can't
+isolate the effect of the shorter spin window.
+
+To isolate the wait cost, the same Linux release helper waited for 2,400
+successive deadlines per run, cycling through 50, 120, 200, 370, 750 and
+1,450 µs intervals. Each window ran three times. Median process CPU time
+was 322.3 ms at 200 µs, 81.7 ms at 80 µs and 26.8 ms at 50 µs. The
+shortest window traded some precision for CPU time. Median p95 lateness
+rose from 0.056 µs at 200 µs to 4.896 µs at 50 µs. None of the 21,600
+waits returned early.
+
 ### Linux capture while the previous frame is sending, 2026-12-29
 
 The Linux host can now capture and encode a frame while a sender finishes

@@ -193,9 +193,10 @@ if (!$addr) { throw 'No Tailscale IPv4 address for the host' }
 $cfg = "$HOME\dev\agentic-scratchpads\planck\k65-perf\$([guid]::NewGuid())"
 New-Item -ItemType Directory -Force $cfg | Out-Null
 $env:PLANCK_TRACE_CLIENT = "$cfg\client.csv"
+$fps = 60
 & "$bin\$kind-client.exe" -headless -json -discover $tag -path-mode tailscale `
   -discovery-addrs "$($addr.IPAddressToString):41955" -pin $pin `
-  -res 1920x1080 -fps 60 -codec hevc -chroma nv12 -bitrate 20000 -bitrate-mbps 20 `
+  -res 1920x1080 -fps $fps -codec hevc -chroma nv12 -bitrate 20000 -bitrate-mbps 20 `
   -slices 1 -vdd off -no-audio -duration 12s -config $cfg > "$cfg\summary.json"
 if ($LASTEXITCODE) { throw "Client exited $LASTEXITCODE" }
 ```
@@ -247,8 +248,8 @@ xrandr --output screen --mode planck120
 xrandr --current | grep -E 'planck120 +119\.93\*' || exit 1
 ```
 
-Set `framerate=120/1` on the source, pass `-fps 120` to both binaries
-and check for 120 in the profile below. Keep the 20 Mbps start and cap.
+Set `framerate=120/1` on the source, pass `-fps 120` to the host and
+set `$fps = 120` on the client. Keep the 20 Mbps start and cap.
 To isolate the host change, keep one client for all six runs and alternate
 hosts in the order old, new, new, old, old, new. Sum the counts for each
 host across runs. Only pair consecutive frames within the same host CSV.
@@ -270,6 +271,12 @@ input-to-photon delay.
 Check the negotiated profile on every run. Compare trace bytes to the
 client's payload rate and use the entire session duration for throughput.
 Earlier Blood builds counted transport overhead in their JSON bitrate.
+The client trace records each decoder submission. A decoder can accept
+an access unit without returning a picture, for example when it contains
+only codec headers. Blood counts these in `frames_no_picture`. Include
+their bytes in the payload rate and use only `frames_decoded` for fps.
+For clients without this counter, investigate any difference between
+trace rows and decoded pictures.
 
 ```powershell
 $s = Get-Content "$cfg\summary.json" -Raw | ConvertFrom-Json
@@ -277,18 +284,25 @@ $p = $s.profile
 if ($s.path_kind -ne 'tailscale-direct' -or $p.route -ne 2 -or
     $p.maxDatagram -ne 1152 -or $p.codec -ne 2 -or $p.bitDepth -ne 8 -or
     $p.chroma444 -or $p.slices -ne 1 -or $p.width -ne 1920 -or
-    $p.height -ne 1080 -or $p.fps -ne 60 -or !$p.vsync -or
+    $p.height -ne 1080 -or $p.fps -ne $fps -or !$p.vsync -or
     $p.bitrateKbps -ne 20000 -or $p.maxBitrateKbps -ne 20000 -or
     !$p.fec.adaptive -or $p.fec.minParityPercent -ne 5 -or
     $p.fec.keyframeParityPercent -ne 25 -or $p.fec.criticalParityPercent -ne 30) {
     throw 'Negotiated profile differs'
 }
-$trace = Import-Csv "$cfg\client.csv" | Measure-Object bytes -Sum
-if ($trace.Count -ne $s.frames_decoded) { throw 'Check non-picture submissions' }
-$bytes = $trace.Sum
+$rows = @(Import-Csv "$cfg\client.csv")
+$expected = $s.frames_decoded
+if ($s.PSObject.Properties['frames_no_picture']) {
+    $expected += $s.frames_no_picture + $s.sink_errors
+    if (@($rows | Where-Object err -eq 'true').Count -ne $s.sink_errors) {
+        throw 'Trace errors differ from decoder errors'
+    }
+}
+if ($rows.Count -ne $expected) { throw 'Check decoder submissions against the trace' }
+$bytes = ($rows | Measure-Object bytes -Sum).Sum
 $s.frames_decoded / $s.duration_s
 8 * $bytes / 1e6 / $s.duration_s
-$s | Select-Object encode_ms, decode_ms, e2e_ms, frames_lost, frames_dropped
+$s | Select-Object encode_ms, decode_ms, e2e_ms, frames_no_picture, sink_errors, frames_lost, frames_dropped
 ```
 
 For the comparison, run Go, Blood, Blood, Go, Go, Blood with a new host

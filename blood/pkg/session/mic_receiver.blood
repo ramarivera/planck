@@ -47,6 +47,9 @@ linear struct MicReceiver {
     priv pcm: planck.audio.PcmDecoder = planck.audio.PcmDecoder.new(planck.audio.MIC_PCM_FRAME_DURATION_NS, 1u64),
     priv playout: planck.audio.Playout = planck.audio.Playout.new(),
     priv next_ns: u64 = 0u64,
+    // Device-free output: keep the PCM instead of opening the virtual mic.
+    priv silent: bool = false,
+    priv heard: Vec<i16> = [],
 }
 
 fn MicReceiver.new(move dev: planck.audio.VirtualMic) -> MicReceiver {
@@ -87,13 +90,33 @@ priv fn MicReceiver.play(
         }
         m.next_ns = now
     }
-    if now - m.next_ns > 5u64 * frame { m.next_ns = now }
+    // Two or more deadlines behind means the host loop stalled. Run only as
+    // many slots as the queued sequence (gaps included) can fill, and keep one
+    // for buffering or concealment when it is empty. Skipping whole slots keeps
+    // the frame phase. Ordinary one-slot lateness still reaches the jitter
+    // buffer, so underruns keep raising its target.
+    let late = now - m.next_ns
+    let stalled = late >= 2u64 * frame
+    if stalled {
+        let budget = std.num.max(j.stats().depth_ns / frame, 1u64)
+        let due = late / frame + 1u64
+        if due > budget { m.next_ns += (due - budget) * frame }
+    }
     let samples = [0i16; 480]
+    let ran = false
     while m.next_ns <= now {
         m.next_ns += frame
+        // A standing-queue trim inside an earlier pop can empty the queue
+        // before the budget is spent. That slot is not an underrun.
+        if stalled && ran && j.stats().depth_ns == 0u64 { continue }
+        ran = true
         let st = m.decode(raw, mut j, mut samples) catch { _e => { stats.dropped += 1u64; continue } }
         if st is .Buffering { continue }
         if st is .Missing { stats.concealed += 1u64 }
+        if m.silent {
+            for i in 0u64..planck.audio.frame_samples(frame) { m.heard.push(samples[i]) }
+            continue
+        }
         if m.sink.is_none() {
             if !(st is .Packet) { continue }
             let s = MicSink.open(m.dev)?
