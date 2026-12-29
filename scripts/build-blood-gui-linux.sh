@@ -27,11 +27,11 @@ done < <(awk -F'"' '/hash: "blake3:/ { hash=substr($2,8) } /path: "pkg\// { prin
 cd "$stage"
 # The pinned UI discards key releases, secondary clicks and horizontal scroll.
 # Add physical transitions alongside normal text input in this copy only.
-chmod u+w pkg/ui/linux/{x11,wayland}_linux.c
+chmod u+w pkg/ui/linux/{x11_linux.c,wayland_linux.c,shell_linux.h}
 patch --batch --fuzz=0 -p0 < "$OLDPWD/scripts/blood-ui-linux-input.patch"
 # Build the pointer protocol bindings into the same staged shell as the window.
 chmod u+w pkg/ui/linux pkg/ui/linux/{shell,protocols}_linux.c
-cp blood/cmd/planck_gui/pointer_linux.h pkg/ui/linux/
+cp blood/cmd/planck_gui/{pointer_linux,cursor_linux,cursor_wayland}.h pkg/ui/linux/
 for proto in relative-pointer pointer-constraints; do
     xml="$(pkg-config --variable=pkgdatadir wayland-protocols)/unstable/$proto/$proto-unstable-v1.xml"
     wayland-scanner client-header "$xml" "pkg/ui/linux/$proto.h"

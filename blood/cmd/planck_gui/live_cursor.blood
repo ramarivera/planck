@@ -1,0 +1,115 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+@derive(Copy)
+enum CursorTarget { Local, Hidden, Host }
+
+/// The host reports positions on transitions, not every motion. A native
+/// cursor tracks the local pointer even between video frames.
+struct RemoteCursor {
+    state: Option<planck.wire.CursorState> = .None,
+    source: Option<planck.wire.CursorShape> = .None,
+    bitmap: CursorBitmap = CursorBitmap {},
+    revision: u64 = 0u64,
+}
+
+fn RemoteCursor.replace(mut c: RemoteCursor, move shape: planck.wire.CursorShape) {
+    c.source = .Some(move shape)
+    c.bitmap = CursorBitmap {}
+}
+
+fn RemoteCursor.target(c: RemoteCursor) -> CursorTarget {
+    let .Some(s) = c.state else { return .Local }
+    if s.captured { return .Local }
+    if !s.visible { return .Hidden }
+    if c.source.is_some() { .Host } else { .Local }
+}
+
+fn cursor_target(input: StreamInput, scene: ui.Scene<planck.ui_app.Msg>, app: LiveApp) -> CursorTarget {
+    if !input.focused || input.grabbed || !accepts_input(app) || app.ui.bridge.cursor_lock is .RelativeRaw ||
+        app.ui.telemetry.connecting || app.ui.telemetry.reconnecting { return .Local }
+    let .Some((x, y)) = input.pointer else { return .Local }
+    // A resize or newly shown control can change the hit under a still mouse.
+    let video = app.ui.bridge.video
+    let rect = video_rect(scene.vp(), video.frame_width, video.frame_height)
+    if !rect.contains(x, y) || scene.pick(.Control, x, y).is_some() { return .Local }
+    app.backend.cursor.target()
+}
+
+fn restore_cursor(host: u64) needs { NativePointer } {
+    let _ = NativePointer.cursor(host, 0, 0u64, 0u32, 0u32, 0u32, 0u32, [])
+}
+
+fn RemoteCursor.apply(mut c: RemoteCursor, host: u64, target: CursorTarget, applied: bool) -> bool needs { NativePointer } {
+    if target is .Hidden {
+        return NativePointer.cursor(host, 1, 0u64, 0u32, 0u32, 0u32, 0u32, []) != 0
+    }
+    if target is .Host {
+        let dpi = NativePointer.cursor_dpi(host)
+        if c.bitmap.dpi != dpi && c.source is .Some(shape) {
+            c.bitmap = cursor_bitmap(shape, dpi)
+            c.revision += 1u64
+        }
+        let b = c.bitmap
+        if !b.pixels.is_empty() {
+            return NativePointer.cursor(host, 2, c.revision, b.width, b.height, b.hot_x, b.hot_y, b.pixels.view_of()) != 0
+        }
+    }
+    if applied { restore_cursor(host) }
+    false
+}
+
+struct CursorBitmap {
+    dpi: u32 = 0u32,
+    width: u32 = 0u32,
+    height: u32 = 0u32,
+    hot_x: u32 = 0u32,
+    hot_y: u32 = 0u32,
+    pixels: Vec<u8> = [],
+}
+
+/// Interpolate premultiplied components to avoid dark or colored fringes
+/// around transparent pixels. The three native bridges consume BGRA.
+fn cursor_sample(px: [u8], at: u64, channel: u64) -> f64 {
+    let alpha = px[at + 3u64].to_f64()
+    if channel == 3u64 { return alpha }
+    px[at + 2u64 - channel].to_f64() * alpha / 255.0
+}
+
+fn cursor_axis(pixel: u32, original: u16, output: u32) -> (u64, u64, f64) {
+    let edge = original.to_u64() - 1u64
+    let p = std.num.clamp((pixel.to_f64() + 0.5) * original.to_f64() / output.to_f64() - 0.5, 0.0, edge.to_f64())
+    let low = p.to_u64()
+    (low, std.num.min(edge, low + 1u64), p - low.to_f64())
+}
+
+fn cursor_bitmap(shape: planck.wire.CursorShape, dpi: u32) -> CursorBitmap {
+    let .Some(px) = shape.rgba else { return CursorBitmap {} }
+    let w = shape.width
+    let h = shape.height
+    if w == 0u16 || h == 0u16 || shape.dpi == 0u16 || dpi == 0u32 ||
+        w > planck.wire.MAX_CURSOR_SIDE || h > planck.wire.MAX_CURSOR_SIDE ||
+        px.len() != w.to_u64() * h.to_u64() * 4u64 { return CursorBitmap {} }
+    let scale = std.num.min(dpi.to_f64() / shape.dpi.to_f64(), 512.0 / std.num.max(w, h).to_f64())
+    let width = std.num.max(1u32, std.f64.round(w.to_f64() * scale).to_u32())
+    let height = std.num.max(1u32, std.f64.round(h.to_f64() * scale).to_u32())
+    let hot_x = std.num.min(width - 1u32, std.f64.round(shape.hot_x.to_f64() * scale).to_u32())
+    let hot_y = std.num.min(height - 1u32, std.f64.round(shape.hot_y.to_f64() * scale).to_u32())
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4u64)
+    for y in 0u32..height {
+        let (y0, y1, fy) = cursor_axis(y, h, height)
+        for x in 0u32..width {
+            let (x0, x1, fx) = cursor_axis(x, w, width)
+            let a = (y0 * w.to_u64() + x0) * 4u64
+            let b = (y0 * w.to_u64() + x1) * 4u64
+            let c = (y1 * w.to_u64() + x0) * 4u64
+            let d = (y1 * w.to_u64() + x1) * 4u64
+            for k in 0u64..4u64 {
+                let top = cursor_sample(px.view_of(), a, k) * (1.0 - fx) + cursor_sample(px.view_of(), b, k) * fx
+                let bottom = cursor_sample(px.view_of(), c, k) * (1.0 - fx) + cursor_sample(px.view_of(), d, k) * fx
+                pixels.push(std.f64.round(top * (1.0 - fy) + bottom * fy).to_u8())
+            }
+        }
+    }
+    CursorBitmap { dpi, width, height, hot_x, hot_y, pixels: move pixels }
+}

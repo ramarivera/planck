@@ -26,6 +26,8 @@ Tracked toolkit, host-ABI, and workspace gaps encountered while porting Planck's
 
 ## 0. Build the Linux GUI with Blood 0.0.22
 
+The stream pointer needs the development files for `xcb-xinput`, `xcb-render` and `wayland-cursor`, plus `wayland-scanner` and `wayland-protocols`. X11 uses RENDER for color cursors. Wayland uses a shared-memory cursor surface and falls back to a themed arrow on compositors without the cursor shape protocol.
+
 Install Clang, the desktop libraries in section 6 and [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1). On x86-64 the release archive `wgpu-linux-x86_64-release.zip` has SHA-256 `95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a`. Set `WGPU_PREFIX` to the extracted directory containing `include/webgpu` and `lib/libwgpu_native.so`. Keep that directory installed because the executable loads the shared library there.
 
 ```nu
