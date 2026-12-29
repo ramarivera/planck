@@ -198,5 +198,18 @@ int32_t planck_gui_confine(uint64_t host, int32_t enable, double vw, double vh,
     if (target.x == pos.x && target.y == py) return 1;
     CGError moved = CGWarpMouseCursorPosition(target);
     CGError associated = CGAssociateMouseAndMouseCursorPosition(true);
-    return moved == kCGErrorSuccess && associated == kCGErrorSuccess;
+    if (moved != kCGErrorSuccess || associated != kCGErrorSuccess) return 0;
+    // Quartz warps don't generate motion. Route the corrected point through
+    // this window's event queue so overlay hit testing and a held drag still
+    // work when the user stops moving at the edge of the picture.
+    NSPoint screen = NSMakePoint(target.x, NSMaxY(primary.frame) - target.y);
+    NSEventType type = (NSEvent.pressedMouseButtons & 1)
+        ? NSEventTypeLeftMouseDragged : NSEventTypeMouseMoved;
+    NSEvent *event = [NSEvent mouseEventWithType:type
+        location:[window convertPointFromScreen:screen]
+        modifierFlags:NSEvent.modifierFlags timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0];
+    if (!event) return 0;
+    [NSApp postEvent:event atStart:NO];
+    return 1;
 }
