@@ -2,6 +2,10 @@
 # Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 # Use the locked Blood 0.0.22 UI as a local workspace member for its Linux
 # system dependencies. Leave the verified package store and source tree intact.
+#
+# scripts/bundle-blood-linux.sh also sets, for a release build:
+#   PLANCK_HOST_OUT   build planck_host from the same copy, to this path
+#   PLANCK_STAMP      stamp the copy with "<commit> <build date>"
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export BLOOD_CC="$PWD/scripts/blood-ui-linux-cc.sh"
@@ -14,6 +18,8 @@ mkdir -p "$scratch"
 stage=$(mktemp -d "$scratch/gui.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 cp -R blood assets workspace.blood "$stage/"
+# shellcheck disable=SC2086
+[[ -z "${PLANCK_STAMP:-}" ]] || scripts/stamp-blood-version.sh "$stage" $PLANCK_STAMP
 # Recreate Blood's upstream directory layout for its relative batch paths.
 while read -r hash path; do
     [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid dependency hash" >&2; exit 1; }
@@ -90,4 +96,5 @@ else
     # The release dependency store excludes the upstream test runner.
     sed -i '/test_deps: .*"verify"/d' pkg/ui/package.blood
     blood build --release blood/cmd/planck_gui -o "$out"
+    [[ -z "${PLANCK_HOST_OUT:-}" ]] || blood build --release blood/cmd/planck_host -o "$PLANCK_HOST_OUT"
 fi

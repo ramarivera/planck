@@ -1,0 +1,140 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+namespace planck.config
+
+priv fn dir_with(os: std.os.Os, vars: [(str, str)]) -> Result<str, ConfigError> fails { std.Malformed } {
+    let env = std.sys.EnvMap.from(vars)?
+    provide { std.sys.Env.Fixed(move env) } { try dir_on(os) }
+}
+
+/// The variables that name this machine's folders in a test, all below `root`.
+priv fn folder_vars(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("AppData", std.path.join(root, "roaming")), ("HOME", root.clone())])?
+}
+
+/// macOS rules, or the real ones on Windows, where the paths must be Windows paths.
+priv fn copying_os() -> std.os.Os {
+    if std.os.target() is .Windows { .Windows } else { .MacOs }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(p) { std.sys.Fs.make_dir_all(p)? }
+    std.sys.write_text(path, text)?
+}
+
+test "dir is Go's folder on Windows and needs no HOME" {
+    assert dir_with(.Windows, [("AppData", "C:\\Users\\al\\AppData\\Roaming")])? == .Ok("C:\\Users\\al\\AppData\\Roaming\\planck")
+    // HOME and XDG_CONFIG_HOME don't move it.
+    assert dir_with(.Windows, [("AppData", "C:\\R"), ("HOME", "C:\\h"), ("XDG_CONFIG_HOME", "C:\\x")])? == .Ok("C:\\R\\planck")
+    assert dir_with(.Windows, [("HOME", "C:\\h")])? is .Err(.NoConfigDir { message: "%AppData% is not defined" })
+}
+
+test "dir is Go's folder on macOS" {
+    assert dir_with(.MacOs, [("HOME", "/Users/al"), ("XDG_CONFIG_HOME", "/x")])? == .Ok("/Users/al/Library/Application Support/planck")
+    assert dir_with(.MacOs, [("XDG_CONFIG_HOME", "/x")])? is .Err(.NoConfigDir { .. })
+}
+
+test "dir is Go's folder on Linux" {
+    assert dir_with(.Linux, [("XDG_CONFIG_HOME", "/custom/xdg"), ("HOME", "/home/al")])? == .Ok("/custom/xdg/planck")
+    assert dir_with(.Linux, [("XDG_CONFIG_HOME", ""), ("HOME", "/home/al")])? == .Ok("/home/al/.config/planck")
+    assert dir_with(.Linux, [("XDG_CONFIG_HOME", "rel"), ("HOME", "/home/al")])? is .Err(.NoConfigDir { .. })
+    assert dir_with(.Linux, [])? is .Err(.NoConfigDir { .. })
+}
+
+test "an earlier build's files are copied once and stay where they were" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("planck-folder-")?
+        defer { let _ = try td.close() }
+        let root = td.path().clone()
+        provide { std.sys.Env.Fixed(folder_vars(root)?) } {
+            let os = copying_os()
+            let to = dir_on(os)?
+            let old = earlier_dirs(os)[0].clone()
+            let host = default_host_config(old)
+            host.name = "Den"
+            save_host_config(old, host)?
+            for name in ["host-cert.pem", "host-key.pem", "client.json", "paired-clients.json"] {
+                put(std.path.join(old, name), "old ${name}")?
+            }
+            put(std.path.join(old, "host.ready"), "1")?
+            let before = std.sys.Fs.read_text(std.path.join(old, HOST_CONFIG_FILE))?
+
+            assert open_dir_on(os)? == to
+            let moved = load_host_config(to)?
+            assert moved.host_id == host.host_id && moved.name == "Den"
+            // The copy must not depend on the old folder.
+            assert std.path.is_under_in(std.path.host_flavor(), moved.cert_path, to)
+            assert std.path.is_under_in(std.path.host_flavor(), moved.key_path, to)
+            assert std.sys.Fs.read_text(moved.key_path)? == "old host-key.pem"
+            assert std.sys.Fs.read_text(std.path.join(to, "paired-clients.json"))? == "old paired-clients.json"
+            // A running host's marker isn't a setting.
+            assert !std.sys.Fs.exists(std.path.join(to, "host.ready"))?
+            assert std.sys.Fs.read_text(std.path.join(old, HOST_CONFIG_FILE))? == before
+            if !(std.os.target() is .Windows) {
+                assert (std.sys.Fs.stat(to)?.mode & 511u16) == 448u16
+                assert (std.sys.Fs.stat(moved.key_path)?.mode & 511u16) == 384u16
+            }
+
+            // Deleting the settings starts afresh instead of copying again.
+            for name in state_files() { let _ = try std.sys.Fs.remove(std.path.join(to, name)) }
+            assert open_dir_on(os)? == to
+            assert !has_state(to)?
+        }
+    }
+}
+
+test "files in Go's folder win over an earlier build's" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("planck-folder-")?
+        defer { let _ = try td.close() }
+        provide { std.sys.Env.Fixed(folder_vars(td.path())?) } {
+            let os = copying_os()
+            let to = dir_on(os)?
+            put(std.path.join(earlier_dirs(os)[0], "host.json"), "earlier")?
+            put(std.path.join(to, "client.json"), "go")?
+            let _ = open_dir_on(os)?
+            assert std.sys.Fs.read_text(std.path.join(to, "client.json"))? == "go"
+            assert !std.sys.Fs.exists(std.path.join(to, "host.json"))?
+        }
+    }
+}
+
+test "an interrupted copy is finished without replacing anything" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("planck-folder-")?
+        defer { let _ = try td.close() }
+        provide { std.sys.Env.Fixed(folder_vars(td.path())?) } {
+            let os = copying_os()
+            let to = dir_on(os)?
+            let old = earlier_dirs(os)[0].clone()
+            for name in ["client.json", "client-key.pem"] { put(std.path.join(old, name), "earlier")? }
+            put(std.path.join(to, COPYING_MARKER), "")?
+            put(std.path.join(to, "client.json"), "newer")?
+            let _ = open_dir_on(os)?
+            assert std.sys.Fs.read_text(std.path.join(to, "client.json"))? == "newer"
+            assert std.sys.Fs.read_text(std.path.join(to, "client-key.pem"))? == "earlier"
+            assert !std.sys.Fs.exists(std.path.join(to, COPYING_MARKER))?
+            for e in std.sys.Fs.list(to)? { assert !e.name.contains("blood-tmp") }
+        }
+    }
+}
+
+test "a new user gets no folder and Linux never copies" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("planck-folder-")?
+        defer { let _ = try td.close() }
+        provide { std.sys.Env.Fixed(folder_vars(td.path())?) } {
+            let to = open_dir_on(copying_os())?
+            assert !std.sys.Fs.exists(to)?
+            assert earlier_dirs(.Linux).is_empty()
+        }
+    }
+}
+
+test "identity paths outside the old folder and broken files stay as they are" {
+    let host = "{\"certPath\": \"C:\\\\old\\\\planck/host-cert.pem\", \"keyPath\": \"D:\\\\keys\\\\k.pem\", \"later\": 1}"
+    let (moved, own) = move_identity_paths(std.bytes.of_str(host), "C:\\old\\planck", "C:\\R\\planck", .Windows)
+    assert std.text.from_utf8_lossy(moved) == "{\"certPath\": \"C:\\\\R\\\\planck\\\\host-cert.pem\", \"keyPath\": \"D:\\\\keys\\\\k.pem\", \"later\": 1}"
+    assert own == ["host-cert.pem"]
+    let (same, none) = move_identity_paths(std.bytes.of_str("{broken"), "/old", "/new", .Posix)
+    assert std.text.from_utf8_lossy(same) == "{broken" && none.is_empty()
+}
