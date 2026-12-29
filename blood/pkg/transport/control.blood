@@ -144,6 +144,10 @@ pub struct ClipboardStreamBuf {
     priv saw_prefix: bool,
     priv buf: std.bytes.Bytes,
     priv head: u64,
+    priv header: Option<planck.wire.ClipHeader> = .None,
+    priv payload: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv digest: std.crypto.Sha256 = std.crypto.Sha256.new(),
+    priv skip: u64 = 0,
     priv limit: u64,
 }
 
@@ -202,25 +206,41 @@ pub fn ClipboardStreamBuf.next_clip(mut cb: ClipboardStreamBuf) -> Option<planck
         cb.head += 1u64
         cb.saw_prefix = true
     }
-    let avail = if cb.head >= cb.buf.len() { 0u64 } else { cb.buf.len() - cb.head }
-    if avail < planck.wire.CLIP_HEADER_LEN {
-        return .None
+    if cb.skip > 0 {
+        let discard = std.num.min(cb.skip, cb.buf.len() - cb.head)
+        cb.skip -= discard
+        cb.head += discard
+        cb.compact()
+        if cb.skip > 0 { return .None }
     }
-    let hdr_slice = cb.buf.view_range(cb.head, cb.head + planck.wire.CLIP_HEADER_LEN)
-    let hdr = planck.wire.ClipHeader.parse(hdr_slice) catch { e => fail map_wire_err(e) }
-    let frame_len = planck.wire.CLIP_HEADER_LEN + hdr.len.to_u64()
-    if avail < frame_len {
-        return .None
+    if cb.header.is_none() {
+        if cb.buf.len() - cb.head < planck.wire.CLIP_HEADER_LEN { return .None }
+        let end = cb.head + planck.wire.CLIP_HEADER_LEN
+        let header = planck.wire.ClipHeader.parse(cb.buf.view_range(cb.head, end)) catch { e => fail map_wire_err(e) }
+        cb.head = end
+        // Discard invalid frames incrementally. Never buffer a peer-supplied
+        // length before checking it against the per-item cap.
+        if header.len.to_u64() > cb.limit || !header.format.is_valid() {
+            cb.skip = header.len.to_u64()
+            if !header.format.is_valid() { fail Error.Wire(.ClipFormat { format: header.format.to_u8() }) }
+            fail Error.Wire(.ClipTooLarge)
+        }
+        cb.header = .Some(header)
+        cb.digest = std.crypto.Sha256.new()
     }
-    let frame_view = cb.buf.view_range(cb.head, cb.head + frame_len)
-    let r = std.bytes.Reader.new(frame_view)
-    let res = try planck.wire.read_clip(mut r, cb.limit)
-    cb.head += frame_len
+    let .Some(hdr) = cb.header else { return .None }
+    let left = hdr.len.to_u64() - cb.payload.len()
+    let n = std.num.min(left, cb.buf.len() - cb.head)
+    let chunk = cb.buf.view_range(cb.head, cb.head + n)
+    cb.digest.update(chunk)
+    cb.payload.push_bytes(chunk)
+    cb.head += n
     cb.compact()
-    match move res {
-        .Ok(opt) => opt,
-        .Err(e) => fail map_wire_err(e),
-    }
+    if n < left { return .None }
+    cb.header = .None
+    let data = std.bytes.Bytes.into_vec(std.mem.take(mut cb.payload))
+    if cb.digest.finish() != hdr.hash { fail Error.Wire(.ClipHash) }
+    .Some(planck.wire.Clip { format: hdr.format, origin: hdr.origin, hash: hdr.hash, data: move data })
 }
 
 /// Decoded contents of one unidirectional QUIC file-transfer stream (`STREAM_FILE_TRANSFER = 0x02`).

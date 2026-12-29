@@ -71,27 +71,6 @@ pub fn Session.set_stream(
     s.stream_epoch
 }
 
-/// Sends one clipboard item over a unidirectional QUIC clipboard stream (`STREAM_CLIPBOARD = 0x01`),
-/// lazily opening the stream on the first call.
-pub fn Session.send_clipboard(
-    mut s: Session,
-    clip: planck.wire.Clip,
-) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
-    if s.closed { fail .Closed }
-    let encoded = encode_clipboard_item(clip)?
-    let sid = match s.clip_tx_stream {
-        .Some(id) => id,
-        .None => {
-            let id = s.control.open_uni_stream()?
-            let prefix: [u8; 1] = [planck.wire.STREAM_CLIPBOARD]
-            s.control.stream_write_all(id, prefix, false)?
-            s.clip_tx_stream = .Some(id)
-            id
-        }
-    }
-    s.control.stream_write_all(sid, encoded.view_of(), false)?
-}
-
 /// Sends one file on a dedicated unidirectional QUIC stream (`STREAM_FILE_TRANSFER = 0x02`)
 /// with 20-byte `FileHeader`, payload bytes, trailing 32-byte SHA-256 digest, and stream FIN.
 pub fn Session.send_file(
@@ -329,29 +308,21 @@ pub fn Session.poll_control<H: SessionHandler>(
     // 4. Pump clipboard uni streams
     for i in 0u64..s.clip_rx.len() {
         if s.clip_rx[i].done { continue }
-        loop {
-            s.control_rx_tmp.clear()
-            let rd = try s.control.stream_read(s.clip_rx[i].id, mut s.control_rx_tmp, 65_536u64)
-            match move rd {
-                .Ok(r) => {
-                    if r.bytes_read > 0u64 {
-                        s.clip_rx[i].buf.push(s.control_rx_tmp.view_of())
-                    }
-                    if r.fin { s.clip_rx[i].done = true }
-                    if r.bytes_read == 0u64 { break }
-                }
-                .Err(_) => {
-                    s.clip_rx[i].done = true
-                    break
-                }
+        // Bound digest work per frame even if the entire image is ready.
+        s.control_rx_tmp.clear()
+        match try s.control.stream_read(s.clip_rx[i].id, mut s.control_rx_tmp, 65_536u64) {
+            .Ok(r) => {
+                if r.bytes_read > 0 { s.clip_rx[i].buf.push(s.control_rx_tmp.view_of()) }
+                if r.fin { s.clip_rx[i].done = true }
             }
+            .Err(_) => s.clip_rx[i].done = true
         }
         loop {
             let next_res = try s.clip_rx[i].buf.next_clip()
             match move next_res {
                 .Ok(.Some(clip)) => {
                     dispatched += 1u64
-                    handler.on_clipboard(clip)
+                    handler.on_clipboard(move clip)
                 }
                 .Ok(.None) => break,
                 .Err(_) => {
@@ -361,6 +332,8 @@ pub fn Session.poll_control<H: SessionHandler>(
             }
         }
     }
+
+    s.clip_rx.retain(|stream| !stream.done)
 
     // 5. Pump file-transfer uni streams
     for i in 0u64..s.file_rx.len() {
