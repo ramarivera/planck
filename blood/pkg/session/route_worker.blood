@@ -93,16 +93,11 @@ priv fn RouteJob.switch(job: RouteJob, r: ResolvedRoute) -> ClientRoute needs {
     move route
 }
 
-priv fn RouteJob.attempt(job: RouteJob, target: RouteTarget) -> RouteReply needs {
-    std.tasks.Tasks, std.sys.Unix, planck.tailscale.LocalApiNative,
-    planck.linkinfo.RouteSys, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
-    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
-    planck.darwin_io.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
-} fails { SessionError } {
-    let r = target.resolve(job.cancel)?
-    let kind = r.kind
-    .Moved { route: job.switch(r)?, kind }
+// What to race next: the routes that have not failed, or all of them anew.
+fn next_pass(all: RouteTarget, mut failed: Vec<ResolvedRoute>) -> RouteTarget {
+    if all.without(failed.clone()) is .Some(rest) { return rest }
+    failed.clear()
+    all.clone()
 }
 
 /// Tries routes of another kind first, then every route again until one
@@ -119,15 +114,26 @@ priv fn RouteJob.reroute(job: RouteJob, dead: planck.discovery.PathKind) -> Rout
         candidates: job.target.of_kind(|kind| -> bool { kind != dead }),
         addr: job.target.addr, host_id: job.target.host_id.clone(),
     }
-    let first = !others.candidates.is_empty()
+    let target = if others.candidates.is_empty() { job.target.clone() } else { move others }
     let last = ""
+    // A host can answer discovery on a route that takes no connection. It would
+    // win every race, so a route that failed sits out until all of them had a turn.
+    let failed: Vec<ResolvedRoute> = []
     while planck.transport_core.mono_ns() < deadline && !job.cancel.is_cancelled() {
-        let moved = if first { try job.attempt(others) } else { try job.attempt(job.target) }
-        first = false
-        match move moved {
-            .Ok(reply) => return move reply
-            .Err(e) => last = e.detail.clone()
+        match try target.resolve(job.cancel) {
+            .Ok(r) => match try job.switch(r) {
+                .Ok(route) => return .Moved { route: move route, kind: r.kind }
+                .Err(e) => {
+                    last = e.detail.clone()
+                    failed.push(r)
+                }
+            }
+            .Err(e) => {
+                last = e.detail.clone()
+                failed.clear()
+            }
         }
+        target = next_pass(job.target, mut failed)
         if !job.cancel.is_cancelled() { std.sys.Clock.sleep(std.time.millis(REROUTE_PAUSE_MS)) }
     }
     .Failed(err(.Closed, "no route to the host: $last"))
