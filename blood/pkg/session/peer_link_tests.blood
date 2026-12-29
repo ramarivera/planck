@@ -1,0 +1,135 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// Deterministic routes for two physical NICs, an unknown interface,
+/// loopback, and a destination whose route lookup fails.
+priv layer FixturePeerLinks: planck.transport.PeerLink {
+    fn lookup(remote: std.sys.IpAddr) -> Option<planck.defaults.Link> {
+        let ip = planck.linkinfo.unmap_ip(remote)
+        let fast = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([10u8, 1u8, 0u8, 2u8]))
+        let slow = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([10u8, 2u8, 0u8, 2u8]))
+        let unknown = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([10u8, 3u8, 0u8, 2u8]))
+        if ip == fast {
+            return .Some(planck.defaults.Link { wired: true, speed_mbps: 2500i64 })
+        }
+        if ip == slow {
+            return .Some(planck.defaults.Link { wired: true, speed_mbps: 100i64 })
+        }
+        if ip == unknown || ip == std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST) {
+            return .Some(planck.defaults.Link {})
+        }
+        .None
+    }
+}
+
+fn peer_link_hooks(link: planck.defaults.Link) -> HostServerHooks {
+    HostServerHooks {
+        host_id: "test",
+        allow_all: false,
+        pairing: PairingStore.in_memory(),
+        pin_limiter: PinLimiter.new(),
+        host_caps: planck.defaults.HostCapabilities { os: "linux", link },
+        forced_codec: .Hevc,
+        forced_chroma: .Nv12,
+        forced_width: 0u32,
+        forced_height: 0u32,
+        forced_fps: 0u32,
+        forced_bitrate_kbps: 0u32,
+        forced_slices: 0u32,
+    }
+}
+
+fn peer_link_request(
+    remote: std.sys.SocketAddr,
+    client_link: planck.defaults.Link,
+) -> planck.transport.ResolveRequest needs { planck.transport.PeerLink } {
+    let offer = ClientCapsEnvelope {
+        client: planck.defaults.ClientCapabilities { os: "linux", link: client_link },
+        route: planck.defaults.RouteInfo { kind: .LAN },
+    }
+    let req = planck.transport.ResolveRequest {
+        client_caps: std.bytes.of_str(std.json.encode(offer)),
+        peer_ip: remote.ip(),
+        path: .LAN,
+    }
+    req.probe_local_link()
+    req
+}
+
+test "client capability link follows the dial address across NICs" {
+    provide { FixturePeerLinks } {
+        let fallback = planck.defaults.Link { wired: true, speed_mbps: 1000i64 }
+        let fast = std.sys.SocketAddr.parse("10.1.0.2:4001")?
+        let slow = std.sys.SocketAddr.parse("10.2.0.2:4001")?
+        let a = client_link_for_peer(fast, fallback)
+        let b = client_link_for_peer(slow, fallback)
+        assert a.wired && a.speed_mbps == 2500i64
+        assert b.wired && b.speed_mbps == 100i64
+        assert client_link_for_peer(fast.with_port(4100u16), fallback) == a
+    }
+}
+
+test "host resolves each accepted peer independently and paces the slower end" {
+    provide { FixturePeerLinks } {
+        let base = planck.defaults.Link { wired: true, speed_mbps: 1000i64 }
+        let hooks = peer_link_hooks(base)
+        let client = planck.defaults.Link { wired: true, speed_mbps: 500i64 }
+        let fast = std.sys.SocketAddr.parse("10.1.0.2:41001")?
+        let slow = std.sys.SocketAddr.parse("10.2.0.2:41002")?
+        let a = hooks.resolve(peer_link_request(fast, client))?
+        assert hooks.resolved_profile is .Some(p) && p.link_mbps == 500i64 && p.wired
+        assert a.pacing is .Some(pc) && pc.link_mbps == 500u64
+        let b = hooks.resolve(peer_link_request(slow, client))?
+        assert hooks.resolved_profile is .Some(p) && p.link_mbps == 100i64 && p.wired
+        assert b.pacing is .Some(pc) && pc.link_mbps == 100u64
+        assert hooks.host_caps.link == base
+    }
+}
+
+test "successful unknown links clear stale speed and wired capability" {
+    provide { FixturePeerLinks } {
+        let base = planck.defaults.Link { wired: true, speed_mbps: 2500i64 }
+        let remote = std.sys.SocketAddr.parse("10.3.0.2:4001")?
+        assert client_link_for_peer(remote, base) == planck.defaults.Link {}
+        let hooks = peer_link_hooks(base)
+        let req = peer_link_request(remote, base)
+        assert req.local_link is .Some(link) && !link.wired && link.speed_mbps == 0i64
+        let accepted = hooks.resolve(req)?
+        assert hooks.resolved_profile is .Some(p) && !p.wired && p.link_mbps == 0i64
+        let fallback = planck.transport_core.lan_pacing(0u64)
+        assert accepted.pacing is .Some(pc) && pc.link_mbps == fallback.link_mbps
+    }
+}
+
+test "route lookup failure preserves overrides without reusing the previous NIC" {
+    provide { FixturePeerLinks } {
+        let base = planck.defaults.Link { wired: true, speed_mbps: 750i64 }
+        let missing = std.sys.SocketAddr.parse("10.4.0.2:4001")?
+        assert client_link_for_peer(missing, base) == base
+        let hooks = peer_link_hooks(base)
+        let slow = std.sys.SocketAddr.parse("10.2.0.2:4001")?
+        let _ = hooks.resolve(peer_link_request(slow, base))?
+        assert hooks.resolved_profile is .Some(p) && p.link_mbps == 100i64
+        let req = peer_link_request(missing, base)
+        assert req.local_link is .None
+        let accepted = hooks.resolve(req)?
+        assert hooks.resolved_profile is .Some(p) && p.link_mbps == 750i64
+        assert accepted.pacing is .Some(pc) && pc.link_mbps == 750u64
+        let unknown = peer_link_hooks(planck.defaults.Link {})
+        let _ = unknown.resolve(peer_link_request(missing, base))?
+        assert unknown.resolved_profile is .Some(p) && !p.wired && p.link_mbps == 0i64
+    }
+}
+
+test "loopback cannot inherit the physical adapter's wired speed" {
+    provide { FixturePeerLinks } {
+        let base = planck.defaults.Link { wired: true, speed_mbps: 10000i64 }
+        let remote = std.sys.SocketAddr.localhost(4001u16)
+        let client = client_link_for_peer(remote, base)
+        assert !client.wired && client.speed_mbps == 0i64
+        let hooks = peer_link_hooks(base)
+        let _ = hooks.resolve(peer_link_request(remote, base))?
+        assert hooks.resolved_profile is .Some(p) && !p.wired && p.link_mbps == 0i64
+        assert hooks.host_caps.link == base
+    }
+}
