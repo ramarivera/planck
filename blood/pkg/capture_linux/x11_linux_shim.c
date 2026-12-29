@@ -705,6 +705,19 @@ int32_t planck_x11_source_grab(
     return PLANCK_SHIM_OK;
 }
 
+/* Borrow only the completed image with the layout this segment was sized for. */
+const uint8_t *planck_x11_source_pixels(
+    uint8_t *raw, uint32_t width, uint32_t height, uint32_t pitch, size_t *size
+) {
+    const planck_x11_source *s = (const planck_x11_source *)raw;
+    if (!s || !size || !s->attached || !s->shm_addr ||
+        width != s->width || height != s->height || pitch != s->pitch) {
+        return NULL;
+    }
+    *size = s->shm_size;
+    return s->shm_addr;
+}
+
 int32_t planck_x11_source_copy_pixels(uint8_t *raw, uint8_t *dst, size_t dst_len) {
     if (!raw || !dst) return PLANCK_SHIM_ERR_INVALID;
     planck_x11_source *s = (planck_x11_source *)raw;
