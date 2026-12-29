@@ -122,6 +122,7 @@ pub linear struct HostVideoPipeline {
     pub keyframes: u64,
     pub dropped: u64,
     pub last_bitrate_kbps: u32,
+    priv au_budget: HostAuBudget = HostAuBudget {},
     pub encode_ms: LatencyWindow,
     pub rate: RateTracker,
     pub tracer: HostTracer,
@@ -428,7 +429,9 @@ pub fn HostVideoPipeline.open(
         source: if params.source is .Synth { .Synth } else { .LiveDisplay { display_id: move display_id } },
     }
 
+    let au_budget = HostAuBudget.for_stream(encoder is .Vaapi(_), eff_params)
     HostVideoPipeline {
+        au_budget,
         params: move eff_params,
         frames_encoded: 0u64,
         keyframes: 0u64,
@@ -485,14 +488,15 @@ pub fn HostVideoPipeline.apply_bitrate(
         return
     }
     let clamped = std.num.clamp(target_kbps, MIN_BITRATE_KBPS.to_i64(), MAX_BITRATE_KBPS.to_i64()).to_u32()
-    let prev = p.last_bitrate_kbps.to_u64()
-    let cur = clamped.to_u64()
-    let diff = if cur >= prev { cur - prev } else { prev - cur }
-    if prev > 0u64 && diff * 100u64 < prev * BITRATE_DEADBAND_PCT {
-        return
-    }
-    if host_encoder_set_bitrate(mut p.encoder, clamped) {
-        p.last_bitrate_kbps = clamped
+    let next = p.au_budget.retarget(clamped, p.last_bitrate_kbps)
+    p.set_encoder_rate(next)
+}
+
+priv fn HostVideoPipeline.set_encoder_rate(
+    mut p: HostVideoPipeline, next: u32,
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } {
+    if next != p.last_bitrate_kbps && host_encoder_set_bitrate(mut p.encoder, next) {
+        p.last_bitrate_kbps = next
     }
 }
 
@@ -698,6 +702,10 @@ pub fn HostVideoPipeline.step_and_send(
         submit_ns: host_trace_submit_ns(p.encoder is .Vaapi(_), enc_ns),
         phase_ns: phase_adj,
     })
+    // The trace records the rate used for this picture. A correction
+    // takes effect on the next picture without forcing a keyframe.
+    let next = p.au_budget.observe(enc_end, encoded_bytes, p.last_bitrate_kbps)
+    p.set_encoder_rate(next)
     if !sess.video_pending() { p.finish_frame(mut sess)? }
     true
 }
@@ -740,6 +748,7 @@ pub fn HostVideoPipeline.close(
         keyframes: _,
         dropped: _,
         last_bitrate_kbps: _,
+        au_budget: _,
         encode_ms: _,
         rate: _,
         tracer,
