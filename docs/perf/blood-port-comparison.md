@@ -80,7 +80,48 @@ Both directions authenticate via mTLS QUIC + PIN, negotiate `ResolvedProfile` JS
 
 ## Linux to Windows over Tailscale
 
-### Frame pacing and live statistics, 2026-12-29
+### Pacing verified at both senders, 2026-12-29
+
+The [paired run](blood-port-baseline.md#repeat-the-paired-run) used Go
+`4b022cd` and Blood 0.0.22, including the host pacing fix on top of
+`ecf007d`. Each Windows client discovered the private moving X11 desktop
+by name. All six sessions negotiated direct Tailscale, HEVC 1080p60,
+8-bit 4:2:0, one slice, 1,152-byte datagrams, a start and cap of
+20,000 kbps, and adaptive parity of 5%, 25% and 30%. The hosts used
+the same AMD VA-API adapter. Blood still reported a wired 1 Gbps link
+where Go reported an unknown speed. Neither client identified its
+D3D11 device in this run.
+
+The table gives the median of three 12-second sessions per build.
+The host trace splits X11 acquisition, encoder work including upload,
+and transmission. These are separate medians and don't add up to
+the median of the whole path.
+
+| Metric | Go | Blood |
+|---|---:|---:|
+| Decoded frames per elapsed second | 60.22 | 60.22 |
+| Video payload, Mbps | 13.38 | 14.98 |
+| Host acquisition p50, ms | 0.77 | 0.78 |
+| Host encoder p50, ms | 5.05 | 5.12 |
+| Host encode end to send end p50, ms | 3.73 | 3.74 |
+| Capture through encode p50 at the client, ms | 5.85 | 5.91 |
+| Decode p50, ms | 0.34 | 0.46 |
+| Estimated capture through decode p50 / p95, ms | 21.42 / 63.78 | 21.39 / 70.84 |
+| RTT p50, ms | 25.03 | 28.80 |
+| Host / client CPU, % of one core | 10.75 / 8.94 | 9.63 / 9.43 |
+| Host peak RSS / client peak working set, MiB | 103.53 / 62.86 | 73.27 / 55.95 |
+| Host ready with temporary in-memory config, ms | 80.41 | 62.47 |
+| Host / client warm `-version` launch, ms | 10.03 / 33.86 | 8.03 / 30.32 |
+| Host / client executable, bytes | 27,698,990 / 39,423,488 | 2,979,880 / 3,926,528 |
+
+Go decoded 719, 724 and 724 frames. Blood decoded 713, 723 and 723.
+All six traces matched the clients' frame counts and payload rates.
+No client reported lost, dropped or partial frames or sink errors.
+RTT and bitrate changed across the runs. Blood's Windows decoder still
+took longer. The similar median throughput doesn't establish latency
+parity. These headless sessions omit physical presentation and scanout.
+
+### Earlier statistics run with mismatched sender pacing
 
 The [paired run](blood-port-baseline.md#repeat-the-paired-run) used Go
 `4b022cd` and the Blood 0.0.22 release builds for the frame pacing change
@@ -90,7 +131,11 @@ display on Linux by name. All six sessions used Tailscale direct, HEVC
 and cap, and adaptive parity of 5%, 25% and 30% for normal, key and
 critical frames. The Linux VA-API adapter matched. D3D11 didn't report the
 Windows decoder adapter. Blood reported a wired 1 Gbps link where Go
-reported an unknown speed. Both used default uncalibrated Tailscale pacing.
+reported an unknown speed. The codec, datagram ceiling and parity
+matched, but the senders paced differently. Go spread the datagrams
+across each frame's interval. Blood sent them immediately when the route had no override.
+The host trace exposed that difference after this run. Don't use these
+numbers to compare latency or throughput at equal pacing.
 
 Each column gives the median of three 12-second sessions. The clients
 sampled RTT every 100 ms. Capture through encode includes X11 acquisition

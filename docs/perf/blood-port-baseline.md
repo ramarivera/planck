@@ -144,6 +144,8 @@ Use the same `kind`, `tag` and private PIN at both ends. Select the host
 by its discovery name. Passing a MagicDNS hostname directly to `-connect`
 can make the Go client request LAN pacing and parity over a Tailscale
 connection. Checking only the path name won't catch that difference.
+Record both host traces as well. The negotiated profile doesn't say
+whether the sender actually paced its packets.
 
 ```bash
 kind=go
@@ -154,6 +156,7 @@ read -rs -p 'Pairing PIN ' pin
 extra=()
 if [[ $kind == blood ]]; then extra=(-file-transfer=false); fi
 printf 'Discovery name %s\n' "$tag"
+PLANCK_TRACE_HOST="$cfg/host.csv" \
 bwrap --bind / / --dev-bind /dev /dev --tmpfs "$cfg" --die-with-parent \
   --info-fd 3 -- "$bin/$kind-host" -name "$tag" -listen "$addr:41951" \
   -media-port 41952 -discovery-port 41955 -no-audio -no-input -no-telemetry \
@@ -170,11 +173,14 @@ while [[ ! -f "/proc/$hpid/root$cfg/host.ready" ]]; do
   kill -0 "$hpid" || exit 1
   sleep 0.005
 done
+exec {tracefd}<"/proc/$hpid/root$cfg"
 ```
 
-Only the disposable host config lives on the private tmpfs. The host log
-and process metadata remain in the outer directory. This isolates stream
-timing from slow identity writes. Measure normal disk startup separately.
+Keep the disposable identity and trace on the private tmpfs so slow
+disk writes don't dominate startup or shutdown. The open directory
+descriptor retains the trace until you copy it out. The host log and
+process metadata stay in the outer directory. Measure normal disk
+startup separately.
 On Zeph set `$tag` to the printed name and `$pin` to the same PIN.
 
 ```powershell
@@ -194,8 +200,27 @@ $env:PLANCK_TRACE_CLIENT = "$cfg\client.csv"
 if ($LASTEXITCODE) { throw "Client exited $LASTEXITCODE" }
 ```
 
-After each client exits, stop its host with `kill -TERM "$hpid"` and
-`wait "$wrapper"`. After the last run stop the generator and Xvfb with
+After each client exits, let the host flush the trace and check the
+send interval for complete frames. At 1080p60 and 20 Mbps the normal
+16-datagram burst is smaller than most frames. A sub-millisecond
+median can indicate that the host sent an unpaced burst.
+
+```bash
+kill -TERM "$hpid"
+wait "$wrapper" || exit 1
+cp "/proc/$$/fd/$tracefd/host.csv" "$cfg/host.csv"
+exec {tracefd}<&-
+python3 - "$cfg/host.csv" <<'PY'
+import csv, statistics, sys
+with open(sys.argv[1]) as file:
+    rows = list(csv.DictReader(file))
+for start, end in [("present", "acquired"), ("encstart", "encend"), ("encend", "sendend")]:
+    ms = [(int(r[end]) - int(r[start])) / 1e6 for r in rows if int(r[end]) and int(r[start])]
+    print(start, end, len(ms), statistics.median(ms))
+PY
+```
+
+After the last run stop the generator and Xvfb with
 `kill "$gpid" "$xpid"`. Keep raw logs, configs and JSON private.
 
 Check the negotiated profile on every run. Compare trace bytes to the
