@@ -225,6 +225,26 @@ PY
 After the last run stop the generator and Xvfb with
 `kill "$gpid" "$xpid"`. Keep raw logs, configs and JSON private.
 
+For a 120 fps comparison, set the following mode on the private Xvfb
+display after `xdpyinfo` succeeds and before starting GStreamer. The
+default Xvfb mode reports 0 Hz, so both hosts fall back to 60 Hz.
+
+```bash
+[[ $DISPLAY == :195 ]] && kill -0 "$xpid" || exit 1
+xrandr --newmode planck120 369.50 1920 2080 2288 2656 1080 1083 1088 1160 -hsync +vsync
+xrandr --addmode screen planck120
+xrandr --output screen --mode planck120
+xrandr --current | grep -E 'planck120 +119\.93\*' || exit 1
+```
+
+Set `framerate=120/1` on the source, pass `-fps 120` to both binaries
+and check for 120 in the profile below. Keep the 20 Mbps start and cap.
+To isolate the host change, keep one client for all six runs and alternate
+hosts in the order old, new, new, old, old, new. In the host CSV, count
+adjacent pairs where the next `present` precedes the previous `sendend`.
+This compares two timestamps from the same clock. A virtual display
+doesn't measure physical screen refresh or input-to-photon delay.
+
 Check the negotiated profile on every run. Compare trace bytes to the
 client's payload rate and use the entire session duration for throughput.
 Earlier Blood builds counted transport overhead in their JSON bitrate.

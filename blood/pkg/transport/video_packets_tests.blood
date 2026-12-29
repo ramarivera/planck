@@ -1,0 +1,94 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+namespace planck.transport
+
+priv fn VideoPackets.len(v: VideoPackets) -> u64 { v.count }
+
+priv fn VideoPackets.append_sealed(mut v: VideoPackets, packet: [u8]) fails { Error } {
+    let n = packet.len()
+    v.reserve(n)?
+    v.buf.copy_from_slice(v.used, packet, 0u64, n)
+    v.commit(n)
+}
+
+test "video batches own variable packets across a full train and reuse storage" {
+    let v = VideoPackets.new(planck.wire.MAX_DATAGRAM)?
+    let p = planck.transport_core.Pacer.new(0.0)
+    let c = VideoCursor {}
+    let cap = planck.transport_core.UDP_BATCH_MAX
+    let scratch: [u8; 41] = [0u8; 41]
+    for i in 0u64..cap {
+        scratch[0] = i.to_u8()
+        v.append_sealed(scratch[0..40])?
+    }
+    scratch[0] = 200u8
+    v.append_sealed(scratch)?
+    scratch[0] = 201u8
+    assert v.len() == cap + 1u64
+    let a = video_batch(v, mut c, mut p) { => 100u64 }
+    assert a == 0u64 && c.index == cap && c.offset == cap * 40u64
+    for i in 0u64..cap {
+        assert v.lens[i] == 40u32 && v.buf.view_of()[i * 40u64] == i.to_u8()
+    }
+    assert v.lens[c.index] == 41u32 && v.buf.view_of()[c.offset] == 200u8
+    let b = video_batch(v, mut c, mut p) { => 200u64 }
+    assert b == 0u64 && c.index == v.len() && c.offset == cap * 40u64 + 41u64
+
+    let bytes = v.buf.len()
+    let slots = v.lens.len()
+    v.reset()
+    assert v.len() == 0u64 && v.used == 0u64
+    v.append_sealed(scratch)?
+    assert v.buf.len() == bytes && v.lens.len() == slots
+    let tail = VideoCursor {}
+    let last = video_batch(v, mut tail, mut p) { => 300u64 }
+    assert last == 0u64 && tail.index == 1u64 && tail.offset == 41u64
+    assert v.lens[0] == 41u32 && v.buf.view_of()[0] == 201u8
+}
+
+test "video waits follow the preceding range and late wakes rebase the next reservation" {
+    let v = VideoPackets.new(planck.wire.MAX_LAN_DATAGRAM)?
+    let pkt: [u8; 70] = [1u8; 70]
+    v.append_sealed(pkt[0..40])?
+    v.append_sealed(pkt[0..50])?
+    v.append_sealed(pkt[0..60])?
+    v.append_sealed(pkt)?
+    let p = planck.transport_core.Pacer.new(1_000_000_000.0)
+    let c = VideoCursor {}
+    let a = video_batch(v, mut c, mut p) { => 100u64 }
+    assert a == 140u64 && c.index == 1u64 && c.offset == 40u64
+    let b = video_batch(v, mut c, mut p) { => 140u64 }
+    assert b == 190u64 && c.index == 2u64 && c.offset == 90u64
+    // Packet three was booked at 190. Only packet four samples the late wake.
+    let d = video_batch(v, mut c, mut p) { => 1000u64 }
+    assert d == 0u64 && c.index == 4u64 && c.offset == 220u64
+    assert p.reserve_at(1u64, 1000u64) == 1070u64
+}
+
+test "video first packet can owe a wait with no preceding send" {
+    let v = VideoPackets.new(planck.wire.MAX_DATAGRAM)?
+    let pkt: [u8; 40] = [1u8; 40]
+    v.append_sealed(pkt)?
+    let p = planck.transport_core.Pacer.new(1_000_000_000.0)
+    p.set_rate(1_000_000_000.0, 20u64)
+    assert p.reserve_at(50u64, 100u64) == 0u64
+    let c = VideoCursor {}
+    let a = video_batch(v, mut c, mut p) { => 100u64 }
+    assert a == 140u64 && c.index == 0u64 && c.offset == 0u64
+    let b = video_batch(v, mut c, mut p) { => 140u64 }
+    assert b == 0u64 && c.index == 1u64 && c.offset == 40u64
+    assert p.reserve_at(1u64, 140u64) == 180u64
+}
+
+test "video rejects invalid lengths and frame overflow before growing" {
+    assert (try VideoPackets.new(planck.wire.MAX_LAN_DATAGRAM + 1u64)) is .Err(_)
+    let v = VideoPackets.new(planck.wire.MAX_DATAGRAM)?
+    let pkt: [u8; 1153] = [1u8; 1153]
+    assert (try v.append_sealed(pkt[0..0])) is .Err(_)
+    assert (try v.append_sealed(pkt)) is .Err(_)
+    assert v.len() == 0u64 && v.buf.len() == 0u64
+    // Exercise the guard without allocating a maximum-size frame.
+    v.count = VIDEO_PACKET_LIMIT
+    assert (try v.append_sealed(pkt[0..40])) is .Err(_)
+    assert v.len() == VIDEO_PACKET_LIMIT && v.used == 0u64
+}

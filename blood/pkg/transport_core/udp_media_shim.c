@@ -45,6 +45,10 @@ static int pu_to_sock(uint64_t fd, pu_socket_t *out) {
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 typedef socklen_t pu_socklen_t;
 typedef int pu_socket_t;
@@ -60,8 +64,37 @@ static int pu_to_sock(uint64_t fd, pu_socket_t *out) {
 #define PU_ERR_IO          -2
 #define PU_ERR_TIMEOUT     -3
 #define PU_ERR_WOULD_BLOCK -4
+#define PU_ERR_UNSUPPORTED -5
 
 #define PU_UDP_BATCH_MAX   64u
+
+int32_t planck_udp_dup_sender(uint64_t fd, uint64_t *out) {
+#if defined(__linux__)
+    pu_socket_t s;
+    if (!out || pu_to_sock(fd, &s) != 0) return PU_ERR_INVALID_ARG;
+    int copy;
+    do {
+        copy = fcntl(s, F_DUPFD_CLOEXEC, 0);
+    } while (copy < 0 && errno == EINTR);
+    if (copy < 0) return PU_ERR_IO;
+    *out = (uint64_t)copy;
+    return PU_OK;
+#else
+    (void)fd;
+    (void)out;
+    return PU_ERR_UNSUPPORTED;
+#endif
+}
+
+void planck_udp_close_sender(uint64_t fd) {
+#if defined(__linux__)
+    pu_socket_t s;
+    /* Never retry close on Linux, even on EINTR. */
+    if (pu_to_sock(fd, &s) == 0) (void)close(s);
+#else
+    (void)fd;
+#endif
+}
 
 typedef struct {
     uint8_t ip[16];

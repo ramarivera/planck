@@ -457,3 +457,65 @@ test "socket buffer step down helper and live loopback udp media socket" {
         assert saw_before && saw_after
     }
 }
+
+priv fn expect_sender_packet(
+    rx: MediaUdpSocket,
+    port: u16,
+    payload: [u8],
+) needs { Native } fails { UdpError } {
+    let buf = std.bytes.Bytes.zeroed(32u64)
+    let (n, from) = rx.recv_blocking(mut buf.slice_mut(0, 32u64))?
+    assert from.port() == port
+    assert n == payload.len()
+    assert buf.view_of()[0..n].eq(payload)
+}
+
+priv fn send_then_close_duplicate(
+    tx: MediaUdpSocket,
+    dest: std.sys.SocketAddr,
+) needs { Native, std.sys.Net } fails { UdpError } {
+    let sender = tx.duplicate_sender()?
+    defer sender.close()
+    let lens: Vec<u32> = [1u32, 2u32]
+    let sent = sender.send_batch(dest, b"abb", lens.view_of())?
+    assert sent == 2u64
+}
+
+priv fn duplicate_then_close_original(
+    move tx: MediaUdpSocket,
+    rx: MediaUdpSocket,
+) -> MediaUdpSender needs { Native, std.sys.Net } fails { UdpError } {
+    defer tx.close()
+    let port = tx.local_addr().port()
+    send_then_close_duplicate(tx, rx.local_addr())?
+    expect_sender_packet(rx, port, b"a")?
+    expect_sender_packet(rx, port, b"bb")?
+
+    // Closing the first duplicate must leave the original usable.
+    let lens: Vec<u32> = [3u32]
+    let sent = tx.send_batch(rx.local_addr(), b"old", lens.view_of())?
+    assert sent == 1u64
+    expect_sender_packet(rx, port, b"old")?
+
+    // The deferred original close runs before the caller uses this duplicate.
+    tx.duplicate_sender()?
+}
+
+test "Linux UDP sender preserves source port across both close orders" {
+    if !(std.os.target() is .Linux) { return }
+    provide { Native, std.sys.Net.Live } {
+        let rx = MediaUdpSocket.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer rx.close()
+        rx.set_recv_timeout_ms(1000u32)?
+        let tx = MediaUdpSocket.bind(std.sys.SocketAddr.localhost(0u16))?
+        let port = tx.local_addr().port()
+        assert port != 0u16
+        let sender = duplicate_then_close_original(move tx, rx)?
+        defer sender.close()
+
+        let lens: Vec<u32> = [3u32]
+        let sent = sender.send_batch(rx.local_addr(), b"new", lens.view_of())?
+        assert sent == 1u64
+        expect_sender_packet(rx, port, b"new")?
+    }
+}

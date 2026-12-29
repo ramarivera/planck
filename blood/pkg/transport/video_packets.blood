@@ -1,0 +1,136 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+namespace planck.transport
+
+const VIDEO_PACKET_LIMIT: u64 =
+    planck.fec.MAX_SLICES * planck.fec.MAX_BLOCKS * planck.fec.MAX_SHARDS
+
+/// One frame of already sealed datagrams. Only the used prefixes are live.
+struct VideoPackets {
+    priv buf: std.bytes.Bytes,
+    priv lens: Vec<u32>,
+    priv max_datagram: u64,
+    priv count: u64 = 0u64,
+    priv used: u64 = 0u64,
+}
+
+fn VideoPackets.empty() -> VideoPackets {
+    VideoPackets { buf: std.bytes.Bytes.new(), lens: [], max_datagram: 0u64 }
+}
+
+fn VideoPackets.new(max_datagram: u64) -> VideoPackets fails { Error } {
+    if max_datagram == 0u64 || max_datagram > planck.wire.MAX_LAN_DATAGRAM {
+        fail Error.InvalidConfig { detail: "invalid video datagram ceiling" }
+    }
+    VideoPackets {
+        buf: std.bytes.Bytes.new(),
+        lens: Vec.with_capacity(planck.transport_core.UDP_BATCH_MAX),
+        max_datagram,
+    }
+}
+
+fn VideoPackets.reset(mut v: VideoPackets) {
+    v.count = 0u64
+    v.used = 0u64
+}
+
+/// Seal directly into the frame's owned storage. Only the session owns the sealer.
+fn VideoPackets.seal_append(
+    mut v: VideoPackets, mut sealer: planck.transport_core.Sealer, plain: [u8],
+) -> u64 fails { Error } {
+    let n = plain.len() + planck.transport_core.AEAD_OVERHEAD
+    v.reserve(n)?
+    let written = sealer.seal_into(plain, mut v.buf.slice_mut(v.used, v.used + n)) catch {
+        e => fail map_aead_err(move e)
+    }
+    v.commit(written)
+    written
+}
+
+fn VideoPackets.reserve(mut v: VideoPackets, n: u64) fails { Error } {
+    if n == 0u64 || n > v.max_datagram {
+        fail Error.Protocol { detail: "invalid sealed video datagram length" }
+    }
+    if v.count >= VIDEO_PACKET_LIMIT {
+        fail Error.LimitReached { detail: "too many video datagrams in frame" }
+    }
+    // Both factors are bounded before addition, even on the LAN path.
+    let end = v.used + n
+    if end > v.buf.len() {
+        let cap = std.num.min(VIDEO_PACKET_LIMIT * v.max_datagram,
+            std.num.max(end, v.buf.len() * 2u64))
+        v.buf.resize(cap, 0u8)
+    }
+}
+
+fn VideoPackets.commit(mut v: VideoPackets, n: u64) {
+    if v.count == v.lens.len() {
+        v.lens.push(n.to_u32())
+    } else {
+        v.lens[v.count] = n.to_u32()
+    }
+    v.used += n
+    v.count += 1u64
+}
+
+@derive(Copy)
+struct VideoCursor {
+    index: u64 = 0u64,
+    offset: u64 = 0u64,
+    reserved: bool = false,
+}
+
+// The range from the old cursor to the new one goes out BEFORE the wait.
+// A boundary leaves the current packet booked but outside that range.
+fn video_batch(
+    v: VideoPackets,
+    mut c: VideoCursor,
+    mut pacer: planck.transport_core.Pacer,
+    now: () -> u64,
+) -> u64 {
+    let first = c.index
+    while c.index < v.count {
+        let n = v.lens[c.index].to_u64()
+        if !c.reserved {
+            let until = pacer.reserve_at(n, now())
+            if until > 0u64 || c.index - first == planck.transport_core.UDP_BATCH_MAX {
+                c.reserved = true
+                return until
+            }
+        }
+        c.reserved = false
+        c.index += 1u64
+        c.offset += n
+    }
+    0u64
+}
+
+/// Worker-only normal path. Keep the pacer across frames. Discard the frame
+/// on error since a prefix may already have gone out.
+fn VideoPackets.flush(
+    v: VideoPackets,
+    sock: planck.transport_core.MediaUdpSender,
+    remote: std.sys.SocketAddr,
+    mut pacer: planck.transport_core.Pacer,
+    mut accepted: u64,
+) needs { planck.transport_core.Native, std.sys.Clock } fails { Error } {
+    let c = VideoCursor {}
+    while c.index < v.count {
+        let first = c.index
+        let start = c.offset
+        let until = video_batch(v, mut c, mut pacer) { => planck.transport_core.mono_ns() }
+        if first < c.index {
+            let sent = sock.send_batch(
+                remote,
+                v.buf.view_of()[start..c.offset],
+                v.lens.view_of()[first..c.index],
+            ) catch { e => fail map_udp_err(move e) }
+            // The socket returns only the accepted prefix on backpressure.
+            // Match SendTrain and discard the unsent suffix without replay.
+            accepted += sent
+        }
+        if until > 0u64 {
+            planck.transport_core.sleep_until_mono(until)
+        }
+    }
+}

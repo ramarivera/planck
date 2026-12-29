@@ -1,0 +1,107 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+namespace planck.transport
+
+// Keep this consumer alive through Session.close. Receiving the second frame
+// proves that shutdown drained the paced socket before joining the task.
+priv fn receive_worker_frames(
+    move client: Session,
+) -> bool needs {
+    planck.transport_core.Native, planck.quic_mtls.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll,
+} fails { Error } {
+    defer client.close(.Normal, "receiver done")
+    let received = new_recorded_handler()
+    let deadline = planck.transport_core.mono_ns() + 6_000_000_000u64
+    while received.frames.len() < 2u64 && planck.transport_core.mono_ns() < deadline {
+        if client.poll_media(mut received)? == 0u64 { client.wait_media_readable(1u64) }
+    }
+    received.frames.len() == 2u64 && received.frame_ids[0u64] == 1u32 &&
+        received.frame_ids[1u64] == 2u32 &&
+        received.frames[0u64].view_of().eq(make_pattern(100_000u64, 15u8).view_of()) &&
+        received.frames[1u64].view_of().eq(make_pattern(70_000u64, 29u8).view_of()) &&
+        client.stats().packets_bad_aead == 0u64
+}
+
+priv fn send_worker_frames(
+    move host: Session,
+) -> bool needs {
+    planck.transport_core.Native, planck.quic_mtls.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll,
+} fails { Error } {
+    defer host.close(.Normal, "sender done")
+    host.set_pacing(planck.transport_core.default_pacing())
+    let before = host.stats()
+    let first = make_pattern(100_000u64, 15u8)
+    host.submit_video_frame(planck.wire.VideoInfo { frame_id: 1u32, slice_count: 1u8 }, first.view_of())?
+    first.clear()
+    if !host.video_pending() || host.stats().frames_sent != before.frames_sent { return false }
+    let _ = host.send_ping()?
+    let trace = host.last_send_trace()
+    let after = host.stats()
+    if host.video_pending() || trace.frame_id != 1u32 ||
+        trace.send_end_ns < trace.encode_end_ns || host.last_ping_sent_ns < trace.send_end_ns ||
+        trace.packets <= planck.transport_core.UDP_BATCH_MAX ||
+        after.packets_sent != before.packets_sent + trace.packets + 1u64 ||
+        after.frames_sent != before.frames_sent + 1u64 { return false }
+    host.finish_video_send()?
+    if host.stats().frames_sent != after.frames_sent { return false }
+    let second = make_pattern(70_000u64, 29u8)
+    host.submit_video_frame(planck.wire.VideoInfo { frame_id: 2u32, slice_count: 3u8 }, second.view_of())?
+    second.clear()
+    host.video_pending()
+}
+
+test "Linux sender keeps frame order across ping and drains final slices on close" {
+    if !(std.os.target() is .Linux) { return }
+    provide {
+        planck.quic_mtls.Native, planck.transport_core.Native,
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("worker-host")?
+        let client_id = planck.quic_mtls.Identity.generate("worker-client")?
+        let host_fp = host_id.fingerprint()
+        let server = listen(std.sys.SocketAddr.localhost(0u16), ServerConfig {
+            identity: host_id, trusted_fingerprints: [client_id.fingerprint()],
+            lan_path: false, handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+        })?
+        defer server.close()
+        let addr = server.local_addr()
+        let ok = scope {
+            let client = fork {
+                match move (try dial(addr, ClientConfig {
+                    identity: client_id.clone(),
+                    host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                    lan_path: false, handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+                })) {
+                    .Ok(sess) => (try receive_worker_frames(move sess)) is .Ok(true)
+                    .Err(_) => false
+                }
+            }
+            errdefer { let _ = client.join_ok() }
+            let host = server.accept(5_000u64)?
+            let started = host.video_worker()
+            let success = match move started {
+                .None => {
+                    host.close(.Normal, "no sender")
+                    false
+                }
+                .Some(worker) => {
+                    let start = worker.transfer()
+                    let sent = scope {
+                        let task = fork { run_video_sender(start) }
+                        let result = (try send_worker_frames(move host)) is .Ok(true)
+                        let _ = task.join_ok()
+                        result
+                    }
+                    for left in move start.into_vec() { left.close() }
+                    sent
+                }
+            }
+            let received = client.join_ok()
+            success && received
+        }
+        assert ok
+    }
+}
