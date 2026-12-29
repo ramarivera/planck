@@ -86,16 +86,48 @@ priv fn Session.record_sent_frame(mut s: Session, frame_id: u32, send_ts: i64, b
     }
 }
 
-priv fn Session.configure_frame_pacer(mut s: Session, frame_bytes: u64, keyframe: bool) {
-    let fps = s.config.fps.to_u64()
-    let target = if s.ratectl.target_kbps() > 0i64 {
-        s.ratectl.target_kbps().to_u64()
-    } else {
-        s.config.bitrate_kbps.to_u64()
+struct VideoPacer {
+    policy: planck.transport_core.Pacing,
+    packets: planck.transport_core.Pacer = planck.transport_core.Pacer.new(0.0),
+    valid: bool = false,
+    frame_id: u32 = 0u32,
+    epoch: u8 = 0u8,
+    enabled: bool = false,
+}
+
+fn set_video_pacing(mut p: VideoPacer, policy: planck.transport_core.Pacing) {
+    p.policy = policy
+    p.valid = false
+}
+
+// The first slice sent sets the estimate, regardless of index or encoder delay.
+// Keep the packet schedule across rate changes, including unpaced intervals.
+fn configure_video_pacer(
+    mut p: VideoPacer,
+    info: planck.wire.VideoInfo,
+    bytes: u64,
+    sliced: bool,
+    fps: u64,
+    target: u64,
+    max_datagram: u64,
+) -> bool {
+    if sliced && p.valid && p.frame_id == info.frame_id && p.epoch == info.epoch {
+        return p.enabled
     }
-    let rate = s.pacing.rate(frame_bytes, keyframe, fps, target)
-    let burst_bytes = s.pacing.burst_datagrams * s.max_datagram
-    s.pacer.set_rate(rate, burst_bytes)
+    let count = if sliced && info.slice_count > 0u8 { info.slice_count.to_u64() } else { 1u64 }
+    let rate = p.policy.rate(bytes * count, info.keyframe, fps, target)
+    p.packets.set_rate(rate, p.policy.burst_datagrams * max_datagram)
+    p.frame_id = info.frame_id
+    p.epoch = info.epoch
+    p.valid = true
+    p.enabled = rate > 0.0
+    p.enabled
+}
+
+priv fn Session.configure_frame_pacer(mut s: Session, info: planck.wire.VideoInfo, bytes: u64, sliced: bool) -> bool {
+    let kbps = s.ratectl.target_kbps()
+    let target = if kbps > 0i64 { kbps.to_u64() } else { 0u64 }
+    configure_video_pacer(mut s.video_pacer, info, bytes, sliced, s.config.fps.to_u64(), target, s.max_datagram)
 }
 
 priv fn flush_delayed_parts(
@@ -175,7 +207,7 @@ priv fn Session.emit_paced_shard(
         remote,
         mut s.send_train,
         mut s.sealer,
-        mut s.pacer,
+        mut s.video_pacer.packets,
         mut s.impairer,
         mut s.packets_sent,
         mut s.bytes_sent,
@@ -222,10 +254,7 @@ pub fn Session.send_video_frame_with_policy<P: planck.fec.ParityPolicy>(
     if meta.encode_ts == 0i64 {
         meta.encode_ts = encode_end.to_i64()
     }
-    let paced = s.pacing.share > 0.0 && s.config.fps > 0u16
-    if paced {
-        s.configure_frame_pacer(frame.len(), meta.keyframe)
-    }
+    let paced = s.configure_frame_pacer(meta, frame.len(), false)
     let fec_info = wire_to_fec_video_info(meta)
     let wire_bytes: u64 = 0u64
     let emit_err: Option<Error> = .None
@@ -300,11 +329,10 @@ pub fn Session.send_video_slice_with_policy<P: planck.fec.ParityPolicy>(
     if meta.encode_ts == 0i64 {
         meta.encode_ts = encode_end.to_i64()
     }
-    let paced = s.pacing.share > 0.0 && s.config.fps > 0u16
-    if paced {
-        let est_frame = data.len() * meta.slice_count.to_u64()
-        s.configure_frame_pacer(est_frame, meta.keyframe)
-    }
+    // Go uses the supplied count (zero means one) even when FEC defaults it.
+    let pace_info = meta
+    pace_info.slice_count = info.slice_count
+    let paced = s.configure_frame_pacer(pace_info, data.len(), true)
     let fec_info = wire_to_fec_video_info(meta)
     let wire_bytes: u64 = 0u64
     let emit_err: Option<Error> = .None

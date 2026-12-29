@@ -20,14 +20,38 @@ test "clocksync offset rtt min_rtt and negative rejection" {
     assert clk.to_remote(50_000_000i64) == 60_000_000i64
     assert clk.to_local(60_000_000i64) == 50_000_000i64
 
-    // Second sample with lower RTT (1 ms) updates min_rtt and active RTT
+    // Second sample with lower RTT (1 ms) updates the minimum immediately and smooths RTT
     clk.sample(200_000_000i64, 210_500_000i64, 210_500_000i64, 201_000_000i64)
     assert clk.min_rtt_ns() == 1_000_000i64
-    assert clk.rtt_ns() == 1_000_000i64
+    assert clk.rtt_ns() == 1_875_000i64
 
     // Negative RTT (t2 - t1 > t3 - t0) must be ignored without corrupting state
     clk.sample(300_000_000i64, 300_000_000i64, 305_000_000i64, 301_000_000i64)
     assert clk.min_rtt_ns() == 1_000_000i64 && clk.offset_ns() == 10_000_000i64
+}
+
+test "clocksync waits for a valid pong and accepts zero offset" {
+    let clk = ClockEstimator.new()
+    clk.sample(100i64, 105i64, 104i64, 110i64)
+    clk.sample(100i64, 105i64, 116i64, 110i64)
+    assert !clk.ready()
+    clk.sample(100i64, 105i64, 105i64, 110i64)
+    assert clk.ready() && clk.offset_ns() == 0i64 && clk.rtt_ns() == 10i64
+}
+
+test "clocksync late pong smooths RTT and minimum expires after 16 valid samples" {
+    let clk = ClockEstimator.new()
+    clk.sample(100i64, 91i64, 91i64, 102i64)
+    assert clk.to_local(90i64) == 100i64
+    clk.sample(80i64, 90i64, 90i64, 162i64)
+    assert clk.rtt_ns() == 12i64 && clk.offset_ns() == -10i64
+    for _ in 0u64..14u64 {
+        clk.sample(200i64, 225i64, 225i64, 210i64)
+    }
+    clk.sample(300i64, 305i64, 304i64, 310i64)
+    assert clk.min_rtt_ns() == 2i64 && clk.offset_ns() == -10i64
+    clk.sample(400i64, 430i64, 430i64, 420i64)
+    assert clk.min_rtt_ns() == 10i64 && clk.offset_ns() == 20i64
 }
 
 test "seqwindow dedup out-of-order and u32 wrap" {
@@ -249,9 +273,63 @@ test "reassembler partial frame assembly with missing shard" {
     }?
     let (missing, ok) = reasm.assemble_partial(99u32)
     assert ok && missing == 1u64 && reasm.frame_buf.len() == frame.len()
+    assert reasm.frames_partial == 0u64 // Inspection is not delivery.
     // Shard 0 and shards 2..3 must match original bytes; shard 1 is zero-filled
     assert reasm.frame_buf.view_range(0u64, shard_sz).eq(frame.view_of()[0u64..shard_sz])
     assert reasm.frame_buf.view_range(shard_sz * 2u64, shard_sz * 4u64).eq(frame.view_of()[shard_sz * 2u64..shard_sz * 4u64])
+}
+
+test "late completion across wrap retains recovered slice and counts duplicates once for completion" {
+    let r = Reassembler.new(4u64)
+    let pkt = [0u8; 40]
+    let h = planck.fec.VideoHeader {
+        info: planck.fec.VideoInfo { frame_id: 0xFFFFFFFFu32, slice_count: 2u8 },
+        block_count: 1u8, data_shards: 1u8, parity_shards: 1u8,
+        shard_index: 1u8, shard_len: 4u16, block_len: 4u32,
+    }
+    h.put_at(mut pkt, 0u64)
+    let first = r.push_at(pkt, 110i64)?
+    assert first.slice_recovered && !first.frame_complete
+    h.info.frame_id = 0u32
+    h.info.slice_count = 1u8
+    h.shard_index = 0u8
+    h.put_at(mut pkt, 0u64)
+    let newest = r.push_at(pkt, 120i64)?
+    assert newest.frame_complete && !newest.recovered
+    h.info.frame_id = 0xFFFFFFFFu32
+    h.info.slice_count = 2u8
+    h.slice_index = 1u8
+    h.put_at(mut pkt, 0u64)
+    let old = r.push_at(pkt, 130i64)?
+    assert old.frame_complete && old.recovered && !old.slice_recovered
+    assert !newer_frame_id(old.info.frame_id, newest.info.frame_id)
+    let dup = r.push_at(pkt, 140i64)?
+    assert r.decoder.first_arrival(0xFFFFFFFFu32) == 110i64
+    assert r.decoder.first_arrival(0u32) == 120i64
+    assert !dup.slice_ready && !dup.frame_complete
+    assert r.frames_complete == 2u64 && r.frames_recovered == 1u64
+    r.flush()
+    assert r.decoder.first_arrival(0u32) == 0i64
+    assert r.pop_finalized() is .Some(a) && a.frame_id == 0u32
+    assert r.pop_finalized() is .Some(b) && b.frame_id == 0xFFFFFFFFu32 && b.recv_shards == 3u64 && b.slices_recovered == 1u64
+    assert r.pop_finalized() is .None
+}
+
+test "successful finals wait for completion or loss and drain once" {
+    let pending = planck.wire.Feedback {}
+    let partial = ShardOutcome {}
+    let good = planck.fec.FrameStats { frame_id: 7u32, complete: true, recv_shards: 2u64, sent_shards: 3u64 }
+    add_video_final(mut pending, good)
+    assert take_video_feedback(mut pending, partial, 1u64) is .None
+    add_video_final(mut pending, planck.fec.FrameStats { frame_id: 8u32, recv_shards: 1u64, sent_shards: 2u64 })
+    let loss = take_video_feedback(mut pending, partial, 2u64)
+    assert loss is .Some(f) && f.has_final && !f.final_ok && f.frame_id == 8u32 && f.arrival_ts == 0i64 && f.final_recv == 3u16 && f.final_sent == 5u16
+    assert take_video_feedback(mut pending, partial, 3u64) is .None
+    add_video_final(mut pending, good)
+    let done = ShardOutcome { frame_complete: true, frame_bytes: 12u64 }
+    let ack = take_video_feedback(mut pending, done, 4u64)
+    assert ack is .Some(g) && g.final_ok && g.final_frame_id == 7u32 && g.final_recv == 2u16 && g.bytes == 12u32
+    assert take_video_feedback(mut pending, done, 5u64) is .Some(next) && !next.has_final
 }
 
 // --------------------------------------------------------------------------
