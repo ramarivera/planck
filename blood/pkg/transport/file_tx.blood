@@ -1,0 +1,61 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.transport
+
+// The client alone owns these streams. The regular drive services QUIC timers,
+// pacing, and socket I/O. None of the writes below wait for peer credit.
+pub fn Session.queue_file_control(
+    mut s: Session, msg: planck.wire.Message,
+) -> bool needs { planck.quic_mtls.Native } fails { Error } {
+    if s.closed || std.Vec.is_empty_linear(s.control.clients) { fail .Closed }
+    let frame = encode_control_frame(msg)?
+    let state = s.control.clients[0].stream_state(s.control_stream) catch { e => fail map_quic_err(move e) }
+    if state.tx_writable_bytes < frame.len() { return false }
+    let n = s.control.clients[0].stream_write(s.control_stream, frame.view_of(), false) catch {
+        e => fail map_quic_err(move e)
+    }
+    if n != frame.len() { fail Error.Protocol { detail: "short file control write" } }
+    true
+}
+
+/// Open once per file. The caller retains the unaccepted suffix, including
+/// the digest, and repeats fin on every retry of the final chunk.
+pub fn Session.queue_file_chunk(
+    mut s: Session, data: [u8], fin: bool,
+) -> u64 needs { planck.quic_mtls.Native } fails { Error } {
+    if s.closed || std.Vec.is_empty_linear(s.control.clients) { fail .Closed }
+    if s.file_tx_stream.is_none() { s.file_tx_stream = .Some(s.control.open_uni_stream()?) }
+    let .Some(id) = s.file_tx_stream else { fail .Closed }
+    s.control.clients[0].stream_write(id, data, fin) catch { e => fail map_quic_err(move e) }
+}
+
+/// Only call after all bytes including the FIN have been queued. ngtcp2
+/// unlinks cleanly closed local uni streams and retains reset tombstones.
+pub fn Session.file_sent(mut s: Session) -> bool needs { planck.quic_mtls.Native } fails { Error } {
+    if s.closed || std.Vec.is_empty_linear(s.control.clients) { fail .Closed }
+    let .Some(id) = s.file_tx_stream else { fail .Closed }
+    match try s.control.clients[0].stream_state(id) {
+        .Err(.StreamNotFound { .. }) => {}
+        .Err(e) => fail map_quic_err(move e)
+        .Ok(state) => {
+            if state.peer_reset.is_some() || state.peer_stop_sending.is_some()
+                || (state.closed && !state.tx_fin_sent) {
+                fail Error.Protocol { detail: "file stream aborted" }
+            }
+            if !state.tx_fin_sent { return false }
+        }
+    }
+    s.file_tx_stream = .None
+    true
+}
+
+pub fn Session.cancel_file(mut s: Session) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    let .Some(id) = s.file_tx_stream.take() else { return }
+    if !std.Vec.is_empty_linear(s.control.clients) {
+        // The peer may already have closed this stream. FileCancel still
+        // travels independently on the control stream.
+        match try s.control.clients[0].stream_reset(id, 1) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}

@@ -1,0 +1,77 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+priv fn pending_file() -> FileSender {
+    FileSender {
+        phase: .Waiting,
+        status: FileStatus { id: 7, count: 2, total: 5 },
+    }
+}
+
+priv fn transfer_progress(n: u64, count: u32, done: bool) -> planck.wire.Message {
+    .FileProgress(planck.wire.FileProgress { transfer_id: 7, bytes_received: n, files_completed: count, done })
+}
+
+test "file control requires host confirmation and completed writes in either order" {
+    let events = ClientSessionEvents.new()
+    events.sender = pending_file()
+    events.on_control(.FileDecision(planck.wire.FileDecision { transfer_id: 8, accepted: true }))
+    assert !events.sender.status.accepted
+    events.on_control(.FileDecision(planck.wire.FileDecision { transfer_id: 7, accepted: true }))
+    assert events.sender.status.accepted
+    events.sender.phase = .Sending
+    events.sender.expected = 5
+    events.on_control(transfer_progress(3, 0, false))
+    assert events.sender.status.received == 3 && events.sender.status.completed == 0
+    events.sender.queued = true
+    events.on_control(transfer_progress(5, 1, false))
+    assert events.sender.index == 0 && !events.sender.status.done
+    events.sender.sent = true
+    events.sender.advance()
+    assert events.sender.index == 1 && events.sender.phase is .Ready
+    events.sender.phase = .Sending
+    events.sender.advance()
+    assert !events.sender.status.done
+    events.on_control(transfer_progress(5, 2, true))
+    assert events.sender.status.done && events.sender.status.error.is_empty()
+    events.on_control(.FileCancel(planck.wire.FileCancel { transfer_id: 7 }))
+    assert events.sender.status.error.is_empty()
+}
+
+test "file control rejects premature progress regressions and missing done" {
+    for msg in [transfer_progress(1, 0, false), transfer_progress(6, 0, false),
+        transfer_progress(4, 1, false), transfer_progress(5, 2, true), transfer_progress(5, 1, true)] {
+        let s = pending_file()
+        s.phase = .Sending
+        s.status.received = 2
+        s.expected = 5
+        s.queued = true
+        s.reply(msg)
+        assert s.status.done && !s.status.error.is_empty() && s.status.received == 2
+    }
+    let s = pending_file()
+    s.phase = .Sending
+    s.expected = 5
+    s.reply(transfer_progress(5, 1, false))
+    assert s.status.done && !s.status.error.is_empty()
+    let last = pending_file()
+    last.phase = .Sending
+    last.index = 1
+    last.expected = 5
+    last.queued = true
+    last.reply(transfer_progress(5, 2, false))
+    assert last.status.done && !last.status.error.is_empty()
+}
+
+test "file control handles host refusal cancellation and timeout" {
+    let s = pending_file()
+    s.reply(.FileDecision(planck.wire.FileDecision { transfer_id: 7, reason: FILES_DISABLED_MSG }))
+    assert s.status.done && s.status.error == FILES_DISABLED_MSG
+    let canceled = pending_file()
+    canceled.reply(.FileCancel(planck.wire.FileCancel { transfer_id: 7 }))
+    assert canceled.status.done && !canceled.status.error.is_empty()
+    let stalled = pending_file()
+    stalled.tick(1)
+    stalled.tick(FILE_TIMEOUT_NS + 1)
+    assert stalled.status.done && stalled.phase is .Canceling
+}
