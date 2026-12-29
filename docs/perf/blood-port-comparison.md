@@ -80,7 +80,7 @@ Both directions authenticate via mTLS QUIC + PIN, negotiate `ResolvedProfile` JS
 
 ## Linux to Windows over Tailscale
 
-### Pacing verified at both senders, 2026-12-29
+### Host send intervals with default pacing configured, 2026-12-29
 
 The [paired run](blood-port-baseline.md#repeat-the-paired-run) used Go
 `4b022cd` and Blood 0.0.22, including the host pacing fix on top of
@@ -94,8 +94,10 @@ D3D11 device in this run.
 
 The table gives the median of three 12-second sessions per build.
 The host trace splits X11 acquisition, encoder work including upload,
-and transmission. These are separate medians and don't add up to
-the median of the whole path.
+and the interval from encode completion to the last datagram write.
+That interval includes FEC and encryption. It can't show how far apart
+the host sent individual datagrams. The separate medians don't add up
+to the median of the whole path.
 
 | Metric | Go | Blood |
 |---|---:|---:|
@@ -132,10 +134,10 @@ and cap, and adaptive parity of 5%, 25% and 30% for normal, key and
 critical frames. The Linux VA-API adapter matched. D3D11 didn't report the
 Windows decoder adapter. Blood reported a wired 1 Gbps link where Go
 reported an unknown speed. The codec, datagram ceiling and parity
-matched, but the senders paced differently. Go spread the datagrams
-across each frame's interval. Blood sent them immediately when the route had no override.
-The host trace exposed that difference after this run. Don't use these
-numbers to compare latency or throughput at equal pacing.
+matched. The short encode-to-send interval led us to check the sender
+code. Go enabled pacing by default, while Blood selected immediate
+transmission when the route had no override. Don't use these numbers
+to compare latency or throughput at equal pacing settings.
 
 Each column gives the median of three 12-second sessions. The clients
 sampled RTT every 100 ms. Capture through encode includes X11 acquisition

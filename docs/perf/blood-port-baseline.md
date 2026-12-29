@@ -144,8 +144,8 @@ Use the same `kind`, `tag` and private PIN at both ends. Select the host
 by its discovery name. Passing a MagicDNS hostname directly to `-connect`
 can make the Go client request LAN pacing and parity over a Tailscale
 connection. Checking only the path name won't catch that difference.
-Record both host traces as well. The negotiated profile doesn't say
-whether the sender actually paced its packets.
+Record both host traces and check the pacing settings in each sender.
+The negotiated profile alone doesn't include those settings.
 
 ```bash
 kind=go
@@ -201,9 +201,11 @@ if ($LASTEXITCODE) { throw "Client exited $LASTEXITCODE" }
 ```
 
 After each client exits, let the host flush the trace and check the
-send interval for complete frames. At 1080p60 and 20 Mbps the normal
-16-datagram burst is smaller than most frames. A sub-millisecond
-median can indicate that the host sent an unpaced burst.
+interval from encode completion to the last datagram write for complete
+frames. At 1080p60 and 20 Mbps the normal 16-datagram burst is smaller
+than most frames. A sub-millisecond median can flag an unpaced burst.
+The interval includes FEC and encryption. Verifying packet spacing
+requires timestamps for individual datagrams.
 
 ```bash
 kill -TERM "$hpid"
