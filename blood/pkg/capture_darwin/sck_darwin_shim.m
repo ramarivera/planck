@@ -112,43 +112,7 @@ static void put_u32_le(uint8_t *dst, uint32_t v) {
     dst[3] = (uint8_t)((v >> 24u) & 0xffu);
 }
 
-typedef struct {
-    CVPixelBufferRef pixel_buffer;
-    uint64_t io_surface;
-    uint32_t width;
-    uint32_t height;
-    uint32_t pixel_format;
-    int64_t display_time_ns;
-    int64_t delivered_ns;
-} planck_sck_video_slot_t;
-
-typedef struct {
-    float pcm[AUDIO_MAX_SAMPLES];
-    uint32_t frames;
-    uint32_t sample_rate;
-    uint32_t channels;
-    int64_t pts_ns;
-} planck_sck_audio_slot_t;
-
-typedef struct {
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    planck_sck_video_slot_t vring[VIDEO_RING_CAP];
-    size_t vhead;
-    size_t vcount;
-    planck_sck_audio_slot_t aring[AUDIO_RING_CAP];
-    size_t ahead;
-    size_t acount;
-    uint64_t stat_complete;
-    uint64_t stat_idle;
-    uint64_t stat_other;
-    uint64_t stat_dropped;
-    uint64_t stat_audio_packets;
-    uint64_t stat_audio_dropped;
-    bool access_lost;
-    bool closed;
-    char last_error[256];
-} planck_sck_ring_t;
+#include "sck_ring.h"
 
 @interface PlanckSckSession : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic, strong) SCStream *stream;
@@ -160,6 +124,15 @@ typedef struct {
 @end
 
 @implementation PlanckSckSession
+
+- (void)dealloc {
+    planck_sck_ring_t *r = _ring;
+    if (!r) return;
+    retain_current_video(r, 0, 0, 0);
+    pthread_cond_destroy(&r->cv);
+    pthread_mutex_destroy(&r->mu);
+    free(r);
+}
 
 - (void)stream:(SCStream *)stream
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
@@ -193,7 +166,7 @@ typedef struct {
         }
 
         pthread_mutex_lock(&r->mu);
-        if (r->closed) {
+        if (r->closed || r->access_lost) {
             pthread_mutex_unlock(&r->mu);
             return;
         }
@@ -336,7 +309,20 @@ typedef struct {
 
 @end
 
+static int32_t stream_error(NSError *error) {
+    if (([error.domain isEqualToString:SCStreamErrorDomain] && error.code == SCStreamErrorUserDeclined)
+        || !CGPreflightScreenCaptureAccess()) {
+        return PLANCK_SCK_ERR_PERMISSION;
+    }
+    return PLANCK_SCK_ERR_BACKEND;
+}
+
 static SCShareableContent *fetch_shareable_content(uint8_t *err_buf, size_t err_cap, int32_t *rc_out) {
+    // Even listing shareable content can prompt. Only preflight during discovery.
+    if (!CGPreflightScreenCaptureAccess()) {
+        *rc_out = PLANCK_SCK_ERR_PERMISSION;
+        return nil;
+    }
     __block SCShareableContent *content = nil;
     __block NSError *scErr = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -353,7 +339,7 @@ static SCShareableContent *fetch_shareable_content(uint8_t *err_buf, size_t err_
     }
     if (scErr != nil || content == nil) {
         write_ns_err(err_buf, err_cap, "sck: shareable content", scErr);
-        *rc_out = CGPreflightScreenCaptureAccess() ? PLANCK_SCK_ERR_BACKEND : PLANCK_SCK_ERR_PERMISSION;
+        *rc_out = stream_error(scErr);
         return nil;
     }
     *rc_out = PLANCK_SCK_OK;
@@ -502,7 +488,7 @@ int32_t planck_sck_open(
             }
         }
         if (target == nil) {
-            write_err(err_buf, err_cap, "sck: display not in shareable content");
+            if (err_buf) snprintf((char *)err_buf, err_cap, "sck: display %u not in shareable content", want);
             return PLANCK_SCK_ERR_NO_DISPLAY;
         }
 
@@ -532,10 +518,7 @@ int32_t planck_sck_open(
                           sampleHandlerQueue:session.videoQueue
                                        error:&addErr]) {
             write_ns_err(err_buf, err_cap, "sck: addStreamOutput(screen)", addErr);
-            session.ring = NULL;
-            pthread_cond_destroy(&ring->cv);
-            pthread_mutex_destroy(&ring->mu);
-            free(ring);
+            session.stream = nil;
             return PLANCK_SCK_ERR_BACKEND;
         }
         if ((flags & FLAG_CAPTURES_AUDIO) != 0) {
@@ -546,10 +529,7 @@ int32_t planck_sck_open(
                               sampleHandlerQueue:session.audioQueue
                                            error:&audioErr]) {
                 write_ns_err(err_buf, err_cap, "sck: addStreamOutput(audio)", audioErr);
-                session.ring = NULL;
-                pthread_cond_destroy(&ring->cv);
-                pthread_mutex_destroy(&ring->mu);
-                free(ring);
+                session.stream = nil;
                 return PLANCK_SCK_ERR_BACKEND;
             }
         }
@@ -563,19 +543,14 @@ int32_t planck_sck_open(
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC));
         if (dispatch_semaphore_wait(sem, deadline) != 0) {
             write_err(err_buf, err_cap, "sck: startCapture timed out");
-            session.ring = NULL;
-            pthread_cond_destroy(&ring->cv);
-            pthread_mutex_destroy(&ring->mu);
-            free(ring);
+            [session.stream stopCaptureWithCompletionHandler:nil];
+            session.stream = nil;
             return PLANCK_SCK_ERR_TIMEOUT;
         }
         if (startErr != nil) {
             write_ns_err(err_buf, err_cap, "sck: startCapture", startErr);
-            session.ring = NULL;
-            pthread_cond_destroy(&ring->cv);
-            pthread_mutex_destroy(&ring->mu);
-            free(ring);
-            return PLANCK_SCK_ERR_BACKEND;
+            session.stream = nil;
+            return stream_error(startErr);
         }
 
         void *retained = (__bridge_retained void *)session;
@@ -621,6 +596,14 @@ int32_t planck_sck_reconfigure(
             write_ns_err(err_buf, err_cap, "sck: updateConfiguration", updErr);
             return PLANCK_SCK_ERR_BACKEND;
         }
+        // Drain callbacks submitted before updateConfiguration completed.
+        // Leave the caller's held frame and all queued audio untouched.
+        dispatch_sync(session.videoQueue, ^{
+            planck_sck_ring_t *r = session.ring;
+            pthread_mutex_lock(&r->mu);
+            retain_current_video(r, width, height, pixel_format);
+            pthread_mutex_unlock(&r->mu);
+        });
     }
     return PLANCK_SCK_OK;
 }
@@ -760,7 +743,10 @@ void planck_sck_close(uint64_t handle) {
     @autoreleasepool {
         PlanckSckSession *session = (__bridge_transfer PlanckSckSession *)(void *)(uintptr_t)handle;
         planck_sck_ring_t *r = session.ring;
-
+        pthread_mutex_lock(&r->mu);
+        r->closed = true;
+        pthread_cond_broadcast(&r->cv);
+        pthread_mutex_unlock(&r->mu);
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         [session.stream stopCaptureWithCompletionHandler:^(NSError * _Nullable e) {
             (void)e;
@@ -769,31 +755,8 @@ void planck_sck_close(uint64_t handle) {
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC));
         (void)dispatch_semaphore_wait(sem, deadline);
 
-        if (r) {
-            pthread_mutex_lock(&r->mu);
-            r->closed = true;
-            for (size_t i = 0; i < r->vcount; i++) {
-                size_t idx = (r->vhead + i) % VIDEO_RING_CAP;
-                if (r->vring[idx].pixel_buffer) {
-                    CFRelease(r->vring[idx].pixel_buffer);
-                    r->vring[idx].pixel_buffer = NULL;
-                }
-            }
-            r->vcount = 0;
-            pthread_cond_broadcast(&r->cv);
-            pthread_mutex_unlock(&r->mu);
-
-            // Drain serial GCD callback queues before freeing ring storage.
-            if (session.videoQueue) {
-                dispatch_sync(session.videoQueue, ^{});
-            }
-            if (session.audioQueue) {
-                dispatch_sync(session.audioQueue, ^{});
-            }
-            session.ring = NULL;
-            pthread_cond_destroy(&r->cv);
-            pthread_mutex_destroy(&r->mu);
-            free(r);
-        }
+        // A late delegate callback still owns its receiver. Storage lives until
+        // the last such callback returns, even if stopCapture timed out.
+        session.stream = nil;
     }
 }
