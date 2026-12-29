@@ -55,13 +55,9 @@ pub struct HostConfig {
     pub capabilities_override: Option<planck.defaults.HostCapabilities> = .None,
 }
 
-/// Host-side `planck.transport.ServerHooks` implementing pairing-store trust,
-/// PIN rate limiting, and `planck.defaults.resolve` capability negotiation.
+/// Host-side `planck.transport.ServerHooks`: `planck.defaults.resolve` capability
+/// negotiation. `HostGate` decides who gets in.
 pub struct HostServerHooks {
-    pub host_id: str,
-    pub allow_all: bool,
-    pub pairing: PairingStore,
-    pub pin_limiter: PinLimiter,
     pub host_caps: planck.defaults.HostCapabilities,
     pub policy_only: planck.defaults.UserOverrides = planck.defaults.UserOverrides {},
     pub no_audio: bool = true,
@@ -72,9 +68,6 @@ pub struct HostServerHooks {
     pub forced_fps: u32,
     pub forced_bitrate_kbps: u32,
     pub forced_slices: u32,
-    pub last_paired_fp: Option<[u8; 32]> = .None,
-    pub last_paired_name: str = "",
-    pub should_rotate_pin: bool = false,
     pub resolved_profile: Option<planck.defaults.ResolvedProfile> = .None,
     pub calibrate_mode: CalibrationMode = .None,
     pub viewer_scale: f64 = 1.0,
@@ -82,7 +75,18 @@ pub struct HostServerHooks {
     pub privacy_mode: bool = false,
 }
 
+/// A forked acceptor may only borrow what it captures.
+fn HostServerHooks.duplicate(h: HostServerHooks) -> HostServerHooks {
+    HostServerHooks {
+        host_caps: h.host_caps.clone(), policy_only: h.policy_only.clone(), no_audio: h.no_audio,
+        forced_codec: h.forced_codec, forced_chroma: h.forced_chroma,
+        forced_width: h.forced_width, forced_height: h.forced_height, forced_fps: h.forced_fps,
+        forced_bitrate_kbps: h.forced_bitrate_kbps, forced_slices: h.forced_slices, privacy_mode: h.privacy_mode,
+    }
+}
+
 impl planck.transport.ServerHooks for HostServerHooks {
+    // Reached only if a caller forgot the gate. The trait's default lets a PIN in.
     fn authorize(
         mut h: Self,
         fingerprint: [u8; 32],
@@ -90,58 +94,7 @@ impl planck.transport.ServerHooks for HostServerHooks {
         device_name: str,
         pin_valid: bool,
     ) -> planck.transport.AuthDecision {
-        if h.allow_all {
-            return planck.transport.AuthDecision {
-                ok: true,
-                identity: h.host_id.clone(),
-                message: "",
-            }
-        }
-        match method {
-            .Paired => {
-                if h.pairing.is_trusted(fingerprint) {
-                    planck.transport.AuthDecision {
-                        ok: true,
-                        identity: h.host_id.clone(),
-                        message: "",
-                    }
-                } else {
-                    planck.transport.AuthDecision {
-                        ok: false,
-                        identity: "",
-                        message: "device not paired: enter the host's PIN",
-                    }
-                }
-            }
-            .Pin => {
-                let now = planck.transport_core.mono_ns()
-                let key = planck.quic_mtls.fingerprint_hex(fingerprint)
-                let (ok, rotate) = h.pin_limiter.check(key, pin_valid, now)
-                if rotate {
-                    h.should_rotate_pin = true
-                }
-                if ok {
-                    h.last_paired_fp = .Some(fingerprint)
-                    h.last_paired_name = device_name.clone()
-                    planck.transport.AuthDecision {
-                        ok: true,
-                        identity: h.host_id.clone(),
-                        message: "",
-                    }
-                } else {
-                    planck.transport.AuthDecision {
-                        ok: false,
-                        identity: "",
-                        message: "invalid pairing PIN",
-                    }
-                }
-            }
-            _ => planck.transport.AuthDecision {
-                ok: false,
-                identity: "",
-                message: "unsupported auth method",
-            },
-        }
+        deny("this device is not paired: enter the host's PIN")
     }
 
     fn negotiate(
@@ -242,11 +195,12 @@ pub linear struct Host {
     pub capabilities: planck.defaults.HostCapabilities,
     pub sessions_served: u64,
 
-    priv server: planck.transport.Server,
+    priv addr: std.sys.SocketAddr,
+    priv server: std.sync.Shared<std.sync.Mutex<planck.transport.Server>>,
+    priv trust: std.sync.Shared<std.sync.Mutex<HostTrust>>,
+    /// A client that finished its handshake while the previous one streamed.
+    priv arrival: Option<HostArrival>,
     priv identity_fp: [u8; 32],
-    priv pin: str,
-    priv pairing: PairingStore,
-    priv pin_limiter: PinLimiter,
     priv ready_marker: ReadyMarker,
     priv clipboard: ClipboardPump,
     priv gamepad_slots: HostGamepadSlots,
@@ -448,17 +402,21 @@ priv fn host_start_with_caps(
     }
 
     let clip = ClipboardPump.new(cfg_resolved.clipboard)
+    let trust = HostTrust {
+        identity: host_id.clone(), allow_all: cfg_resolved.allow_all, fixed_pin: cfg_resolved.fixed_pin,
+        pin: active_pin, pairing: move pairing,
+    }
 
     Host {
         cfg: cfg_resolved.clone(),
         host_id,
         capabilities: move caps,
         sessions_served: 0u64,
-        server: move srv,
+        addr: srv.local_addr(),
+        server: std.sync.Shared.new_mutex(move srv),
+        trust: std.sync.Shared.new_mutex(move trust),
+        arrival: .None,
         identity_fp: id_fp,
-        pin: active_pin,
-        pairing: move pairing,
-        pin_limiter: PinLimiter.new(),
         ready_marker: move marker,
         clipboard: move clip,
         gamepad_slots: HostGamepadSlots.new(),
@@ -542,9 +500,9 @@ pub fn Host.start(
     host_start_with_caps(cfg_resolved, move caps, move id, move host_id)?
 }
 
-pub fn Host.local_addr(h: Host) -> std.sys.SocketAddr { h.server.local_addr() }
+pub fn Host.local_addr(h: Host) -> std.sys.SocketAddr { h.addr }
 pub fn Host.fingerprint(h: Host) -> [u8; 32] { h.identity_fp }
-pub fn Host.pin(h: Host) -> str { h.pin.clone() }
+pub fn Host.pin(h: Host) -> str { std.sync.Shared.with_mutex(h.trust) { mut t => t.pin.clone() } }
 
 /// Stops the host, clears `host.ready`, and releases transport and clipboard resources.
 pub fn Host.stop(
@@ -555,17 +513,19 @@ pub fn Host.stop(
         host_id: _,
         capabilities: _,
         sessions_served: _,
+        addr: _,
         server,
+        trust,
+        arrival,
         identity_fp: _,
-        pin: _,
-        pairing: _,
-        pin_limiter: _,
         ready_marker,
         clipboard,
         gamepad_slots,
     } = move h
     gamepad_slots.close()
     ready_marker.clear()
-    server.close()
+    if move arrival is .Some(waiting) { waiting.close("host stopped") }
+    std.sync.Shared.release_mutex_with(move server) { move s => s.close() }
+    std.sync.Shared.release_mutex(move trust)
     clipboard.close()
 }

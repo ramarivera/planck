@@ -1,0 +1,254 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+fn trust_for_test(path: str) -> HostTrust needs { std.sys.Fs } fails { SessionError } {
+    HostTrust { identity: "host", allow_all: false, fixed_pin: false, pin: "135790", pairing: PairingStore.load(path)? }
+}
+
+fn auth_from(device: u8, addr: str, method: planck.wire.AuthMethod, pin_valid: bool) -> planck.transport.AuthInfo {
+    let peer_addr = (try std.sys.SocketAddr.parse(addr)).ok() ?? std.sys.SocketAddr.localhost(1u16)
+    planck.transport.AuthInfo { method, device_name: "laptop", fingerprint: [device; 32], peer_addr, pin_valid }
+}
+
+test "pairing uses the PIN up and is remembered" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("planck-trust-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), PAIRED_CLIENTS_FILE)
+        let t = trust_for_test(path)?
+        let stranger = t.decide(auth_from(1u8, "192.168.1.5:9", .Paired, false), 1u64)
+        assert !stranger.ok && stranger.message == "this device is not paired: enter the host's PIN"
+        let paired = t.decide(auth_from(1u8, "192.168.1.5:9", .Pin, true), 2u64)
+        assert paired.ok && paired.identity == "host"
+        assert paired.next_pin is .Some(pin) && pin.len() == 6u64 && pin != "135790" && pin == t.pin
+        assert t.decide(auth_from(1u8, "10.0.0.9:9", .Paired, false), 3u64).ok
+        // A wrong PIN is refused even from a device that is already paired.
+        assert !t.decide(auth_from(1u8, "10.0.0.9:9", .Pin, false), 4u64).ok
+
+        // Go reads the same file, and fails on an empty time.
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("\"pairedAt\":\"20") && text.contains("\"lastSeen\":\"20")
+        assert PairingStore.load(path)?.is_trusted([1u8; 32])
+    }
+}
+
+test "wrong PINs are counted by address, whatever the certificate or port" {
+    provide { std.sys.Host } {
+        let t = trust_for_test("")?
+        for device in 1u8..4u8 {
+            let d = t.decide(auth_from(device, "192.168.1.5:${device}", .Pin, false), 100u64)
+            assert !d.ok && d.message == "wrong PIN" && d.next_pin is .None
+        }
+        // Three failures: even the right PIN waits a second, elsewhere it doesn't.
+        assert !t.decide(auth_from(9u8, "[::ffff:192.168.1.5]:77", .Pin, true), 200u64).ok
+        assert t.decide(auth_from(8u8, "192.168.1.6:1", .Pin, true), 200u64).ok
+    }
+}
+
+test "five wrong PINs replace it and close pairing for a minute" {
+    provide { std.sys.Host } {
+        let t = trust_for_test("")?
+        let last = planck.transport.AuthDecision {}
+        for host in 1u8..6u8 {
+            last = t.decide(auth_from(host, "192.168.1.${host}:1", .Pin, false), 100u64)
+        }
+        assert !last.ok && last.next_pin is .Some(pin) && pin == t.pin && pin != "135790"
+        assert !t.decide(auth_from(7u8, "192.168.1.7:1", .Pin, true), 59_000_000_000u64).ok
+        assert t.decide(auth_from(7u8, "192.168.1.7:1", .Pin, true), 61_000_000_000u64).ok
+        // A fixed PIN stays.
+        let fixed = trust_for_test("")?
+        fixed.fixed_pin = true
+        for host in 1u8..6u8 { last = fixed.decide(auth_from(host, "192.168.1.${host}:1", .Pin, false), 100u64) }
+        assert last.next_pin is .None && fixed.pin == "135790"
+    }
+}
+
+test "a pairing that cannot be saved or read lets no one in" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("planck-trust-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), PAIRED_CLIENTS_FILE)
+        let t = trust_for_test(path)?
+        // A directory in the file's place fails both.
+        std.sys.Fs.make_dir_all(path)?
+        assert !t.decide(auth_from(1u8, "192.168.1.5:9", .Pin, true), 1u64).ok
+        assert t.pairing.clients.is_empty() && !t.still_trusts([1u8; 32])
+        std.sys.Fs.remove_tree(path)?
+        assert t.decide(auth_from(1u8, "192.168.1.5:9", .Pin, true), 2u64).ok && t.still_trusts([1u8; 32])
+
+        // Damage is an error, not an empty list.
+        std.sys.write_text(path, "{\"clients\":")?
+        assert (try PairingStore.load(path)) is .Err(_)
+        std.sys.write_text(path, "{\"note\":\"x\"}")?
+        assert (try PairingStore.load(path)) is .Err(_)
+        assert !t.still_trusts([1u8; 32])
+        // Go's original format was a bare map.
+        let key = planck.quic_mtls.fingerprint_hex([1u8; 32])
+        std.sys.write_text(path, "{\"$key\":{\"name\":\"tv\",\"method\":\"pin\",\"pairedAt\":\"2026-01-02T03:04:05Z\"}}")?
+        assert t.still_trusts([1u8; 32])
+    }
+}
+
+test "two processes sharing the pairing file keep each other's changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("planck-trust-")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), PAIRED_CLIENTS_FILE)
+        let pin = PairedClient { name: "a", method: "pin", paired_at: "2026-01-02T03:04:05Z" }
+        let host = PairingStore.load(path)?
+        host.add([1u8; 32], pin)?
+        let settings = PairingStore.load(path)?
+        assert settings.revoke(planck.quic_mtls.fingerprint_hex([1u8; 32]))?
+        host.add([2u8; 32], pin)?
+        let disk = PairingStore.load(path)?
+        assert !disk.is_trusted([1u8; 32]) && disk.is_trusted([2u8; 32])
+        // Only the PIN brings a revoked device back.
+        let auto = try host.add([1u8; 32], PairedClient { name: "a", method: "tailscale:me@example.org" })
+        assert auto is .Err(e) && e.detail == "device revoked: enter the host's PIN"
+        assert !(host.seen([1u8; 32], "2026-01-02T03:04:05Z")?)
+        host.add([1u8; 32], pin)?
+        assert PairingStore.load(path)?.is_trusted([1u8; 32])
+
+        // Someone else holds the lock: refuse rather than overwrite.
+        let held = std.sys.Fs.open("$path.lock", .ReadWriteCreate)?
+        let locked = try std.sys.Fs.lock(held, .ExclusiveNonBlocking)
+        let blocked = try host.seen([2u8; 32], "2026-01-02T03:04:05Z")
+        std.sys.Fs.close_quiet(move held)
+        assert locked.is_ok() && blocked is .Err(_)
+        assert host.seen([2u8; 32], "2026-01-02T03:04:05Z")?
+    }
+}
+
+test "the takeover notice names the new device as Go does" {
+    assert takeover_message("  Living \t room\n TV ") == "taken over by Living room TV"
+    assert takeover_message(" \n") == "taken over by another client"
+    assert takeover_message(std.text.repeat("ü", 100u64)) == "taken over by ${std.text.repeat("ü", 80u64)}"
+}
+
+struct GoodbyeWatch { said: str = "", ended: bool = false }
+
+impl planck.transport.SessionHandler for GoodbyeWatch {
+    fn on_goodbye(mut h: Self, goodbye: planck.wire.Goodbye) {
+        h.said = goodbye.message.clone()
+        h.ended = true
+    }
+}
+
+fn dial_probe(
+    addr: std.sys.SocketAddr, id: planck.quic_mtls.Identity, fp: [u8; 32], name: str, pin: str,
+) -> planck.transport.Session needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+} fails { planck.transport.Error } {
+    // A network calibration session needs no video hardware.
+    let caps = ClientCapsEnvelope { calibrate: .Network }
+    planck.transport.dial(addr, planck.transport.ClientConfig {
+        identity: id.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(fp), name: name.clone(), pin: pin.clone(),
+        capabilities_json: std.bytes.of_str(std.json.encode(caps)), calibration: true,
+        handshake_timeout_ms: 4_000u64, media_timeout_ms: 4_000u64,
+    })?
+}
+
+fn pump_for(mut sess: planck.transport.Session, mut watch: GoodbyeWatch, ms: u64) needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    let end = planck.transport_core.mono_ns() + ms * 1_000_000u64
+    while planck.transport_core.mono_ns() < end && !watch.ended {
+        if (try sess.pump(mut watch, 2u64)) is .Err(_) { return }
+    }
+}
+
+test "a paired device takes a running session over and a refused one does not" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+        planck.encode_vaapi.Native, planck.encode_nvenc.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+        planck.encode_vpl.Native, planck.audio.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+        planck.capture_win.Native, planck.input.XTestFFI, planck.input.PortalFFI, planck.darwin_io.Native,
+        planck.win.Native, FileStorageNative, planck.vdd.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+        planck.gamepad.EvdevFFI,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("host")?
+        let host_fp = host_id.fingerprint()
+        let first_id = planck.quic_mtls.Identity.generate("first")?
+        let second_id = planck.quic_mtls.Identity.generate("second")?
+        let first_fp = first_id.fingerprint()
+        let ports = std.sync.Channel.new<u64>(1u64)
+        defer ports.release()
+        let stop = std.sync.Atomic.new(false)
+        let env = std.sys.Env.snapshot()
+        // The media port is fixed, so the second client needs the first one's.
+        let probe = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        let free = try std.sys.Net.local_port(probe)
+        std.sys.Net.close_quiet(move probe)
+        let media_port = free?
+        let served = scope {
+            let server = fork {
+                let tx = ports.sink()
+                defer tx.release()
+                let started = try Host.start_synth(HostConfig {
+                    name: "host", listen_addr: std.sys.SocketAddr.localhost(0u16), synth: true,
+                    pin: "135790", fixed_pin: true, identity: .Some(host_id.clone()), trusted_fingerprints: [first_fp],
+                    media_port,
+                    capabilities_override: .Some(planck.defaults.HostCapabilities { os: "linux" }),
+                    handshake_timeout_ms: 4_000u64, media_timeout_ms: 4_000u64,
+                })
+                match move started {
+                    .Err(_) => {
+                        let _ = tx.send(0u64)
+                        0u64
+                    }
+                    .Ok(host) => {
+                        let _ = tx.send(host.local_addr().port().to_u64())
+                        while !stop.load(.Acquire) {
+                            let _ = provide { std.sys.Env.Fixed(env.clone()) } { try host.accept_and_serve_synth(50u64) }
+                        }
+                        let n = host.sessions_served
+                        host.stop()
+                        n
+                    }
+                }
+            }
+            errdefer {
+                stop.store(true, .Release)
+                let _ = server.join_ok()
+            }
+            let port = ports.recv()?
+            assert port != 0u64
+            let addr = std.sys.SocketAddr.localhost(port.to_u16())
+
+            let first = dial_probe(addr, first_id, host_fp, "first", "")?
+            let first_watch = GoodbyeWatch {}
+            pump_for(mut first, mut first_watch, 100u64)
+            let refused = match move (try dial_probe(addr, second_id, host_fp, "second", "000000")) {
+                .Err(e) => e is .AuthDenied { message } && message == "wrong PIN"
+                .Ok(s) => { s.close(.Normal, ""); false }
+            }
+            let stranger = match move (try dial_probe(addr, second_id, host_fp, "second", "")) {
+                .Err(e) => e is .PinRequired
+                .Ok(s) => { s.close(.Normal, ""); false }
+            }
+            pump_for(mut first, mut first_watch, 100u64)
+            let undisturbed = !first_watch.ended && !first.is_closed()
+
+            let second = try dial_probe(addr, second_id, host_fp, "second", "135790")
+            pump_for(mut first, mut first_watch, 2_000u64)
+            first.close(.Normal, "")
+            let took_over = match move second {
+                .Err(_) => false
+                .Ok(s) => {
+                    let watch = GoodbyeWatch {}
+                    pump_for(mut s, mut watch, 100u64)
+                    let live = !watch.ended && !s.is_closed()
+                    s.close(.Normal, "")
+                    live
+                }
+            }
+            stop.store(true, .Release)
+            let n = server.join_ok()
+            assert refused && stranger && undisturbed
+            assert first_watch.ended && first_watch.said == "taken over by second"
+            assert took_over
+            n
+        }
+        assert served == 2u64
+    }
+}

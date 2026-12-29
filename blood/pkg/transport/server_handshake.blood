@@ -18,6 +18,7 @@ priv struct PendingHandshake {
     peer_addr: std.sys.SocketAddr,
     peer_fp: [u8; 32],
     deadline_ns: u64,
+    auth_deadline_ns: u64,
     stage: HandshakeStage,
     stream_id: Option<planck.quic_mtls.StreamId>,
     buf: ControlBuf,
@@ -67,6 +68,7 @@ priv fn Server.reject_conn(
 
 /// Schedules a graceful post-FIN close so a rejected client reliably receives its
 /// `AuthResponse` / `Goodbye` stream frame before QUIC `CONNECTION_CLOSE` arrives.
+/// Go's `lingerClose` waits a second too, which covers a slow relayed route.
 priv fn Server.drain_reject_conn(
     mut s: Server,
     conn_id: u64,
@@ -74,7 +76,7 @@ priv fn Server.drain_reject_conn(
 ) {
     s.draining.push(DrainingConn {
         conn_id,
-        close_at_ns: std.u64.saturating_add(now_ns, 150_000_000u64),
+        close_at_ns: std.u64.saturating_add(now_ns, 1_000_000_000u64),
     })
 }
 
@@ -175,6 +177,7 @@ priv fn server_admit_new_peers(
             peer_addr: peer.peer_addr,
             peer_fp,
             deadline_ns: deadline,
+            auth_deadline_ns: std.num.min(deadline, std.u64.saturating_add(now_ns, AUTH_TIMEOUT_NS)),
             stage: .WaitStream,
             stream_id: .None,
             buf: ControlBuf.new(),
@@ -226,9 +229,10 @@ priv fn server_step_pending<H: ServerHooks>(
     idx: u64,
     mut hooks: H,
     now_ns: u64,
-) -> StepOutcome needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+) -> StepOutcome needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, SessionGate } {
     let conn_id = s.pending[idx].conn_id
-    if now_ns >= s.pending[idx].deadline_ns {
+    let authenticating = s.pending[idx].stage is .WaitStream | .WaitHello | .WaitAuth
+    if now_ns >= s.pending[idx].deadline_ns || (authenticating && now_ns >= s.pending[idx].auth_deadline_ns) {
         s.reject_conn(conn_id, "handshake timeout")
         return .Drop
     }
@@ -337,7 +341,15 @@ priv fn server_step_pending<H: ServerHooks>(
                                 }
                             }
                         }
-                        let dec = hooks.authorize(s.pending[idx].peer_fp, ar.method, ar.device_name, pin_valid)
+                        let gated = SessionGate.authorize(AuthInfo {
+                            method: ar.method, device_name: ar.device_name.clone(),
+                            fingerprint: s.pending[idx].peer_fp, peer_addr: s.pending[idx].peer_addr, pin_valid,
+                        })
+                        let dec = match gated {
+                            .Some(d) => d
+                            .None => hooks.authorize(s.pending[idx].peer_fp, ar.method, ar.device_name, pin_valid)
+                        }
+                        if dec.next_pin is .Some(pin) { s.set_pin(pin) }
                         if !dec.ok {
                             let status: planck.wire.AuthStatus = if ar.method is .Paired { .PinRequired } else { .Denied }
                             s.send_hs_msg_best_effort(conn_id, sid, .AuthResponse(planck.wire.AuthResponse {
@@ -431,6 +443,7 @@ priv fn server_remove_pending(mut s: Server, idx: u64) -> PendingHandshake {
             peer_addr: s.local_addr,
             peer_fp: [0u8; 32],
             deadline_ns: 0u64,
+            auth_deadline_ns: 0u64,
             stage: .WaitStream,
             stream_id: .None,
             buf: ControlBuf.new(),
@@ -452,7 +465,7 @@ priv fn server_finish_session<H: ServerHooks>(
     move hs: PendingHandshake,
     req: planck.wire.SessionConfig,
     mut hooks: H,
-) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, PeerLink } fails { Error } {
+) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, PeerLink, SessionGate } fails { Error } {
     let conn_id = hs.conn_id
     let .Some(sid) = hs.stream_id else {
         s.reject_conn(conn_id, "missing control stream")
@@ -531,6 +544,12 @@ priv fn server_finish_session<H: ServerHooks>(
         if max_bitrate_kbps <= 0i64 || accepted_cap < max_bitrate_kbps {
             max_bitrate_kbps = accepted_cap
         }
+    }
+
+    // Nothing before this point may disturb a stream that is running.
+    if !SessionGate.before_media(hs.peer_fp, hs.client_hello.name) {
+        s.drain_reject_conn(conn_id, planck.transport_core.mono_ns())
+        fail Error.AuthDenied { message: "device not paired" }
     }
 
     // Bind dedicated per-session UDP media socket
@@ -645,16 +664,6 @@ priv fn server_finish_session<H: ServerHooks>(
         control_stream: sid,
         control_buf: move hs.buf,
     })
-
-    // Run BeforeMedia hook before waiting for client's first UDP media packet
-    let bm: Result<(), Error> = try {
-        hooks.before_media(mut sess)?
-        .Ok(())
-    } catch { e => .Err(move e) }
-    if bm is .Err(e) {
-        sess.close(.ProtocolError, "before_media failed")
-        fail move e
-    }
 
     if !s.skip_wait_media {
         let wm: Result<(), Error> = try {
