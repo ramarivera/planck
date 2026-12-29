@@ -53,6 +53,8 @@ typedef struct clip_ctx {
     volatile LONG changed_flag;
     volatile LONG last_change_seq;
     volatile LONG closed;
+    volatile LONG refs;
+    uint8_t *storage;
 
     /* Serialized single-slot synchronous op dispatched to the window thread */
     int op_kind;
@@ -71,6 +73,35 @@ typedef struct clip_ctx {
     uint32_t op_seq_after;
     char op_err[256];
 } clip_ctx;
+
+/* A delayed-rendering owner can stall GetClipboardData. The window thread
+ * keeps a reference and its own buffers until it finishes, even if the
+ * calling Blood task timed out and already dropped its handle. */
+static void clip_release(clip_ctx *c) {
+    if (InterlockedDecrement(&c->refs)) return;
+    if (c->thread) CloseHandle(c->thread);
+    CloseHandle(c->ready_ev);
+    CloseHandle(c->change_ev);
+    CloseHandle(c->op_done_ev);
+    DeleteCriticalSection(&c->op_cs);
+    free(c->storage);
+    free(c);
+}
+
+static int clip_begin(clip_ctx *c, size_t capacity) {
+    EnterCriticalSection(&c->op_cs);
+    if (InterlockedCompareExchange(&c->closed, 0, 0)) {
+        LeaveCriticalSection(&c->op_cs);
+        return PLANCK_WIN_ERR_CLOSED;
+    }
+    free(c->storage);
+    c->storage = malloc(capacity ? capacity : 1);
+    if (!c->storage) {
+        LeaveCriticalSection(&c->op_cs);
+        return PLANCK_WIN_ERR_NOMEM;
+    }
+    return PLANCK_WIN_OK;
+}
 
 static int open_clip_retry(HWND hwnd) {
     for (int i = 0; i < 10; i++) {
@@ -293,6 +324,7 @@ static DWORD WINAPI clip_thread_fn(LPVOID param) {
     if (!hwnd) {
         c->open_err = GetLastError();
         SetEvent(c->ready_ev);
+        clip_release(c);
         return 0;
     }
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)c);
@@ -302,18 +334,21 @@ static DWORD WINAPI clip_thread_fn(LPVOID param) {
         DestroyWindow(hwnd);
         c->hwnd = NULL;
         SetEvent(c->ready_ev);
+        clip_release(c);
         return 0;
     }
     c->ready_ok = 1;
     SetEvent(c->ready_ev);
+    if (InterlockedCompareExchange(&c->closed, 0, 0)) PostMessageW(hwnd, WM_CLOSE, 0, 0);
     MSG m;
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         DispatchMessageW(&m);
     }
     InterlockedExchange(&c->closed, 1);
-    c->op_rc = PLANCK_WIN_ERR_CLOSED;
+
     SetEvent(c->op_done_ev);
     SetEvent(c->change_ev);
+    clip_release(c);
     return 0;
 }
 
@@ -364,6 +399,7 @@ void *planck_winio_clip_open(
         }
         return NULL;
     }
+    c->refs = 2;
     c->thread = CreateThread(NULL, 0, clip_thread_fn, c, 0, NULL);
     if (!c->thread) {
         DWORD e = GetLastError();
@@ -380,16 +416,17 @@ void *planck_winio_clip_open(
         }
         return NULL;
     }
-    (void)WaitForSingleObject(c->ready_ev, INFINITE);
+    if (WaitForSingleObject(c->ready_ev, 3000) != WAIT_OBJECT_0) {
+        InterlockedExchange(&c->closed, 1);
+        if (WaitForSingleObject(c->ready_ev, 0) == WAIT_OBJECT_0 && c->ready_ok)
+            PostMessageW(c->hwnd, WM_CLOSE, 0, 0);
+        clip_release(c);
+        if (err_code_out) *err_code_out = PLANCK_WIN_ERR_TIMEOUT;
+        return NULL;
+    }
     if (!c->ready_ok) {
         DWORD e = c->open_err;
-        (void)WaitForSingleObject(c->thread, INFINITE);
-        CloseHandle(c->thread);
-        CloseHandle(c->ready_ev);
-        CloseHandle(c->change_ev);
-        CloseHandle(c->op_done_ev);
-        DeleteCriticalSection(&c->op_cs);
-        free(c);
+        clip_release(c);
         if (err_code_out) {
             *err_code_out = PLANCK_WIN_ERR_WIN32;
         }
@@ -419,7 +456,12 @@ static int32_t clip_dispatch_op(clip_ctx *c, uint8_t *err_ptr, size_t err_len) {
     if (!PostMessageW(c->hwnd, W_WM_APP_OP, 0, 0)) {
         return PLANCK_WIN_ERR_CLOSED;
     }
-    (void)WaitForSingleObject(c->op_done_ev, INFINITE);
+    if (WaitForSingleObject(c->op_done_ev, 3000) != WAIT_OBJECT_0) {
+        InterlockedExchange(&c->closed, 1);
+        PostMessageW(c->hwnd, WM_CLOSE, 0, 0);
+        return PLANCK_WIN_ERR_TIMEOUT;
+    }
+    if (InterlockedCompareExchange(&c->closed, 0, 0)) return PLANCK_WIN_ERR_CLOSED;
     if (c->op_rc != PLANCK_WIN_OK && err_ptr && err_len > 0) {
         size_t n = strlen(c->op_err);
         if (n >= err_len) {
@@ -439,13 +481,19 @@ int32_t planck_winio_clip_read(
         return PLANCK_WIN_ERR_INVALID;
     }
     clip_ctx *c = (clip_ctx *)ctx;
-    EnterCriticalSection(&c->op_cs);
+    int32_t start = clip_begin(c, out_cap);
+    if (start != PLANCK_WIN_OK) return start;
     c->op_kind = W_CLIP_OP_READ;
     c->op_max_bytes = max_bytes;
-    c->op_out_buf = out_ptr;
+    c->op_out_buf = c->storage;
     c->op_out_cap = out_cap;
     c->op_err[0] = '\0';
     int32_t rc = clip_dispatch_op(c, err_ptr, err_len);
+    if (rc != PLANCK_WIN_OK) {
+        LeaveCriticalSection(&c->op_cs);
+        return rc;
+    }
+    if (c->op_out_len) memcpy(out_ptr, c->storage, c->op_out_len);
     if (out_len) {
         *out_len = c->op_out_len;
     }
@@ -469,15 +517,16 @@ int32_t planck_winio_clip_write_text(
         return PLANCK_WIN_ERR_INVALID;
     }
     clip_ctx *c = (clip_ctx *)ctx;
-    EnterCriticalSection(&c->op_cs);
+    int32_t start = clip_begin(c, utf16_len);
+    if (start != PLANCK_WIN_OK) return start;
     c->op_kind = W_CLIP_OP_WRITE_TEXT;
-    c->op_in1 = utf16_ptr;
+    c->op_in1 = memcpy(c->storage, utf16_ptr, utf16_len);
     c->op_in1_len = utf16_len;
     c->op_in2 = NULL;
     c->op_in2_len = 0;
     c->op_err[0] = '\0';
     int32_t rc = clip_dispatch_op(c, err_ptr, err_len);
-    if (seq_after_out) {
+    if (rc == PLANCK_WIN_OK && seq_after_out) {
         *seq_after_out = c->op_seq_after;
     }
     LeaveCriticalSection(&c->op_cs);
@@ -492,15 +541,17 @@ int32_t planck_winio_clip_write_image(
         return PLANCK_WIN_ERR_INVALID;
     }
     clip_ctx *c = (clip_ctx *)ctx;
-    EnterCriticalSection(&c->op_cs);
+    if (dib_len > SIZE_MAX - png_len || (dib_len && !dib_ptr)) return PLANCK_WIN_ERR_INVALID;
+    int32_t start = clip_begin(c, png_len + dib_len);
+    if (start != PLANCK_WIN_OK) return start;
     c->op_kind = W_CLIP_OP_WRITE_IMAGE;
-    c->op_in1 = png_ptr;
+    c->op_in1 = memcpy(c->storage, png_ptr, png_len);
     c->op_in1_len = png_len;
-    c->op_in2 = dib_ptr;
+    c->op_in2 = dib_len ? memcpy(c->storage + png_len, dib_ptr, dib_len) : NULL;
     c->op_in2_len = dib_len;
     c->op_err[0] = '\0';
     int32_t rc = clip_dispatch_op(c, err_ptr, err_len);
-    if (seq_after_out) {
+    if (rc == PLANCK_WIN_OK && seq_after_out) {
         *seq_after_out = c->op_seq_after;
     }
     LeaveCriticalSection(&c->op_cs);
@@ -546,28 +597,11 @@ void planck_winio_clip_close(void *ctx) {
         return;
     }
     clip_ctx *c = (clip_ctx *)ctx;
-    InterlockedExchange(&c->closed, 1);
-    if (c->change_ev) {
+    if (!InterlockedExchange(&c->closed, 1)) {
         SetEvent(c->change_ev);
+        PostMessageW(c->hwnd, WM_CLOSE, 0, 0);
     }
-    if (c->hwnd) {
-        (void)PostMessageW(c->hwnd, WM_CLOSE, 0, 0);
-    }
-    if (c->thread) {
-        (void)WaitForSingleObject(c->thread, INFINITE);
-        CloseHandle(c->thread);
-    }
-    if (c->ready_ev) {
-        CloseHandle(c->ready_ev);
-    }
-    if (c->change_ev) {
-        CloseHandle(c->change_ev);
-    }
-    if (c->op_done_ev) {
-        CloseHandle(c->op_done_ev);
-    }
-    DeleteCriticalSection(&c->op_cs);
-    free(c);
+    clip_release(c);
 }
 
 #else /* !_WIN32 */
