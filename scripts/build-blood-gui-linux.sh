@@ -30,33 +30,46 @@ chmod u+w pkg/ui/linux/{x11_linux.c,wayland_linux.c,shell_linux.h,shell_linux.c,
 patch --batch --fuzz=0 -p0 < "$OLDPWD/scripts/blood-ui-linux-input.patch"
 # Build the pointer protocol bindings into the same staged shell as the window.
 chmod u+w pkg/ui/linux pkg/ui/linux/protocols_linux.c
-cp blood/cmd/planck_gui/{fullscreen_linux,pacing_linux,pointer_linux,cursor_linux,cursor_wayland,drop_linux,drop_x11,drop_wayland}.h pkg/ui/linux/
+cp blood/cmd/planck_gui/{fullscreen_linux,pacing_linux,pointer_linux,cursor_linux,cursor_wayland,drop_linux,drop_x11,drop_wayland,hotkeys_linux,hotkey_portal_linux}.h pkg/ui/linux/
 for proto in relative-pointer pointer-constraints; do
     xml="$(pkg-config --variable=pkgdatadir wayland-protocols)/unstable/$proto/$proto-unstable-v1.xml"
     wayland-scanner client-header "$xml" "pkg/ui/linux/$proto.h"
     wayland-scanner private-code "$xml" "pkg/ui/linux/$proto.c"
     printf '\n#undef WL_PRIVATE\n#include "%s.c"\n' "$proto" >> pkg/ui/linux/protocols_linux.c
 done
-sed -i '/^#include "x11_linux.c"/i#include "fullscreen_linux.h"\n#include "pacing_linux.h"\n#include "pointer_linux.h"' pkg/ui/linux/shell_linux.c
+sed -i '/^#include "x11_linux.c"/i#include "fullscreen_linux.h"\n#include "hotkeys_linux.h"\n#include "pacing_linux.h"\n#include "pointer_linux.h"' pkg/ui/linux/shell_linux.c
 sed -i '/^        uint8_t type = ev->response_type/i\        if ((ev->response_type \& 0x7Fu) == XCB_GE_GENERIC) planck_x11_motion(s, ev);' pkg/ui/linux/x11_linux.c
-if [[ "${1:-}" == --test-drop ]]; then
+if [[ "${1:-}" == --test-drop || "${1:-}" == --test-hotkeys ]]; then
     # Exercise the staged toolkit callbacks. Never connect to the desktop.
-    unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+    unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+    name=${1#--test-}
+    # shellcheck disable=SC2046
     clang -std=c23 -Wall -Wextra -Wshadow -Werror -O1 -ffunction-sections -fdata-sections \
-        -I pkg/ui/linux -include "$OLDPWD/scripts/blood-ui-linux-libs.h" \
-        -D_POSIX_C_SOURCE=200809L blood/tests/drop_linux_test.c pkg/ui/linux/protocols_linux.c \
-        -Wl,--gc-sections -lxcb -lxcb-randr -lxcb-xinput -lxcb-render -lxkbcommon \
-        -lwayland-client -lwayland-server -lwayland-cursor -lm -o drop-test
+        -I pkg/ui/linux -include "$OLDPWD/scripts/blood-ui-linux-libs.h" $(pkg-config --cflags dbus-1) \
+        -D_POSIX_C_SOURCE=200809L "blood/tests/${name}_linux_test.c" blood/cmd/planck_gui/hotkey_portal_linux.c \
+        pkg/ui/linux/protocols_linux.c \
+        -Wl,--gc-sections -lxcb -lxcb-randr -lxcb-xinput -lxcb-render -lxcb-xtest -lxkbcommon \
+        -lwayland-client -lwayland-server -lwayland-cursor -ldbus-1 -lm -o "$name-test"
     export XAUTHORITY="$stage/test.auth"
     touch "$XAUTHORITY"
     cookie=$(mcookie)
     xauth add :0 . "$cookie"
     coproc Xvfb -extension GLX -displayfd 1 -screen 0 640x480x24 -nolisten tcp -auth "$XAUTHORITY"
     xvfb=$COPROC_PID
-    trap 'kill "$xvfb" 2>/dev/null || true; wait "$xvfb" || true; rm -rf -- "$stage"' EXIT
+    bus=
+    trap 'kill $bus "$xvfb" 2>/dev/null || true; wait "$xvfb" || true; rm -rf -- "$stage"' EXIT
     read -r display <&"${COPROC[0]}"
     xauth add ":$display" . "$cookie"
-    PLANCK_TEST_XVFB=":$display" ./drop-test
+    if [[ "$name" == hotkeys ]]; then
+        # A bus of its own that starts no services, so no real desktop portal can answer.
+        cat > bus.conf <<BUS
+<busconfig><type>session</type><listen>unix:path=$stage/bus</listen><policy context="default">
+<allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>
+BUS
+        bus=$(dbus-daemon --config-file=bus.conf --fork --print-pid=1)
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$stage/bus"
+    fi
+    PLANCK_TEST_XVFB=":$display" "./$name-test"
     exit 0
 fi
 sed -i 's|"blood/cmd/\*"|"blood/cmd/*", "pkg/**"|' workspace.blood
