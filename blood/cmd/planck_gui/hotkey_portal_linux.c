@@ -51,6 +51,8 @@ enum { KEYS = 8, CALL_MS = 3000 };
 typedef struct {
     uint32_t id;
     char     trigger[64];
+    bool     settled; // the desktop has answered for it
+    bool     refused; // the app hasn't heard yet that it was declined
 } Key;
 
 struct PlanckHotkeyPortal {
@@ -212,20 +214,27 @@ static const char *text(DBusMessageIter *at) {
     return s;
 }
 
-// Users may decline a shortcut, and some desktops bind none. Say which have no keys.
-static void report_unbound(const PlanckHotkeyPortal *p, DBusMessageIter results) {
+// What the desktop answered, results being its a{sv}, or NULL when it declined. A key left out of
+// its list was declined too. One listed without keys stays registered: some desktops leave it to
+// the user to bind those.
+static void judge(PlanckHotkeyPortal *p, const DBusMessageIter *results) {
     DBusMessageIter list;
-    bool listed = lookup(results, "shortcuts", &list) && dbus_message_iter_get_arg_type(&list) == DBUS_TYPE_ARRAY;
+    if (p->stale) return; // the next session asks again
+    bool listed = results && lookup(*results, "shortcuts", &list) && dbus_message_iter_get_arg_type(&list) == DBUS_TYPE_ARRAY;
     for (unsigned i = 0; i < p->count; i++) {
-        bool bound = false;
+        Key *key = &p->keys[i];
+        bool found = false, bound = false;
         DBusMessageIter at, item, keys;
         if (listed) dbus_message_iter_recurse(&list, &at);
         for (; listed && dbus_message_iter_get_arg_type(&at) == DBUS_TYPE_STRUCT; dbus_message_iter_next(&at)) {
             dbus_message_iter_recurse(&at, &item);
-            if (strcmp(text(&item), p->keys[i].trigger) || !dbus_message_iter_next(&item)) continue;
-            bound = lookup(item, "trigger_description", &keys) && *text(&keys);
+            if (strcmp(text(&item), key->trigger)) continue;
+            found = true;
+            bound = dbus_message_iter_next(&item) && lookup(item, "trigger_description", &keys) && *text(&keys);
         }
-        if (!bound) complain(p->keys[i].trigger, "the desktop bound no keys to it");
+        if (!bound) complain(key->trigger, "the desktop bound no keys to it");
+        if (!found && (listed || !results) && !key->settled) key->refused = true;
+        key->settled = true;
     }
 }
 
@@ -242,18 +251,21 @@ static void on_response(PlanckHotkeyPortal *p, DBusMessage *m) {
     p->request[0] = 0;
     if (code) {
         complain(created ? "CreateSession" : "BindShortcuts", "the desktop or the user declined");
+        judge(p, NULL);
     } else if (!created) {
-        report_unbound(p, args);
+        judge(p, &args);
     } else {
         const char *session = lookup(args, "session_handle", &value) ? text(&value) : "";
         if (!*session || strlen(session) >= sizeof p->session) {
             complain("CreateSession", "the desktop named no session");
+            judge(p, NULL);
             return;
         }
         strcpy(p->session, session);
         p->stale = false; // this binds the keys as they are now
         if (!p->count) close_session(p);
         else if (bind_keys(p)) p->phase = BINDING;
+        else judge(p, NULL);
     }
     if (p->phase == IDLE && p->stale) (void)sync_keys(p);
 }
@@ -324,7 +336,7 @@ PlanckHotkeyPortal *planck_hotkey_portal_open(const char *parent) {
 bool planck_hotkey_portal_bind(PlanckHotkeyPortal *p, uint32_t id, const char *trigger) {
     if (p->count == KEYS || strlen(trigger) >= sizeof p->keys[0].trigger || !dbus_connection_get_is_connected(p->bus)) return false;
     Key *key = &p->keys[p->count++];
-    key->id = id;
+    *key = (Key){ .id = id };
     strcpy(key->trigger, trigger);
     if (sync_keys(p)) return true;
     p->count--;
@@ -342,16 +354,20 @@ bool planck_hotkey_portal_unbind(PlanckHotkeyPortal *p, uint32_t id) {
     return false;
 }
 
-uint32_t planck_hotkey_portal_next(PlanckHotkeyPortal *p) {
+int32_t planck_hotkey_portal_next(PlanckHotkeyPortal *p) {
     uint32_t id = 0;
     DBusMessage *m;
-    if (!dbus_connection_read_write(p->bus, 0)) return 0;
-    while (!id && (m = dbus_connection_pop_message(p->bus))) {
+    if (dbus_connection_read_write(p->bus, 0)) while (!id && (m = dbus_connection_pop_message(p->bus))) {
         if (dbus_message_is_signal(m, REQUEST, "Response")) on_response(p, m);
         else if (dbus_message_is_signal(m, SHORTCUTS, "Activated")) id = on_activated(p, m);
         dbus_message_unref(m);
     }
-    return id;
+    for (unsigned i = 0; !id && i < p->count; i++) {
+        if (!p->keys[i].refused) continue;
+        p->keys[i].refused = false;
+        return -(int32_t)p->keys[i].id;
+    }
+    return (int32_t)id;
 }
 
 void planck_hotkey_portal_close(PlanckHotkeyPortal *p) {

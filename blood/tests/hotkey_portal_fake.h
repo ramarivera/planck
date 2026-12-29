@@ -33,8 +33,10 @@ static void fake_close(DBusMessageIter *dict, DBusMessageIter *entry, DBusMessag
     dbus_message_iter_close_container(dict, entry);
 }
 
-// Lists the bound keys as the desktop shows them. FAKE_UNBOUND stays without any.
+// Lists the bound keys as the desktop shows them. FAKE_UNBOUND stays without any, and the user
+// always turns FAKE_DECLINED down.
 #define FAKE_UNBOUND "CTRL+F4"
+#define FAKE_DECLINED "CTRL+F5"
 static void fake_list(DBusMessageIter *to) {
     DBusMessageIter list, item, props, entry, value;
     char keys[sizeof fake.keys], *rest = keys;
@@ -44,6 +46,7 @@ static void fake_list(DBusMessageIter *to) {
     pthread_mutex_unlock(&fake.mu);
     for (const char *id; (id = strtok_r(rest, ";", &rest));) {
         const char *shown = strcmp(id, FAKE_UNBOUND) ? id : "";
+        if (!strcmp(id, FAKE_DECLINED)) continue;
         dbus_message_iter_open_container(&list, DBUS_TYPE_STRUCT, NULL, &item);
         dbus_message_iter_append_basic(&item, DBUS_TYPE_STRING, &id);
         dbus_message_iter_open_container(&item, DBUS_TYPE_ARRAY, "{sv}", &props);

@@ -106,6 +106,12 @@ struct HostShortcuts {
     hosting: bool = false,
     held: HostGrabs = HostGrabs {},
     serial: u32 = 0u32,
+    /// The last refusal shown. Messages stay up, so an accepted chord takes it down.
+    refusal: str = "",
+    /// The chords before the last edit, for the actions it changed. Wayland desktops ask the user
+    /// and answer after the save, so a refusal then puts these back.
+    undo: [Option<str>; 2] = [.None, .None],
+    undoing: bool = false,
 }
 
 fn HostShortcuts.grab(mut s: HostShortcuts, mut sh: ui.Window, want: HostKeys) -> HostGrabs needs { ui.WindowHost } {
@@ -136,6 +142,8 @@ fn HostShortcuts.sync(mut s: HostShortcuts, mut sh: ui.Window, b: LiveBackend) n
     let next = if s.hosting { s.grab(mut sh, host_keys(b.client, s.os)) } else { HostGrabs {} }
     let old = s.held
     s.held = next
+    s.undo = [.None, .None]
+    s.undoing = false
     s.release(mut sh, old)
     for i in 0..2 {
         if next.want.keys[i].bound && next.ids[i] == 0u32 {
@@ -155,18 +163,31 @@ fn HostShortcuts.before_save(mut s: HostShortcuts, mut sh: ui.Window, mut b: Liv
     let want = host_keys(c, s.os)
     if want == s.held.want { return .None }
     let next = s.grab(mut sh, want)
-    let .Some(i) = next.refused(s.held) else { return .Some(next) }
+    let .Some(i) = next.refused(s.held) else {
+        for n in 0..2 {
+            // Never undo an undo: the desktop could refuse both chords forever.
+            s.undo[n] = if s.undoing || want.keys[n] == s.held.want.keys[n] { .None } else { .Some(stored_hotkey(b.client, HOST_ACTIONS[n])) }
+        }
+        s.undoing = false
+        return .Some(next)
+    }
     s.release(mut sh, next)
     let kept = stored_hotkey(b.client, HOST_ACTIONS[i])
     b.pending = .None
-    b.error = "${stored_hotkey(c, HOST_ACTIONS[i])} is taken by another app. ${HOST_ACTIONS[i].label()} ${if kept.is_empty() { "stays unset" } else { "keeps $kept" }}."
+    s.refusal = "${stored_hotkey(c, HOST_ACTIONS[i])} is taken by another app. ${kept_text(HOST_ACTIONS[i], kept)}"
+    b.error = s.refusal.clone()
     .None
 }
 
+priv fn kept_text(action: planck.ui_app.HotkeyAction, chord: str) -> str {
+    "${action.label()} ${if chord.is_empty() { "stays unset" } else { "keeps $chord" }}."
+}
+
 /// Call after the save, which may have failed or stopped hosting.
-fn HostShortcuts.commit(mut s: HostShortcuts, mut sh: ui.Window, b: LiveBackend, staged: Option<HostGrabs>) needs { ui.WindowHost } {
+fn HostShortcuts.commit(mut s: HostShortcuts, mut sh: ui.Window, mut app: LiveApp, staged: Option<HostGrabs>) needs { ui.WindowHost } {
     let .Some(next) = staged else { return }
-    if host_keys(b.client, s.os) == next.want {
+    if host_keys(app.backend.client, s.os) == next.want {
+        if app.ui.toast.message == s.refusal { app.ui.toast.visible = false }
         let old = s.held
         s.held = next
         s.release(mut sh, old)
@@ -176,8 +197,9 @@ fn HostShortcuts.commit(mut s: HostShortcuts, mut sh: ui.Window, b: LiveBackend,
 }
 
 /// Takes the desktop's hotkey events. Hosting may have stopped since the press.
-fn HostShortcuts.handle(s: HostShortcuts, ev: ui.engine.HostEvent, mut app: LiveApp) -> bool {
+fn HostShortcuts.handle(mut s: HostShortcuts, ev: ui.engine.HostEvent, mut app: LiveApp) -> bool {
     if ev.kind != ui.engine.EV_HOTKEY { return false }
+    if ev.a < 0 { s.declined((0 - ev.a).to_u32(), mut app) }
     if ev.a <= 0 || !app.backend.hosting.running || !app.ui.hosting.running { return true }
     let id = ev.a.to_u32()
     if id == s.held.ids[0] {
@@ -186,4 +208,25 @@ fn HostShortcuts.handle(s: HostShortcuts, ev: ui.engine.HostEvent, mut app: Live
         let _ = live_on(mut app, .KickConnectedClient, ui.Cmds.new<planck.ui_app.Msg>())
     }
     true
+}
+
+/// The desktop or the user turned down a chord after it was saved. Saves the one from before the
+/// edit again. A chord nobody just edited stays as it is: the toolkit logged the refusal.
+fn HostShortcuts.declined(mut s: HostShortcuts, id: u32, mut app: LiveApp) {
+    for i in 0..2 {
+        if s.held.ids[i] != id { continue }
+        let .Some(chord) = s.undo[i].clone() else { return }
+        let action = HOST_ACTIONS[i]
+        let refused = stored_hotkey(app.backend.client, action)
+        let settings = client_settings(app.backend.client)
+        for n in 0..settings.hotkeys.len() {
+            if settings.hotkeys[n].0 == action { settings.hotkeys[n] = (action, chord.clone()) }
+        }
+        app.backend.pending = .SaveClient(move settings)
+        s.undoing = true
+        app.ui.toast = planck.ui_app.ToastState {
+            visible: true, is_error: true, message: "The desktop didn't allow $refused. ${kept_text(action, chord)}",
+        }
+        return
+    }
 }

@@ -44,7 +44,8 @@ static void tap(uint32_t sym) { key(sym, true); key(sym, false); }
 
 static void chord(uint32_t mod, uint32_t sym) { key(mod, true); tap(sym); key(mod, false); }
 
-enum { CTRL = 0xffe3, SHIFT = 0xffe1, CAPS = 0xffe5, NUM = 0xff7f, F3 = 0xffc0, F4 = 0xffc1 };
+enum { CTRL = 0xffe3, SHIFT = 0xffe1, CAPS = 0xffe5, NUM = 0xff7f, F3 = 0xffc0, F4 = 0xffc1, F5 = 0xffc2 };
+static int refused; // the last id the desktop declined
 
 // The ids of the hotkey events since the last call, as digits, and whether other events came.
 static unsigned pressed(unsigned *rest) {
@@ -55,7 +56,8 @@ static unsigned pressed(unsigned *rest) {
     while (shell.head != shell.tail) {
         HostEvent e = shell.inbox[shell.head];
         shell.head = (shell.head + 1) % INBOX_CAP;
-        if (e.kind == UI_EV_HOTKEY) ids = ids * 10 + (unsigned)e.a;
+        if (e.kind == UI_EV_HOTKEY && e.a < 0) refused = -e.a;
+        else if (e.kind == UI_EV_HOTKEY) ids = ids * 10 + (unsigned)e.a;
         else if (rest) ++*rest;
     }
     return ids;
@@ -229,11 +231,24 @@ static void test_portal(void) {
     assert(blood_ui_register_hotkey(host, 3, F4, UI_MOD_CMD) == 1);
     assert(settle(&fake.bound, 3));
     fake_keys("CTRL+F3;CTRL+F4;");
+    // F4 was listed without keys, which is not a refusal. F5 is one, and is reported once.
+    assert(activated() == 0 && !refused);
+    assert(blood_ui_register_hotkey(host, 5, F5, UI_MOD_CMD) == 1);
+    assert(settle(&fake.bound, 4) && activated() == 0 && refused == 5);
+    refused = 0;
+    assert(blood_ui_unregister_hotkey(host, 5) == 1);
+    assert(settle(&fake.bound, 5) && activated() == 0 && !refused);
+    fake_press(FAKE_SESSION, "CTRL+F3");
+    assert(activated() == 1);
     // The user declines. Later changes still work.
     atomic_store(&fake.decline, true);
     int created = atomic_load(&fake.created);
     assert(blood_ui_unregister_hotkey(host, 3) == 1);
     assert(settle(&fake.created, created + 1));
+    assert(activated() == 0 && !refused); // F3 had been accepted before
+    assert(blood_ui_register_hotkey(host, 6, 'j', UI_MOD_CMD) == 1);
+    assert(settle(&fake.created, created + 2) && activated() == 0 && refused == 6);
+    assert(blood_ui_unregister_hotkey(host, 6) == 1 && settle(&fake.created, created + 3));
     int bound = atomic_load(&fake.bound), closed = atomic_load(&fake.closed);
     atomic_store(&fake.decline, false);
     assert(blood_ui_register_hotkey(host, 4, F4, UI_MOD_CMD) == 1);

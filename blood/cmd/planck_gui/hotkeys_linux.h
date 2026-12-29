@@ -96,11 +96,12 @@ static bool pk_through_portal(LinuxShell *s, PlanckHotkeys *h) {
     return h->portal || s->kind == UI_SURFACE_WAYLAND;
 }
 
+// The desktop may decline a portal shortcut after we registered it. That comes as minus its id.
 static void pk_poll(LinuxShell *s) {
     PlanckHotkeys *h = s->planck_hotkeys;
-    uint32_t id;
+    int32_t id;
     while (h && h->portal && (id = planck_hotkey_portal_next(h->portal))) {
-        ui_linux_push(s, (HostEvent){ .kind = UI_EV_HOTKEY, .a = (int32_t)id, .t_ns = mono_ns() });
+        ui_linux_push(s, (HostEvent){ .kind = UI_EV_HOTKEY, .a = id, .t_ns = mono_ns() });
     }
 }
 

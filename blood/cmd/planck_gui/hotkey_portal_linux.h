@@ -10,9 +10,10 @@ typedef struct PlanckHotkeyPortal PlanckHotkeyPortal;
 // shows over: "x11:XID", or "".
 PlanckHotkeyPortal *planck_hotkey_portal_open(const char *parent);
 // trigger is an XDG shortcut, such as "CTRL+F3". The desktop may ask the user first, and answers
-// later: false only means that it refused the request.
+// later, through planck_hotkey_portal_next: false only means that it refused the request.
 bool planck_hotkey_portal_bind(PlanckHotkeyPortal *p, uint32_t id, const char *trigger);
 bool planck_hotkey_portal_unbind(PlanckHotkeyPortal *p, uint32_t id);
-// The id of a shortcut the user pressed, 0 when there is none waiting. Never blocks on the user.
-uint32_t planck_hotkey_portal_next(PlanckHotkeyPortal *p);
+// The id of a shortcut the user pressed, minus the id of a new one the desktop or the user
+// declined, or 0 when nothing is waiting. Never blocks on the user.
+int32_t planck_hotkey_portal_next(PlanckHotkeyPortal *p);
 void planck_hotkey_portal_close(PlanckHotkeyPortal *p);
