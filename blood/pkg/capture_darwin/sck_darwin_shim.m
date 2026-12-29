@@ -112,43 +112,7 @@ static void put_u32_le(uint8_t *dst, uint32_t v) {
     dst[3] = (uint8_t)((v >> 24u) & 0xffu);
 }
 
-typedef struct {
-    CVPixelBufferRef pixel_buffer;
-    uint64_t io_surface;
-    uint32_t width;
-    uint32_t height;
-    uint32_t pixel_format;
-    int64_t display_time_ns;
-    int64_t delivered_ns;
-} planck_sck_video_slot_t;
-
-typedef struct {
-    float pcm[AUDIO_MAX_SAMPLES];
-    uint32_t frames;
-    uint32_t sample_rate;
-    uint32_t channels;
-    int64_t pts_ns;
-} planck_sck_audio_slot_t;
-
-typedef struct {
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    planck_sck_video_slot_t vring[VIDEO_RING_CAP];
-    size_t vhead;
-    size_t vcount;
-    planck_sck_audio_slot_t aring[AUDIO_RING_CAP];
-    size_t ahead;
-    size_t acount;
-    uint64_t stat_complete;
-    uint64_t stat_idle;
-    uint64_t stat_other;
-    uint64_t stat_dropped;
-    uint64_t stat_audio_packets;
-    uint64_t stat_audio_dropped;
-    bool access_lost;
-    bool closed;
-    char last_error[256];
-} planck_sck_ring_t;
+#include "sck_ring.h"
 
 @interface PlanckSckSession : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic, strong) SCStream *stream;
@@ -164,10 +128,7 @@ typedef struct {
 - (void)dealloc {
     planck_sck_ring_t *r = _ring;
     if (!r) return;
-    for (size_t i = 0; i < r->vcount; i++) {
-        size_t idx = (r->vhead + i) % VIDEO_RING_CAP;
-        CFRelease(r->vring[idx].pixel_buffer);
-    }
+    retain_current_video(r, 0, 0, 0);
     pthread_cond_destroy(&r->cv);
     pthread_mutex_destroy(&r->mu);
     free(r);
@@ -635,6 +596,14 @@ int32_t planck_sck_reconfigure(
             write_ns_err(err_buf, err_cap, "sck: updateConfiguration", updErr);
             return PLANCK_SCK_ERR_BACKEND;
         }
+        // Drain callbacks submitted before updateConfiguration completed.
+        // Leave the caller's held frame and all queued audio untouched.
+        dispatch_sync(session.videoQueue, ^{
+            planck_sck_ring_t *r = session.ring;
+            pthread_mutex_lock(&r->mu);
+            retain_current_video(r, width, height, pixel_format);
+            pthread_mutex_unlock(&r->mu);
+        });
     }
     return PLANCK_SCK_OK;
 }
