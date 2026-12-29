@@ -124,6 +124,41 @@ test "live loopback UDP serve and probe" {
     }
 }
 
+test "a probe finds its matching reply after more than one batch of unrelated datagrams" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiscSys } {
+        let (fd, addr) = bind_loopback_udp()?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let tb = make_test_beacon()
+        let got = scope {
+            let server = fork {
+                let buf = std.bytes.Bytes.with_capacity(MAX_MESSAGE_LEN)
+                while !cancel.is_cancelled() {
+                    buf.clear()
+                    let .Ok(info) = (try std.sys.Net.recv_from(fd, mut buf, MAX_MESSAGE_LEN)) else {
+                        std.sys.Clock.sleep(std.time.nanos(1_000_000u64))
+                        continue
+                    }
+                    let .Ok(m) = (try decode_message(buf.view_of())) else { continue }
+                    let .Ok(pkt) = (try encode_message(Message {
+                        kind: .Reply, nonce: m.nonce, beacon: .Some(tb.clone()),
+                    })) else { break }
+                    for _ in 0u64..72u64 { let _ = try std.sys.Net.send_to(fd, info.addr, b"unrelated") }
+                    let _ = try std.sys.Net.send_to(fd, info.addr, pkt)
+                }
+            }
+            let result = try probe(addr, 2_000_000_000u64, cancel)
+            cancel.cancel()
+            let _ = server.join_ok()
+            move result
+        }
+        assert got is .Ok((b, _)) && b == tb
+        assert (try probe(addr, 2_000_000_000u64, cancel)) is .Err(.Cancelled)
+    }
+}
+
 test "live loopback announce and listen" {
     provide { std.sys.Host, std.tasks.PoolTasks, DiscSys } {
         let tb: Beacon = make_test_beacon()
@@ -166,6 +201,34 @@ test "live loopback announce and listen" {
         assert a.beacon.host_id == "host-1"
         let cand: Candidate = a.candidate()
         assert cand.host_id == "host-1" && cand.addr == send_addr && cand.kind == PathKind.LanDirect
+    }
+}
+
+test "probe_all reaches both IP families in one scan" {
+    provide { std.sys.Host, std.tasks.PoolTasks, DiscSys } {
+        let b = make_test_beacon()
+        let (fd4, addr4) = bind_loopback_udp()?
+        defer std.sys.Net.close_quiet(move fd4)
+        let bind = std.sys.SocketAddr.parse("[::1]:0")?
+        let fd6 = open_udp(bind, UdpOptions {})?
+        defer std.sys.Net.close_quiet(move fd6)
+        let addr6 = bind.with_port(std.sys.Net.local_port(fd6)?)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let got4 = false
+        let got6 = false
+        scope {
+            let server4 = fork { let _ = try serve(fd4, b, cancel) }
+            let server6 = fork { let _ = try serve(fd6, b, cancel) }
+            let _ = try probe_all([addr4, addr6], 500_000_000u64, cancel) { a =>
+                if a.addr == addr4 { got4 = true }
+                if a.addr == addr6 { got6 = true }
+            }
+            cancel.cancel()
+            let _ = server4.join_ok()
+            let _ = server6.join_ok()
+        }
+        assert got4 && got6
     }
 }
 
