@@ -25,9 +25,8 @@ while read -r hash path; do
     cp -R ".blood/pkgs/$hash/." "$stage/$path/"
 done < <(awk -F'"' '/hash: "blake3:/ { hash=substr($2,8) } /path: "pkg\// { print hash, $2 }' package.lock)
 cd "$stage"
-# The pinned UI discards key releases, secondary clicks and horizontal scroll.
-# Add physical transitions alongside normal text input in this copy only.
-chmod u+w pkg/ui/linux/{x11_linux.c,wayland_linux.c,shell_linux.h,shell_linux.c}
+# Apply Planck's input and window lifetime fixes in this copy only.
+chmod u+w pkg/ui/linux/{x11_linux.c,wayland_linux.c,shell_linux.h,shell_linux.c,wgpu_linux.c}
 patch --batch --fuzz=0 -p0 < "$OLDPWD/scripts/blood-ui-linux-input.patch"
 # Build the pointer protocol bindings into the same staged shell as the window.
 chmod u+w pkg/ui/linux pkg/ui/linux/protocols_linux.c
