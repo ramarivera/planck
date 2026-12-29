@@ -54,6 +54,10 @@ int32_t planck_vdd_get_watchdog(
     uint32_t *winerr_out
 );
 int32_t planck_vdd_ping(uint64_t handle, uint32_t *winerr_out);
+int32_t planck_vdd_watch_start(uint64_t device, uint32_t interval_ms, uint32_t limit,
+                                uint64_t *watch_out, uint32_t *winerr_out);
+uint32_t planck_vdd_watch_error(uint64_t token);
+void planck_vdd_watch_stop(uint64_t token);
 int32_t planck_vdd_set_render_adapter(uint64_t handle, uint64_t luid, uint32_t *winerr_out);
 int32_t planck_vdd_add(
     uint64_t handle,

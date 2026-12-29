@@ -1,0 +1,153 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+// A profile is a request. Only the handle and target created for this client
+// authorize a mode change, isolation or removal.
+struct SessionDisplay {
+    driver: Option<planck.vdd.Driver> = .None,
+    output: Option<planck.vdd.VirtualDisplay> = .None,
+    isolation: Option<planck.vdd.IsolationGuard> = .None,
+}
+
+fn SessionDisplay.close(mut display: SessionDisplay) needs { planck.vdd.Native } fails { SessionError } {
+    let failure: Option<SessionError> = .None
+    // Restore while the saved topology's virtual target still exists.
+    if display.isolation.take() is .Some(guard) {
+        if (try guard.restore()) is .Err(e) { failure = .Some(err(.Capture, e.detail.clone())) }
+    }
+    display.output = .None
+    if display.driver.take() is .Some(driver) {
+        if (try driver.close()) is .Err(e) && failure.is_none() {
+            failure = .Some(err(.Capture, e.detail.clone()))
+        }
+    }
+    if move failure is .Some(e) { fail move e }
+}
+
+fn SessionDisplay.check_watchdog(display: SessionDisplay) needs { planck.vdd.Native } fails { SessionError } {
+    if display.driver is .Some(driver) {
+        driver.check_watchdog() catch { e => fail err(.Capture, e.detail.clone()) }
+    }
+}
+
+fn prepare_display_caps(
+    cfg: HostConfig, mut caps: planck.defaults.HostCapabilities,
+) fails { SessionError } {
+    if cfg.synth || caps.os != "windows" { caps.vdd = planck.defaults.VDDCap {} }
+    if cfg.privacy_mode && (!caps.vdd.available || !cfg.display.is_empty() || !caps.pinned_display.is_empty()
+        || !planck.defaults.is_auto(cfg.policy.display) || !planck.defaults.is_auto(caps.forced.display)
+        || cfg.policy.virtual_display == planck.defaults.TOGGLE_OFF
+        || caps.forced.virtual_display == planck.defaults.TOGGLE_OFF) {
+        fail err(.Unsupported, "privacy mode requires an available Windows virtual display and no pinned output")
+    }
+}
+
+fn virtual_spec(
+    params: HostVideoParams, fp: [u8; 32], scale: f64, primary: bool,
+) -> planck.vdd.DisplaySpec fails { SessionError } {
+    if params.source is .Synth || params.encoder_luid == 0u64
+        || params.width < 2u32 || params.height < 2u32 || params.width % 2u32 != 0u32 || params.height % 2u32 != 0u32
+        || params.fps == 0u32 || params.fps > 65535u32 {
+        fail err(.InvalidArgument, "virtual display needs a live encoder GPU and a valid negotiated mode")
+    }
+    let dpi = if std.f64.is_finite(scale) { std.num.clamp(scale, 1.0, 5.0) } else { 1.0 }
+    planck.vdd.DisplaySpec {
+        width: params.width, height: params.height, refresh_mhz: params.fps * 1000u32,
+        id: planck.vdd.monitor_id(fp[0u64..32u64]), name: "", serial: "",
+        render_adapter: planck.gpu.Luid.new(params.encoder_luid), hdr: params.hdr10,
+        scale_pct: scale_percent(dpi).to_u32(), primary, attach_timeout_ms: 0u64,
+    }
+}
+
+priv fn SessionDisplay.create(
+    mut display: SessionDisplay, spec: planck.vdd.DisplaySpec,
+) needs { planck.vdd.Native, planck.win.Native, std.sys.Clock } fails { planck.vdd.Error } {
+    let driver = planck.vdd.Driver.open()?
+    let attached = try {
+        driver.start_watchdog()?
+        driver.create_display(spec)?
+    }
+    display.driver = .Some(move driver)
+    match move attached {
+        .Ok(vd) => display.output = .Some(move vd)
+        .Err(e) => fail move e
+    }
+}
+
+// A missing virtual driver must never make privacy mode expose the desktop.
+// For automatic mode, only consider the advertised primary on the same GPU.
+fn fallback_output(
+    cfg: HostConfig, caps: planck.defaults.HostCapabilities, params: HostVideoParams, automatic: bool,
+) -> Option<str> {
+    if !automatic || cfg.privacy_mode || cfg.synth || params.source is .Synth || caps.os != "windows"
+        || !planck.defaults.is_auto(cfg.policy.virtual_display) || !planck.defaults.is_auto(caps.forced.virtual_display)
+        || !planck.defaults.is_auto(cfg.policy.display) || !planck.defaults.is_auto(caps.forced.display)
+        || params.encoder_luid == 0u64 || !cfg.display.is_empty() || !caps.pinned_display.is_empty() {
+        return .None
+    }
+    let id: Option<str> = .None
+    for d in caps.displays {
+        if !d.primary { continue }
+        if id.is_some() || d.adapter != params.encoder_luid || d.id.is_empty() { return .None }
+        id = .Some(d.id.clone())
+    }
+    move id
+}
+
+fn SessionDisplay.open_video(
+    mut display: SessionDisplay, cfg: HostConfig, caps: planck.defaults.HostCapabilities,
+    params: HostVideoParams, scale: f64, automatic: bool, trace: str, mut active: Option<planck.defaults.ResolvedProfile>,
+    mut sess: planck.transport.Session,
+) -> HostVideoPipeline needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll,
+    planck.quic_mtls.Native, planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} fails { SessionError } {
+    if params.source is .Synth { return HostVideoPipeline.open_synth(params, trace)? }
+    if !(active is .Some(p) && p.virtual_display) {
+        if cfg.privacy_mode { fail err(.Capture, "privacy mode cannot capture a physical display") }
+        return HostVideoPipeline.open(params, trace)?
+    }
+    if !planck.capture_win.is_windows() || caps.os != "windows" || !caps.vdd.available {
+        fail err(.Unsupported, "virtual display driver unavailable")
+    }
+    let spec = virtual_spec(params, sess.peer_fingerprint, scale, cfg.vdd_primary)?
+    let _ = select_win_amf_adapter(params)?
+    if (try display.create(spec)) is .Err(e) {
+        display.close()?
+        let .Some(id) = fallback_output(cfg, caps, params, automatic) else { fail err(.Capture, e.detail.clone()) }
+        let .Some(current) = active else { fail err(.Capture, e.detail.clone()) }
+        // Re-resolve and publish the physical mode before sending its first
+        // frame. The client must stop advertising virtual-display resizes.
+        let p = display_profile(cfg, caps, id, params, sess, current, .None)?
+        p.warnings.push("Virtual display unavailable. Streaming the primary output instead.")
+        let json = std.bytes.of_str(std.json.encode(p))
+        let wire = planck.transport.session_config_from_profile(p, sess.config)
+        if json.len() > planck.wire.MAX_CAPS_JSON || wire.codec != sess.config.codec {
+            fail err(.Capture, "incompatible physical display fallback")
+        }
+        let next = resolve_video_params(cfg, wire, .Some(p.clone()), false)
+        let video = HostVideoPipeline.open(next, trace)?
+        if video.params != next {
+            video.close()
+            fail err(.Capture, "physical display opened with different settings")
+        }
+        let parity = planck.transport.ParityProfile.from_defaults(p.fec)
+        let _ = sess.set_stream(wire, json, p.max_bitrate_kbps, parity, .None) catch {
+            te => { video.close(); fail err_from_transport(te) }
+        }
+        active = .Some(move p)
+        return move video
+    }
+    display.check_watchdog()?
+    let .Some(output) = display.output else { fail err(.Capture, "no session display") }
+    if cfg.privacy_mode {
+        if output.render_adapter != spec.render_adapter || output.id != spec.id {
+            fail err(.Capture, "cannot isolate an unverified virtual display")
+        }
+        let guard = output.isolate() catch { e => fail err(.Capture, e.detail.clone()) }
+        display.isolation = .Some(move guard)
+    }
+    open_virtual_video(output, params, trace, cfg.privacy_mode)?
+}

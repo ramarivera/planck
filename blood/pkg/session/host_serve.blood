@@ -54,6 +54,7 @@ priv fn Host.make_hooks(h: Host) -> HostServerHooks {
         pin_limiter: h.pin_limiter.duplicate(),
         host_caps: h.capabilities.clone(),
         policy_only: h.cfg.policy.clone(),
+        privacy_mode: h.cfg.privacy_mode,
         no_audio: h.cfg.no_audio,
         forced_codec: h.cfg.codec,
         forced_chroma: h.cfg.chroma,
@@ -327,6 +328,12 @@ priv fn Host.stream_video(
             break
         }
         if h.cfg.max_duration_ms > 0u64 && now_ns - start_ns >= h.cfg.max_duration_ms * 1_000_000u64 {
+            break
+        }
+
+        if (try display.check_watchdog()) is .Err(e) {
+            close_reason = e.detail.clone()
+            stream_error = .Some(move e)
             break
         }
 
@@ -629,39 +636,37 @@ pub fn Host.accept_and_serve_one_observed(
     let force_synth = hooks.calibrate_mode is .Video
     let vparams = h.build_video_params(sess, hooks, force_synth)
     let trace_path = if hooks.calibrate_mode is .None { h.cfg.trace_host_path.clone() } else { "" }
-    let video = if force_synth || h.cfg.synth {
-        HostVideoPipeline.open_synth(vparams, trace_path) catch {
-            e => {
-                sess.close(.ProtocolError, e.detail)
-                h.clipboard.disconnected()
-                SessionObserver.on_session_end(client_name, client_fp, true)
-                fail move e
-            }
-        }
-    } else {
-        HostVideoPipeline.open(vparams, trace_path) catch {
-            e => {
-                sess.close(.ProtocolError, e.detail)
-                h.clipboard.disconnected()
-                SessionObserver.on_session_end(client_name, client_fp, true)
-                fail move e
-            }
+    let display = SessionDisplay {}
+    let active = hooks.resolved_profile.clone()
+    let video = display.open_video(
+        h.cfg, h.capabilities, vparams, hooks.viewer_scale, hooks.automatic_display, trace_path, mut active, mut sess,
+    ) catch {
+        e => {
+            let removed = try display.close()
+            sess.close(.ProtocolError, e.detail)
+            h.clipboard.disconnected()
+            SessionObserver.on_session_end(client_name, client_fp, true)
+            if removed is .Err(cleanup) { fail cleanup.clone() }
+            fail move e
         }
     }
     let muted = mute_for_stream(h.cfg.mute_speakers && !force_synth) catch {
         e => {
             video.close()
+            let removed = try display.close()
             sess.close(.ProtocolError, e.detail)
             h.clipboard.disconnected()
             SessionObserver.on_session_end(client_name, client_fp, true)
+            if removed is .Err(cleanup) { fail cleanup.clone() }
             fail move e
         }
     }
-    let display = SessionDisplay {}
-    let res = try h.run_accepted_session(move sess, move video, hooks.calibrate_mode, hooks.resolved_profile, mut display)
+    let res = try h.run_accepted_session(move sess, move video, hooks.calibrate_mode, active, mut display)
+    let removed = try display.close()
     let restore = try muted.restore()
     let ended_by_host = StopFlag.is_stopped() || KickFlag.is_kicked()
     SessionObserver.on_session_end(client_name, client_fp, ended_by_host)
+    if removed is .Err(e) { fail e.clone() }
     if restore is .Err(e) { fail e.clone() }
     match move res {
         .Ok(st) => st

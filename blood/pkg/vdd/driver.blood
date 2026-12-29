@@ -134,73 +134,10 @@ pub fn display_names() -> Map<str, str> needs { Native } fails { Error } {
     out
 }
 
-/// Saved display layout returned by `isolate_display` for restoring privacy mode.
-pub struct IsolationGuard {
-    pub active: bool,
-    priv saved: DisplayConfig,
-}
-
-/// Privacy mode: hides every active display except `gdi_name`, placing it at `(0, 0)`.
-/// Call `guard.restore()` to reinstate the previous layout.
-pub fn isolate_display(gdi_name: str) -> IsolationGuard needs { Native } fails { Error } {
-    if !is_windows() {
-        fail Error {
-            kind: .PrivacyUnsupported,
-            code: 0u32,
-            detail: "vdd: privacy mode needs a virtual display, which needs Windows",
-        }
-    }
-    let saved = query_active_config()?
-    let want_lower = gdi_name.lower()
-    let keep: Option<u64> = .None
-    for i in 0u64..saved.paths.len() {
-        let src = saved.paths[i].source
-        let name_opt: Option<str> = try { .Some(query_source_gdi_name(src.adapter_id, src.id)?) } catch {
-            Error { .. } => .None
-        }
-        if name_opt is .Some(name) {
-            if !name.is_empty() && name.lower() == want_lower {
-                keep = .Some(i)
-            }
-        }
-    }
-    let keep_idx = match keep {
-        .Some(idx) => idx
-        .None => fail Error {
-            kind: .NotFound,
-            code: 0u32,
-            detail: "vdd: privacy: $gdi_name is not on the desktop",
-        }
-    }
-    if saved.paths.len() == 1u64 {
-        return IsolationGuard { active: false, saved: move saved }
-    }
-    let solo = solo_config(saved, keep_idx)
-    apply_display_config(solo, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)?
-    IsolationGuard { active: true, saved: move saved }
-}
-
-/// Restores the display layout captured prior to `isolate_display`.
-pub fn IsolationGuard.restore(mut g: IsolationGuard) needs { Native } fails { Error } {
-    if !g.active {
-        return
-    }
-    g.active = false
-    let ok = try {
-        apply_display_config(g.saved, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)?
-        true
-    } catch {
-        Error { .. } => false
-    }
-    if !ok {
-        let empty = DisplayConfig { paths: [], modes: [] }
-        apply_display_config(empty, SDC_APPLY | SDC_USE_DATABASE_CURRENT)?
-    }
-}
-
 /// Open SudoVDA driver handle and tracked virtual displays.
 pub struct Driver {
     priv handle: u64,
+    priv timer: u64 = 0u64,
     pub watchdog: WatchdogState,
     priv closed: bool,
     priv tracked: Map<planck.win.Guid, bool>,
@@ -288,6 +225,26 @@ pub fn Driver.ping_once(mut d: Driver) -> bool needs { Native } fails { Error } 
     ok
 }
 
+/// Use a session-owned Windows timer when the caller can block in capture
+/// or monitor attachment. CLI callers may still drive ping_once themselves.
+pub fn Driver.start_watchdog(mut d: Driver) needs { Native } fails { Error } {
+    if d.closed { fail Error { kind: .Closed, code: 0u32, detail: "vdd: driver closed" } }
+    if d.timer != 0u64 { return }
+    let winerr = 0u32
+    let token = 0u64
+    let rc = Native.watch_start(d.handle, d.watchdog.ping_interval_ms.to_u32(), PING_FAILURES_BROKEN, mut token, mut winerr)
+    check_rc(rc, winerr, "start watchdog")?
+    d.timer = token
+}
+
+pub fn Driver.check_watchdog(d: Driver) needs { Native } fails { Error } {
+    if d.timer == 0u64 { return }
+    let code = Native.watch_error(d.timer)
+    if code != 0u32 {
+        fail Error { kind: .OsError, code, detail: "vdd: driver stopped answering pings (winerr=$code)" }
+    }
+}
+
 /// Sets the global SudoVDA render adapter LUID (`IOCTL_SET_RENDER_ADAPTER`).
 pub fn Driver.set_render_adapter(d: Driver, luid: planck.gpu.Luid) needs { Native } fails { Error } {
     if d.closed {
@@ -365,6 +322,17 @@ pub fn Driver.resize_display(
     w: u32,
     h: u32,
 ) needs { Native, planck.win.Native, std.sys.Clock } fails { Error } {
+    d.resize_owned(mut vd, w, h, false)?
+}
+
+/// An isolated display must stay attached until the privacy guard restores its layout.
+pub fn Driver.resize_owned(
+    mut d: Driver, mut vd: VirtualDisplay, w: u32, h: u32, isolated: bool,
+) needs { Native, planck.win.Native, std.sys.Clock } fails { Error } {
+    if d.closed { fail Error { kind: .Closed, code: 0u32, detail: "vdd: driver closed" } }
+    if !d.tracked.contains(vd.id) {
+        fail Error { kind: .NotFound, code: 0u32, detail: "vdd: display not owned by this driver" }
+    }
     let next_spec = DisplaySpec {
         width: w,
         height: h,
@@ -381,22 +349,17 @@ pub fn Driver.resize_display(
     if w == vd.width && h == vd.height {
         return
     }
-    let in_place = try {
-        set_gdi_mode(vd.gdi_name, w, h, next_spec.refresh_mhz)?
-        true
-    } catch {
-        Error { .. } => false
-    }
-    if in_place {
+    vd.verify(isolated)?
+    let change = try set_gdi_mode(vd.gdi_name, w, h, next_spec.refresh_mhz)
+    if change.is_ok() {
+        vd.verify(isolated)?
         vd.width = w
         vd.height = h
         vd.spec = move next_spec
         apply_scale_best_effort(mut vd)
         return
     }
-    if d.closed {
-        fail Error { kind: .Closed, code: 0u32, detail: "vdd: driver closed" }
-    }
+    if isolated && change is .Err(e) { fail e.clone() }
     d.remove(vd.id)?
     let created = d.create_display(next_spec)?
     vd = move created
@@ -411,8 +374,8 @@ pub fn Driver.remove(mut d: Driver, id: planck.win.Guid) needs { Native } fails 
     id.encode_le(mut guid_buf)
     let winerr: u32 = 0u32
     let rc = Native.remove(d.handle, guid_buf.view_of(), mut winerr)
-    let _ = d.tracked.remove(id)
     check_rc(rc, winerr, "remove")?
+    let _ = d.tracked.remove(id)
 }
 
 /// Removes every tracked display and closes the SudoVDA handle.
@@ -437,6 +400,10 @@ pub fn Driver.close(mut d: Driver) needs { Native } fails { Error } {
                 false
             }
         }
+    }
+    if d.timer != 0u64 {
+        Native.watch_stop(d.timer)
+        d.timer = 0u64
     }
     d.closed = true
     let _ = Native.close_device(d.handle)
@@ -485,6 +452,7 @@ priv fn attach_virtual_display(
     let grace_ns = std.sys.Clock.now() + WRONG_ADAPTER_GRACE_MS * 1000000u64
     let until_ns = if grace_ns > deadline_ns { grace_ns } else { deadline_ns }
     match_dxgi_output(mut vd, until_ns)?
+    vd.verify(false)?
     set_gdi_mode(vd.gdi_name, vd.spec.width, vd.spec.height, vd.spec.refresh_mhz)?
     apply_scale_best_effort(mut vd)
     vd.hdr = apply_hdr(tgt.adapter_id, tgt.id, vd.spec.hdr)?
