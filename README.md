@@ -47,7 +47,7 @@ There are four signals: `app.installed` (once per install), `app.launched`, `ses
 
 Planck never sends host or device names, IP addresses, Tailscale addresses or identities, usernames, window titles, screen content, audio, input, clipboard contents, or pairing PINs and keys. TelemetryDeck sees your IP address, as any server does, and its [privacy FAQ](https://telemetrydeck.com/docs/guides/privacy-faq/) says it never stores IP addresses.
 
-A build from source sends nothing: only the release builds carry a TelemetryDeck App ID. A source build given one with `PLANCK_TELEMETRY_APP_ID` marks its signals as test signals. `planck-client -headless` never sends telemetry.
+A build from source sends nothing: only the release builds carry a TelemetryDeck App ID. A source build given one with `PLANCK_TELEMETRY_APP_ID` marks its signals as test signals. `planck-client -headless` never sends telemetry. The Blood programs have no telemetry sender yet, so they send nothing in any build.
 
 ## Experimental drivers (not installed)
 
@@ -76,6 +76,13 @@ The release packages are built by these scripts, which [docs/releasing.md](docs/
 | `scripts\bundle-windows.ps1 -Installer` | the Windows zip, EXE and MSI (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) and WiX 5; see [releasing](docs/releasing.md)) |
 | `scripts/bundle-linux.sh` | the Linux tarballs |
 
+The Blood port has its own scripts. They need the Blood version in `workspace.blood` and write to `dist/blood/`; [releasing](docs/releasing.md#build-the-blood-release-files) has the details:
+
+| Script | Output in `dist/blood/` |
+|---|---|
+| `scripts/release-blood-macos.sh --skip-sign` | `planck-<version>-macos-arm64.dmg`, unsigned (Apple silicon only) |
+| `scripts/bundle-blood-linux.sh` | the Linux tarball for this machine's architecture |
+
 The `cmd/spike-*` and `cmd/planck-spike2` programs are Phase 0 experiments, and `cmd/planck-trace` and `cmd/planck-vdd` are developer tools. None of them ship.
 
 ## Local development install
@@ -88,6 +95,8 @@ make install-no-launch    # same, without launching
 ```
 
 On macOS the app is built and signed by `scripts/bundle-macos.sh` into a temporary folder, verified, then swapped into place. A running copy in the destination is stopped first. Pick the signing identity with `--identity "Developer ID Application: …"`, `PLANCK_SIGN_IDENTITY`, or a git-ignored `.env.local` in the repo root containing `PLANCK_SIGN_IDENTITY="…"`; `--adhoc` signs ad hoc. With none of these, a single Developer ID Application identity in your keychain is used, several are an error, and none means an ad hoc signature. `scripts/install-macos.sh --help` lists `--arch` and `--dest`.
+
+To install the Blood build instead, run `scripts/install-blood-macos.sh` or `scripts/install-blood-linux.sh`. They take the same options and install the same names in the same places, so one replaces the other.
 
 On Windows (PowerShell):
 
