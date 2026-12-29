@@ -132,3 +132,7 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
     grab.x = grab.y = 0;
     return 1;
 }
+
+// X11 and Wayland deliver their physical keys in the toolkit event batch.
+int32_t planck_gui_keys_enable(int32_t enable) { (void)enable; return 1; }
+int32_t planck_gui_keys_read(uint64_t through, uint32_t *code) { (void)through; (void)code; return 0; }

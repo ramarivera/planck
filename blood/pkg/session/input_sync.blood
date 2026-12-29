@@ -1,0 +1,123 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+// UDP deduplication allows reordering. A release must supersede an older
+// press of the same control, without discarding unrelated keys in flight.
+@derive(Copy)
+struct InputStamp {
+    set: bool = false,
+    seq: u32 = 0u32,
+}
+
+fn InputStamp.newer(st: InputStamp, seq: u32) -> bool {
+    !st.set || seq.wrapping_sub(st.seq).to_i32() > 0i32
+}
+
+fn InputStamp.advance(mut st: InputStamp, seq: u32) -> bool {
+    if !st.newer(seq) { return false }
+    st.set = true
+    st.seq = seq
+    true
+}
+
+struct InputOrder {
+    enabled: bool = false,
+    barrier: InputStamp = InputStamp {},
+    keys: [InputStamp; 256] = [InputStamp {}; 256],
+    buttons: [InputStamp; 6] = [InputStamp {}; 6],
+}
+
+fn InputOrder.accept(mut o: InputOrder, seq: u32, ev: planck.input.Event) -> bool {
+    if !o.enabled { return true }
+    match ev.kind {
+        .Key => ev.key.usage > 0u16 && ev.key.usage < 256u16 && o.keys[ev.key.usage.to_u64()].advance(seq)
+        .MouseButton => ev.button.button.is_valid() && o.buttons[ev.button.button.to_u8().to_u64()].advance(seq)
+        _ => o.barrier.newer(seq)
+    }
+}
+
+fn HostSessionEvents.reconcile_input(mut h: HostSessionEvents, state: planck.wire.InputState) {
+    if !h.forward_input || !h.order.enabled || !h.order.barrier.advance(state.seq) { return }
+
+    // One pump can dispatch both channels before the device is flushed.
+    // Project queued edges without marking them as successfully injected.
+    let projected = h.held.clone()
+    for ev in h.pending_input { projected.note(ev) }
+    for i in 1u64..6u64 {
+        let button = planck.input.Button.from_u8(i.to_u8())
+        let pressed = (state.buttons & (1u8 << i.to_u8())) != 0u8
+        if h.order.buttons[i].advance(state.seq) && projected.button_down(button) != pressed {
+            h.pending_input.push(planck.input.Event {
+                kind: .MouseButton, button: planck.input.MouseButton { button, pressed },
+            })
+        }
+    }
+
+    let keys = [false; 256]
+    for key in state.keys {
+        if key > 0u16 && key < 256u16 { keys[key.to_u64()] = true }
+    }
+    // Release ordinary keys before modifiers. Press modifiers before keys.
+    for pass in 0u64..2u64 {
+        for i in 1u64..256u64 {
+            let usage = i.to_u16()
+            let modifier = usage >= planck.input.KEY_LEFT_CONTROL && usage <= planck.input.KEY_RIGHT_GUI
+            if (modifier == keys[i]) != (pass == 0u64) || !h.order.keys[i].advance(state.seq)
+                || projected.key_down(usage) == keys[i] { continue }
+            let ev = planck.input.Event {
+                kind: .Key, key: planck.input.KeyEvent { usage, pressed: keys[i] },
+            }
+            projected.note(ev)
+            ev.key.modifiers = projected.modifiers()
+            h.pending_input.push(ev)
+        }
+    }
+    for slot in 0u8..4u8 {
+        if (state.detached & (1u16 << slot.to_u16())) != 0u16 {
+            h.queue_gamepad(planck.wire.Input { kind: .Gamepad, pad: slot, seq: state.seq })
+        }
+    }
+}
+
+struct InputSync {
+    held: planck.input.Held = planck.input.Held.new(),
+    due_ns: u64 = 0u64,
+}
+
+fn InputSync.note(mut s: InputSync, ev: planck.input.Event, now: u64) {
+    if !(ev.kind is .Key | .MouseButton) { return }
+    s.held.note(ev)
+    // Give short taps a head start on the reliable stream, as in Go.
+    let release = if ev.kind is .Key { !ev.key.pressed } else { !ev.button.pressed }
+    let due = now + if release { 12_000_000u64 } else { 150_000_000u64 }
+    if s.due_ns == 0u64 || due < s.due_ns { s.due_ns = due }
+}
+
+fn InputSync.snapshot(s: InputSync) -> planck.wire.InputState {
+    let state = planck.wire.InputState {}
+    for usage in 1u16..256u16 {
+        if s.held.key_down(usage) { state.keys.push(usage) }
+    }
+    for i in 1u8..6u8 {
+        if s.held.button_down(planck.input.Button.from_u8(i)) { state.buttons |= 1u8 << i }
+    }
+    state
+}
+
+fn InputSync.flush(mut s: InputSync, mut sess: planck.transport.Session, now: u64, force: bool) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native,
+} fails { SessionError } {
+    if !force && (s.due_ns == 0u64 || now < s.due_ns) { return }
+    if !sess.negotiated_feature(planck.wire.FEATURE_INPUT_SYNC) { s.due_ns = 0u64; return }
+    let state = s.snapshot()
+    let held = !state.keys.is_empty() || state.buttons != 0u8
+    sess.send_input_state(move state) catch { e => fail err_from_transport(e) }
+    s.due_ns = if held { now + 150_000_000u64 } else { 0u64 }
+}
+
+/// Flush the current held state before handing focus back to local controls.
+pub fn Client.sync_input(mut c: Client) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+} fails { SessionError } {
+    c.input_sync.flush(mut c.session, planck.transport_core.mono_ns(), true)?
+}

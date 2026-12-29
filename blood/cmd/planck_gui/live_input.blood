@@ -12,6 +12,7 @@ struct StreamInput {
     physical_mods: u8 = 0u8,
     held: planck.input.Held = planck.input.Held.new(),
     pending: Vec<planck.input.Event> = [],
+    barriers: Vec<u64> = [],
     pointer: Option<(f32, f32)> = .None,
     remainder_x: f32 = 0.0,
     remainder_y: f32 = 0.0,
@@ -37,18 +38,31 @@ fn StreamInput.pause(mut s: StreamInput) {
     s.wheel_x = 0i64
     s.wheel_y = 0i64
     for ev in s.held.release() { s.pending.push(if s.swap { planck.input.swap_cmd_ctrl(ev) } else { ev }) }
+    s.barriers.push(s.pending.len())
 }
 
 fn StreamInput.send(mut s: StreamInput, mut slot: Option<planck.session.Client>) -> bool needs {
     std.sys.Net, planck.transport_core.Native, std.sys.Fs, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native,
     planck.gamepad.EvdevSys, planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
 } {
-    if s.pending.is_empty() { return true }
-    let .Some(client) = slot.take() else { s.pending.clear(); return false }
+    if s.pending.is_empty() && s.barriers.is_empty() { return true }
+    let .Some(client) = slot.take() else { s.pending.clear(); s.barriers.clear(); return false }
     let ok = true
-    for ev in s.pending {
-        if (try client.send_input(ev)).is_err() { ok = false }
+    let at = 0u64
+    // A blur and refocus can share one poll. Send the empty snapshot
+    // before any new presses in that same batch.
+    for boundary in s.barriers {
+        while at < boundary {
+            if (try client.send_input(s.pending[at])).is_err() { ok = false }
+            at += 1u64
+        }
+        if (try client.sync_input()).is_err() { ok = false }
     }
+    while at < s.pending.len() {
+        if (try client.send_input(s.pending[at])).is_err() { ok = false }
+        at += 1u64
+    }
+    s.barriers.clear()
     s.pending.clear()
     close_video(std.mem.replace(mut slot, .Some(move client)))
     ok
@@ -69,6 +83,9 @@ fn StreamInput.key(mut s: StreamInput, usage: u16, pressed: bool, settings: plan
         let primary = if s.mac { meta } else { ctrl }
         if primary && alt && !shift && (usage == planck.input.KEY_P || usage == planck.input.KEY_M ||
             usage == planck.input.KEY_F || usage == planck.input.KEY_G || usage == planck.input.KEY_H) { return }
+        if s.mac && meta && (usage == planck.input.KEY_Q || usage == planck.input.KEY_W ||
+            usage == planck.input.KEY_M || (ctrl && usage == planck.input.KEY_F)) { return }
+        if s.windows && alt && usage == planck.input.KEY_F4 { return }
         if !s.mac && ((ctrl && usage == planck.input.KEY_Q) || (mods == 0u8 && usage == planck.input.KEY_F11)) { return }
         let remote_meta = if s.swap {
             usage == planck.input.KEY_LEFT_CONTROL || usage == planck.input.KEY_RIGHT_CONTROL
@@ -89,67 +106,57 @@ fn StreamInput.key(mut s: StreamInput, usage: u16, pressed: bool, settings: plan
     s.pending.push(if s.swap { planck.input.swap_cmd_ctrl(ev) } else { ev })
 }
 
-// Blood 0.0.22 sends text scalars for printable keys on macOS and Windows.
-fn scalar_usage(code: i32) -> Option<u16> {
-    match code {
-        ui.engine.HOST_KEY_ENTER => return .Some(planck.input.KEY_ENTER)
-        ui.engine.HOST_KEY_TAB => return .Some(planck.input.KEY_TAB)
-        ui.engine.HOST_KEY_ESCAPE => return .Some(planck.input.KEY_ESCAPE)
-        ui.engine.HOST_KEY_SPACE => return .Some(planck.input.KEY_SPACE)
-        ui.engine.HOST_KEY_BACKSPACE => return .Some(planck.input.KEY_BACKSPACE)
-        ui.engine.HOST_KEY_UP => return .Some(planck.input.KEY_UP)
-        ui.engine.HOST_KEY_DOWN => return .Some(planck.input.KEY_DOWN)
-        ui.engine.HOST_KEY_LEFT => return .Some(planck.input.KEY_LEFT)
-        ui.engine.HOST_KEY_RIGHT => return .Some(planck.input.KEY_RIGHT)
-        ui.engine.HOST_KEY_DELETE => return .Some(planck.input.KEY_DELETE)
-        ui.engine.HOST_KEY_HOME => return .Some(planck.input.KEY_HOME)
-        ui.engine.HOST_KEY_END => return .Some(planck.input.KEY_END)
-        ui.engine.HOST_KEY_PAGE_UP => return .Some(planck.input.KEY_PAGE_UP)
-        ui.engine.HOST_KEY_PAGE_DOWN => return .Some(planck.input.KEY_PAGE_DOWN)
-        _ => {}
-    }
-    if code >= ui.engine.HOST_KEY_F1 && code <= ui.engine.HOST_KEY_F12 {
-        return .Some(planck.input.KEY_F1 + (code - ui.engine.HOST_KEY_F1).to_u16())
-    }
-    if code < 33 || code > 126 { return .None }
-    let shifted = "!@#$%^&*()_+{}|:\"~<>?"
-    let base = "1234567890-=[]\\;'`,./"
-    for i in 0u64..shifted.len() {
-        if shifted.byte(i) == code.to_u8() { return planck.input.key_by_name(base[i..i+1u64]) }
-    }
-    let name = std.text.from_utf8([code.to_u8()]) ?? ""
-    planck.input.key_by_name(name)
-}
-
 fn StreamInput.keyboard(mut s: StreamInput, ev: ui.engine.HostEvent, settings: planck.ui_app.ClientSettings) {
+    // The local UI still consumes text and shortcuts in its own layout.
+    if s.mac || s.windows { return }
     let up = ev.kind == ui.engine.EV_KEY_UP
-    if !s.mac && !s.windows {
-        // The Linux build adds a physical key transition (a = 0, b = evdev
-        // code) before the ordinary UI shortcut/text event. Ignore the latter.
-        if (up || ev.kind == ui.engine.EV_KEY) && ev.a == 0 && ev.b > 0 && ev.b <= 65535 &&
-            planck.input.hid_from_evdev(ev.b.to_u16()) is .Some(usage) {
-            s.key(usage, !up, settings)
-        }
-        return
+    if (up || ev.kind == ui.engine.EV_KEY) && ev.a == 0 && ev.b > 0 && ev.b <= 65535 &&
+        planck.input.hid_from_evdev(ev.b.to_u16()) is .Some(usage) {
+        s.key(usage, !up, settings)
     }
-    if ev.kind == ui.engine.EV_MODS {
-        for i in 0u16..4u16 {
-            let bit = if s.mac && i == 0u16 { 3u16 } else if s.mac && i == 3u16 { 0u16 } else { i }
-            s.key(planck.input.KEY_LEFT_CONTROL + i, (ev.mods & (1u32 << bit.to_u32())) != 0u32, settings)
-        }
-        return
-    }
-    if (ev.mods & ui.engine.MOD_REPEAT) != 0u32 { return }
-    let code = if ev.kind == ui.engine.EV_TEXT { ev.b } else { ev.a }
-    if scalar_usage(code) is .Some(usage) { s.key(usage, !up, settings) }
 }
 
-// The Windows UI omits WM_KEYUP. Query only the GUI thread's already
-// forwarded keys after it has consumed the current batch of window messages.
-fn StreamInput.windows_releases(mut s: StreamInput, settings: planck.ui_app.ClientSettings) needs { planck.win_io.Native } {
-    if !s.windows || !s.active || !s.held.any_key_down() { return }
-    for usage in 1u16..planck.input.KEY_LEFT_CONTROL {
-        if s.held.key_down(usage) && !planck.win_io.window_key_down(usage) { s.key(usage, false, settings) }
+fn physical_usage(mac: bool, code: u32) -> Option<u16> {
+    if mac { return planck.input.hid_from_mac((code & 65535u32).to_u16()) }
+    let scan = (code & 255u32).to_u8()
+    let extended = (code & 256u32) != 0u32
+    let vk = ((code >> 16u32) & 255u32).to_u16()
+    if scan == 0u8 || vk == 0x13u16 { return planck.input.hid_from_windows(vk, extended) }
+    for k in planck.input.WIN_KEYS {
+        if k.scan == scan && k.extended == extended { return .Some(k.usage) }
+    }
+    .None
+}
+
+fn StreamInput.physical_key(mut s: StreamInput, code: u32, settings: planck.ui_app.ClientSettings) {
+    if physical_usage(s.mac, code) is .Some(usage) {
+        s.key(usage, (code & 0x80000000u32) == 0u32, settings)
+    }
+}
+
+fn StreamInput.update_swap(mut s: StreamInput, app: LiveApp) {
+    if s.held.any_key_down() { return }
+    s.swap = false
+    if app.ui.client_settings.swap_cmd_ctrl {
+        for host in app.backend.hosts {
+            if host.id == app.backend.video_host_id {
+                s.swap = planck.input.swaps_cmd_ctrl(if s.mac { "darwin" } else if s.windows { "windows" } else { "linux" }, host.os)
+                break
+            }
+        }
+    }
+}
+
+fn StreamInput.drain_keys(mut s: StreamInput, app: LiveApp, through: u64) needs { NativePointer } {
+    let code = 0u32
+    loop {
+        let n = NativePointer.keys_read(through, mut code)
+        if n == 0 { return }
+        if n < 0 { s.pause(); return }
+        if !s.focused || !accepts_input(app) || !s.barriers.is_empty() { continue }
+        s.active = true
+        s.update_swap(app)
+        s.physical_key(code, app.ui.client_settings)
     }
 }
 
@@ -233,17 +240,7 @@ fn StreamInput.route(mut s: StreamInput, ev: ui.engine.HostEvent, scene: ui.Scen
     }
     // Remap only outgoing events. Local shortcuts and holds use the physical
     // keys, and releases must use the same mapping as the press.
-    if !s.held.any_key_down() && (ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_MODS || ev.kind == ui.engine.EV_TEXT) {
-        s.swap = false
-        if app.ui.client_settings.swap_cmd_ctrl {
-            for host in app.backend.hosts {
-                if host.id == app.backend.video_host_id {
-                    s.swap = planck.input.swaps_cmd_ctrl(if s.mac { "darwin" } else if s.windows { "windows" } else { "linux" }, host.os)
-                    break
-                }
-            }
-        }
-    }
+    if ev.kind == ui.engine.EV_KEY { s.update_swap(app) }
     s.active = true
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_MODS {
         s.keyboard(ev, app.ui.client_settings)
