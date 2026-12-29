@@ -108,15 +108,17 @@ static int32_t inhibit_x11(LinuxShell *s) {
     return SYS_ON;
 }
 
-// The focus moves away from a grabbing window without the usual notice, and the
-// grab would go on. GTK, and so Go's viewer, lets go of it there too.
-static void inhibit_x11_event(LinuxShell *s, const xcb_generic_event_t *ev) {
-    if (s != inhibit.owner || !inhibit.grabbed || (ev->response_type & 0x7Fu) != XCB_FOCUS_OUT) return;
-    const xcb_focus_out_event_t *f = (const xcb_focus_out_event_t *)ev;
+// A window manager's Alt+Tab moves the focus while it holds the keyboard, and a
+// click can while we do. The toolkit skips that notice, so without this the
+// viewer would keep our grab, and any key or button the host still holds.
+static void focus_x11_event(LinuxShell *s, const xcb_generic_event_t *ev) {
+    uint8_t type = ev->response_type & 0x7Fu;
+    if (s->no_key || (type != XCB_FOCUS_OUT && type != XCB_FOCUS_IN)) return;
+    const xcb_focus_in_event_t *f = (const xcb_focus_in_event_t *)ev;
     if (f->event != s->xwin || f->mode != XCB_NOTIFY_MODE_WHILE_GRABBED ||
         f->detail == XCB_NOTIFY_DETAIL_POINTER || f->detail == XCB_NOTIFY_DETAIL_INFERIOR) return;
-    inhibit_end();
-    set_focus(s, false);
+    if (type == XCB_FOCUS_OUT && s == inhibit.owner) inhibit_end();
+    set_focus(s, type == XCB_FOCUS_IN);
 }
 
 int32_t planck_gui_system_keys(uint64_t host, int32_t on) {

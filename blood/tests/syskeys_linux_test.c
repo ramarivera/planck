@@ -121,6 +121,20 @@ static void test_x11(pid_t crashed) {
     assert(alt_tab() == 1);
     assert(planck_gui_system_keys(host, 1) == SYS_OFF);
 
+    // A window manager holding the keyboard moves the focus away and back, as its Alt+Tab does.
+    focus(shell.xwin);
+    (void)our_tabs(NULL);
+    assert(shell.focused);
+    for (int back = 0; back < 2; back++) {
+        free(xcb_grab_keyboard_reply(wm, xcb_grab_keyboard(wm, 0, root, XCB_CURRENT_TIME,
+            XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC), NULL));
+        focus(back ? shell.xwin : theirs);
+        xcb_ungrab_keyboard(wm, XCB_CURRENT_TIME);
+        sync_x(wm);
+        (void)our_tabs(NULL);
+        assert(shell.focused == back);
+    }
+
     // The GUI hangs. A second later the keyboard is the desktop's, until the GUI is back.
     focus(shell.xwin);
     (void)our_tabs(NULL);
@@ -265,7 +279,7 @@ int main(void) {
     sync_x(wm);
     open_shell(display);
     test_x11(crashed);
-    puts("Xvfb system keys passed: Alt+Tab, off, focus loss, crash, hang and back, keyboard taken");
+    puts("Xvfb system keys passed: Alt+Tab, off, focus loss, focus under a grab, crash, hang and back, keyboard taken");
     xcb_connection_t *ours = shell.xcb;
     test_wayland(true);
     test_wayland(false);

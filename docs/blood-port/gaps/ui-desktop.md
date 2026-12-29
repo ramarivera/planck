@@ -209,6 +209,7 @@ No OS drag-enter, drag-leave, or dropped-file-path event is emitted by `shell_li
 
 - `hotkeys.blood` keeps Go's action names, defaults and refusals, and `client.json` stores the same chords (`Ctrl+Alt+Shift+Super+K`).
 - Stop Hosting and Kick Client are registered with the desktop while hosting. The toolkit does this on macOS and Windows but stubs it on Linux, so `scripts/blood-ui-linux-input.patch` adds X11 key grabs (`hotkeys_linux.h`) and the GlobalShortcuts portal for Wayland (`hotkey_portal_linux.c`).
+- Immersive mode sends Alt+Tab, the Windows key, Cmd+Tab and the like to the host, as `cmd/planck-client/syskeys*.go` does. `syskeys.h` holds the decision that the Windows hook (`syskeys_win.h`) and the macOS event tap (`syskeys_mac.h`) share. Linux (`syskeys_linux.h`) uses the compositor's shortcuts inhibitor on Wayland and a keyboard grab on X11. If the viewer's window loop stops for a second, the keyboard goes back to the desktop.
 - Clipboard copy (`copy_text`) and native desktop operations are routed through `trait UiBackend` so Linux builds can bind XDG portals / `wl-clipboard` / `xclip` without depending on `ui.desktop`.
 
 ---
