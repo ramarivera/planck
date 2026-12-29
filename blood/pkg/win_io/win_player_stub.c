@@ -78,6 +78,26 @@ int32_t planck_winio_player_resize(
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
 
+int32_t planck_winio_player_present_tracked(
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
+    uint64_t frame_id, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
+    (void)frame_id;
+    return planck_winio_player_present_slice(
+        ctx, texture_ptr, subresource_slice, width, height,
+        sync_interval, present_flags, hr_out, err_ptr, err_len);
+}
+
+int32_t planck_winio_player_poll_presentation(
+    void *ctx, uint64_t *frame_id_out, int64_t *refresh_qpc_out,
+    int64_t *qpc_frequency_out) {
+    (void)ctx;
+    if (frame_id_out) *frame_id_out = 0;
+    if (refresh_qpc_out) *refresh_qpc_out = 0;
+    if (qpc_frequency_out) *qpc_frequency_out = 0;
+    return PLANCK_WIN_ERR_UNSUPPORTED;
+}
+
 int32_t planck_winio_player_window_dpi(uint64_t hwnd, uint32_t *dpi_out) {
     (void)hwnd;
     if (dpi_out) {
