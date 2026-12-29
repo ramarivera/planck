@@ -80,6 +80,74 @@ Both directions authenticate via mTLS QUIC + PIN, negotiate `ResolvedProfile` JS
 
 ## Linux to Windows over Tailscale
 
+### Windows HEVC decoder and frame delivery, 2026-12-29
+
+On Zeph, the updated Blood client reduced median decode time by **19.7%**
+with the same Linux host. The median of the three runs' p95 values fell
+by **15.4%**. The full stream still ran behind Go.
+
+#### Same host, two Blood clients
+
+Use the [paired run](blood-port-baseline.md#repeat-the-paired-run) with
+the same release host throughout. Alternate clients in the order old,
+new, new, old, old, new. Both use the same direct Tailscale profile,
+HEVC 1080p60 NV12, one slice, 1,152-byte datagrams, 20,000 kbps start
+and cap, VSync and adaptive parity of 5%, 25% and 30%. The updated client
+reported the AMD Radeon 780M in all three sessions. The earlier client
+didn't identify its adapter.
+
+| Client | Decoded frames in each 12 s run | All frames p50 / p95, ms | Last 600 frames p50 / p95, ms |
+|---|---|---:|---:|
+| Before | 685, 712, 724 | 0.5139 / 0.7056 | 0.5136 / 0.7066 |
+| Updated | 714, 715, 717 | 0.4126 / 0.5971 | 0.4159 / 0.6056 |
+
+For each run, sort the client trace's `decodens` values and take the
+zero-based index `floor(p × (n − 1))`. The table gives the median of each
+percentile across three runs. The last column uses the headless summary's
+rolling window. All 4,267 trace rows matched the client counts, with zero
+errors, lost, partial or dropped frames. This comparison measures the
+combined client changes. It can't attribute the gain to one optimization.
+
+The host executable's SHA-256 starts with `97a3f28074d9`. The two client
+executables start with `9da628ba5b95` and `0ece3a06195e`, respectively.
+
+#### Go and updated Blood on both endpoints
+
+Go `4b022cd` and Blood 0.0.22 release builds ran in the same order, with
+Go first. The Linux hosts captured a private X11 display with moving SMPTE
+bars on arch-cachy and encoded on the Radeon 8060S using VA-API. The
+Windows clients decoded headlessly on Zeph. The following times stop at
+decoder return and exclude presentation. The profiles matched the settings
+above. Blood still reported a wired 1 Gbps link where Go reported unknown
+speed. The Blood host executable's SHA-256 starts with `93e736391de1`.
+
+| Median of three runs | Go | Blood |
+|---|---:|---:|
+| Decoded frames per elapsed second | 60.14 | 58.83 |
+| Video payload, Mbps | 24.39 | 24.07 |
+| Capture through encode p50, ms | 6.24 | 7.38 |
+| Decode p50, ms | 0.352 | 0.431 |
+| Estimated capture through decode p50 / p95, ms | 16.31 / 24.39 | 17.40 / 26.28 |
+| RTT p50, ms | 10.25 | 17.19 |
+| Host encode end to final datagram write p50, ms | 4.81 | 4.80 |
+| Host / client CPU, % of one core | 11.72 / 7.96 | 10.48 / 8.09 |
+| Host peak RSS / client peak working set, MiB | 101.60 / 63.27 | 73.60 / 56.05 |
+| Host ready with temporary in-memory config, ms | 106.60 | 75.37 |
+| Host / client warm `-version` launch, ms | 3.77 / 34.41 | 5.31 / 30.96 |
+| Host / client executable, bytes | 27,698,990 / 39,423,488 | 2,986,792 / 3,884,544 |
+
+Go decoded 723 frames each time. Blood decoded 717, 696 and 706.
+The traces matched all six counts. Neither client reported losses,
+drops, partial frames or sink errors. Both exceeded the requested bitrate.
+
+For adjacent host trace rows, compare the next X11 capture's `present`
+with the current frame's `sendend`. Go began the next capture while the
+previous send was still in progress 246 times out of 2,170 transitions.
+Blood did so zero times out of 2,132. The send interval includes FEC,
+encryption and pacing. It doesn't measure the spacing of individual
+datagrams. RTT and host load also varied, so the runs don't isolate the
+effect of serializing capture and send.
+
 ### Host send intervals with default pacing configured, 2026-12-29
 
 The [paired run](blood-port-baseline.md#repeat-the-paired-run) used Go

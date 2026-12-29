@@ -209,11 +209,13 @@ int32_t planck_udp_send_batch(
     if (count == 0) return PU_OK;
     if (count > PU_UDP_BATCH_MAX) count = PU_UDP_BATCH_MAX;
 
+#if !defined(__linux__)
     size_t total = 0;
     for (size_t i = 0; i < count; i++) {
         if ((size_t)lens[i] > buf_len - total) return PU_ERR_INVALID_ARG;
         total += (size_t)lens[i];
     }
+#endif
 
     struct sockaddr_storage ss;
     pu_socklen_t slen = 0;
@@ -251,23 +253,30 @@ int32_t planck_udp_send_batch(
     struct mmsghdr hdrs[PU_UDP_BATCH_MAX];
     size_t off = 0;
     for (size_t i = 0; i < count; i++) {
+        const size_t len = (size_t)lens[i];
+        if (len > buf_len - off) return PU_ERR_INVALID_ARG;
         iovs[i].iov_base = (void *)(buf + off);
-        iovs[i].iov_len = lens[i];
+        iovs[i].iov_len = len;
         memset(&hdrs[i], 0, sizeof(hdrs[i]));
         hdrs[i].msg_hdr.msg_name = msg_name;
         hdrs[i].msg_hdr.msg_namelen = slen;
         hdrs[i].msg_hdr.msg_iov = &iovs[i];
         hdrs[i].msg_hdr.msg_iovlen = 1;
-        off += lens[i];
+        off += len;
     }
-    int n = sendmmsg(s, hdrs, (unsigned int)count, MSG_DONTWAIT);
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) {
-            return PU_OK;
+
+    /* A positive result consumes exactly that prefix. Never replay it. */
+    while (*sent_out < count) {
+        int n = sendmmsg(s, hdrs + *sent_out,
+                         (unsigned int)(count - *sent_out), MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK ||
+                errno == ENOBUFS || errno == EINTR) return PU_OK;
+            return PU_ERR_IO;
         }
-        return PU_ERR_IO;
+        if (n == 0) break;
+        *sent_out += (size_t)n;
     }
-    *sent_out = (size_t)n;
     return PU_OK;
 #elif defined(_WIN32)
     size_t off = 0;

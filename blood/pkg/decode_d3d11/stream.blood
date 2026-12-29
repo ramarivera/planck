@@ -23,6 +23,16 @@ pub struct AccessUnitInfo {
     pub unit_count: u32,
 }
 
+priv fn require_nonempty(au: [u8]) fails { Error } {
+    if au.len() == 0u64 {
+        fail Error {
+            kind: .Bitstream,
+            hresult: 0u32,
+            detail: "d3d11: empty access unit",
+        }
+    }
+}
+
 /// Validates one access unit before passing it to Media Foundation:
 /// - Rejects empty payloads (`d3d11: empty access unit`)
 /// - For HEVC: scans Annex B NALs, validates any VPS/SPS/PPS headers via
@@ -33,15 +43,12 @@ pub struct AccessUnitInfo {
 ///   Sequence Header via `planck.decode_vt.parse_av1_sequence`, and detects
 ///   8-bit vs 10-bit output.
 pub fn preflight_access_unit(codec: planck.encode.Codec, au: [u8]) -> AccessUnitInfo fails { Error } {
-    if au.len() == 0u64 {
-        fail Error {
-            kind: .Bitstream,
-            hresult: 0u32,
-            detail: "d3d11: empty access unit",
-        }
-    }
+    require_nonempty(au)?
     match codec {
-        .Hevc => preflight_hevc(au)?
+        .Hevc => {
+            let spans = planck.decode_vt.split_annex_b_spans(au)
+            preflight_hevc(au, spans.view_of())?
+        }
         .Av1 => preflight_av1(au)?
         .H264 | .PyroWave => fail Error {
             kind: .Unsupported,
@@ -51,8 +58,10 @@ pub fn preflight_access_unit(codec: planck.encode.Codec, au: [u8]) -> AccessUnit
     }
 }
 
-priv fn preflight_hevc(au: [u8]) -> AccessUnitInfo fails { Error } {
-    let spans = planck.codec_hevc.nal_spans(au)
+priv fn preflight_hevc(
+    au: [u8],
+    spans: [planck.codec_hevc.NalSpan],
+) -> AccessUnitInfo fails { Error } {
     if spans.len() == 0u64 {
         fail Error {
             kind: .Bitstream,
@@ -233,13 +242,36 @@ pub fn HevcRefValidator.new() -> HevcRefValidator {
     }
 }
 
+/// Preflight must succeed before inspection can update parameter sets.
+/// A false result means only the diagnostic was skipped (e.g. mid-stream).
+fn HevcRefValidator.preflight_and_inspect(mut v: HevcRefValidator, au: [u8]) -> bool fails { Error } {
+    require_nonempty(au)?
+    let spans = planck.decode_vt.split_annex_b_spans(au)
+    let _ = preflight_hevc(au, spans.view_of())?
+    try {
+        let _ = v.inspect_spans(au, spans.view_of())?
+        true
+    } catch {
+        Error { .. } => false
+    }
+}
+
 /// Inspects one HEVC Annex B access unit and updates reference-invalidation stats.
 pub fn HevcRefValidator.inspect(
     mut v: HevcRefValidator,
     au: [u8],
 ) -> planck.decode_vt.HevcPictureInfo fails { Error } {
+    let spans = planck.decode_vt.split_annex_b_spans(au)
+    v.inspect_spans(au, spans.view_of())?
+}
+
+priv fn HevcRefValidator.inspect_spans(
+    mut v: HevcRefValidator,
+    au: [u8],
+    spans: [planck.codec_hevc.NalSpan],
+) -> planck.decode_vt.HevcPictureInfo fails { Error } {
     let info = try {
-        v.inner.inspect_au(au)?
+        v.inner.inspect_au_spans(au, spans)?
     } catch {
         planck.decode_vt.Error { detail, .. } => fail Error {
             kind: .Bitstream,
@@ -340,20 +372,15 @@ pub fn SurfacePool.release(mut p: SurfacePool, sample_ref: u64) -> bool {
     if sample_ref == 0u64 {
         return false
     }
-    let kept: Vec<Lease> = Vec.with_capacity(p.active.len())
-    let found = false
-    for lease in p.active {
-        if !found && lease.sample_ref == sample_ref {
-            found = true
-        } else {
-            kept.push(lease)
-        }
-    }
-    if found {
-        p.active = move kept
+    // Keep the storage reserved when the decoder opened, including while
+    // the display still holds older samples.
+    for i in 0u64..p.active.len() {
+        if p.active[i].sample_ref != sample_ref { continue }
+        let _ = p.active.remove(i) catch { NotFound => return false }
         p.total_released += 1u64
+        return true
     }
-    found
+    false
 }
 
 /// Drains all remaining active `sample_ref`s (used on `Decoder.close`).

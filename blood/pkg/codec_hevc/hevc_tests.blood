@@ -169,6 +169,98 @@ test "written slice headers parse back identically" {
             assert h.short_term.used_s0[0u64]
             assert h.num_ref_idx_l0 == 1u32
         }
+
+        // Payload escapes must never contribute to the header offset.
+        let offset = nal.len()
+        while nal.len() < 65536u64 {
+            nal.push(0u8)
+            nal.push(0u8)
+            nal.push(3u8)
+            nal.push(1u8)
+        }
+        let large = parse_slice_header(nal.view_of(), sps_map, pps_map, .None)?
+        assert large.data_offset == offset
+        assert large.epb_in_header == h.epb_in_header
+        assert large.slice_type == h.slice_type
+        assert large.segment_address == h.segment_address
+        assert large.qp_delta == h.qp_delta
+        assert large.poc_lsb == h.poc_lsb
+        assert large.short_term_bits == h.short_term_bits
+        assert large.temporal_mvp == h.temporal_mvp
+    }
+}
+
+test "dependent slice offsets and failures across the raw prefix" {
+    let st = sample_stream()
+    let sps = parse_sps(st.sps().view_of())?
+    let pps = parse_pps(st.pps().view_of())?
+    pps.dependent_slice_segments = true
+    pps.slice_segment_header_extension_present = true
+    pps.entropy_coding_sync = false
+    let sps_map: Map<u32, Sps> = Map.new()
+    let pps_map: Map<u32, Pps> = Map.new()
+    sps_map.insert(0u32, move sps)
+    pps_map.insert(0u32, move pps)
+    let parent = SliceHeader.empty(NAL_TRAIL_R, 0u8)
+    parent.qp_delta = -7i32
+    let prev: Option<SliceHeader> = .Some(move parent)
+
+    // 12 segment bits plus ue(122) and alignment end at raw byte 128.
+    let sizes: [u32; 4] = [8u32, 122u32, 128u32, 256u32]
+    for size in sizes {
+        let w = BitWriter.new()
+        w.flag(false)
+        w.ue(0u32)
+        w.flag(true)
+        w.u(9u32, 5u32)
+        w.ue(size)
+        let end = w.bits + size.to_u64() * 8u64
+        // Three zero bytes at raw indices 6 or 126 force an EPB at 8 or 128.
+        let start = if size == 8u32 { 32u64 } else { 992u64 }
+        while w.bits < end {
+            let bit = w.bits < start || w.bits >= start + 24u64
+            w.flag(bit)
+        }
+        w.trailing()
+        let nal = w.to_nal(NAL_TRAIL_R)
+        let offset = nal.len()
+        if size == 122u32 {
+            assert offset == 128u64
+        }
+        if size == 128u32 {
+            assert nal[126u64] == 0u8 && nal[127u64] == 0u8 && nal[128u64] == 3u8
+        }
+        while nal.len() < 4096u64 {
+            nal.push(0u8)
+            nal.push(0u8)
+            nal.push(3u8)
+        }
+        let raw = nal.view_of()
+        let h = parse_slice_header(raw, sps_map, pps_map, prev)?
+        assert h.dependent && h.segment_address == 5u32
+        assert h.qp_delta == -7i32
+        assert h.data_offset == offset
+        let expected = if size == 122u32 { 0u32 } else { 1u32 }
+        assert h.epb_in_header == expected
+
+        let cut = offset - 1u64
+        let truncated = try {
+            let _ = parse_slice_header(raw[0u64..cut], sps_map, pps_map, prev)?
+            false
+        } catch {
+            Error { kind: .Syntax, detail } => detail == "hevc: slice header missing alignment bit"
+            Error { .. } => false
+        }
+        assert truncated
+
+        let missing_parent = try {
+            let _ = parse_slice_header(raw, sps_map, pps_map, .None)?
+            false
+        } catch {
+            Error { kind: .InvalidState, detail } => detail == "hevc: dependent slice segment without previous independent slice"
+            Error { .. } => false
+        }
+        assert missing_parent
     }
 }
 
@@ -235,5 +327,143 @@ test "parse real 45-frame NVENC clip (hevc_refinv_640x360.bin)" {
             }
         }
         assert pictures == 45u32
+    }
+}
+
+priv fn packed_test_slice(idr: bool, slice_type: u8, address: u32) -> Slice {
+    Slice {
+        idr,
+        slice_type,
+        address,
+        poc_lsb: 0u32,
+        qp_delta: 0i32,
+        sao_luma: true,
+        sao_chroma: true,
+        temporal_mvp: true,
+    }
+}
+
+priv fn check_packed_nal(
+    s: Stream,
+    h: Slice,
+    mut w: BitWriter,
+    mut out: std.bytes.Bytes,
+    want: [u8],
+) {
+    let owned = s.slice_header(h)
+    assert owned.len() == want.len()
+    let off = out.len()
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    s.append_slice_header(h, mut w, mut out)
+    assert out.len() - off == 4u64 + want.len()
+    let got = out.view_of()
+    assert read_u32_be(got, off) == 1u32
+    for i in 0u64..want.len() {
+        assert owned[i] == want[i]
+        assert got[off + 4u64 + i] == want[i]
+    }
+}
+
+test "packed HEVC header reuse preserves Go slice bytes and Annex B boundaries" {
+    let s = sample_stream()
+    let w = BitWriter.new()
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let idr = packed_test_slice(true, SLICE_I, 0u32)
+    let p = packed_test_slice(false, SLICE_P, 0u32)
+    let b = packed_test_slice(false, SLICE_B, 1u32)
+
+    // Go Stream.SliceHeader, 16-bit POC, SAO and temporal MVP enabled.
+    // The sample picture has 510 CTBs, so address 1 occupies nine bits.
+    let want_idr: [u8; 4] = [0x26u8, 0x01u8, 0xafu8, 0xe0u8]
+    let want_p: [u8; 7] = [
+        0x02u8, 0x01u8, 0xd0u8, 0x00u8, 0x01u8, 0x7eu8, 0xf0u8,
+    ]
+    let want_b: [u8; 8] = [
+        0x02u8, 0x01u8, 0x40u8, 0x30u8, 0x00u8, 0x02u8, 0xfcu8, 0xf8u8,
+    ]
+    check_packed_nal(s, idr, mut w, mut out, want_idr)
+    assert out.len() == 8u64
+    check_packed_nal(s, p, mut w, mut out, want_p)
+    assert out.len() == 19u64
+    check_packed_nal(s, b, mut w, mut out, want_b)
+    assert out.len() == 31u64
+
+    // A later append must leave both earlier NALs intact.
+    let all = out.view_of()
+    assert read_u32_be(all, 0u64) == 1u32
+    assert read_u32_be(all, 8u64) == 1u32
+    assert read_u32_be(all, 19u64) == 1u32
+    for i in 0u64..want_idr.len() {
+        assert all[4u64 + i] == want_idr[i]
+    }
+    for i in 0u64..want_p.len() {
+        assert all[12u64 + i] == want_p[i]
+    }
+
+    // Reuse both allocations for a shorter header in the next picture.
+    out.clear()
+    check_packed_nal(s, idr, mut w, mut out, want_idr)
+    assert out.len() == 8u64
+}
+
+test "packed HEVC multiple slices retain addresses and optional syntax" {
+    let s = sample_stream()
+    let w = BitWriter.new()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let addresses: [u32; 4] = [0u32, 30u32, 240u32, 509u32]
+    let types: [u8; 3] = [SLICE_I, SLICE_P, SLICE_B]
+    for enabled in 0u32..2u32 {
+        s.sao = enabled == 1u32
+        s.temporal_mvp = enabled == 1u32
+        s.loop_filter_across_slices = enabled == 1u32
+        for kind in types {
+            out.clear()
+            let expected: Vec<u8> = []
+            for address in addresses {
+                let h = packed_test_slice(kind == SLICE_I, kind, address)
+                h.poc_lsb = 0xffffu32
+                h.qp_delta = if address == 0u32 { -3i32 } else { 4i32 }
+                h.temporal_mvp = s.temporal_mvp
+                h.sao_luma = s.sao
+                h.sao_chroma = false
+                let owned = s.slice_header(h)
+                let start: [u8; 4] = [0u8, 0u8, 0u8, 1u8]
+                for v in start { expected.push(v) }
+                for v in owned.view_of() { expected.push(v) }
+                out.push_bytes(start)
+                s.append_slice_header(h, mut w, mut out)
+                assert out.len() == expected.len()
+            }
+            let got = out.view_of()
+            for i in 0u64..expected.len() {
+                assert got[i] == expected[i]
+            }
+        }
+    }
+}
+
+test "reused HEVC writer resets partial bits and escapes each RBSP independently" {
+    let w = BitWriter.new()
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    w.u(3u32, 7u32)
+    w.reset()
+    assert w.bits == 0u64
+    assert w.bytes.len() == 0u64
+    let raw: [u8; 10] = [0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 5u8]
+    for v in raw { w.u(8u32, v.to_u32()) }
+    let want: [u8; 15] = [
+        2u8, 1u8, 0u8, 0u8, 3u8, 1u8, 0u8, 0u8,
+        3u8, 0u8, 0u8, 3u8, 0u8, 3u8, 5u8,
+    ]
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    w.append_nal(NAL_TRAIL_R, mut out)
+    let got = out.view_of()
+    assert got.len() == 2u64 + want.len()
+    for i in 0u64..want.len() {
+        assert got[2u64 + i] == want[i]
     }
 }

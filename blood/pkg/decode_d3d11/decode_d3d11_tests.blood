@@ -126,12 +126,34 @@ test "preflight rejects empty access units and truncated VPS garbage" {
     assert av1_err
 }
 
+test "HEVC decode preflight rejects a late bad header but tolerates missing PPS" {
+    let v = HevcRefValidator.new()
+    // TRAIL_R first slice with PPS id zero, followed by a one-byte NAL.
+    let au: [u8; 11] = [
+        0u8, 0u8, 1u8, 2u8, 1u8, 0xc0u8,
+        0u8, 0u8, 0u8, 1u8, 2u8,
+    ]
+    let rejected = try {
+        let _ = v.preflight_and_inspect(au)?
+        false
+    } catch {
+        Error { kind: .Bitstream, hresult, detail } =>
+            hresult == 0u32 && detail == "d3d11: truncated HEVC NAL header"
+        Error { .. } => false
+    }
+    assert rejected
+    let inspected = v.preflight_and_inspect(au[0u64..6u64])?
+    assert !inspected
+    assert v.total_frames == 0u32
+}
+
 test "real upstream HEVC reference-invalidation clip (hevc_refinv_640x360.bin)" {
     provide { std.sys.Host } {
         let data = std.sys.Fs.read("pkg/decode/vt/testdata/hevc_refinv_640x360.bin")?
         let raw = data.view_of()
 
         let validator = HevcRefValidator.new()
+        let shared = HevcRefValidator.new()
         let pos: u64 = 0u64
         let frames: u32 = 0u32
         let saw_frame_23 = false
@@ -154,6 +176,14 @@ test "real upstream HEVC reference-invalidation clip (hevc_refinv_640x360.bin)" 
             }
 
             let info = validator.inspect(au)?
+            let inspected = shared.preflight_and_inspect(au)?
+            assert inspected
+            assert shared.total_frames == validator.total_frames
+            assert shared.last_poc == info.poc
+            assert shared.width == info.width && shared.height == info.height
+            assert shared.idr_frames == validator.idr_frames
+            assert shared.ref_invalidated_frames == validator.ref_invalidated_frames
+            assert shared.missing_ref_frames == validator.missing_ref_frames
             assert info.width == 640u32 && info.height == 360u32
             assert info.missing_refs.len() == 0u64
             if frame_idx == 23u32 {
@@ -187,7 +217,8 @@ test "real upstream HEVC reference-invalidation clip (hevc_refinv_640x360.bin)" 
             if frame_idx == 23u32 {
                 continue
             }
-            let _ = ctl.inspect(au)?
+            let inspected = ctl.preflight_and_inspect(au)?
+            assert inspected
         }
         assert ctl.missing_ref_frames > 0u32
     }
@@ -225,6 +256,62 @@ test "real upstream AV1 10-bit clip (av1_640x360.tus)" {
         assert tus == 10u32
         assert saw_seq
     }
+}
+
+test "reused decode diagnostic buffer cannot leak a previous error" {
+    let buf = std.bytes.Bytes.zeroed(512u64)
+    buf.set(0u64, 0x41u8)
+    buf.set(1u64, 0x42u8)
+    let first = shim_error(SHIM_ERR_MF, 7u32, buf.view_of(), "decode")
+    assert first.detail == "AB"
+    assert first.hresult == 7u32
+
+    reset_decode_error(mut buf)
+    let timeout = shim_error(SHIM_ERR_NO_FRAME, 0u32, buf.view_of(), "decode")
+    assert timeout.kind is .NoFrame
+    assert timeout.detail == "d3d11: no decoded picture available yet"
+    assert first.detail == "AB"
+
+    buf.set(0u64, 0x43u8)
+    buf.set(1u64, 0u8)
+    let next = shim_error(SHIM_ERR_MF, 9u32, buf.view_of(), "decode")
+    assert next.detail == "C"
+    assert next.hresult == 9u32
+    assert first.detail == "AB"
+}
+
+test "single surface lease release preserves accounting across reuse" {
+    let pool = SurfacePool.new(1u32)
+    let i: u64 = 1u64
+    while i <= 64u64 {
+        pool.acquire(i, 0xaaaau64, 0u32, 1i64)?
+        assert pool.is_exhausted()
+        assert !pool.release(0u64)
+        assert !pool.release(i + 1u64)
+        assert pool.in_flight() == 1u32
+        assert pool.total_released() == i - 1u64
+        assert pool.release(i)
+        assert !pool.release(i)
+        assert pool.in_flight() == 0u32
+        assert pool.total_acquired() == i
+        assert pool.total_released() == i
+        i += 1u64
+    }
+    assert pool.peak_in_flight() == 1u32
+    assert pool.dropped_late() == 0u64
+    assert pool.drain_refs().len() == 0u64
+}
+
+test "out-of-order sample release retains every other lease in checkout order" {
+    let pool = SurfacePool.new(3u32)
+    for i in 1u64..4u64 {
+        pool.acquire(i, 0xaaaau64, i.to_u32(), i.to_i64())?
+    }
+    assert pool.release(2u64) && !pool.release(2u64)
+    pool.acquire(4u64, 0xaaaau64, 2u32, 4i64)?
+    assert pool.total_acquired() == 4u64 && pool.total_released() == 1u64
+    let refs = pool.drain_refs()
+    assert refs.len() == 3u64 && refs[0u64] == 1u64 && refs[1u64] == 3u64 && refs[2u64] == 4u64
 }
 
 test "surface pool lifecycle, exhaustion, late drops, latency stats, and luma PSNR" {
