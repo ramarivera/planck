@@ -1,0 +1,116 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+// probe_all leaves kind at LanDirect even for directed tailnet probes.
+// Match finder.go's kindOf on the actual source, including mapped IPv4.
+priv fn tailnet_source(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            o[0] == 100u8 && o[1] >= 64u8 && o[1] < 128u8
+        }
+        .V6(v6) => {
+            let o = v6.octets()
+            o[0] == 0xfdu8 && o[1] == 0x7au8 && o[2] == 0x11u8 &&
+                o[3] == 0x5cu8 && o[4] == 0xa1u8 && o[5] == 0xe0u8
+        }
+    }
+}
+
+// Use the latest route on the network we last connected over. An explicit
+// DNS name or address pin must keep its original connection target.
+fn saved_address(key: str, pin: planck.config.PinnedHost) -> str {
+    if pin.last_addr.is_empty() { return pin.last_lan_addr.clone() }
+    if key.starts_with("addr:") { return pin.last_addr.clone() }
+    let .Ok(last) = (try std.sys.SocketAddr.parse(pin.last_addr)) else { return pin.last_addr.clone() }
+    let latest = if tailnet_source(planck.linkinfo.unmap_ip(last.ip())) {
+        pin.last_tailscale_addr.clone()
+    } else { pin.last_lan_addr.clone() }
+    if (try std.sys.SocketAddr.parse(latest)) is .Ok(_) { latest } else { pin.last_addr.clone() }
+}
+
+struct PinRoutes {
+    original: planck.config.PinnedHost,
+    name: str,
+    lan: str = "",
+    tailnet: str = "",
+}
+
+// Require the exact ID even if the same certificate is pinned under another
+// address. Use the same endpoint conflict checks as the card and the dial.
+priv fn accepts_route(c: planck.config.ClientConfig, id: str, fp: str, addr: std.sys.SocketAddr) -> bool {
+    let .Ok(key) = (try planck.session.saved_host_key(c, id, addr.text(), addr, fp)) else { return false }
+    key == id
+}
+
+fn plan_pin_routes(
+    base: planck.config.ClientConfig,
+    replies: Vec<planck.discovery.Announcement>,
+) -> Map<str, PinRoutes> {
+    let changes: Map<str, PinRoutes> = Map.new()
+    for reply in replies {
+        let beacon = reply.beacon
+        let id = beacon.host_id
+        if id.is_empty() || id.starts_with("addr:") || beacon.cert_fingerprint.is_empty() { continue }
+        let .Some(saved) = base.pinned_hosts.lookup(id) else { continue }
+        if saved.host_id != id { continue }
+        let ip = planck.linkinfo.unmap_ip(reply.addr.ip())
+        if reply.addr.port() == 0u16 || ip.text() == "0.0.0.0" || ip.text() == "::" { continue }
+        let addr = discovery_endpoint(reply)
+        if !accepts_route(base, id, beacon.cert_fingerprint, addr) { continue }
+        let next = changes.lookup(id) ?? PinRoutes { original: saved.clone(), name: saved.name.clone() }
+        if !beacon.name.is_empty() { next.name = beacon.name.clone() }
+        if tailnet_source(ip) { next.tailnet = addr.text() } else { next.lan = addr.text() }
+        if next.name == saved.name && (next.lan.is_empty() || next.lan == saved.last_lan_addr)
+            && (next.tailnet.is_empty() || next.tailnet == saved.last_tailscale_addr) {
+            let _ = changes.remove(id)
+        } else {
+            changes.insert(id.clone(), move next)
+        }
+    }
+    changes
+}
+
+// A later pairing or edit wins over a scan. Recheck endpoint ownership
+// against the file too, including any pins added while the job was running.
+fn apply_pin_routes(
+    mut current: planck.config.ClientConfig, changes: Map<str, PinRoutes>,
+) -> bool {
+    let dirty = false
+    for id in changes.keys_view() {
+        let .Some(next) = changes.lookup(id) else { continue }
+        let old = next.original
+        let .Ok(pin) = (try current.check_pin(id, old.cert_fingerprint)) else { continue }
+        if pin.host_id != id || pin.paired_at != old.paired_at { continue }
+        let conflict = for raw in [next.lan.clone(), next.tailnet.clone()] {
+            if raw.is_empty() { continue }
+            let .Ok(addr) = (try std.sys.SocketAddr.parse(raw)) else { break true }
+            if !accepts_route(current, id, old.cert_fingerprint, addr) { break true }
+        } else { false }
+        if conflict { continue }
+        let updated = pin.clone()
+        if pin.name == old.name { updated.name = next.name.clone() }
+        if !next.lan.is_empty() && pin.last_lan_addr == old.last_lan_addr {
+            updated.last_lan_addr = next.lan.clone()
+        }
+        if !next.tailnet.is_empty() && pin.last_tailscale_addr == old.last_tailscale_addr {
+            updated.last_tailscale_addr = next.tailnet.clone()
+        }
+        if updated == pin { continue }
+        current.pinned_hosts.insert(id.clone(), move updated)
+        dirty = true
+    }
+    dirty
+}
+
+fn LiveBackend.sync_pin_routes(mut b: LiveBackend, changes: Map<str, PinRoutes>)
+    needs { std.sys.Fs } fails { planck.config.ConfigError } {
+    if changes.len() == 0 { return }
+    let fresh = planck.config.load_client_config(b.config_dir)?
+    if apply_pin_routes(mut fresh, changes) {
+        planck.config.save_client_config(b.config_dir, fresh)?
+    }
+    // Keep the settings snapshot aligned with the controls still on screen.
+    b.client.pinned_hosts = fresh.pinned_hosts.clone()
+    b.client.host_aliases = fresh.host_aliases.clone()
+}
