@@ -18,6 +18,8 @@
 # With none of these, a single "Developer ID Application" identity in the
 # keychain is used. Several is an error, and none means an ad hoc signature.
 set -euo pipefail
+# scripts/install-blood-macos.sh points this at the Blood build.
+bundle=${PLANCK_BUNDLE_SCRIPT:-scripts/bundle-macos.sh}
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
@@ -111,7 +113,7 @@ old="$dest_dir/.Planck.app.old.$$"
 cleanup() { rm -rf "$stage" "$new"; }
 trap cleanup EXIT
 
-PLANCK_SIGN_IDENTITY="$identity" PLANCK_DIST_DIR="$stage" scripts/bundle-macos.sh --arch "$arch"
+PLANCK_SIGN_IDENTITY="$identity" PLANCK_DIST_DIR="$stage" "$bundle" --arch "$arch"
 built="$stage/macos-$arch/Planck.app"
 echo "==> verify staged bundle"
 codesign --verify --deep --strict "$built"
