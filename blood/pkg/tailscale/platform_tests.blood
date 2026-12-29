@@ -1,0 +1,72 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+namespace planck.tailscale
+
+test "default selection is lazy and custom endpoints stay explicit" {
+    let c = Client.new()
+    match std.os.target() {
+        .Windows => { assert c.endpoint is .WindowsPipe }
+        .MacOs => { assert c.endpoint is .Darwin }
+        _ => { assert c.endpoint == Endpoint.Unix { path: DEFAULT_SOCKET } }
+    }
+    assert Client.new_unix(DEFAULT_SOCKET).endpoint is .Unix { .. }
+    let addr = std.sys.SocketAddr.localhost(1234u16)
+    assert Client.new_tcp(addr, "mock").endpoint is .Tcp { .. }
+}
+
+test "LocalAPI accepts fixed and chunked bodies and redacts HTTP errors" {
+    let fixed = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+    let chunks = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+    for wire in [fixed, chunks] {
+        let body = parse_response(std.bytes.of_str(wire), "/")?
+        assert std.text.from_utf8_lossy(body) == "{}"
+    }
+    let missing = "HTTP/1.1 404 Not Found\r\n\r\nmock"
+    assert (try parse_response(std.bytes.of_str(missing), "/")) is .Err(.Http { code: 404u16, body: "", .. })
+}
+
+test "LocalAPI rejects incomplete and ambiguous responses" {
+    let cases: Vec<str> = [
+        "HTTP/1.1 65736 Bad\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+    ]
+    for wire in cases {
+        assert (try parse_response(std.bytes.of_str(wire), "/")) is .Err(.Io { .. })
+    }
+}
+
+test "LocalAPI timeout bounds and expired native wait" {
+    assert request_deadline(1, 0) == DEFAULT_TIMEOUT_NS + 1
+    assert request_deadline(1, 18_446_744_073_709_551_615u64) == MAX_TIMEOUT_NS + 1
+    assert request_deadline(10, 5) == 15
+    provide { std.sys.Host } {
+        assert (try native_ms(std.sys.Clock.now())) is .Err(.Timeout)
+    }
+}
+
+// Optional fleet smoke. Require the exact requested peer, and never print
+// daemon responses, account details, addresses or credentials.
+test "native LocalAPI status and same-user lookup on a known peer" {
+    provide { LocalApiNative, std.sys.Host } {
+        let .Some(peer_name) = std.sys.Env.var("PLANCK_LIVE_TAILSCALE_PEER") else { return }
+        let c = Client.new().with_timeout_ms(2_000)
+        let st = c.status()?
+        assert st.backend_state == "Running"
+        let found = false
+        for p in st.peers {
+            if !std.text.eq_fold(p.host_name, peer_name) { continue }
+            assert p.online && !p.tailscale_ips.is_empty()
+            let ip = p.tailscale_ips[0]
+            let ep = std.sys.SocketAddr.from_ip(ip, 47984u16)
+            let identity = c.whois(ep.text())?
+            assert !p.id.is_empty() && identity.node_id == p.id
+            assert identity.user_id != 0 && identity.user_id == st.self_node.user_id && identity.is_same_user
+            found = true
+            break
+        }
+        assert found
+    }
+}

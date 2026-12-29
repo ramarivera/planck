@@ -19,32 +19,12 @@ priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
     true
 }
 
-priv fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool {
-    if needle.is_empty() { return true }
-    if haystack.len() < needle.len() { return false }
-    let limit: u64 = haystack.len() - needle.len() + 1
-    for i in 0..limit {
-        let matched: bool = for j in 0..needle.len() {
-            if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
-                break false
-            }
-        } else {
-            true
-        }
-        if matched { return true }
-    }
-    false
-}
-
 priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
     let n: u64 = buf.len()
     let i: u64 = 0
     while i < n {
         if i + 3 < n && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
             return .Some((i, i + 4))
-        }
-        if i + 1 < n && buf[i] == '\n' && buf[i + 1] == '\n' {
-            return .Some((i, i + 2))
         }
         i += 1
     }
@@ -92,7 +72,10 @@ priv fn decode_chunked_body(raw: [u8], path: str) -> Vec<u8> fails { TailscaleEr
         if i >= n {
             fail TailscaleError.Io { message: "tailscale: $path: truncated chunk size" }
         }
-        let line_end: u64 = if i > line_start && raw[i - 1] == '\r' { i - 1 } else { i }
+        if i == line_start || raw[i - 1] != '\r' || i - line_start > 1024 {
+            fail TailscaleError.Io { message: "invalid chunk header" }
+        }
+        let line_end = i - 1
         i += 1
         let size_str: str = try {
             std.text.from_utf8_slice(raw[line_start..line_end])?
@@ -100,10 +83,13 @@ priv fn decode_chunked_body(raw: [u8], path: str) -> Vec<u8> fails { TailscaleEr
             std.Malformed { .. } => fail TailscaleError.Io { message: "tailscale: $path: invalid chunk header" },
         }
         let .Some(chunk_len) = parse_hex_len(size_str) else {
-            fail TailscaleError.Io { message: "tailscale: $path: invalid chunk size \"$size_str\"" }
+            fail TailscaleError.Io { message: "invalid chunk size" }
         }
         if chunk_len == 0 {
-            break
+            if n - i != 2 || raw[i] != '\r' || raw[i + 1] != '\n' {
+                fail TailscaleError.Io { message: "invalid final chunk" }
+            }
+            return std.bytes.Bytes.into_vec(move out)
         }
         if chunk_len > n - i {
             fail TailscaleError.Io { message: "tailscale: $path: truncated chunk payload" }
@@ -113,15 +99,12 @@ priv fn decode_chunked_body(raw: [u8], path: str) -> Vec<u8> fails { TailscaleEr
         }
         out.push_bytes(raw[i..i + chunk_len])
         i += chunk_len
-        if i < n && raw[i] == '\r' { i += 1 }
-        if i < n && raw[i] == '\n' { i += 1 }
+        if n - i < 2 || raw[i] != '\r' || raw[i + 1] != '\n' {
+            fail TailscaleError.Io { message: "invalid chunk delimiter" }
+        }
+        i += 2
     }
-    std.bytes.Bytes.into_vec(move out)
-}
-
-priv fn body_preview(body: [u8]) -> str {
-    let cap: u64 = if body.len() > 200 { 200 } else { body.len() }
-    std.text.from_utf8_lossy(body[0..cap])
+    fail TailscaleError.Io { message: "missing final chunk" }
 }
 
 priv fn build_http_request(path: str, token: str) -> std.bytes.Bytes {
@@ -212,15 +195,28 @@ priv fn dial_endpoint(ep: Endpoint, timeout_ns: u64) -> (std.os.Fd, str) needs {
             }
             (fd, token.clone())
         }
-        .Unavailable => fail TailscaleError.NotRunning { detail: "no localapi endpoint" },
+        _ => fail TailscaleError.NotRunning { detail: "no localapi endpoint" },
     }
 }
 
-priv fn get_body(c: Client, path: str) -> Vec<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
-    let start_ns: u64 = std.sys.Clock.now()
-    let deadline_ns: u64 = if c.timeout_ns > 0 { start_ns + c.timeout_ns } else { 0 }
+priv fn get_body(c: Client, path: str) -> Vec<u8> needs { LocalApiNative, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
+    let deadline_ns = request_deadline(std.sys.Clock.now(), c.timeout_ns)
+    let wire = match c.endpoint {
+        .WindowsPipe => pipe_exchange(path, deadline_ns)?,
+        .Darwin => {
+            let ep = darwin_endpoint(deadline_ns)?
+            socket_exchange(ep, path, deadline_ns)?
+        }
+        _ => socket_exchange(c.endpoint, path, deadline_ns)?,
+    }
+    if std.sys.Clock.now() >= deadline_ns { fail TailscaleError.Timeout }
+    parse_response(wire, path)?
+}
 
-    let (fd, token): (std.os.Fd, str) = dial_endpoint(c.endpoint, c.timeout_ns)?
+priv fn socket_exchange(ep: Endpoint, path: str, deadline_ns: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
+    let left = remaining_ns(deadline_ns) ?? 0u64
+    if left == 0 { fail TailscaleError.Timeout }
+    let (fd, token) = dial_endpoint(ep, left)?
     defer std.sys.Net.close_quiet(move fd)
 
     try {
@@ -276,8 +272,8 @@ priv fn get_body(c: Client, path: str) -> Vec<u8> needs { std.sys.Net, std.sys.U
         if remaining_ns(deadline_ns) is .Some(rem) && rem == 0 {
             fail TailscaleError.Timeout
         }
-        if raw.len() >= MAX_RESPONSE_BYTES + 65536 {
-            break
+        if raw.len() > MAX_WIRE {
+            fail TailscaleError.Io { message: "LocalAPI response too large" }
         }
         let got_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut raw, 16384)
         match got_res {
@@ -294,9 +290,15 @@ priv fn get_body(c: Client, path: str) -> Vec<u8> needs { std.sys.Net, std.sys.U
         }
     }
 
-    let resp_vec: Vec<u8> = std.bytes.Bytes.into_vec(move raw)
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn parse_response(resp_vec: [u8], path: str) -> Vec<u8> fails { TailscaleError } {
     let .Some((hdr_end, body_start)) = find_header_end(resp_vec) else {
-        fail TailscaleError.Io { message: "tailscale: read response: missing HTTP header terminator" }
+        fail TailscaleError.Io { message: "missing HTTP terminator" }
+    }
+    if body_start > 65536 || resp_vec.len() > MAX_WIRE {
+        fail TailscaleError.Io { message: "oversized HTTP response" }
     }
     let hdr_text: str = try {
         std.text.from_utf8_slice(resp_vec[0..hdr_end])?
@@ -307,53 +309,52 @@ priv fn get_body(c: Client, path: str) -> Vec<u8> needs { std.sys.Net, std.sys.U
     if lines.is_empty() {
         fail TailscaleError.Io { message: "tailscale: read response: empty status line" }
     }
-    let status_line: str = lines[0].trim()
-    let sp1: u64 = try {
-        status_line.find(" ")?
-    } catch {
-        NotFound => fail TailscaleError.Io { message: "tailscale: read response: malformed status line \"$status_line\"" },
+    let line = lines[0]
+    if line.len() < 12 || !(line.starts_with("HTTP/1.1 ") || line.starts_with("HTTP/1.0 "))
+        || (line.len() > 12 && line.byte(12) != ' ') {
+        fail TailscaleError.Io { message: "invalid HTTP status line" }
     }
-    let rest: str = status_line[sp1 + 1..].trim()
-    let code_end: u64 = (try rest.find(" ")).ok() ?? rest.len()
-    let code_u64: u64 = try {
-        std.num.parse_u64(rest[0..code_end])?
-    } catch {
-        std.Malformed { .. } => fail TailscaleError.Io { message: "tailscale: read response: bad status code" },
-        std.Overflow { .. } => fail TailscaleError.Io { message: "tailscale: read response: status code overflow" },
+    let code_u64 = decimal(line[9..12])?
+    if code_u64 < 100 || code_u64 > 599 {
+        fail TailscaleError.Io { message: "invalid HTTP status" }
     }
     let status_code: u16 = code_u64.to_u16()
 
     let is_chunked: bool = false
     let content_len: Option<u64> = .None
     for i in 1..lines.len() {
-        let ln: str = lines[i].trim()
-        if (try ln.find(":")) is .Ok(colon) {
-            let hname: str = ln[0..colon].trim()
-            let hval: str = ln[colon + 1..].trim()
-            if eq_ignore_ascii_case(hname, "transfer-encoding") && contains_ignore_ascii_case(hval, "chunked") {
-                is_chunked = true
-            } else if eq_ignore_ascii_case(hname, "content-length") {
-                let parsed: Option<u64> = try std.num.parse_u64(hval)
-                if parsed is .Some(cl) {
-                    content_len = .Some(cl)
-                }
+        let ln = lines[i]
+        let .Some(colon) = (try ln.find(":")).ok() else {
+            fail TailscaleError.Io { message: "invalid HTTP header" }
+        }
+        let name = ln[0..colon]
+        let value = ln[colon + 1..].trim()
+        if name.is_empty() || name != name.trim() {
+            fail TailscaleError.Io { message: "invalid header name" }
+        }
+        if eq_ignore_ascii_case(name, "transfer-encoding") {
+            if is_chunked || !eq_ignore_ascii_case(value, "chunked") {
+                fail TailscaleError.Io { message: "unsupported transfer encoding" }
             }
+            is_chunked = true
+        } else if eq_ignore_ascii_case(name, "content-length") {
+            if content_len is .Some(_) { fail TailscaleError.Io { message: "duplicate length" } }
+            content_len = .Some(decimal(value)?)
         }
     }
 
-    let raw_body: [u8] = resp_vec[body_start..]
-    let body: Vec<u8> = if is_chunked {
+    let raw_body = resp_vec[body_start..]
+    if content_len is .Some(cl) {
+        if is_chunked || cl != raw_body.len() {
+            fail TailscaleError.Io { message: "ambiguous or incorrect HTTP length" }
+        }
+    }
+    let body = if is_chunked {
         decode_chunked_body(raw_body, path)?
-    } else if content_len is .Some(cl) {
-        let take: u64 = if cl < raw_body.len() { cl } else { raw_body.len() }
-        let limited: u64 = if take > MAX_RESPONSE_BYTES { MAX_RESPONSE_BYTES } else { take }
-        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limited)
-        out.push_bytes(raw_body[0..limited])
-        std.bytes.Bytes.into_vec(move out)
     } else {
-        let limited: u64 = if raw_body.len() > MAX_RESPONSE_BYTES { MAX_RESPONSE_BYTES } else { raw_body.len() }
-        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limited)
-        out.push_bytes(raw_body[0..limited])
+        if raw_body.len() > MAX_RESPONSE_BYTES { fail TailscaleError.Io { message: "oversized body" } }
+        let out = std.bytes.Bytes.with_capacity(raw_body.len())
+        out.push_bytes(raw_body)
         std.bytes.Bytes.into_vec(move out)
     }
 
@@ -361,10 +362,21 @@ priv fn get_body(c: Client, path: str) -> Vec<u8> needs { std.sys.Net, std.sys.U
         fail TailscaleError.Http {
             path: path.clone(),
             code: status_code,
-            body: body_preview(body),
+            body: "", // Never echo a daemon response containing credentials.
         }
     }
     body
+}
+
+priv fn decimal(s: str) -> u64 fails { TailscaleError } {
+    if s.is_empty() || s.len() > 10 { fail TailscaleError.Io { message: "invalid HTTP number" } }
+    let n = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { fail TailscaleError.Io { message: "invalid HTTP digit" } }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
 }
 
 priv fn status_from_cli(timeout_ns: u64) -> Vec<u8> needs { std.sys.Process } fails { TailscaleError } {
@@ -403,14 +415,14 @@ priv fn status_from_cli(timeout_ns: u64) -> Vec<u8> needs { std.sys.Process } fa
 }
 
 /// Queries `/localapi/v0/status` over the configured LocalAPI endpoint.
-pub fn Client.status(c: Client) -> Status needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
+pub fn Client.status(c: Client) -> Status needs { LocalApiNative, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
     let body: Vec<u8> = get_body(c, "/localapi/v0/status")?
     parse_status_json(body)?
 }
 
 /// Queries `/localapi/v0/status`, falling back to `tailscale status --json` if `cli_fallback`
 /// is enabled and the LocalAPI returns `NotRunning`.
-pub fn Client.status_or_cli(c: Client) -> Status needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { TailscaleError } {
+pub fn Client.status_or_cli(c: Client) -> Status needs { LocalApiNative, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { TailscaleError } {
     let api_res: Result<Status, TailscaleError> = try c.status()
     match api_res {
         .Ok(st) => st,
@@ -428,7 +440,7 @@ pub fn Client.status_or_cli(c: Client) -> Status needs { std.sys.Net, std.sys.Un
 /// Identifies the tailnet node behind `remote_addr` (`"ip"` or `"ip:port"`).
 /// `is_same_user` is true only when `user_id != 0 && user_id == self.user_id`;
 /// tagged devices never match.
-pub fn Client.whois(c: Client, remote_addr: str) -> PeerIdentity needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
+pub fn Client.whois(c: Client, remote_addr: str) -> PeerIdentity needs { LocalApiNative, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
     let valid_addr: bool = (try std.sys.SocketAddr.parse(remote_addr)).is_ok()
         || (try std.sys.IpAddr.parse(remote_addr)).is_ok()
     if !valid_addr {
@@ -447,7 +459,7 @@ pub fn Client.whois(c: Client, remote_addr: str) -> PeerIdentity needs { std.sys
 }
 
 /// Reports how traffic to the peer owning `peer_ip` currently flows (direct vs DERP relay).
-pub fn Client.path_info(c: Client, peer_ip: std.sys.IpAddr) -> PathInfo needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
+pub fn Client.path_info(c: Client, peer_ip: std.sys.IpAddr) -> PathInfo needs { LocalApiNative, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
     let st: Status = c.status()?
     let target: std.sys.IpAddr = unmap_ip(peer_ip)
     for p in st.peers {
