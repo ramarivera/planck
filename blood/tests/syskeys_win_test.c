@@ -17,6 +17,7 @@
 
 static HWND viewer = (HWND)(uintptr_t)1234, front;
 static volatile LONG installed, refuse;
+static HKL layout = (HKL)(uintptr_t)5;
 static SHORT physical[256];
 
 void *ui_win_hwnd_for_host(uint64_t host) { return host == 9 ? viewer : NULL; }
@@ -33,6 +34,8 @@ static HHOOK fake_install(DWORD thread) {
 #define GetAsyncKeyState(k) physical[k]
 #define SetWindowsHookExW(kind, proc, module, thread) fake_install(thread)
 #define UnhookWindowsHookEx(h) (InterlockedDecrement(&installed), TRUE)
+#define GetKeyboardLayout(t) layout
+#define MapVirtualKeyExW(vk, kind, l) ((l) == layout && (vk) == VK_OEM_6 ? ']' : 0)
 #define CallNextHookEx(h, c, w, l) 0
 #include "../cmd/planck_gui/pointer_win.c"
 
@@ -60,7 +63,7 @@ int main(void) {
     usages[512 + VK_LMENU] = ALT; usages[512 + VK_LWIN] = WIN; usages[512 + 256 + VK_LWIN] = WIN;
     usages[512 + VK_RSHIFT] = usages[512 + 256 + VK_RSHIFT] = RSHIFT; usages[512 + VK_PAUSE] = PAUSE;
     usages[512 + 256 + VK_RMENU] = RALT; usages[512 + VK_LCONTROL] = 0xe0; usages[512 + 'A'] = A;
-    const uint8_t chords[] = {SYS_CTRL | SYS_ALT, G};
+    const uint8_t chords[] = {0, SYS_CTRL | SYS_ALT, G, 0, SYS_CTRL, A, 0, SYS_CTRL, 0x30, 1, SYS_CTRL, NUM};
     planck_gui_system_keys_setup(usages, sizeof usages, chords, sizeof chords);
 
     front = viewer;
@@ -95,6 +98,14 @@ int main(void) {
     while (next()) {}
     CHECK(press('G', 0x22, false, true) && press('G', 0x22, false, false) && !next());
     press(VK_LMENU, 0x38, false, false);
+    // By what the layout types: Ctrl+A where Q is, and a mark.
+    while (next()) {}
+    CHECK(press('A', 0x10, false, true) && press('A', 0x10, false, false) && !next());
+    CHECK(press(VK_OEM_6, 0x22, false, true) && press(VK_OEM_6, 0x22, false, false) && !next());
+    CHECK(planck_gui_key_layout(9, 'A' << 16 | 0x10) == A && planck_gui_key_layout(9, VK_OEM_6 << 16 | 0x22) == 0x30);
+    // A hosting shortcut.
+    CHECK(!press(VK_NUMLOCK, 0x45, true, true) && next() == (EDGE_SYSTEM | EDGE_HOTKEY));
+    CHECK(!press(VK_NUMLOCK, 0x45, true, false) && !next());
     press(VK_RMENU, 0x38, true, true);
     while (next()) {}
     CHECK(!press('G', 0x22, false, true) && next() == (EDGE_SYSTEM | G));
@@ -121,6 +132,6 @@ int main(void) {
     refuse = 1;
     CHECK(planck_gui_system_keys(9, 1) == SYS_FAILED && !hook.thread);
     CHECK(press(VK_LWIN, 0x5b, true, true) && !next());
-    puts("Windows system keys passed: Alt+Tab, Windows key, places, own chord, AltGr, injected, other window, 200 starts, refusal");
+    puts("Windows system keys passed: Alt+Tab, Windows key, places, own chords, layout, hosting shortcut, AltGr, injected, other window, 200 starts, refusal");
     return 0;
 }

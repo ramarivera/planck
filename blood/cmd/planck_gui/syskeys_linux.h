@@ -121,6 +121,16 @@ static void focus_x11_event(LinuxShell *s, const xcb_generic_event_t *ev) {
     set_focus(s, type == XCB_FOCUS_IN);
 }
 
+// The usage of what the queued key types in the active layout, or 0.
+int32_t planck_gui_key_layout(uint64_t host, uint32_t code) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->xkb_map || !s->xkb_st || code > 0xffff) return 0;
+    const xkb_keysym_t *syms;
+    xkb_layout_index_t group = xkb_state_key_get_layout(s->xkb_st, code + 8);
+    if (xkb_keymap_key_get_syms_by_level(s->xkb_map, code + 8, group, 0, &syms) != 1) return 0;
+    return usage_of_char(xkb_keysym_to_utf32(syms[0]));
+}
+
 int32_t planck_gui_system_keys(uint64_t host, int32_t on) {
     BORROW_SHELL(s, host);
     if (!on || !s || s->dead || !s->focused || (inhibit.owner && inhibit.owner != s)) {

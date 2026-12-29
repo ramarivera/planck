@@ -1,6 +1,6 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 // Standalone: clang -fobjc-arc -Wall -Wextra -Werror syskeys_mac_test.m -framework AppKit
-//   -framework ApplicationServices -framework CoreGraphics -framework QuartzCore
+//   -framework ApplicationServices -framework Carbon -framework CoreGraphics -framework QuartzCore
 // Synthetic events to the tap's own callback. No tap is installed and no event is posted.
 #import "../cmd/planck_gui/pointer_mac.m"
 #include <stdio.h>
@@ -35,7 +35,7 @@ int main(void) {
     const CGEventFlags cmd = kCGEventFlagMaskCommand, left = NX_DEVICELCMDKEYMASK, right = NX_DEVICERCMDKEYMASK;
     uint8_t usages[128] = {0};
     usages[0x30] = TAB; usages[0x05] = G; usages[0x39] = CAPS; usages[0x37] = CMD; usages[0x36] = RCMD; usages[0x3a] = OPT;
-    const uint8_t chords[] = {SYS_CTRL | SYS_ALT, G, SYS_META, G};
+    const uint8_t chords[] = {0, SYS_CTRL | SYS_ALT, G, 0, SYS_META, G, 0, SYS_CTRL, 0x10, 2, SYS_CTRL, CAPS};
     planck_gui_system_keys_setup(usages, sizeof usages, chords, sizeof chords);
     static const bool none[256];
 
@@ -65,6 +65,18 @@ int main(void) {
     CHECK(press(kCGEventKeyDown, 0x05, chord, 0) && press(kCGEventKeyUp, 0x05, chord, 0) && !next());
     CHECK(press(kCGEventKeyDown, 0x30, cmd, INJECT_MARKER) && press(kCGEventKeyDown, 0x7e, cmd, 0) && !next());
     CHECK(tap_event(NULL, kCGEventTapDisabledByTimeout, NULL, NULL) == NULL);
+    // The active layout, read from macOS. Then one that types M where Tab is.
+    CHECK(planck_gui_key_layout(9, 0x24) == 0 && planck_gui_key_layout(9, 500) == 0);
+    int letters = 0;
+    for (uint32_t code = 0; code < 128; code++) {
+        int32_t typed = planck_gui_key_layout(9, code);
+        letters += typed >= 0x04 && typed <= 0x1d;
+    }
+    printf("The active layout types %d letters\n", letters);
+    layout_usages[0x30] = 0x10;
+    CHECK(press(kCGEventKeyDown, 0x30, kCGEventFlagMaskControl, 0) && press(kCGEventKeyUp, 0x30, 0, 0) && !next());
+    // A hosting shortcut.
+    CHECK(!press(kCGEventFlagsChanged, 0x39, kCGEventFlagMaskControl, 0) && next() == (EDGE_SYSTEM | EDGE_HOTKEY | 1) && !next());
     // The GUI hangs, comes back and stops.
     CHECK(!press(kCGEventKeyDown, 0x30, 0, 0) && next());
     sys.alive_ns -= SYS_HANG_NS + 1;
@@ -80,6 +92,6 @@ int main(void) {
     } else {
         puts("This process has the Accessibility permission, so the refusal was not tested");
     }
-    puts("macOS system keys passed: Cmd+Tab, both sides, Caps Lock, own chords, injected, hang, no permission");
+    puts("macOS system keys passed: Cmd+Tab, both sides, Caps Lock, own chords, layout, hosting shortcut, injected, hang, no permission");
     return 0;
 }
