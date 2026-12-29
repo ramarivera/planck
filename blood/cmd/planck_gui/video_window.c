@@ -19,3 +19,15 @@ uint64_t planck_gui_video_hwnd(uint64_t host) {
     return 0;
 #endif
 }
+
+#ifdef _WIN32
+int32_t planck_gui_window_fullscreen(uint64_t host) {
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
+    if (!hwnd) return -1;
+    // Blood strips WS_OVERLAPPEDWINDOW on entry and restores it on exit.
+    SetLastError(0);
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if (!style && GetLastError()) return -1;
+    return (style & WS_OVERLAPPEDWINDOW) == 0;
+}
+#endif
