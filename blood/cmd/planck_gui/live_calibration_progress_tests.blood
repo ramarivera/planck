@@ -1,0 +1,124 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv fn progress_test_app() -> LiveApp {
+    let app = LiveApp.from_backend(LiveBackend {})
+    app.backend.calibration_revision = 7u64
+    app.backend.calibration_id = "studio"
+    app.ui.calibration = planck.ui_app.CalibrationState {
+        open: true, automatic: true, host_id: "studio", phase: .Network, step_text: "Connecting",
+    }
+    app
+}
+
+priv fn measured_progress() -> planck.calibrate.Progress {
+    planck.calibrate.Progress {
+        phase: .Codec, step: "compared", percent: 75,
+        link: .Some(planck.calibrate.Link {
+            route: "lan-direct", rtt: planck.calibrate.Stage { p50: 3.5 },
+            jitter_ms: 0.75, bandwidth_mbps: 88.0, loss_pct: 1.25,
+        }),
+        candidates: [
+            planck.calibrate.Candidate {
+                name: "HEVC 10-bit", codec: "hevc", bit_depth: 10, slices: 2, frames: 48u64,
+                overrides: planck.defaults.UserOverrides { chroma: "444" },
+                encode: planck.calibrate.Stage { p50: 2.5 },
+                network: planck.calibrate.Stage { p50: 3.0 },
+                decode: planck.calibrate.Stage { p50: 1.5 },
+                total: planck.calibrate.Stage { p50: 7.0 }, bitrate_mbps: 42.0,
+            },
+            planck.calibrate.Candidate { name: "AV1", err: "Decoder unavailable" },
+        ],
+    }
+}
+
+test "calibration progress projects measured snapshots without selecting a profile" {
+    provide { std.sys.Host } {
+        let app = progress_test_app()
+        let empty = planck.calibrate.Progress { step: "pinging", percent: 5 }
+        apply_event(mut app, calibration_progress_event(7u64, "tailscale-derp", empty))
+        assert app.ui.calibration.measurements.link is .None
+        assert app.ui.calibration.measurements.candidates.is_empty()
+        let p = measured_progress()
+        apply_event(mut app, calibration_progress_event(7u64, "tailscale-derp", p))
+        apply_event(mut app, calibration_progress_event(7u64, "tailscale-derp", p))
+        let m = app.ui.calibration.measurements.clone()
+        assert m.link is .Some(l) && l.path is .TailscaleRelay && !l.best
+        assert m.link is .Some(l) && l.rtt_ms == 3.5 && l.bandwidth_mbps == 88.0 && l.loss_pct == 1.25
+        assert m.link is .Some(l) && l.jitter_ms == 0.75
+        assert m.candidates.len() == 2u64
+        assert m.candidates[0].frames == 48u64 && m.candidates[0].network_ms == 3.0
+        let c = m.candidates[0]
+        assert c.codec == "hevc" && c.chroma == "444" && c.bit_depth == 10 && c.slices == 2
+        assert c.encode_ms == 2.5 && c.decode_ms == 1.5 && c.total_ms == 7.0
+        assert c.bitrate_mbps == 42.0 && !c.best
+        assert m.candidates[1].name == "AV1" && m.candidates[1].error == "Decoder unavailable"
+        assert app.ui.calibration.phase is .Codec && app.ui.calibration.progress == 0.75
+        assert app.ui.calibration.step_text == "compared"
+        p.phase = .Done
+        p.percent = 100
+        apply_event(mut app, calibration_progress_event(7u64, "", p))
+        assert app.ui.calibration.phase is .Codec
+        assert !app.ui.calibration.can_apply()
+        assert app.ui.calibration.result is .None && app.backend.calibration is .None
+        assert app.ui.calibration.measurements.link is .Some(l) && l.path is .LAN
+        apply_event(mut app, .Finished { revision: 7u64, result: .Ok(planck.calibrate.CalibrationResult {}) })
+        assert app.ui.calibration.phase is .Done && app.ui.calibration.result is .Some(_)
+        assert app.ui.calibration.can_apply() && app.backend.calibration is .Some(_)
+        assert app.ui.calibration.measurements.candidates.is_empty()
+        apply_event(mut app, calibration_progress_event(7u64, "", measured_progress()))
+        assert app.ui.calibration.phase is .Done && app.ui.calibration.measurements.link is .None
+    }
+}
+
+test "calibration ignores obsolete, closed, cancelled and failed worker events" {
+    provide { std.sys.Host } {
+        let app = progress_test_app()
+        apply_event(mut app, calibration_progress_event(6u64, "", measured_progress()))
+        apply_event(mut app, .Finished { revision: 6u64, result: .Ok(planck.calibrate.CalibrationResult {}) })
+        assert app.ui.calibration.step_text == "Connecting" && app.ui.calibration.measurements.link is .None
+        app.ui.calibration.open = false
+        apply_event(mut app, calibration_progress_event(7u64, "", measured_progress()))
+        assert app.ui.calibration.phase is .Network
+        app.ui.calibration.open = true
+        apply_event(mut app, calibration_progress_event(7u64, "", measured_progress()))
+        apply_event(mut app, .Finished { revision: 7u64, result: .Err(.Cancelled) })
+        apply_event(mut app, calibration_progress_event(7u64, "", measured_progress()))
+        apply_event(mut app, .Finished { revision: 7u64, result: .Ok(planck.calibrate.CalibrationResult {}) })
+        assert app.ui.calibration.phase is .Cancelled
+        assert app.ui.calibration.measurements.link is .None && app.ui.calibration.result is .None
+        assert app.backend.calibration is .None
+        let failed = progress_test_app()
+        apply_event(mut failed, calibration_progress_event(7u64, "", measured_progress()))
+        apply_event(mut failed, .Finished { revision: 7u64, result: .Err(.NoHostCapabilities) })
+        apply_event(mut failed, calibration_progress_event(7u64, "", measured_progress()))
+        apply_event(mut failed, .Finished { revision: 7u64, result: .Ok(planck.calibrate.CalibrationResult {}) })
+        assert failed.ui.calibration.phase is .Failed && !failed.ui.calibration.error.is_empty()
+        assert failed.ui.calibration.measurements.candidates.is_empty()
+        assert failed.ui.calibration.result is .None && failed.backend.calibration is .None
+    }
+}
+
+test "live calibration rerun preserves edits and rejects old results even for the same host" {
+    provide { std.sys.Host } {
+        let app = progress_test_app()
+        app.backend.worker_attached = true
+        app.backend.client.pinned_hosts.insert("studio", planck.config.PinnedHost { host_id: "studio" })
+        apply_event(mut app, calibration_progress_event(7u64, "", measured_progress()))
+        let _ = live_on(mut app, .CancelCalibration, ui.Cmds.new<planck.ui_app.Msg>())
+        assert app.ui.calibration.phase is .Cancelled && app.ui.calibration.measurements.link.is_none()
+        let _ = live_on(mut app, .OpenCalibration { host_id: "studio", host_name: "Desk" }, ui.Cmds.new<planck.ui_app.Msg>())
+        let revision = app.backend.calibration_revision
+        assert revision > 7u64 && app.ui.calibration.phase is .Network
+        app.ui.client_settings.defaults.codec = "av1"
+        apply_event(mut app, calibration_progress_event(7u64, "", measured_progress()))
+        apply_event(mut app, .Finished { revision: 7u64, result: .Ok(planck.calibrate.CalibrationResult {}) })
+        assert app.ui.calibration.measurements.link.is_none() && !app.ui.calibration.can_apply()
+        apply_event(mut app, calibration_progress_event(revision, "", measured_progress()))
+        assert app.ui.calibration.measurements.candidates.len() == 2u64
+        assert app.ui.client_settings.defaults.codec == "av1"
+        let _ = live_on(mut app, .CloseCalibration, ui.Cmds.new<planck.ui_app.Msg>())
+        apply_event(mut app, .Finished { revision, result: .Ok(planck.calibrate.CalibrationResult {}) })
+        assert !app.ui.calibration.open && app.backend.calibration.is_none()
+    }
+}
