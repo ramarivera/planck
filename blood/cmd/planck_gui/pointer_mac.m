@@ -35,6 +35,10 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
 }
 
 #import <IOKit/hidsystem/IOLLEvent.h>
+#import <os/lock.h>
+static os_unfair_lock edge_mu = OS_UNFAIR_LOCK_INIT;
+#define EDGE_LOCK() os_unfair_lock_lock(&edge_mu)
+#define EDGE_UNLOCK() os_unfair_lock_unlock(&edge_mu)
 #import "window_keys.h"
 #import <mach/mach_time.h>
 
@@ -105,7 +109,7 @@ int32_t planck_gui_keys_enable(uint64_t host, int32_t mode) {
     if (mode < 0) return [[PlanckApplication sharedApplication] isKindOfClass:PlanckApplication.class];
     // A right click doesn't bring a window to the front here, so mode 2 has nothing to hear.
     NSWindow *next = mode == 1 && NSApp.active ? NSApp.keyWindow : nil;
-    if (key_owner != next || !next) edge_count = 0;
+    if (key_owner != next || !next) drop_edges();
     key_owner = next;
     key_host = host;
     edge_mode = next ? 1 : 0;
@@ -249,4 +253,5 @@ int32_t planck_gui_confine(uint64_t host, int32_t enable, double vw, double vh,
     return 1;
 }
 
+#import "syskeys_mac.h"
 #import "drop_mac.h"
