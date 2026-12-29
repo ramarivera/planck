@@ -36,6 +36,8 @@ Install Clang, the desktop libraries in section 6 and [wgpu-native v29.0.1.1](ht
 ./scripts/build-blood-gui-linux.sh --test
 ```
 
+This development build keeps loading `libwgpu_native.so` from `WGPU_PREFIX`. `scripts/bundle-blood-linux.sh` builds the release programs, which contain it. The viewer also holds the command line of `blood/cmd/planck_client`, so `-headless`, `-calibrate` and `-reset` work in it.
+
 The script verifies the locked dependencies, copies them to a temporary workspace, and uses Clang library pragmas for the Linux UI. It leaves the dependency store unchanged. Native tests also need Blood's `pkg/verify`. Set `BLOOD_SOURCE` to an existing Blood checkout with the locked commit or the script fetches that commit for the test. The direct external build still fails as shown below.
 
 ### Observed Failure (Live Reproduction on `x86_64-pc-linux-gnu`, `blood 0.0.22`, `clang 23.1.5`)

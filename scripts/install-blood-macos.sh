@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build the Blood build of Planck.app from this checkout and install it.
 #
-#   scripts/install-blood-macos.sh [--arch arm64|amd64] [--dest PATH] [--identity ID]
-#                                  [--adhoc] [--launch | --no-launch]
+#   scripts/install-blood-macos.sh [--arch arm64] [--dest PATH] [--identity ID]
+#                            [--adhoc] [--launch | --no-launch]
 #
 # The options, the signing identity and the swap into place are those of
 # scripts/install-macos.sh, which does the work with the app that

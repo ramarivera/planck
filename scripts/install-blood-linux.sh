@@ -137,7 +137,7 @@ echo "==> installed to $prefix"
 missing=$(ldd "$bin/planck-client" "$bin/planck-host" 2>&1 | grep -E 'not found' | sed 's/^[[:space:]]*//' | sort -u || true)
 if [[ -n "$missing" ]]; then
   echo "warning: Planck cannot start until your system has these (README.txt names the packages):" >&2
-  printf '    %s\n' "$missing" >&2
+  sed 's/^/    /' <<<"$missing" >&2
 fi
 case ":$PATH:" in
   *":$bin:"*) ;;

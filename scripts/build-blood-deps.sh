@@ -2,7 +2,7 @@
 # Build the libraries a Blood release links into planck-client and
 # planck-host, and print the folder they are in.
 #
-#   scripts/build-blood-deps.sh [arm64|x86_64]
+#   scripts/build-blood-deps.sh
 #
 # OpenSSL, ngtcp2 and Opus are built from pinned sources as static libraries,
 # and Linux gets wgpu-native's published static library. A release then needs
@@ -13,8 +13,7 @@
 # The result is kept in ${PLANCK_DEPS_ROOT:-~/.local/share/toolbox/planck}/
 # blood-deps-<os>-<arch>-<hash of this script> and reused. Linux adds the
 # glibc version, because the libraries need that one or a later one. It has include/,
-# lib/ and licenses/. A Mac can also build for the other kind of Mac, which
-# the argument names. BLOOD_JOBS sets the number of compile jobs.
+# lib/ and licenses/. BLOOD_JOBS sets the number of compile jobs.
 set -euo pipefail
 
 openssl=4.1.1
@@ -33,14 +32,12 @@ macos_min=14.0 # LSMinimumSystemVersion in packaging/macos/Info.plist
 self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
-arch=${1:-$(uname -m)}
+arch=$(uname -m)
 [[ "$arch" == arm64 && "$os" == linux ]] && arch=aarch64
-[[ "$os" == darwin || "$arch" == "$(uname -m)" ]] || { echo "error: Linux libraries are built on a machine of their own kind" >&2; exit 1; }
 case "$os-$arch" in
   linux-x86_64) target=linux-x86_64 ;;
   linux-aarch64) target=linux-aarch64 ;;
   darwin-arm64) target=darwin64-arm64-cc ;;
-  darwin-x86_64) target=darwin64-x86_64-cc ;;
   *) echo "error: no Blood release libraries for $os $arch" >&2; exit 1 ;;
 esac
 
@@ -89,12 +86,9 @@ for lib in openssl ngtcp2 opus; do
 done
 
 export CFLAGS="-O2 -fPIC"
-cross=()
 if [[ "$os" == darwin ]]; then
   export MACOSX_DEPLOYMENT_TARGET=$macos_min
   syslibs=""
-  export CC="clang -arch $arch"
-  [[ "$arch" == "$(uname -m)" ]] || cross=(--host="${arch/arm64/aarch64}-apple-darwin")
 else
   syslibs="-ldl -pthread"
 fi
@@ -112,12 +106,12 @@ cp "$work/openssl/libssl.a" "$work/openssl/libcrypto.a" "$stage/lib/"
 
 echo "==> ngtcp2 $ngtcp2 and Opus $opus"
 (cd "$work/ngtcp2"
-  ./configure "${cross[@]+"${cross[@]}"}" --enable-lib-only --enable-static --disable-shared --with-openssl --prefix="$stage" \
+  ./configure --enable-lib-only --enable-static --disable-shared --with-openssl --prefix="$stage" \
     PKG_CONFIG=true OPENSSL_CFLAGS="-I$stage/include" OPENSSL_LIBS="-L$stage/lib -lssl -lcrypto $syslibs"
   make -s -j"$jobs" && make -s install) > "$work/ngtcp2.log" 2>&1 &
 ngtcp2_job=$!
 (cd "$work/opus"
-  ./configure "${cross[@]+"${cross[@]}"}" --enable-static --disable-shared --disable-doc --disable-extra-programs --prefix="$stage"
+  ./configure --enable-static --disable-shared --disable-doc --disable-extra-programs --prefix="$stage"
   make -s -j"$jobs" && make -s install) > "$work/opus.log" 2>&1 &
 opus_job=$!
 wait "$ngtcp2_job" || { tail -40 "$work/ngtcp2.log"; exit 1; }

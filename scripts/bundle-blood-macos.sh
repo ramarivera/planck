@@ -5,9 +5,10 @@
 # Contents/MacOS, plus the licences of the libraries inside them in
 # Contents/Resources/licenses.
 #
-#   scripts/bundle-blood-macos.sh [--arch arm64|amd64]
+#   scripts/bundle-blood-macos.sh [--arch arm64]
 #
-# The default arch is this Mac's. The bundle goes to
+# Blood 0.0.22 builds this for Apple silicon only: for Intel Macs its compiler
+# stops with "unsupported relocation with subtraction expression". The bundle goes to
 # ${PLANCK_DIST_DIR:-dist/blood}/macos-<arch>/Planck.app.
 #
 # Signing: PLANCK_SIGN_IDENTITY names a codesigning identity, such as
@@ -18,20 +19,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-arch=$(uname -m)
-[[ "$arch" == x86_64 ]] && arch=amd64
+arch=arm64
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --arch) arch=${2:?--arch needs arm64 or amd64}; shift 2 ;;
-    *) echo "usage: $0 [--arch arm64|amd64]" >&2; exit 2 ;;
+    --arch) arch=${2:?--arch needs arm64}; shift 2 ;;
+    *) echo "usage: $0 [--arch arm64]" >&2; exit 2 ;;
   esac
 done
-case "$arch" in
-  arm64) machine=arm64 target=macos-arm64 ;;
-  amd64) machine=x86_64 target=macos-x64 ;;
-  *) echo "error: --arch must be arm64 or amd64, not $arch" >&2; exit 2 ;;
-esac
 die() { echo "error: $*" >&2; exit 1; }
+[[ "$arch" == arm64 ]] || die "Blood 0.0.22 can't build Planck for $arch Macs, only for arm64. The Go build has both."
+[[ "$(uname -sm)" == "Darwin arm64" ]] || die "run this on a Mac with Apple silicon"
 command -v blood >/dev/null || die "blood is not installed; workspace.blood names the version"
 [[ -z "${PLANCK_TELEMETRY_APP_ID:-}${PLANCK_OFFICIAL_BUILD:-}" ]] ||
   echo "warning: the Blood programs have no telemetry sender yet, so PLANCK_TELEMETRY_APP_ID and PLANCK_OFFICIAL_BUILD do nothing" >&2
@@ -51,7 +48,7 @@ MACOSX_DEPLOYMENT_TARGET=$(plutil -extract LSMinimumSystemVersion raw -o - packa
 export MACOSX_DEPLOYMENT_TARGET
 
 echo "==> planck-client, planck-host ($version, darwin/$arch)"
-deps=$(scripts/build-blood-deps.sh "$machine")
+deps=$(scripts/build-blood-deps.sh)
 work=$(mktemp -d "$out/.build.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/src" "$work/bin"
@@ -62,13 +59,13 @@ scripts/stamp-blood-version.sh "$work/src" "$commit" "$build_date"
 export PLANCK_DEPS=$deps BLOOD_CC="$PWD/scripts/blood-macos-cc.sh" BLOOD_DIRECT_LD=0
 (cd "$work/src"
   blood pkg fetch
-  blood build --release --target "$target" blood/cmd/planck_gui -o "$work/bin/planck-client"
-  blood build --release --target "$target" blood/cmd/planck_host -o "$work/bin/planck-host")
+  blood build --release blood/cmd/planck_gui -o "$work/bin/planck-client"
+  blood build --release blood/cmd/planck_host -o "$work/bin/planck-host")
 
 echo "==> check what the programs load"
 for program in planck-client planck-host; do
   file="$work/bin/$program"
-  [[ "$(lipo -archs "$file")" == "$machine" ]] || die "$program is not $machine"
+  [[ "$(lipo -archs "$file")" == "$arch" ]] || die "$program is not $arch"
   if otool -L "$file" | tail -n +2 | grep -vE '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
     die "$program loads libraries that are not part of macOS"
   fi
