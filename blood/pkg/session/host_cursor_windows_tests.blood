@@ -1,0 +1,89 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+priv fn decode_fixture(m: [i32; 6], data: [u8]) -> Option<planck.capture_linux.CursorShape> {
+    let bits = std.bytes.Bytes.new()
+    bits.push_bytes(data)
+    decode_windows_cursor(planck.capture_win.CursorBitmap {
+        w: m[0], h: m[1], hot_x: m[2], hot_y: m[3], dpi: m[4], color: m[5] != 0i32, bits: move bits,
+    })
+}
+
+test "Windows cursor mono AND over XOR uses padded MSB rows and outlines inversion" {
+    let m: [i32; 6] = [5i32, 1i32, 0i32, 0i32, 96i32, 0i32]
+    let bits: [u8; 8] = [0x38u8, 0u8, 0u8, 0u8, 0x60u8, 0u8, 0u8, 0u8]
+    let result = decode_fixture(m, bits)
+    assert result is .Some(_)
+    if result is .Some(s) {
+        assert s.rgba[0] == 0u8 && s.rgba[3] == 255u8
+        assert s.rgba[4] == 255u8 && s.rgba[7] == 255u8
+        assert s.rgba[8] == 0u8 && s.rgba[11] == 255u8
+        assert s.rgba[12] == 255u8 && s.rgba[15] == 255u8
+        assert s.rgba[19] == 0u8
+    }
+    assert decode_fixture(m, bits[0u64..7u64]) is .None
+}
+
+test "Windows cursor color alpha applies image wide and legacy color uses AND" {
+    let m: [i32; 6] = [2i32, 1i32, 1i32, 0i32, 144i32, 1i32]
+    let bits: [u8; 12] = [128u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 128u8, 0u8, 0u8, 0u8, 0u8]
+    let result = decode_fixture(m, bits)
+    assert result is .Some(_)
+    if result is .Some(s) {
+        assert s.rgba[0] == 3u8 && s.rgba[1] == 2u8 && s.rgba[2] == 1u8
+        assert s.rgba[3] == 128u8 && s.rgba[7] == 0u8
+    }
+    bits[7] = 0u8
+    bits[0] = 64u8
+    let legacy = decode_fixture(m, bits)
+    assert legacy is .Some(_)
+    if legacy is .Some(s) {
+        assert s.rgba[0] == 3u8 && s.rgba[3] == 255u8 && s.rgba[7] == 0u8
+    }
+}
+
+test "Windows cursor fit samples centers and scales hotspot and DPI" {
+    let m: [i32; 6] = [512i32, 1i32, 511i32, 0i32, 144i32, 0i32]
+    let bits: [u8; 128] = [0u8; 128]
+    bits[64] = 64u8
+    let result = decode_fixture(m, bits)
+    assert result is .Some(_)
+    if result is .Some(s) {
+        assert s.w == 256i32 && s.h == 1i32 && s.hot_x == 255i32 && s.dpi == 72i32
+        assert s.rgba.len() == 1024u64 && s.rgba[0] == 255u8
+    }
+    m[0] = 1025i32
+    assert decode_fixture(m, bits) is .None
+}
+
+test "Windows cursor uses refreshed physical display bounds and delivers cached shapes" {
+    let desktop = planck.capture.Rect { x: -800, y: -120, w: 2720, h: 1200 }
+    let win = planck.capture_win.SystemCursor {
+        x: -1, y: -120, handle: 9, visible: true, captured: false, clip: desktop, desktop,
+    }
+    let state = windows_cursor_state(win)
+    let area = planck.capture_linux.CursorRect { x: -800, y: -120, w: 800, h: 600 }
+    let events = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    let sample = CursorSample { state, motion: CursorMotion {}, area: .Some(area) }
+    let m: [i32; 6] = [2, 1, 1, 0, 144, 1]
+    let bits: [u8; 12] = [0, 0, 0, 0, 1, 2, 3, 128, 9, 8, 7, 0]
+    let .Some(sh) = decode_fixture(m, bits) else { assert false; return }
+    let sender = CursorSender { shapes: true }
+    let .Some(image) = sender.prepare_cursor_shape(state.handle, sh.clone()) else { assert false; return }
+    assert !image.is_ref() && image.hot_x == 1u16 && image.dpi == 144u16
+    sample.batch.append(.CursorShape(image.clone()))?
+    let c = CursorExchange { pending: .Some(move sample) }
+    events.flush_cursor(mut c, cursor_rect(desktop)) { batch => .Ok(!batch.is_empty()) }?
+    assert c.delivered
+    let report = events.cursor_report.last
+    assert report.visible && !report.captured && report.has_pos && report.x == 65535u16 && report.y == 0u16
+    sender.cursor_shape_sent(state.handle, image)
+    assert !sender.shape_due(state.handle, 100000000u64)
+    let other = sh.clone()
+    other.dpi = 96
+    let .Some(second) = sender.prepare_cursor_shape(10, move other) else { assert false; return }
+    assert second.id != image.id
+    sender.cursor_shape_sent(10, second)
+    let .Some(reference) = sender.prepare_cursor_shape(11, move sh) else { assert false; return }
+    assert reference.is_ref() && reference.id == image.id
+}
