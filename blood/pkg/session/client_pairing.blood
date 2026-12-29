@@ -1,0 +1,74 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// Keep the typed DNS name as a pin even when its address changes. Numeric
+/// addresses use the socket formatter, including brackets around IPv6.
+pub fn target_address(raw: str, remote: std.sys.SocketAddr) -> str {
+    if split_host_port(raw) is .Some((name, port)) && (try std.sys.IpAddr.parse(name)) is .Err(_) {
+        return "${name}:${port}"
+    }
+    remote.text()
+}
+
+priv fn same_endpoint(saved: str, addr: str, remote: std.sys.SocketAddr) -> bool {
+    if saved.is_empty() { return false }
+    if std.text.eq_fold(saved, addr) || socket_address(saved) == .Some(remote) { return true }
+    let .Some((name, port)) = split_host_port(saved) else { return false }
+    let .Some((want, want_port)) = split_host_port(addr) else { return false }
+    port == want_port && std.text.eq_fold(name, want)
+}
+
+/// A saved address must still be checked when a beacon claims a new ID, or
+/// when the client switches between discovery, DNS and a numeric address.
+pub fn saved_host_key(
+    c: planck.config.ClientConfig, key: str, addr: str, remote: std.sys.SocketAddr, offered: str,
+) -> str fails { planck.config.ConfigError } {
+    let selected = ""
+    let expected = offered.clone()
+    let cert_match = ""
+    for id in c.pinned_hosts.keys_view() {
+        let .Some(pin) = c.pinned_hosts.get_view(id) else { continue }
+        let matches = id == key || (id.starts_with("addr:") && same_endpoint(id[5u64..id.len()], addr, remote))
+            || same_endpoint(pin.last_addr, addr, remote) || same_endpoint(pin.last_lan_addr, addr, remote)
+            || same_endpoint(pin.last_tailscale_addr, addr, remote)
+        if !matches {
+            if !offered.is_empty() && std.text.eq_fold(pin.cert_fingerprint, offered) &&
+                (cert_match.is_empty() || id < cert_match) { cert_match = id.clone() }
+            continue
+        }
+        if (try planck.quic_mtls.parse_fingerprint_hex(pin.cert_fingerprint)) is .Err(_) {
+            fail planck.config.ConfigError.InvalidPin { message: "Invalid saved host fingerprint for $id" }
+        }
+        if !expected.is_empty() { let _ = c.check_pin(id, expected)? }
+        expected = pin.cert_fingerprint.clone()
+        if selected.is_empty() || id == key || (selected != key && id < selected) { selected = id.clone() }
+    }
+    if !selected.is_empty() { return selected }
+    if !cert_match.is_empty() { return cert_match }
+    key.clone()
+}
+
+/// Called only after mutual PIN authentication or reconnecting to a saved
+/// certificate. Recheck the latest file before updating any route addresses.
+fn remember_host(
+    cfg: ClientConfig, remote: std.sys.SocketAddr, path: planck.ratectl.Path, name: str, fingerprint: [u8; 32],
+) needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
+    let fp = planck.quic_mtls.fingerprint_hex(fingerprint)
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let result = try planck.config.update_client_config(cfg.config_dir) { mut c =>
+        let key = saved_host_key(c, cfg.host_key, cfg.remember_addr, remote, fp)?
+        if key != cfg.host_key { fail planck.config.ConfigError.InvalidPin { message: "Host pairing changed during connection" } }
+        let h = if c.pinned_hosts.contains(key) {
+            c.check_pin(key, fp)?
+        } else {
+            if cfg.pin.is_empty() { fail planck.config.ConfigError.UnknownHost { host_id: key.clone() } }
+            planck.config.PinnedHost { host_id: key.clone(), cert_fingerprint: fp.clone(), paired_at: now.clone() }
+        }
+        if !name.is_empty() { h.name = name.clone() }
+        h.last_addr = cfg.remember_addr.clone()
+        if path is .LAN { h.last_lan_addr = remote.text() }
+        if path is .TailscaleDirect || path is .TailscaleRelay { h.last_tailscale_addr = remote.text() }
+        c.pin(h)?
+    }
+    if result is .Err(e) { fail err_from_config(e) }
+}

@@ -24,14 +24,47 @@ priv fn resolve_config_dir(dir: str) -> str needs { std.sys.Env } fails { CliErr
     }
 }
 
-priv fn resolve_device_name(dir: str, flag_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn resolve_device_name(c: planck.config.ClientConfig, flag_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if !flag_name.is_empty() {
         return flag_name.clone()
     }
-    if (try planck.config.load_client_config(dir)) is .Ok(c) && !c.device_name.is_empty() {
-        return c.device_name
-    }
+    if !c.device_name.is_empty() { return c.device_name.clone() }
     planck.config.hostname()
+}
+
+fn pinned_target(
+    t: Target, raw: str, c: planck.config.ClientConfig,
+) -> Target fails { CliError } {
+    let remote = planck.session.target_address(raw, t.addr)
+    let offered = match t.policy {
+        .Pinned { fingerprint } => planck.quic_mtls.fingerprint_hex(fingerprint),
+        .AnyVerifiedPeer => "",
+    }
+    let key = planck.session.saved_host_key(c, t.key, remote, t.addr, offered) catch {
+        e => fail CliError { message: e.format_message() }
+    }
+    let policy = t.policy
+    if c.pinned_hosts.get_view(key) is .Some(saved) {
+        let fp = planck.quic_mtls.parse_fingerprint_hex(saved.cert_fingerprint) catch {
+            _ => fail CliError { message: "Invalid saved host fingerprint for $key" }
+        }
+        policy = planck.quic_mtls.HostPolicy.pinned(fp)
+    }
+    Target { addr: t.addr, key, path: t.path, policy }
+}
+
+priv fn configured_target(o: ClientCliOptions, dir: str) -> (Target, planck.config.ClientConfig) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Unix,
+    std.sys.Process, std.tasks.Tasks, planck.discovery.DiscSys,
+} fails { CliError } {
+    let stored = planck.config.load_client_config(dir) catch {
+        e => fail CliError { message: e.format_message() }
+    }
+    let target = pinned_target(resolve_target(o)?, o.connect, stored)?
+    if (!o.reset || o.calibrate) && o.pin.is_empty() && !stored.pinned_hosts.contains(target.key) {
+        fail CliError { message: "This host isn't paired. Pass the PIN planck-host shows with -pin." }
+    }
+    (move target, move stored)
 }
 
 /// Builds headless client capabilities with `display.max_hz = 240` so no screen refresh
@@ -178,7 +211,7 @@ priv fn run_headless(o: ClientCliOptions) -> u8 needs {
             return 1u8
         }
     }
-    let target = resolve_target(o) catch {
+    let (target, stored) = configured_target(o, dir) catch {
         CliError { message } => {
             std.sys.Stdio.eprintln("planck-client: $message")
             return 1u8
@@ -187,10 +220,12 @@ priv fn run_headless(o: ClientCliOptions) -> u8 needs {
     let trace_path = std.sys.Env.var(planck.session.TRACE_CLIENT_ENV) ?? ""
     let cfg = planck.session.ClientConfig {
         config_dir: dir.clone(),
-        name: resolve_device_name(dir, o.name),
+        name: resolve_device_name(stored, o.name),
         quality: o.quality,
         clipboard: o.clipboard,
-        overrides: o.overrides.clone(),
+        overrides: planck.defaults.merge(stored.overrides_for(target.key), o.overrides),
+        saved_route: stored.calibration(target.key, planck.session.discovery_path_str(target.path)),
+        host_key: target.key.clone(), remember_addr: planck.session.target_address(o.connect, target.addr),
         pin: o.pin.clone(),
         host_policy: target.policy,
         adapter: o.adapter.clone(),
@@ -286,7 +321,7 @@ priv fn run_calibrate(o: ClientCliOptions) -> u8 needs {
             return 1u8
         }
     }
-    let target = resolve_target(o) catch {
+    let (target, config) = configured_target(o, dir) catch {
         CliError { message } => {
             std.sys.Stdio.eprintln("planck-client: $message")
             return 1u8
@@ -315,16 +350,13 @@ priv fn run_calibrate(o: ClientCliOptions) -> u8 needs {
     }
 
     if o.calibrate {
-        let stored_user = match try planck.config.load_client_config(dir) {
-            .Ok(c) => c.overrides_for(out.host_key),
-            .Err(_) => planck.defaults.UserOverrides {},
-        }
-        let user = planck.defaults.merge(stored_user, o.overrides)
+        let user = planck.defaults.merge(config.overrides_for(out.host_key), o.overrides)
         let caps = headless_capabilities(o.adapter)
         let dialer = planck.calibrate.SessionDialer {
             config: planck.session.ClientConfig {
                 config_dir: dir.clone(),
-                name: resolve_device_name(dir, o.name),
+                name: resolve_device_name(config, o.name),
+                host_key: target.key.clone(), remember_addr: planck.session.target_address(o.connect, target.addr),
                 pin: o.pin.clone(),
                 host_policy: target.policy,
                 adapter: o.adapter.clone(),
@@ -356,7 +388,13 @@ priv fn run_calibrate(o: ClientCliOptions) -> u8 needs {
             let hk = out.host_key.clone()
             let rk = cal_res.link.route.clone()
             let stored = cal_res.stored()
+            let .Pinned { fingerprint } = dialer.config.host_policy else {
+                std.sys.Stdio.eprintln("planck-client: cannot save calibration without a verified host")
+                return 1u8
+            }
+            let fp = planck.quic_mtls.fingerprint_hex(fingerprint)
             let upd = try planck.config.update_client_config(dir) { mut cfg =>
+                let _ = cfg.check_pin(hk, fp)?
                 cfg.apply_calibration(hk.clone(), rk.clone(), stored.clone())?
             }
             if upd is .Err(ce) {

@@ -83,6 +83,7 @@ test "parse durations connect addresses and reject invalid combinations" {
     assert (try parse_args(["-apply", "-headless", "-connect", "127.0.0.1"])) is .Err(_)
     assert (try parse_args(["-connect", "127.0.0.1"])) is .Err(_)
     assert (try parse_args(["-headless", "-connect", "127.0.0.1", "-pin", "12"])) is .Err(_)
+    assert (try parse_args(["-headless", "-connect", "127.0.0.1", "-pin", "private"])) is .Err(CliError { message }) && !message.contains("private")
     assert (try parse_args(["-headless", "-connect", "127.0.0.1", "-no-audio", "-silent-audio"])) is .Err(_)
     assert (try parse_args(["-headless", "-connect", "127.0.0.1", "-duration", "0"])) is .Err(_)
 }
@@ -102,6 +103,55 @@ test "connect resolves a MagicDNS name with an explicit or default control port"
         assert (try parse_connect_addr("bad host")) is .Err(_)
         assert (try parse_connect_addr("missing.local")) is .Err(_)
     }
+}
+
+test "saved host pins survive discovery, DNS changes and switching route" {
+    let c = planck.config.default_client_config()
+    let addr = std.sys.SocketAddr.localhost(planck.config.DEFAULT_CONTROL_PORT)
+    let ts = std.sys.SocketAddr.parse("100.64.0.31:45001")?
+    let fp = [3u8; 32]
+    let pin = planck.quic_mtls.HostPolicy.pinned(fp)
+    c.pin(planck.config.PinnedHost {
+        host_id: "studio", cert_fingerprint: planck.quic_mtls.fingerprint_hex(fp),
+        last_addr: "Studio.local:41001", last_lan_addr: addr.text(), last_tailscale_addr: ts.text(),
+    })?
+    let saved = pinned_target(Target { key: "addr:${ts.text()}", addr: ts, path: .TailscaleDirect }, ts.text(), c)?
+    assert saved.key == "studio" && saved.policy == pin
+    let fresh = std.sys.SocketAddr.parse("192.168.1.91:41001")?
+    let manual = Target { key: "addr:studio.local:41001", addr: fresh, path: .LAN }
+    let by_name = pinned_target(manual, "studio.local", c)?
+    assert by_name.key == "studio" && by_name.policy == pin
+    assert planck.session.target_address("studio.local", fresh) == "studio.local:41001"
+    assert planck.session.target_address("[::1]", std.sys.SocketAddr.parse("[::1]:41001")?) == "[::1]:41001"
+    let other = planck.quic_mtls.HostPolicy.pinned([4u8; 32])
+    let offered = Target { key: "changed-id", addr, path: .LAN, policy: other }
+    assert (try pinned_target(offered, "", c)) is .Err(CliError { message }) && message.contains("certificate changed")
+    offered.key = "studio"
+    offered.addr = fresh
+    assert (try pinned_target(offered, "", c)) is .Err(_)
+    offered.key = "new-id"
+    offered.policy = pin
+    assert pinned_target(offered, "", c)?.key == "studio"
+    offered.addr = fresh.with_port(41002u16)
+    offered.policy = other
+    assert pinned_target(offered, "", c)?.key == "new-id"
+}
+
+test "ambiguous and malformed stored pins never turn into first connections" {
+    let c = planck.config.default_client_config()
+    let addr = std.sys.SocketAddr.localhost(41001u16)
+    let t = Target { key: "addr:studio.local:41001", addr, path: .LAN }
+    c.pin(planck.config.PinnedHost {
+        host_id: "addr:Studio.local:41001", cert_fingerprint: planck.quic_mtls.fingerprint_hex([1u8; 32]),
+    })?
+    let named = pinned_target(t, "studio.local", c)?
+    assert named.key == "addr:Studio.local:41001" && named.policy == planck.quic_mtls.HostPolicy.pinned([1u8; 32])
+    c.pin(planck.config.PinnedHost {
+        host_id: "old", last_lan_addr: addr.text(), cert_fingerprint: planck.quic_mtls.fingerprint_hex([2u8; 32]),
+    })?
+    assert (try pinned_target(t, "studio.local", c)) is .Err(_)
+    c.pinned_hosts.insert("old", planck.config.PinnedHost { host_id: "old", last_addr: addr.text(), cert_fingerprint: "bad" })
+    assert (try pinned_target(t, addr.text(), c)) is .Err(_)
 }
 
 test "calibrate output json matches go schema" {
