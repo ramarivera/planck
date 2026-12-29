@@ -74,15 +74,27 @@ int main(void) {
             BOOL right = n == 1;
             uint32_t button = (uint32_t)n + 1;
             mouse(right ? NSEventTypeRightMouseDown : NSEventTypeOtherMouseDown, n, 20, 90);
-            // Drags the toolkit drops, folded into the last place.
+            // Drags the toolkit drops.
             mouse(right ? NSEventTypeRightMouseDragged : NSEventTypeOtherMouseDragged, n, 30, 80);
             mouse(right ? NSEventTypeRightMouseDragged : NSEventTypeOtherMouseDragged, n, 50, 60);
             mouse(right ? NSEventTypeRightMouseUp : NSEventTypeOtherMouseUp, n, -1, 101);
             CHECK(next() == (EDGE_BUTTON | button) && at_x == 320 && at_y == 160);
+            CHECK(next() == EDGE_BUTTON && at_x == 480 && at_y == 320);
             CHECK(next() == EDGE_BUTTON && at_x == 800 && at_y == 640);
             CHECK(next() == (EDGE_BUTTON | EDGE_UP | button) && at_x == -16 && at_y == -16);
             CHECK(!next());
         }
+        // The GUI falls behind a long drag. It ends where the pointer is, after a scroll seen since.
+        mouse(NSEventTypeRightMouseDown, 1, 0, 100);
+        for (int i = 0; i < 1000; i++) mouse(NSEventTypeRightMouseDragged, 1, i / 10.0, 100);
+        uint64_t scrolled = edge_time_ns();
+        mouse(NSEventTypeRightMouseDragged, 1, 150, 100);
+        uint32_t code;
+        int count = 0;
+        while (planck_gui_keys_read(scrolled, &code, &at_x, &at_y) == 1) count++;
+        CHECK(count > 100 && count < 256 && at_x < 150 * 16);
+        CHECK(next() == EDGE_BUTTON && at_x == 150 * 16 && !next());
+
         // The left button is the toolkit's, and a sixth has no place on the host.
         mouse(NSEventTypeLeftMouseDown, 0, 20, 90);
         mouse(NSEventTypeOtherMouseDown, 5, 20, 90);

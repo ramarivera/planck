@@ -39,7 +39,7 @@ for proto in relative-pointer pointer-constraints keyboard-shortcuts-inhibit; do
 done
 sed -i '/^#include "x11_linux.c"/i#include "fullscreen_linux.h"\n#include "hotkeys_linux.h"\n#include "pacing_linux.h"\n#include "pointer_linux.h"\n#include "syskeys_linux.h"' pkg/ui/linux/shell_linux.c
 sed -i '/^        uint8_t type = ev->response_type/i\        if ((ev->response_type \& 0x7Fu) == XCB_GE_GENERIC) planck_x11_motion(s, ev);' pkg/ui/linux/x11_linux.c
-if [[ "${1:-}" == --test-drop || "${1:-}" == --test-hotkeys || "${1:-}" == --test-buttons ]]; then
+if [[ "${1:-}" == --test-?* ]]; then
     # Exercise the staged toolkit callbacks. Never connect to the desktop.
     unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
     name=${1#--test-}
