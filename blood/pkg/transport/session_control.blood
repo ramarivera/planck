@@ -321,7 +321,13 @@ pub fn Session.poll_control<H: SessionHandler>(
                             done: r.fin,
                         })
                     } else if kind == planck.wire.STREAM_FILE_TRANSFER {
-                        let fbuf = std.bytes.Bytes.with_capacity(4096u64)
+                        if r.fin { continue }
+                        if !s.negotiated_feature(planck.wire.FEATURE_FILE_TRANSFER)
+                            || (s.file_reader && !s.file_rx.is_empty()) {
+                            s.control.stop_file(p.id)
+                            continue
+                        }
+                        let fbuf = std.bytes.Bytes.with_capacity(planck.wire.FILE_STREAM_PREFIX_LEN)
                         fbuf.push_byte(planck.wire.STREAM_FILE_TRANSFER)
                         s.file_rx.push(FileRxStream {
                             id: p.id,
@@ -366,34 +372,32 @@ pub fn Session.poll_control<H: SessionHandler>(
 
     s.clip_rx.retain(|stream| !stream.done)
 
-    // 5. Pump file-transfer uni streams
-    for i in 0u64..s.file_rx.len() {
-        if s.file_rx[i].done { continue }
-        loop {
+    // The host reads only after processing all controls, including cancels.
+    if !s.file_reader {
+        for i in 0u64..s.file_rx.len() {
             s.control_rx_tmp.clear()
-            let rd = try s.control.stream_read(s.file_rx[i].id, mut s.control_rx_tmp, 65_536u64)
-            match move rd {
+            let id = s.file_rx[i].id
+            match try s.control.stream_read(id, mut s.control_rx_tmp, 65_536u64) {
                 .Ok(r) => {
-                    if r.bytes_read > 0u64 {
-                        s.file_rx[i].buf.push_bytes(s.control_rx_tmp.view_of())
+                    let stream = s.file_rx[i]
+                    if stream.buf.len() + r.bytes_read > planck.wire.FILE_STREAM_PREFIX_LEN + planck.wire.MAX_FILE_BYTES + 32 {
+                        s.control.stop_file(id)
+                        s.file_rx[i].done = true
+                        continue
                     }
+                    s.file_rx[i].buf.push_bytes(s.control_rx_tmp.view_of())
                     if r.fin {
                         s.file_rx[i].done = true
-                        let decoded = try decode_file_stream(s.file_rx[i].buf.view_of())
-                        if decoded is .Ok(rf) {
-                            dispatched += 1u64
+                        if (try decode_file_stream(s.file_rx[i].buf.view_of())) is .Ok(rf) {
+                            dispatched += 1
                             handler.on_file(rf)
                         }
-                        s.file_rx[i].buf.clear()
                     }
-                    if r.bytes_read == 0u64 { break }
                 }
-                .Err(_) => {
-                    s.file_rx[i].done = true
-                    break
-                }
+                .Err(_) => s.file_rx[i].done = true
             }
         }
+        s.file_rx.retain(|stream| !stream.done)
     }
 
     if !s.closed {

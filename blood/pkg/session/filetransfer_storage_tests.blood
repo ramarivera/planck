@@ -1,0 +1,108 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+namespace planck.session
+
+priv fn storage_offer(name: str) -> planck.wire.FileOffer {
+    planck.wire.FileOffer {
+        transfer_id: 17u64,
+        total_bytes: 3u64,
+        files: [planck.wire.FileOfferEntry { path: name.clone(), size: 3u64 }],
+    }
+}
+
+priv fn storage_file(index: u32) -> planck.transport.ReceivedFile {
+    let payload = b"new".to_vec()
+    planck.transport.ReceivedFile {
+        header: planck.wire.FileHeader { transfer_id: 17u64, file_index: index, declared_size: 3u64 },
+        data: payload.clone(),
+        sha256: std.crypto.sha256(payload.view_of()),
+    }
+}
+
+test "incoming ordinary file publishes verified bytes and removes staging" {
+    provide { std.sys.Host, FileStorageNative } {
+        let dir = std.r#test.TempDir.with_prefix("planck-save-")?
+        defer { let _ = try dir.close() }
+        let rx = IncomingFileState.new(true, dir.path())
+        assert rx.handle_offer(storage_offer("notes")).accepted
+        let result = rx.save_received(storage_file(0u32))
+        assert result is .Some(p) && p.done && p.error.is_empty() && p.bytes_received == 3u64
+        assert std.sys.Fs.read_text(std.path.join(dir.path(), "notes"))? == "new"
+        assert !std.sys.Fs.exists(std.path.join(dir.path(), ".planck-part-17-0"))?
+    }
+}
+
+test "incoming publish retries occupied siblings before the last extension" {
+    provide { std.sys.Host, FileStorageNative } {
+        let dir = std.r#test.TempDir.with_prefix("planck-siblings-")?
+        defer { let _ = try dir.close() }
+        let first = std.path.join(dir.path(), "a.b.txt")
+        let second = std.path.join(dir.path(), "a.b (1).txt")
+        std.sys.Fs.write(first, b"one".to_vec())?
+        std.sys.Fs.write(second, b"two".to_vec())?
+        let rx = IncomingFileState.new(true, dir.path())
+        assert rx.handle_offer(storage_offer("a.b.txt")).accepted
+        let result = rx.save_received(storage_file(0u32))
+        assert result is .Some(p) && p.done && p.error.is_empty()
+        assert std.sys.Fs.read_text(first)? == "one"
+        assert std.sys.Fs.read_text(second)? == "two"
+        assert std.sys.Fs.read_text(std.path.join(dir.path(), "a.b (2).txt"))? == "new"
+    }
+}
+
+test "incoming nested dotfile stays in its own directory" {
+    provide { std.sys.Host, FileStorageNative } {
+        let dir = std.r#test.TempDir.with_prefix("planck-nested-")?
+        defer { let _ = try dir.close() }
+        let rx = IncomingFileState.new(true, dir.path())
+        for i in 0u64..2u64 {
+            let dec = rx.handle_offer(storage_offer("one/two/.env"))
+            assert dec.accepted
+            let result = rx.save_received(storage_file(0u32))
+            assert result is .Some(p) && p.done && p.error.is_empty() && p.files_completed == 1u32
+        }
+        let sub = std.path.join(std.path.join(dir.path(), "one"), "two")
+        assert std.sys.Fs.read_text(std.path.join(sub, ".env"))? == "new"
+        assert std.sys.Fs.read_text(std.path.join(sub, ".env (1)"))? == "new"
+        assert !std.sys.Fs.exists(std.path.join(dir.path(), ".env"))?
+    }
+}
+
+test "incoming cancellation and occupied staging leave other output alone" {
+    provide { std.sys.Host, FileStorageNative } {
+        let dir = std.r#test.TempDir.with_prefix("planck-owned-")?
+        defer { let _ = try dir.close() }
+        let rx = IncomingFileState.new(true, dir.path())
+        assert rx.handle_offer(storage_offer("notes")).accepted
+        rx.handle_cancel(planck.wire.FileCancel { transfer_id: 17u64 })
+        assert rx.save_received(storage_file(0u32)).is_none()
+        let tmp = std.path.join(dir.path(), ".planck-part-17-0")
+        std.sys.Fs.write(tmp, b"other".to_vec())?
+        assert rx.handle_offer(storage_offer("notes")).accepted
+        let result = rx.save_received(storage_file(0u32))
+        assert result is .Some(p) && p.done && !p.error.is_empty()
+        assert std.sys.Fs.read_text(tmp)? == "other"
+        assert !std.sys.Fs.exists(std.path.join(dir.path(), "notes"))?
+    }
+}
+
+test "incoming bad digest reports prior progress and cancels" {
+    provide { std.sys.Host, FileStorageNative } {
+        let dir = std.r#test.TempDir.with_prefix("planck-digest-")?
+        defer { let _ = try dir.close() }
+        let rx = IncomingFileState.new(true, dir.path())
+        let offer = storage_offer("first")
+        offer.files.push(planck.wire.FileOfferEntry { path: "second", size: 3u64 })
+        offer.total_bytes = 6u64
+        assert rx.handle_offer(offer).accepted
+        let first = rx.save_received(storage_file(0u32))
+        assert first is .Some(p) && !p.done
+        let bad = storage_file(1u32)
+        bad.data = b"bad".to_vec()
+        let result = rx.save_received(bad)
+        assert result is .Some(p) && p.done && !p.error.is_empty()
+            && p.bytes_received == 3u64 && p.files_completed == 1u32
+        assert rx.active_offer.is_none()
+        assert !std.sys.Fs.exists(std.path.join(dir.path(), "second"))?
+    }
+}
