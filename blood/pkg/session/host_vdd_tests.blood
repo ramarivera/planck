@@ -1,0 +1,122 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+priv fn vdd_test_caps() -> planck.defaults.HostCapabilities {
+    planck.defaults.HostCapabilities {
+        os: "windows",
+        vdd: planck.defaults.VDDCap { available: true, can_set_render_adapter: true },
+        encoders: [planck.defaults.EncoderCap {
+            adapter: planck.defaults.Adapter { luid: 42u64, vendor: planck.defaults.VENDOR_AMD, name: "Radeon" },
+            api: planck.defaults.API_AMF, codecs: [planck.defaults.CodecCap { codec: .HEVC }], engines: 1,
+        }],
+        displays: [planck.defaults.HostDisplay {
+            id: "physical", adapter: 42u64, width: 1920, height: 1080, primary: true,
+        }],
+    }
+}
+
+test "session VDD requests a stable peer display on the exact encoder at the negotiated mode" {
+    let params = HostVideoParams {
+        source: .LiveDisplay { display_id: "" }, encoder_luid: 42u64, fps: 120u32,
+        width: 2560u32, height: 1440u32, hdr10: true, chroma: .P010,
+    }
+    let fp = [7u8; 32]
+    let spec = virtual_spec(params, fp, 1.5, true)?
+    assert spec.id == planck.vdd.monitor_id(fp[0u64..32u64])
+    assert spec.width == 2560u32 && spec.height == 1440u32 && spec.refresh_mhz == 120_000u32
+    assert spec.render_adapter.raw == 42u64 && spec.hdr && spec.primary && spec.scale_pct == 150u32
+    let smaller = virtual_spec(params, fp, 0.25, false)?
+    assert smaller.id == spec.id && smaller.scale_pct == 100u32 && !smaller.primary
+    let other = virtual_spec(params, [6u8; 32], 11.0, false)?
+    assert other.id != spec.id && other.scale_pct == 500u32
+    params.width = 129u32
+    assert (try virtual_spec(params, fp, 1.0, false)) is .Err(_)
+    params.width = 128u32
+    params.fps = 0u32
+    assert (try virtual_spec(params, fp, 1.0, false)) is .Err(_)
+    params.fps = 60u32
+    params.encoder_luid = 0u64
+    assert (try virtual_spec(params, fp, 1.0, false)) is .Err(_)
+    params.encoder_luid = 42u64
+    params.source = .Synth
+    assert (try virtual_spec(params, fp, 1.0, false)) is .Err(_)
+}
+
+test "session VDD automatic fallback requires a unique primary on the same adapter and no privacy" {
+    let cfg = HostConfig {}
+    let caps = vdd_test_caps()
+    let live = HostVideoParams { source: .LiveDisplay { display_id: "" }, encoder_luid: 42u64 }
+    assert fallback_output(cfg, caps, live, true) == .Some("physical")
+    assert fallback_output(cfg, caps, live, false) is .None
+    cfg.privacy_mode = true
+    assert fallback_output(cfg, caps, live, true) is .None
+    cfg.privacy_mode = false
+    cfg.policy.virtual_display = planck.defaults.TOGGLE_ON
+    assert fallback_output(cfg, caps, live, true) is .None
+    cfg.policy.virtual_display = ""
+    caps.pinned_display = "physical"
+    assert fallback_output(cfg, caps, live, true) is .None
+    caps.pinned_display = ""
+    caps.displays[0].adapter = 9u64
+    assert fallback_output(cfg, caps, live, true) is .None
+    caps.displays[0].adapter = 42u64
+    caps.displays[0].primary = false
+    assert fallback_output(cfg, caps, live, true) is .None
+    caps.displays[0].primary = true
+    caps.displays.push(planck.defaults.HostDisplay { primary: true, id: "other", adapter: 42u64 })
+    assert fallback_output(cfg, caps, live, true) is .None
+}
+
+test "session VDD never advertises a synthetic or foreign driver and rejects conflicting privacy" {
+    let cfg = HostConfig { synth: true }
+    let caps = vdd_test_caps()
+    prepare_display_caps(cfg, mut caps)?
+    assert !caps.vdd.available
+    cfg.synth = false
+    cfg.privacy_mode = true
+    assert (try prepare_display_caps(cfg, mut caps)) is .Err(_)
+    caps = vdd_test_caps()
+    prepare_display_caps(cfg, mut caps)?
+    cfg.display = "physical"
+    assert (try prepare_display_caps(cfg, mut caps)) is .Err(_)
+    cfg.display = ""
+    cfg.policy.virtual_display = planck.defaults.TOGGLE_OFF
+    assert (try prepare_display_caps(cfg, mut caps)) is .Err(_)
+    cfg.policy.virtual_display = ""
+    caps.os = "linux"
+    assert (try prepare_display_caps(cfg, mut caps)) is .Err(_)
+    assert !caps.vdd.available
+}
+
+test "session VDD negotiation carries the peer scale and blocks physical exposure but allows calibration" {
+    let hooks = peer_link_hooks(planck.defaults.Link {})
+    hooks.host_caps = vdd_test_caps()
+    hooks.privacy_mode = true
+    let offer = ClientCapsEnvelope {}
+    offer.client.decoders = [planck.defaults.CodecCap { codec: .HEVC }]
+    offer.client.display = planck.defaults.ClientDisplay { width_px: 1920, height_px: 1080, max_hz: 60, scale: 1.5 }
+    offer.route.kind = .LAN
+    let req = planck.transport.ResolveRequest { client_caps: std.bytes.of_str(std.json.encode(offer)) }
+    let _ = hooks.resolve(req)?
+    assert hooks.resolved_profile is .Some(p) && p.virtual_display && p.encode_adapter.luid == 42u64
+    assert hooks.viewer_scale == 1.5 && hooks.automatic_display
+    offer.overrides.virtual_display = "on"
+    req.client_caps = std.bytes.of_str(std.json.encode(offer))
+    let _ = hooks.resolve(req)?
+    assert !hooks.automatic_display
+    offer.overrides.virtual_display = "off"
+    req.client_caps = std.bytes.of_str(std.json.encode(offer))
+    assert (try hooks.resolve(req)) is .Err(planck.transport.Error.InvalidConfig { .. })
+    offer.overrides.virtual_display = ""
+    offer.overrides.display = "physical"
+    req.client_caps = std.bytes.of_str(std.json.encode(offer))
+    assert (try hooks.resolve(req)) is .Err(planck.transport.Error.InvalidConfig { .. })
+    offer.overrides.display = ""
+    for mode in [CalibrationMode.Network, CalibrationMode.Video] {
+        offer.calibrate = mode
+        req.client_caps = std.bytes.of_str(std.json.encode(offer))
+        let _ = hooks.resolve(req)?
+        assert hooks.resolved_profile is .Some(p) && !p.virtual_display
+        assert hooks.host_caps.vdd.available
+    }
+}

@@ -1,31 +1,27 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.session
 
-// A GDI name can be reused. Check the IDD adapter and target before
-// changing the mode, and again before opening the replacement capture.
-priv fn virtual_attached(output: planck.vdd.VirtualDisplay) -> bool needs { planck.vdd.Native } {
-    let .Ok(outputs) = (try planck.vdd.monitors()) else { return false }
-    for m in outputs {
-        if m.idd_adapter == output.idd_adapter && m.target_id == output.target_id && m.gdi_name == output.gdi_name {
-            return true
-        }
-    }
-    false
-}
-
-priv fn open_virtual_video(
-    output: planck.vdd.VirtualDisplay, requested: HostVideoParams,
+fn open_virtual_video(
+    output: planck.vdd.VirtualDisplay, requested: HostVideoParams, trace_path: str, isolated: bool,
 ) -> HostVideoPipeline needs {
     std.sys.Env, std.sys.Fs, planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native,
     planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native,
     planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
 } fails { SessionError } {
-    if output.gdi_name.is_empty() || output.render_adapter.raw != requested.encoder_luid || !virtual_attached(output) {
-        fail err(.Capture, "virtual display is no longer attached on the selected adapter")
+    if requested.encoder_luid == 0u64 || output.gdi_name.is_empty()
+        || output.render_adapter.raw != requested.encoder_luid || output.hdr != requested.hdr10
+        || output.width != requested.width || output.height != requested.height
+        || output.refresh_mhz != requested.fps * 1000u32 {
+        fail err(.Capture, "virtual display does not match the negotiated mode and adapter")
     }
+    output.verify(isolated) catch { e => fail err(.Capture, e.detail.clone()) }
     let params = requested.clone()
     params.source = .LiveDisplay { display_id: output.gdi_name.clone() }
-    let next = HostVideoPipeline.open(params, "")?
+    let next = HostVideoPipeline.open(params, trace_path)?
+    if (try output.verify(isolated)) is .Err(e) {
+        next.close()
+        fail err(.Capture, e.detail.clone())
+    }
     if next.params != params {
         next.close()
         fail err(.Capture, "virtual display opened with different settings")
@@ -43,6 +39,7 @@ fn SessionDisplay.resize_video(
     planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native,
     planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
 } fails { SessionError } {
+    let isolated = display.isolation.is_some()
     let .Some(driver) = display.driver.take() else { return .Unchanged }
     defer { display.driver = .Some(move driver) }
     let .Some(output) = display.output.take() else { return .Unchanged }
@@ -50,18 +47,19 @@ fn SessionDisplay.resize_video(
     let .LiveDisplay { display_id: id } = video.params.source else { return .Unchanged }
     if driver.is_closed() || driver.tracked_count() == 0u64 || output.gdi_name.is_empty()
         || output.render_adapter.raw != params.encoder_luid || params.encoder_luid == 0u64
-        || id != output.gdi_name || !virtual_attached(output) {
+        || id != output.gdi_name {
         return .Unchanged
     }
+    output.verify(isolated) catch { e => fail err(.Capture, e.detail.clone()) }
 
     // DXGI permits only one duplication per process on a given output.
     // Drain and release it before the mode change. Keep the stream epoch,
     // frame sequence and session state until the new pipeline is usable.
     close_host_encoder(std.mem.replace(mut video.encoder, .Closed))
     if video.live_source.take() is .Some(src) { close_host_live_source(move src) }
-    let applied = try driver.resize_display(mut output, params.width, params.height)
+    let applied = try driver.resize_owned(mut output, params.width, params.height, isolated)
     if applied.is_ok() {
-        let opened = try open_virtual_video(output, params)
+        let opened = try open_virtual_video(output, params, "", isolated)
         match move opened {
             .Ok(next) => {
                 replace_video(mut video, move next)
@@ -69,14 +67,14 @@ fn SessionDisplay.resize_video(
             }
             .Err(_) => {}
         }
-        if !virtual_attached(output) { fail err(.Capture, "lost virtual display before rollback") }
-        driver.resize_display(mut output, video.params.width, video.params.height) catch {
+        output.verify(isolated) catch { e => fail err(.Capture, e.detail.clone()) }
+        driver.resize_owned(mut output, video.params.width, video.params.height, isolated) catch {
             e => fail err(.Capture, "cannot restore virtual display: ${e.detail}")
         }
     }
     // A failed driver reattach can remove the display entirely. In that case
     // fail closed instead of silently capturing another desktop.
-    let restored = open_virtual_video(output, video.params)?
+    let restored = open_virtual_video(output, video.params, "", isolated)?
     replace_video(mut video, move restored)
     .Restored
 }

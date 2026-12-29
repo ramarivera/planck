@@ -1,0 +1,121 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+namespace planck.vdd
+
+// A cloned source can drive both a physical display and a virtual target.
+// Never change its mode or start capture just because the GDI name matches.
+fn DisplayConfig.unique_target(
+    cfg: DisplayConfig, adapter: planck.gpu.Luid, target: u32, isolated: bool,
+) -> u64 fails { Error } {
+    let i = cfg.find_path_index(adapter, target) ?? cfg.paths.len()
+    if i == cfg.paths.len() || cfg.paths[i].target.target_available == 0i32 {
+        fail Error { kind: .NotFound, code: 0u32, detail: "vdd: virtual target is no longer active" }
+    }
+    let source = cfg.paths[i].source
+    for j in 0u64..cfg.paths.len() {
+        if i == j { continue }
+        let other = cfg.paths[j]
+        if isolated || (other.source.adapter_id == source.adapter_id && other.source.id == source.id)
+            || (other.target.adapter_id == adapter && other.target.id == target) {
+            fail Error { kind: .PrivacyUnsupported, code: 0u32, detail: "vdd: virtual display is not independent" }
+        }
+    }
+    i
+}
+
+priv fn VirtualDisplay.verified_index(
+    vd: VirtualDisplay, cfg: DisplayConfig, isolated: bool,
+) -> u64 needs { Native } fails { Error } {
+    let index = cfg.unique_target(vd.idd_adapter, vd.target_id, isolated)?
+    let instance = device_instance(query_device_path()?)
+    if instance.is_empty() || instance != device_instance(query_adapter_device_path(vd.idd_adapter)?) {
+        fail Error { kind: .WrongAdapter, code: 0u32, detail: "vdd: target no longer belongs to SudoVDA" }
+    }
+    let source = cfg.paths[index].source
+    if vd.gdi_name.is_empty() || query_source_gdi_name(source.adapter_id, source.id)? != vd.gdi_name {
+        fail Error { kind: .NotFound, code: 0u32, detail: "vdd: virtual display identity changed" }
+    }
+    index
+}
+
+pub fn VirtualDisplay.verify(vd: VirtualDisplay, isolated: bool) needs { Native } fails { Error } {
+    let _ = vd.verified_index(query_active_config()?, isolated)?
+}
+
+/// Match the driver-supplied target in the same topology we save and isolate.
+pub fn VirtualDisplay.isolate(vd: VirtualDisplay) -> IsolationGuard needs { Native } fails { Error } {
+    let saved = query_active_config()?
+    let index = vd.verified_index(saved, false)?
+    isolate_path(move saved, index)?
+}
+
+/// Saved display layout returned by `isolate_display` for restoring privacy mode.
+pub struct IsolationGuard {
+    pub active: bool,
+    priv saved: DisplayConfig,
+}
+
+/// Privacy mode: hides every active display except `gdi_name`, placing it at `(0, 0)`.
+/// Call `guard.restore()` to reinstate the previous layout.
+pub fn isolate_display(gdi_name: str) -> IsolationGuard needs { Native } fails { Error } {
+    if !is_windows() {
+        fail Error {
+            kind: .PrivacyUnsupported,
+            code: 0u32,
+            detail: "vdd: privacy mode needs a virtual display, which needs Windows",
+        }
+    }
+    let saved = query_active_config()?
+    let want_lower = gdi_name.lower()
+    let keep: Option<u64> = .None
+    for i in 0u64..saved.paths.len() {
+        let src = saved.paths[i].source
+        let name_opt: Option<str> = try { .Some(query_source_gdi_name(src.adapter_id, src.id)?) } catch {
+            Error { .. } => .None
+        }
+        if name_opt is .Some(name) {
+            if !name.is_empty() && name.lower() == want_lower {
+                if keep.is_some() {
+                    fail Error { kind: .PrivacyUnsupported, code: 0u32, detail: "vdd: ambiguous display source" }
+                }
+                keep = .Some(i)
+            }
+        }
+    }
+    let keep_idx = match keep {
+        .Some(idx) => idx
+        .None => fail Error {
+            kind: .NotFound,
+            code: 0u32,
+            detail: "vdd: privacy: $gdi_name is not on the desktop",
+        }
+    }
+    isolate_path(move saved, keep_idx)?
+}
+
+priv fn isolate_path(move saved: DisplayConfig, keep_idx: u64) -> IsolationGuard needs { Native } fails { Error } {
+    if saved.paths.len() == 1u64 {
+        return IsolationGuard { active: false, saved: move saved }
+    }
+    let solo = solo_config(saved, keep_idx)
+    apply_display_config(solo, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)?
+    IsolationGuard { active: true, saved: move saved }
+}
+
+/// Restores the display layout captured prior to `isolate_display`.
+pub fn IsolationGuard.restore(mut g: IsolationGuard) needs { Native } fails { Error } {
+    if !g.active {
+        return
+    }
+    g.active = false
+    let ok = try {
+        apply_display_config(g.saved, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)?
+        true
+    } catch {
+        Error { .. } => false
+    }
+    if !ok {
+        let empty = DisplayConfig { paths: [], modes: [] }
+        apply_display_config(empty, SDC_APPLY | SDC_USE_DATABASE_CURRENT)?
+    }
+}

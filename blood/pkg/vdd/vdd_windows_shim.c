@@ -315,6 +315,73 @@ int32_t planck_vdd_ping(uint64_t handle, uint32_t *winerr_out) {
     );
 }
 
+// The session can block in DisplayConfig, DXGI or AMF longer than the
+// watchdog timeout. Keep the driver alive independently of video progress.
+// The owner disarms the timer and joins pending callbacks before CloseHandle.
+typedef struct {
+    PTP_TIMER timer;
+    uint64_t device;
+    LONG limit;
+    LONG failures;
+    volatile LONG busy;
+    volatile LONG broken;
+} planck_vdd_timer;
+
+static void CALLBACK vdd_keepalive(PTP_CALLBACK_INSTANCE instance, void *ctx, PTP_TIMER timer) {
+    (void)instance;
+    (void)timer;
+    planck_vdd_timer *watch = ctx;
+    if (InterlockedCompareExchange(&watch->busy, 1, 0) != 0) return;
+    uint32_t err = 0;
+    if (planck_vdd_ping(watch->device, &err) == PLANCK_VDD_OK) {
+        watch->failures = 0;
+    } else if (watch->failures < watch->limit && ++watch->failures == watch->limit) {
+        // Latch the event. A later successful ping cannot revive a lost display.
+        InterlockedExchange(&watch->broken, (LONG)(err ? err : ERROR_GEN_FAILURE));
+    }
+    InterlockedExchange(&watch->busy, 0);
+}
+
+int32_t planck_vdd_watch_start(uint64_t device, uint32_t interval_ms, uint32_t limit,
+                                uint64_t *watch_out, uint32_t *winerr_out) {
+    if (!device || !interval_ms || !limit || limit > INT_MAX || !watch_out || !winerr_out)
+        return PLANCK_VDD_ERR_INVALID_ARG;
+    *watch_out = 0;
+    planck_vdd_timer *watch = calloc(1, sizeof(*watch));
+    if (!watch) {
+        *winerr_out = ERROR_NOT_ENOUGH_MEMORY;
+        return PLANCK_VDD_ERR_OS;
+    }
+    watch->device = device;
+    watch->limit = (LONG)limit;
+    watch->timer = CreateThreadpoolTimer(vdd_keepalive, watch, NULL);
+    if (!watch->timer) {
+        *winerr_out = GetLastError();
+        free(watch);
+        return PLANCK_VDD_ERR_OS;
+    }
+    LARGE_INTEGER delay;
+    delay.QuadPart = -(LONGLONG)interval_ms * 10000;
+    FILETIME due = {delay.LowPart, (DWORD)delay.HighPart};
+    SetThreadpoolTimer(watch->timer, &due, interval_ms, 0);
+    *watch_out = (uint64_t)(uintptr_t)watch;
+    return PLANCK_VDD_OK;
+}
+
+uint32_t planck_vdd_watch_error(uint64_t token) {
+    planck_vdd_timer *watch = (planck_vdd_timer *)(uintptr_t)token;
+    return watch ? (uint32_t)InterlockedCompareExchange(&watch->broken, 0, 0) : 0;
+}
+
+void planck_vdd_watch_stop(uint64_t token) {
+    planck_vdd_timer *watch = (planck_vdd_timer *)(uintptr_t)token;
+    if (!watch) return;
+    SetThreadpoolTimer(watch->timer, NULL, 0, 0);
+    WaitForThreadpoolTimerCallbacks(watch->timer, TRUE);
+    CloseThreadpoolTimer(watch->timer);
+    free(watch);
+}
+
 int32_t planck_vdd_set_render_adapter(uint64_t handle, uint64_t luid, uint32_t *winerr_out) {
     if (handle == 0) {
         return PLANCK_VDD_ERR_INVALID_ARG;

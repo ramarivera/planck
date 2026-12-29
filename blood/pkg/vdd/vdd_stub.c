@@ -106,6 +106,19 @@ int32_t planck_vdd_ping(uint64_t handle, uint32_t *winerr_out) {
     return PLANCK_VDD_ERR_UNSUPPORTED;
 }
 
+int32_t planck_vdd_watch_start(uint64_t device, uint32_t interval_ms, uint32_t limit,
+                                uint64_t *watch_out, uint32_t *winerr_out) {
+    (void)device;
+    (void)interval_ms;
+    (void)limit;
+    if (watch_out) *watch_out = 0;
+    if (winerr_out) *winerr_out = 0;
+    return PLANCK_VDD_ERR_UNSUPPORTED;
+}
+
+uint32_t planck_vdd_watch_error(uint64_t token) { (void)token; return 0; }
+void planck_vdd_watch_stop(uint64_t token) { (void)token; }
+
 int32_t planck_vdd_set_render_adapter(uint64_t handle, uint64_t luid, uint32_t *winerr_out) {
     (void)handle;
     (void)luid;
