@@ -301,6 +301,9 @@ void *planck_winio_player_open(
     uint64_t hwnd, uint32_t composite, planck_winio_player_info_t *info_out,
     int32_t *err_code_out, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len);
 
+void *planck_winio_player_open_video(
+    uint64_t hwnd, uint64_t device, planck_winio_player_info_t *info_out);
+
 int32_t planck_winio_player_present_slice(
     void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
