@@ -1,0 +1,134 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+// Never resolve a user-supplied substring against ordinary playback devices.
+// An empty ID would select the system default on all three platforms.
+fn select_mic(outputs: [planck.audio.Device], want: str) -> planck.audio.Device fails { SessionError } {
+    let names: Vec<str> = []
+    let candidates: Vec<planck.audio.Device> = []
+    for d in outputs {
+        if d.id.is_empty() || planck.audio.pick_virtual_mic([d.name.clone()], "").is_none() { continue }
+        if !want.is_empty() && want == d.id { return d.clone() }
+        names.push(d.name.clone())
+        candidates.push(d.clone())
+    }
+    let .Some(idx) = planck.audio.pick_virtual_mic(names.view_of(), want) else {
+        fail err(.Audio, planck.audio.VIRTUAL_MIC_HINT)
+    }
+    candidates[idx].clone()
+}
+
+priv fn find_mic(want: str) -> planck.audio.VirtualMic needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native,
+} fails { SessionError } {
+    if planck.encode_vt.is_darwin() {
+        let outputs = planck.darwin_io.output_devices() catch { e => fail err(.Audio, "$e") }
+        let output = select_mic(outputs.view_of(), want)?
+        let inputs = planck.darwin_io.input_devices() catch { e => fail err(.Audio, "$e") }
+        let dev = planck.darwin_io.find_virtual_mic_in([move output], inputs.view_of(), "") catch {
+            e => fail err(.Audio, "$e")
+        }
+        if dev.input.is_empty() { fail err(.Audio, planck.audio.VIRTUAL_MIC_HINT) }
+        return move dev
+    }
+    if planck.win_io.is_windows() {
+        let outputs = planck.win_io.output_devices() catch { e => fail err(.Audio, "$e") }
+        let output = select_mic(outputs.view_of(), want)?
+        let inputs = planck.win_io.input_devices() catch { e => fail err(.Audio, "$e") }
+        let names: Vec<str> = []
+        for d in inputs { names.push(d.name.clone()) }
+        let .Some(idx) = planck.audio.paired_input(output.name, names.view_of()) else {
+            fail err(.Audio, planck.audio.VIRTUAL_MIC_HINT)
+        }
+        let out_state = planck.win_io.read_endpoint(output.id) catch { e => fail err(.Audio, "$e") }
+        let in_state = planck.win_io.read_endpoint(inputs[idx].id) catch { e => fail err(.Audio, "$e") }
+        if out_state.muted || in_state.muted { fail err(.Audio, "The host virtual microphone is muted") }
+        let dev = planck.audio.VirtualMic { id: output.id, name: output.name }
+        planck.win_io.prepare_virtual_mic_pure(mut dev, inputs.view_of(), out_state, in_state) catch {
+            e => fail err(.Audio, "$e")
+        }
+        return move dev
+    }
+
+    let dev = planck.audio.find_virtual_mic(want) catch {
+        planck.audio.Error.NoVirtualMic { detail } => fail err(.Audio, detail)
+        e => fail err(.Audio, "Virtual mic unavailable: $e")
+    }
+    if dev.id.is_empty() || planck.audio.pick_virtual_mic([dev.name.clone()], "").is_none() {
+        fail err(.Audio, planck.audio.VIRTUAL_MIC_HINT)
+    }
+    move dev
+}
+
+fn host_mic_device(enabled: bool, setting: str, mut stats: MicStats) -> planck.audio.VirtualMic needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native,
+} {
+    if !enabled { return planck.audio.VirtualMic {} }
+    let name = setting.trim()
+    if std.text.lower(name) == "off" {
+        stats.hint = "The host turned the microphone off"
+        return planck.audio.VirtualMic {}
+    }
+    let want = if std.text.lower(name) == "auto" { "" } else { name }
+    let dev = find_mic(want) catch {
+        e => { stats.hint = e.detail.clone(); return planck.audio.VirtualMic {} }
+    }
+    stats.device = dev.input.clone()
+    move dev
+}
+
+linear enum MicSink {
+    Linux(planck.audio.PulseMicSink)
+    Windows(planck.win_io.WasapiSink)
+    Mac(planck.darwin_io.AudioQueueSink)
+}
+
+fn MicSink.open(dev: planck.audio.VirtualMic) -> MicSink needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native,
+} fails { SessionError } {
+    if dev.id.is_empty() { fail err(.Audio, planck.audio.VIRTUAL_MIC_HINT) }
+    if planck.encode_vt.is_darwin() {
+        let s = planck.darwin_io.AudioQueueSink.open_mic_sink(dev.id) catch { e => fail err(.Audio, "$e") }
+        return .Mac(move s)
+    }
+    if planck.win_io.is_windows() {
+        let s = planck.win_io.WasapiSink.open_mic_sink(dev) catch { e => fail err(.Audio, "$e") }
+        return .Windows(move s)
+    }
+    let s = planck.audio.PulseMicSink.open(dev) catch { e => fail err(.Audio, "$e") }
+    .Linux(move s)
+}
+
+fn close_mic_sink(move sink: Option<MicSink>) needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
+} {
+    match move sink {
+        .Some(.Linux(s)) => s.close()
+        .Some(.Windows(s)) => s.close()
+        .Some(.Mac(s)) => s.close()
+        .None => {}
+    }
+}
+
+fn write_mic(mut slot: Option<MicSink>, pcm: [i16]) -> bool needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
+} {
+    match slot.take() {
+        .Some(.Linux(s)) => {
+            let ok = (try s.write(pcm)).is_ok()
+            close_mic_sink(std.mem.replace(mut slot, .Some(.Linux(move s))))
+            ok
+        }
+        .Some(.Mac(s)) => {
+            let ok = (try s.write(pcm)).is_ok()
+            close_mic_sink(std.mem.replace(mut slot, .Some(.Mac(move s))))
+            ok
+        }
+        .Some(.Windows(s)) => {
+            let ok = (try s.write(pcm)).is_ok()
+            close_mic_sink(std.mem.replace(mut slot, .Some(.Windows(move s))))
+            ok
+        }
+        .None => false
+    }
+}
