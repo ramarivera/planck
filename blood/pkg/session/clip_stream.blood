@@ -3,12 +3,12 @@ namespace planck.session
 
 // The frame pump owns QUIC. The clipboard task owns the native handle and
 // SessionClipboard. Only move items under the lock, never run I/O while held.
-priv struct ClipExchange {
+struct ClipExchange {
     revision: u64 = 0,
     peer: Option<[u8; 32]> = .None,
     requested: planck.clipboard.ClipboardConfig,
     available: planck.clipboard.ClipboardConfig = planck.clipboard.ClipboardConfig {},
-    advertised: Option<planck.clipboard.ClipboardConfig> = .None,
+    advertised: Option<planck.wire.PeerState> = .None,
     allowed: planck.clipboard.ClipboardConfig = planck.clipboard.ClipboardConfig {},
     incoming: Option<planck.wire.Clip> = .None,
     outgoing: Option<planck.wire.Clip> = .None,
@@ -94,18 +94,31 @@ fn clip_permissions(local: planck.clipboard.ClipboardConfig, remote: planck.wire
     }
 }
 
+// The Go peer treats PeerState as a complete snapshot, including the mic
+// endpoint even when it did not negotiate clipboard transfers.
+fn ClipExchange.changed_state(s: ClipExchange, local: planck.clipboard.ClipboardConfig, mic: MicStats) -> Option<planck.wire.PeerState> {
+    if s.advertised is .Some(prev) && prev.clipboard_send == local.send && prev.clipboard_recv == local.receive &&
+        prev.mic_device == mic.device && prev.mic_hint == mic.hint { return .None }
+    .Some(planck.wire.PeerState {
+        clipboard_send: local.send, clipboard_recv: local.receive,
+        mic_device: mic.device.clone(), mic_hint: mic.hint.clone(),
+    })
+}
+
 fn ClipboardPump.exchange(
     p: ClipboardPump, mut sess: planck.transport.Session, remote: planck.wire.PeerState,
-    mut incoming: Option<planck.wire.Clip>,
+    mut incoming: Option<planck.wire.Clip>, mic: MicStats,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native } {
     if !sess.negotiated_feature(planck.wire.FEATURE_PEER_STATE)
-        || !sess.negotiated_feature(planck.wire.FEATURE_CLIPBOARD) || sess.is_closed() {
+        || sess.is_closed() {
         incoming = .None
         return
     }
+    let supported = sess.negotiated_feature(planck.wire.FEATURE_CLIPBOARD)
     let busy = sess.clipboard_busy()
     let (advertise, send, next) = std.sync.Shared.with_mutex(p.state) { mut s =>
-        let permissions = clip_permissions(s.available, remote)
+        let local = if supported { s.available } else { planck.clipboard.ClipboardConfig {} }
+        let permissions = clip_permissions(local, remote)
         s.allowed = permissions
         if !permissions.receive {
             s.incoming = .None
@@ -114,15 +127,14 @@ fn ClipboardPump.exchange(
             s.outgoing = .None
         }
         let next: Option<planck.wire.Clip> = if busy || !permissions.send { .None } else { s.outgoing.take() }
-        let advertise: Option<planck.clipboard.ClipboardConfig> = if s.advertised == .Some(s.available) { .None } else { .Some(s.available) }
+        let advertise = s.changed_state(local, mic)
         (advertise, permissions.send, move next)
     }
     incoming = .None
     if !send { sess.cancel_clipboard() }
-    if advertise is .Some(cfg) {
-        let msg = planck.wire.PeerState { clipboard_send: cfg.send, clipboard_recv: cfg.receive }
-        if (try sess.send_control(.PeerState(move msg))) is .Ok(_) {
-            std.sync.Shared.with_mutex(p.state) { mut s => s.advertised = .Some(cfg) }
+    if advertise is .Some(msg) {
+        if (try sess.send_control(.PeerState(msg.clone()))) is .Ok(_) {
+            std.sync.Shared.with_mutex(p.state) { mut s => s.advertised = .Some(move msg) }
         }
     }
     if !send { return }

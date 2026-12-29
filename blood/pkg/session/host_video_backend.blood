@@ -141,20 +141,15 @@ priv fn select_win_amf_adapter(
     fail err(.Unsupported, "session: no AMD hardware GPU matches the negotiated encoder and adapter filter")
 }
 
-priv fn parse_darwin_display_id(display_id: str) -> u32 needs { planck.capture_darwin.Native } fails { SessionError } {
+priv fn parse_darwin_display_id(display_id: str) -> u32 fails { SessionError } {
     if display_id.is_empty() {
         return 0u32
     }
     let parsed = std.num.parse_u64(display_id) ?? 0u64
-    if parsed > 0u64 && parsed <= 0xffffffffu64 {
+    if parsed > 0u64 && parsed <= 0xffffffffu64 && "$parsed" == display_id {
         return parsed.to_u32()
     }
-    let ds = planck.capture_darwin.displays() catch {
-        ce => fail err(.Capture, "session: macOS display \"$display_id\" lookup failed: ${ce.detail}")
-    }
-    planck.capture_darwin.select_display_id(ds.view_of(), display_id) catch {
-        ce => fail err(.Capture, "session: macOS display \"$display_id\" not found: ${ce.detail}")
-    }
+    fail err(.Capture, "session: invalid macOS display ID $display_id")
 }
 
 priv fn close_host_encoder(
@@ -256,6 +251,7 @@ priv fn open_vt_encoder(
     fps: u32,
     bitrate_kbps: u32,
     alloc_synth_pb: bool,
+    hdr10: bool,
 ) -> HostVideoEncoder needs { planck.encode_vt.Native } fails { SessionError } {
     let vt_codec = vt_codec_from_encode(codec)?
     let eff_ten = ten_bit && !(vt_codec is .H264)
@@ -268,7 +264,7 @@ priv fn open_vt_encoder(
         height,
         fps,
         bitrate_kbps,
-        hdr10: false,
+        hdr10,
         intra_refresh_period: 0u32,
         slices: 1u32,
         sub_frame: false,
@@ -492,17 +488,15 @@ priv fn host_encoder_encode_linux(
     mut slot: HostVideoEncoder,
     mut display: planck.capture_linux.DisplaySource,
     dmabuf: planck.capture.DmaBuf,
-    mut pixels: std.bytes.Bytes,
     force_key: bool,
     mut out: std.bytes.Bytes,
 ) -> HostEncodedMeta needs { planck.capture_linux.Native, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } fails { SessionError } {
-    if !dmabuf.has_fds() {
-        if !dmabuf.memory || dmabuf.fourcc != planck.capture.FOURCC_XRGB8888 {
-            fail err(.Capture, "session: unsupported host-memory capture format")
-        }
-        let size = dmabuf.pitches[0].to_u64() * dmabuf.height.to_u64()
-        if pixels.len() != size { pixels = std.bytes.Bytes.zeroed(size) }
-        display.copy_x11_pixels(mut pixels.slice_mut(0u64, size)) catch {
+    // The caller releases the image after this synchronous upload, even on failure.
+    let size = std.ffi.CSize.from_u64(0u64)
+    let pixels = if dmabuf.has_fds() {
+        std.ffi.Ptr.null<u8>()
+    } else {
+        display.held_x11_pixels(dmabuf, mut size) catch {
             e => fail err(.Capture, e.detail)
         }
     }
@@ -512,7 +506,7 @@ priv fn host_encoder_encode_linux(
             let res = if dmabuf.has_fds() {
                 try v.encode_dmabuf_into(dmabuf, force_key, mut out)
             } else {
-                try v.encode_bgra_into(pixels.view_of(), dmabuf.pitches[0], dmabuf.width, dmabuf.height, force_key, mut out)
+                try v.encode_x11_into(pixels, size, dmabuf, force_key, mut out)
             }
             put_back_host_encoder(mut slot, .Vaapi(move v))
             match res {
@@ -544,16 +538,16 @@ priv fn host_encoder_encode_linux(
     }
 }
 
-priv fn host_encoder_encode_iosurface(
+priv fn host_encoder_encode_pixel_buffer(
     mut slot: HostVideoEncoder,
-    io_surface: u64,
+    pixel_buffer: u64,
     force_key: bool,
     mut out: std.bytes.Bytes,
 ) -> HostEncodedMeta needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } fails { SessionError } {
     let prev = std.mem.replace(mut slot, .Closed)
     match move prev {
         .VideoToolbox { enc: vt, synth_pb } => {
-            let res = try vt.encode_iosurface_into(io_surface, force_key, mut out)
+            let res = try vt.encode_pixel_buffer_into(pixel_buffer, force_key, mut out)
             put_back_host_encoder(mut slot, .VideoToolbox { enc: move vt, synth_pb: move synth_pb })
             match res {
                 .Ok(m) => HostEncodedMeta { bytes_written: m.bytes_written, keyframe: m.keyframe }
@@ -567,7 +561,7 @@ priv fn host_encoder_encode_iosurface(
         }
         .Vaapi(v) => {
             put_back_host_encoder(mut slot, .Vaapi(move v))
-            fail err(.Unsupported, "session: IOSurface input requires macOS VideoToolbox encoder")
+            fail err(.Unsupported, "session: CVPixelBuffer input requires macOS VideoToolbox encoder")
         }
         .Amf { dev, enc: amf, synth_textures, synth_fmt, synth_w, synth_h, synth_luid, synth_idx } => {
             put_back_host_encoder(
@@ -583,7 +577,7 @@ priv fn host_encoder_encode_iosurface(
                     synth_idx,
                 },
             )
-            fail err(.Unsupported, "session: IOSurface input requires macOS VideoToolbox encoder")
+            fail err(.Unsupported, "session: CVPixelBuffer input requires macOS VideoToolbox encoder")
         }
         .Closed => fail err(.Closed, "session: host video encoder is closed")
     }

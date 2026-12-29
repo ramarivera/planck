@@ -37,7 +37,15 @@ pub struct ClientConfig {
     pub handshake_timeout_ms: u64 = 10_000u64,
     pub media_timeout_ms: u64 = 5_000u64,
     pub calibrate: CalibrationMode = .None,
+    pub gamepad: GamepadClientSettings = GamepadClientSettings {},
     pub disable_files: bool = false,
+    pub no_audio: bool = false,
+    pub silent_audio: bool = false,
+    pub mic_tone: bool = false,
+    pub mic_device: str = "",
+    pub audio_device: str = "",
+    pub audio_volume: f64 = 1.0,
+    pub input_probe_ms: u64 = 0u64,
     pub lan_path: bool = true,
     pub target_frames: u64 = 0u64,
     pub max_duration_ms: u64 = 0u64,
@@ -111,6 +119,9 @@ pub linear struct Client {
     priv video: ClientVideoDecoder,
     priv events: ClientSessionEvents,
     priv clipboard: ClipboardPump,
+    priv pads: ClientPads,
+    priv mic: MicSender,
+    priv audio: AudioReceiver,
     priv last_phase_ns: u64,
     priv last_report_ns: u64,
 }
@@ -139,6 +150,7 @@ pub fn Client.connect(
     planck.win.Native,
     planck.capture_win.Native,
     planck.win_io.Native,
+    planck.gamepad.EvdevSys,
 } fails { SessionError } {
     let id = load_or_create_client_identity(cfg)?
     let client_caps = match cfg.client_caps_override {
@@ -162,6 +174,7 @@ pub fn Client.connect(
     }
     let caps_json = std.bytes.of_str(std.json.encode(env))
 
+    let audio_on = !cfg.no_audio && cfg.calibrate is .None
     let req_cfg = planck.wire.SessionConfig {
         codec: codec_to_wire(cfg.quality.codec),
         chroma: chroma_to_wire(cfg.quality.chroma),
@@ -171,8 +184,8 @@ pub fn Client.connect(
         bitrate_kbps: cfg.quality.bitrate_kbps,
         slices: cfg.quality.slices.to_u8(),
         sub_frame: false,
-        audio_sample_rate: 48_000u32,
-        audio_channels: 2u8,
+        audio_sample_rate: if audio_on { 48_000u32 } else { 0u32 },
+        audio_channels: if audio_on { 2u8 } else { 0u8 },
     }
 
     let tcfg = planck.transport.ClientConfig {
@@ -238,6 +251,8 @@ pub fn Client.connect(
 
     let clip = ClipboardPump.new(cfg.clipboard)
     if cfg.calibrate is .None { clip.connected(sess.peer_fingerprint) }
+    let events = ClientSessionEvents.new()
+    events.accept_audio = audio_on && sess.config.audio_channels == 2u8 && sess.config.audio_sample_rate == 48_000u32
     let connected_ns = planck.transport_core.mono_ns()
 
     Client {
@@ -247,7 +262,10 @@ pub fn Client.connect(
         input_sent: 0u64,
         session: move sess,
         video: move video,
-        events: ClientSessionEvents.new(),
+        pads: ClientPads.open(cfg.gamepad.enabled && cfg.permits_gamepads()),
+        events: move events,
+        mic: MicSender.new(cfg.mic_tone && cfg.calibrate is .None),
+        audio: AudioReceiver.new(),
         clipboard: move clip,
         last_phase_ns: connected_ns,
         last_report_ns: connected_ns,
@@ -265,6 +283,10 @@ pub fn Client.host_capabilities(c: Client) -> Option<planck.defaults.HostCapabil
 /// Returns the peer host's SHA-256 certificate fingerprint.
 pub fn Client.peer_fingerprint(c: Client) -> [u8; 32] {
     c.session.peer_fingerprint
+}
+
+pub fn Client.pointer_captured(c: Client) -> bool {
+    c.events.last_cursor is .Some(cursor) && cursor.captured
 }
 
 /// Resets rolling latency windows and frame counters for calibration measurement windows.
@@ -324,6 +346,8 @@ pub fn Client.pump_once(
     mut c: Client,
     timeout_ms: u64,
 ) -> bool needs {
+    planck.gamepad.EvdevSys, std.sys.Fs,
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
     std.sys.Net,
     std.sys.Clock,
     std.sys.Poll,
@@ -345,6 +369,9 @@ pub fn Client.pump_once(
         fail err_from_transport(te)
     }
 
+    if c.events.accept_audio && c.events.audio_packets > 0u64 {
+        c.audio.pump(mut c.events.audio_queue, planck.transport_core.mono_ns(), c.cfg)
+    }
     if !c.events.pending_frame_stats.is_empty() {
         let fstats = std.mem.replace(mut c.events.pending_frame_stats, [])
         for fs in fstats {
@@ -374,9 +401,11 @@ pub fn Client.pump_once(
         fail move re
     }
 
-    c.clipboard.exchange(mut c.session, c.events.peer_state, mut c.events.pending_clip)
+    c.clipboard.exchange(mut c.session, c.events.peer_state, mut c.events.pending_clip, MicStats {})
     if c.session.is_closed() || c.events.peer_closed { return false }
     if !(c.cfg.calibrate is .None) { return true }
+    c.input_sent += c.pads.pump(c.cfg.gamepad, mut c.events.gamepads, mut c.session, step_now)?
+    c.mic.pump(mut c.session, c.events.peer_state, step_now)
     c.send_feedback(step_now)
 }
 
@@ -432,6 +461,7 @@ pub fn Client.send_input(
     mut c: Client,
     ev: planck.input.Event,
 ) needs { planck.transport_core.Native, std.sys.Net } fails { SessionError } {
+    if ev.kind is .Gamepad && (!c.cfg.gamepad.enabled || !c.cfg.permits_gamepads()) { return }
     let w = ev.to_wire() catch { _ => fail err(.Input, "session: invalid client input event") }
     c.session.send_input(w) catch { e => fail err_from_transport(e) }
     c.input_sent += 1u64
@@ -493,7 +523,12 @@ pub fn Client.stats(mut c: Client) -> ClientStats needs { planck.transport_core.
         slices_recovered: c.video.slices_recovered,
         sink_errors: c.video.sink_errors,
         keyframes: c.video.keyframes,
+        mic: c.mic_stats(),
         audio_packets: c.events.audio_packets,
+        audio_buffer_ms: ns_to_ms((c.events.audio_queue.stats().depth_ns + c.audio.queued_ns).to_i64()),
+        audio_dropped: c.events.audio_queue.stats().dropped, audio_underruns: c.events.audio_queue.stats().underruns,
+        audio_last_error: c.audio.last_error.clone(),
+        audio_decoded: c.audio.decoded, audio_errors: c.audio.errors, audio_peak: c.audio.peak,
         input_sent: c.input_sent,
         clipboard: c.clipboard.stats(),
     }
@@ -503,6 +538,8 @@ pub fn Client.stats(mut c: Client) -> ClientStats needs { planck.transport_core.
 pub fn Client.run_cancellable(
     mut c: Client,
 ) -> ClientRunResult needs {
+    planck.gamepad.EvdevSys,
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Clock,
@@ -517,6 +554,8 @@ pub fn Client.run_cancellable(
 } fails { SessionError } {
     let start_ns = planck.transport_core.mono_ns()
     let rtts_ms: Vec<f64> = Vec.with_capacity(256u64)
+    let depths: Vec<f64> = []
+    let last_probe = start_ns
 
     loop {
         if StopFlag.is_stopped() || c.session.is_closed() || c.events.peer_closed {
@@ -530,9 +569,14 @@ pub fn Client.run_cancellable(
             break
         }
 
+        if c.cfg.input_probe_ms > 0u64 && (now_ns - last_probe) / 1_000_000u64 >= c.cfg.input_probe_ms {
+            c.send_input(planck.input.Event { kind: .MouseMoveRel })?
+            last_probe = now_ns
+        }
         let previous_report = c.last_report_ns
         if !c.pump_once(2u64)? { break }
         if c.last_report_ns != previous_report {
+            if c.events.audio_packets > 0u64 { depths.push(ns_to_ms((c.events.audio_queue.stats().depth_ns + c.audio.queued_ns).to_i64())) }
             let rtt = c.session.rtt_ns()
             if rtt > 0i64 { rtts_ms.push(ns_to_ms(rtt)) }
         }
@@ -551,7 +595,7 @@ pub fn Client.run_cancellable(
         duration_s,
         tstats.bytes_received,
         rtts_ms,
-        [],
+        depths,
     )
     let summary_json = std.json.encode(summary)
 
@@ -573,6 +617,8 @@ pub fn Client.run_cancellable(
 pub fn Client.run(
     mut c: Client,
 ) -> ClientRunResult needs {
+    planck.gamepad.EvdevSys,
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Clock,
@@ -593,6 +639,8 @@ pub fn Client.run(
 pub fn Client.close(
     move c: Client,
 ) needs {
+    planck.gamepad.EvdevSys,
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Clock,
@@ -612,11 +660,17 @@ pub fn Client.close(
         session,
         video,
         events: _,
+        pads,
+        mic,
+        audio,
         last_phase_ns: _,
         last_report_ns: _,
         clipboard,
     } = move c
     clipboard.disconnected()
+    pads.close()
+    mic.close()
+    audio.close()
     clipboard.close()
     video.close()
     session.close(.Normal, "client closed")

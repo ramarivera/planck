@@ -1,0 +1,186 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+pub fn desktop_host_pads(d: planck.config.DesktopPreferences) -> GamepadHostSettings {
+    let settings = gamepad_host_settings(true, d.virtual_type)
+    settings.allow_guest_pads = d.allow_guest_pads
+    settings
+}
+
+fn HostConfig.permits_gamepads(cfg: HostConfig, mode: CalibrationMode, trusted: bool) -> bool {
+    mode is .None && cfg.inject_input && cfg.gamepad.allow && (!cfg.allow_all || trusted)
+}
+
+fn GamepadHostSettings.permits(s: GamepadHostSettings, index: u8) -> bool {
+    s.allow && index < 4u8 && (index == 0u8 || s.allow_guest_pads)
+}
+
+// The transport's replay window admits reordered datagrams. An older full
+// snapshot must never press a button that a newer snapshot already released.
+@overflow(wrap)
+fn HostSessionEvents.queue_gamepad(mut h: HostSessionEvents, input: planck.wire.Input) {
+    if !h.gamepads.settings.permits(input.pad) { return }
+    let slot = input.pad.to_u64()
+    let last = h.gamepads.last_seq[slot]
+    if last != 0u32 && (input.seq == 0u32 || (input.seq - last).to_i32() <= 0i32) { return }
+    let .Ok(ev) = (try planck.input.Event.from_wire(input)) else {
+        h.input_errors += 1u64
+        return
+    }
+    h.gamepads.last_seq[slot] = input.seq
+    h.input_events += 1u64
+    h.gamepads.pending.push(ev.gamepad)
+}
+
+// A session owns all handles. VirtualPads keeps slot assignments and maps
+// asynchronous motor updates back to the client by plug generation.
+linear struct HostPadDevices {
+    linux: std.sync.Mutex<planck.gamepad.UinputPadPool>,
+    windows: Option<planck.win_io.VigemBus>,
+    retries: std.sync.Mutex<Map<u64, planck.win_io.VigemResubmitState>>,
+    is_windows: bool,
+    attempted: bool = false,
+}
+
+fn HostPadDevices.new() -> HostPadDevices needs { planck.win_io.Native } {
+    HostPadDevices {
+        linux: std.sync.Mutex.new(planck.gamepad.UinputPadPool.new()),
+        windows: .None,
+        retries: std.sync.Mutex.new(Map.new<u64, planck.win_io.VigemResubmitState>()),
+        is_windows: planck.win_io.is_windows(),
+    }
+}
+
+priv layer NativePadBus(dev: view HostPadDevices, typ: planck.gamepad.PadType, now: u64): planck.gamepad.PadBus
+needs { planck.gamepad.EvdevSys, planck.win_io.Native } {
+    fn plug(model: planck.gamepad.PadType, id: u64) -> u64 fails { planck.gamepad.Error } {
+        if dev.windows is .Some(bus) {
+            let serial = bus.plug(model) catch { _ => fail .NotConnected }
+            return serial.to_u64()
+        }
+        if dev.is_windows { fail .NotConnected }
+        let result = dev.linux.with { mut pool => try pool.plug(model, id) }
+        result?
+    }
+    fn submit(handle: u64, state: planck.gamepad.State) fails { planck.gamepad.Error } {
+        if dev.windows is .Some(bus) {
+            // ViGEm rejects reports while the game has no interrupt read
+            // pending. Keep only the newest report, including button releases.
+            dev.retries.with { mut pending => let _ = pending.remove(handle) }
+            bus.submit(handle.to_u32(), typ, state) catch {
+                planck.win_io.Error.NoMoreItems => {
+                    let retry = planck.win_io.VigemResubmitState {}
+                    retry.on_no_more_items(state, now)
+                    dev.retries.with { mut pending => pending.insert(handle, retry) }
+                }
+                _ => fail .NotConnected
+            }
+            return
+        }
+        let result = dev.linux.with { mut pool => try pool.submit(handle, state) }
+        result?
+    }
+    fn unplug(handle: u64) fails { planck.gamepad.Error } {
+        if dev.windows is .Some(bus) {
+            dev.retries.with { mut pending => let _ = pending.remove(handle) }
+            bus.unplug(handle.to_u32()) catch { _ => fail .NotConnected }
+            return
+        }
+        let result = dev.linux.with { mut pool => try pool.unplug(handle) }
+        result?
+    }
+    fn close_bus() fails { planck.gamepad.Error } {
+        let result = dev.linux.with { mut pool => try pool.close_all() }
+        result?
+    }
+}
+
+fn HostPadDevices.close(move dev: HostPadDevices, mut h: HostSessionEvents)
+needs { planck.gamepad.EvdevSys, planck.win_io.Native } {
+    provide { NativePadBus(dev, h.gamepads.settings.pad_type, 0u64) } {
+        if (try h.gamepads.pads.close()).is_err() { h.input_errors += 1u64 }
+    }
+    let HostPadDevices { linux, windows, retries, is_windows: _, attempted: _ } = move dev
+    let _ = linux.into_inner()
+    let _ = retries.into_inner()
+    match move windows {
+        .Some(bus) => bus.close()
+        .None => {}
+    }
+}
+
+fn HostPadDevices.flush(mut dev: HostPadDevices, mut h: HostSessionEvents, mut sess: planck.transport.Session)
+needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Native, std.sys.Net } {
+    if !h.gamepads.settings.allow || h.peer_closed { return }
+    if !dev.attempted {
+        if h.gamepads.pending.is_empty() { return }
+        dev.attempted = true
+        if dev.is_windows {
+            if !open_vigem(mut dev) { h.input_errors += 1u64 }
+        }
+    }
+    let typ = h.gamepads.settings.pad_type
+    let now = planck.transport_core.mono_ns()
+    provide { NativePadBus(dev, typ, now) } {
+        for ev in h.gamepads.pending {
+            if (try h.gamepads.pads.submit(ev.index, pad_state(ev))).is_err() {
+                h.input_errors += 1u64
+            }
+        }
+    }
+    h.gamepads.pending.clear()
+    if dev.windows is .Some(bus) {
+        for slot in 0u64..4u64 {
+            let .Some((handle, id)) = h.gamepads.pads.target(slot) else { continue }
+            let retry = dev.retries.with { mut pending => pending.lookup(handle) }
+            if retry is .Some(saved) && now >= saved.retry_at_ns {
+                let r = saved
+                dev.retries.with { mut pending => let _ = pending.remove(handle) }
+                if r.take_retry(now) is .Some(st) {
+                    match try bus.submit(handle.to_u32(), typ, st) {
+                        .Ok(()) => {}
+                        .Err(.NoMoreItems) => {
+                            r.retry_at_ns = now + planck.win_io.VIGEM_RESUBMIT_EVERY_NS
+                            dev.retries.with { mut pending => pending.insert(handle, r) }
+                        }
+                        .Err(_) => { h.input_errors += 1u64 }
+                    }
+                } else {
+                    h.input_errors += 1u64
+                }
+            }
+            let .Ok(update) = (try bus.poll_rumble(handle.to_u32(), !(typ is .Xbox360), 0u32)) else {
+                h.input_errors += 1u64
+                continue
+            }
+            if update is .Some((large, small)) {
+                h.send_pad_rumble(mut sess, id, large, small, 0u16)
+            }
+        }
+    } else {
+        let updates = dev.linux.with { mut pool => pool.poll_rumble() }
+        for (id, large, small, duration) in updates {
+            h.send_pad_rumble(mut sess, id, large, small, duration)
+        }
+    }
+}
+
+priv fn open_vigem(mut dev: HostPadDevices) -> bool needs { planck.win_io.Native } {
+    let .Ok(bus) = (try planck.win_io.VigemBus.open()) else { return false }
+    match move std.mem.replace(mut dev.windows, .Some(move bus)) {
+        .Some(old) => old.close()
+        .None => {}
+    }
+    true
+}
+
+priv fn HostSessionEvents.send_pad_rumble(
+    mut h: HostSessionEvents, mut sess: planck.transport.Session, id: u64, large: u8, small: u8, duration: u16,
+) needs { planck.transport_core.Native, std.sys.Net } {
+    let .Some((pad, _, _)) = h.gamepads.pads.route_rumble(id, large, small) else { return }
+    let r = h.gamepads.make_rumble(pad, large, small)
+    r.duration_ms = duration
+    if (try sess.send_rumble(r)).is_err() {
+        h.input_errors += 1u64
+    }
+}

@@ -1,0 +1,205 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// Library and measurement clients opt in. The desktop uses its saved preferences.
+pub struct GamepadClientSettings {
+    pub enabled: bool = false,
+    pub calibration: planck.gamepad.Calibration = planck.gamepad.default_calibration(),
+    pub mappings: Vec<planck.gamepad.Mapping> = [],
+}
+
+pub fn desktop_client_pads(d: planck.config.DesktopPreferences) -> GamepadClientSettings {
+    GamepadClientSettings {
+        enabled: d.gamepad_enabled,
+        calibration: planck.gamepad.Calibration {
+            left_deadzone: std.num.clamp(d.left_deadzone_pct, 0i64, 50i64).to_i32(),
+            right_deadzone: std.num.clamp(d.right_deadzone_pct, 0i64, 50i64).to_i32(),
+            trigger_threshold: std.num.clamp(d.trigger_threshold_pct, 0i64, 50i64).to_i32(),
+            invert_right_y: d.invert_y,
+            rumble_off: !d.rumble,
+            rumble_strength: 100i32,
+        },
+        mappings: planck.gamepad.parse_sdl_db(d.sdl_mapping),
+    }
+}
+
+linear struct ClientPads {
+    linux: Option<planck.gamepad.EvdevCapture> = .None,
+    windows: Option<planck.win_io.XInputCapture>,
+    controllers: Vec<planck.gamepad.ControllerInfo> = [],
+    ids: [i32; 4] = [-1i32; 4],
+    playing: [bool; 4] = [false; 4],
+    stop_ns: [u64; 4] = [0u64; 4],
+    poll_ns: u64 = 0u64,
+    scan_ns: u64 = 0u64,
+}
+
+fn ClientPads.open(enabled: bool) -> ClientPads needs {
+    planck.gamepad.EvdevSys, planck.win_io.Native, planck.decode_vt.Native, std.sys.Fs, std.sys.Clock,
+} {
+    if !enabled || planck.decode_vt.is_darwin() { return ClientPads { windows: .None } }
+    if planck.win_io.is_windows() {
+        let .Ok(cap) = (try planck.win_io.XInputCapture.open()) else { return ClientPads { windows: .None } }
+        return ClientPads { windows: .Some(move cap) }
+    }
+    ClientPads { windows: .None, linux: .Some(planck.gamepad.EvdevCapture.open()) }
+}
+
+priv fn ClientPads.motor(mut p: ClientPads, id: i32, large: u8, small: u8) -> bool
+needs { planck.gamepad.EvdevSys, planck.win_io.Native } {
+    if id < 0i32 { return false }
+    if p.windows is .Some(win) {
+        return (try win.rumble(id.to_u32(), large, small)).is_ok()
+    }
+    let .Some(cap) = p.linux.take() else { return false }
+    let ok = (try cap.rumble(id, large, small)).is_ok()
+    p.linux = .Some(move cap)
+    ok
+}
+
+fn ClientPads.close(move p: ClientPads) needs { planck.gamepad.EvdevSys, planck.win_io.Native } {
+    for slot in 0u64..4u64 {
+        if p.playing[slot] { let _ = p.motor(p.ids[slot], 0u8, 0u8) }
+    }
+    let ClientPads { windows, linux, controllers: _, ids: _, playing: _, stop_ns: _, poll_ns: _, scan_ns: _ } = move p
+    if linux is .Some(cap) { cap.close() }
+    match move windows {
+        .Some(win) => win.close()
+        .None => {}
+    }
+}
+
+priv fn ClientPads.refresh(mut p: ClientPads, now: u64)
+needs { planck.gamepad.EvdevSys, planck.win_io.Native, std.sys.Clock, std.sys.Fs } {
+    if now < p.scan_ns { return }
+    p.scan_ns = now + planck.gamepad.EVDEV_SCAN_INTERVAL_NS
+    if p.windows is .Some(win) {
+        p.controllers = win.controllers() ?? []
+    } else if p.linux.take() is .Some(cap) {
+        p.controllers = cap.controllers()
+        p.linux = .Some(move cap)
+    }
+}
+
+priv fn ClientPads.sample(
+    mut p: ClientPads, cfg: GamepadClientSettings, slot: u64,
+) -> Option<(i32, planck.gamepad.State)> needs { planck.gamepad.EvdevSys, planck.win_io.Native } {
+    for info in p.controllers {
+        if info.slot != slot.to_i32() || !info.connected { continue }
+        let raw = planck.gamepad.RawState {}
+        let mapping = if p.windows is .Some(win) {
+            let .Ok(sample) = (try win.read(info.id.to_u32())) else { return .None }
+            raw = sample
+            planck.gamepad.default_mapping(info.guid, info.name)
+        } else {
+            let .Some(cap) = p.linux.take() else { return .None }
+            let ok = (try cap.read(info.id, mut raw)).is_ok()
+            let map = cap.default_mapping(info.id)
+            p.linux = .Some(move cap)
+            if !ok { return .None }
+            map
+        }
+        for saved in cfg.mappings {
+            if saved.guid == info.guid {
+                return .Some((info.id, cfg.calibration.apply(saved.apply(raw))))
+            }
+        }
+        return .Some((info.id, cfg.calibration.apply(mapping.apply(raw))))
+    }
+    .None
+}
+
+// Poll on the session thread. Keep controller IDs separate from the four wire
+// slots, since Linux compacts slot numbers when a device is unplugged.
+fn ClientPads.pump(
+    mut p: ClientPads, cfg: GamepadClientSettings, mut state: GamepadClientState,
+    mut sess: planck.transport.Session, now: u64,
+) -> u64 needs {
+    std.sys.Net, std.sys.Clock, std.sys.Fs, planck.transport_core.Native, planck.gamepad.EvdevSys, planck.win_io.Native,
+} fails { SessionError } {
+    if now < p.poll_ns || (cfg.enabled && p.linux.is_none() && p.windows.is_none()) { return 0u64 }
+    p.poll_ns = now + 4_000_000u64
+    if cfg.enabled { p.refresh(now) }
+    let sent = 0u64
+    for slot in 0u64..4u64 {
+        let sample: Option<(i32, planck.gamepad.State)> = if cfg.enabled { p.sample(cfg, slot) } else { .None }
+        let (id, st) = sample ?? (-1i32, planck.gamepad.State {})
+        let changed = id != p.ids[slot]
+        if p.playing[slot] && (changed || cfg.calibration.rumble_off || (p.stop_ns[slot] != 0u64 && now >= p.stop_ns[slot])) {
+            let _ = p.motor(p.ids[slot], 0u8, 0u8)
+            p.playing[slot] = false
+        }
+        if changed {
+            p.ids[slot] = id
+            state.pending_rumble[slot] = false
+            if id >= 0i32 { state.out[slot] = PadOutSlot {} }
+        }
+        // A lost connection sends a neutral snapshot with the same loss
+        // protection as a button release. Never plug an absent controller.
+        if id >= 0i32 || state.out[slot].sent {
+            if state.poll_send(slot, st, now) is .Some(event) {
+                let wire = event.to_wire() catch { _ => fail err(.Input, "invalid gamepad state") }
+                sess.send_input(wire) catch { e => fail err_from_transport(e) }
+                sent += 1u64
+            }
+        }
+        if !state.pending_rumble[slot] { continue }
+        state.pending_rumble[slot] = false
+        if id < 0i32 || cfg.calibration.rumble_off { continue }
+        let r = state.last_rumble[slot]
+        let (large, small) = cfg.calibration.scale_rumble(r.low, r.high)
+        if p.motor(id, large, small) {
+            p.playing[slot] = large != 0u8 || small != 0u8
+            p.stop_ns[slot] = if r.duration_ms == 0u16 { 0u64 } else { now + r.duration_ms.to_u64() * 1_000_000u64 }
+        }
+    }
+    sent
+}
+
+fn ClientConfig.permits_gamepads(c: ClientConfig) -> bool {
+    c.calibrate is .None && !(c.host_policy is .AnyVerifiedPeer)
+}
+
+/// Apply a desktop preferences edit without reconnecting the video session.
+pub fn Client.configure_gamepads(mut c: Client, move cfg: GamepadClientSettings) needs {
+    planck.gamepad.EvdevSys, planck.win_io.Native, planck.decode_vt.Native, std.sys.Fs, std.sys.Clock,
+} {
+    if !c.cfg.permits_gamepads() { return }
+    if cfg.enabled != c.cfg.gamepad.enabled {
+        let old = std.mem.replace(mut c.pads, ClientPads.open(cfg.enabled))
+        old.close()
+        // On disable, retain the previous outbound states until the pump
+        // has sent their neutral snapshots and reliability repeats.
+        c.events.gamepads.pending_rumble = [false; 4]
+    }
+    c.cfg.gamepad = move cfg
+}
+
+/// Snapshot the same controllers and calibrated state sent to the host.
+pub fn Client.gamepads(c: Client) -> Vec<(planck.gamepad.ControllerInfo, planck.gamepad.State)> {
+    let out: Vec<(planck.gamepad.ControllerInfo, planck.gamepad.State)> = []
+    for info in c.pads.controllers {
+        if info.slot < 0i32 || info.slot >= 4i32 { continue }
+        let slot = info.slot.to_u64()
+        if info.id == c.pads.ids[slot] {
+            out.push((info.clone(), c.events.gamepads.out[slot].state))
+        }
+    }
+    out
+}
+
+/// Run a short, user-requested pulse on the selected device. Match its ID
+/// again at dispatch because hotplug can change the slot under the button.
+pub fn Client.test_rumble(mut c: Client, id: str) -> bool
+needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Native } {
+    if !c.cfg.gamepad.enabled || c.cfg.gamepad.calibration.rumble_off || !c.cfg.permits_gamepads() { return false }
+    for slot in 0u64..4u64 {
+        let device = c.pads.ids[slot]
+        if device < 0i32 || "${device}" != id { continue }
+        if !c.pads.motor(device, 96u8, 64u8) { return false }
+        c.pads.playing[slot] = true
+        c.pads.stop_ns[slot] = planck.transport_core.mono_ns() + 200_000_000u64
+        return true
+    }
+    false
+}

@@ -1,0 +1,111 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+test "mic passthrough rejects physical output IDs and names, empty IDs and disabled hosts" {
+    let host = planck.transport.build_features(planck.transport.FeatureOptions { accept_mic: true })
+    let client = planck.transport.build_features(planck.transport.FeatureOptions {})
+    assert (host & planck.wire.FEATURE_MIC) != 0u32 && (client & planck.wire.FEATURE_MIC) == 0u32
+    assert (client & planck.wire.FEATURE_PEER_STATE) != 0u32
+    let devices = [
+        planck.audio.Device { id: "speaker", name: "USB Speakers" },
+        planck.audio.Device { id: "loop", name: "BlackHole 2ch" },
+        planck.audio.Device { id: "", name: "Planck Virtual Audio" },
+    ]
+    assert (try select_mic(devices, "speaker")).is_err()
+    assert (try select_mic(devices, "USB")).is_err()
+    assert (try select_mic(devices, "Planck")).is_err()
+    assert select_mic(devices, "")?.id == "loop"
+    assert select_mic(devices, "loop")?.name == "BlackHole 2ch"
+    assert select_mic(devices, "blackhole")?.id == "loop"
+    provide { planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native } {
+        let st = MicStats {}
+        assert host_mic_device(false, "", mut st).id.is_empty() && st.hint.is_empty()
+        assert host_mic_device(true, "off", mut st).id.is_empty() && st.hint.contains("off")
+    }
+}
+
+test "mic passthrough starts muted, waits for peer state and reports the host device" {
+    provide { planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.decode_vt.Native } {
+        let peer = planck.wire.PeerState { mic_device: "BlackHole 2ch" }
+        let m = MicSender.new(false)
+        defer m.close()
+        assert m.stats(true, peer).muted
+        assert m.stats(false, peer).device.is_empty()
+        assert m.stats(true, planck.wire.PeerState {}).hint == "Waiting for the host"
+        m.unmute(true, "", true)?
+        assert !m.stats(true, peer).muted
+        m.mute()
+        assert m.stats(true, peer).muted
+        let stats = ClientStats { mic: m.stats(true, peer) }
+        let summary = build_headless_summary(stats, 1.0, 0u64, [], [])
+        assert summary.mic_device == "BlackHole 2ch" && summary.mic_packets == 0u64
+        let off = planck.wire.PeerState { mic_hint: "Host disabled" }
+        assert m.stats(true, off).hint == "Host disabled"
+    }
+}
+
+test "mic passthrough tone clock and mono PCM queue reject malformed or switched formats" {
+    let tone = Tone {}
+    let samples = [0i16; 480]
+    assert tone.read(100_000_000u64, mut samples) == 480u64
+    assert samples[0] == 0i16 && samples[27] > 7900i16
+    assert tone.read(109_999_999u64, mut samples) == 0u64
+    assert tone.read(110_000_000u64, mut samples) == 480u64
+    let bytes = [0u8; 480]
+    assert planck.audio.put_pcm16_le(mut bytes, samples[0..240u64]) == 480u64
+    let q = MicQueue {}
+    let stats = MicStats {}
+    let hdr = planck.wire.AudioHeader { flow: .Mic, codec: .Pcm16, frame_quarter_ms: 20u8, seq: 65535u32 }
+    q.push(mut stats, hdr, bytes)
+    assert q.jitter.is_none() && stats.packets == 0u64
+    stats.device = "Planck Virtual Audio"
+    q.push(mut stats, planck.wire.AudioHeader {}, bytes)
+    q.push(mut stats, hdr, b"short")
+    assert q.jitter.is_none() && stats.dropped == 1u64
+    q.push(mut stats, hdr, bytes)
+    hdr.seq = 65537u32
+    q.push(mut stats, hdr, bytes)
+    q.push(mut stats, planck.wire.AudioHeader { flow: .Mic }, b"opus")
+    assert stats.packets == 2u64 && stats.dropped == 2u64
+    let .Some(j) = q.jitter.take() else { assert false; return }
+    let p = planck.audio.Playout.new()
+    let decoder = planck.audio.PcmDecoder.new(q.frame_ns, 1u64)
+    let out = [0i16; 240]
+    assert p.next_pcm(mut j, mut decoder, mut out)? is .Packet
+    assert out[0] == samples[0]
+    assert p.next_pcm(mut j, mut decoder, mut out)? is .Missing
+    assert j.stats().concealment == 1u64 && out[0] == samples[0] / 2i16
+    assert p.next_pcm(mut j, mut decoder, mut out)? is .Packet
+}
+
+test "mic passthrough accepts 10 ms mono Opus with the legacy zero duration" {
+    provide { planck.audio.Native } {
+        let enc = planck.audio.OpusEncoder.open(planck.audio.EncoderConfig {
+            channels: 1u64, voice: true, bitrate: 32_000u32,
+        })?
+        defer enc.close()
+        let dec = planck.audio.OpusDecoder.open_channels(10_000_000u64, 1u64)?
+        defer dec.close()
+        let q = MicQueue {}
+        let stats = MicStats { device: "BlackHole 2ch" }
+        let samples = [0i16; 480]
+        let bytes = [0u8; 1275]
+        let tone = Tone {}
+        for i in 1u64..4u64 {
+            assert tone.read(i * 10_000_000u64, mut samples) == 480u64
+            let n = enc.encode(samples, mut bytes)?
+            let hdr = planck.wire.AudioHeader {
+                flow: .Mic, codec: .Opus, seq: i.to_u32(), frame_quarter_ms: if i == 1u64 { 0u8 } else { 40u8 },
+            }
+            q.push(mut stats, hdr, bytes[0..n])
+        }
+        let .Some(j) = q.jitter.take() else { assert false; return }
+        assert q.frame_ns == 10_000_000u64 && stats.packets == 3u64
+        let p = planck.audio.Playout.new()
+        assert p.next_opus(mut j, mut dec, mut samples)? is .Packet
+        assert p.next_opus(mut j, mut dec, mut samples)? is .Packet
+        let peak = 0i16
+        for v in samples { peak = std.num.max(peak, v) }
+        assert peak > 1000i16
+    }
+}

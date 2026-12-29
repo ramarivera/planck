@@ -90,6 +90,7 @@ typedef struct {
     CFMutableDictionaryRef force_key_props;
     uint32_t codec_fourcc;
     uint32_t fps;
+    uint32_t width, height;
     bool used_ll;
     bool zero_delay;
     pthread_mutex_t mu;
@@ -302,6 +303,8 @@ int32_t planck_vt_enc_open(
     }
     enc->codec_fourcc = codec_fourcc;
     enc->fps = fps;
+    enc->width = width;
+    enc->height = height;
     pthread_mutex_init(&enc->mu, NULL);
     pthread_cond_init(&enc->cv, NULL);
 
@@ -476,6 +479,13 @@ int32_t planck_vt_enc_encode_surface(
         owned_pb = true;
     } else {
         pb = (CVPixelBufferRef)(uintptr_t)surface_handle;
+    }
+
+    if (CVPixelBufferGetWidth(pb) != enc->width || CVPixelBufferGetHeight(pb) != enc->height) {
+        write_err_fmt(err_buf, err_cap, "vt-enc: CVPixelBuffer %zux%zu does not match encoder %ux%u",
+                      CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), enc->width, enc->height);
+        if (owned_pb) CFRelease(pb);
+        return PLANCK_VT_ENC_ERR_INVALID_ARG;
     }
 
     pthread_mutex_lock(&enc->mu);

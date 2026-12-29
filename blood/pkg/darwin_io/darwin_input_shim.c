@@ -20,14 +20,16 @@ int32_t planck_darwin_input_is_trusted(uint32_t *trusted_out) {
     return PLANCK_DARWIN_ERR_UNSUPPORTED;
 }
 
-int32_t planck_darwin_input_main_display_bounds(
+int32_t planck_darwin_input_display_bounds(
+    uint32_t display_id,
     double *x_out, double *y_out, double *w_out, double *h_out,
     uint8_t *err_ptr, size_t err_len) {
+    (void)display_id;
     if (x_out) *x_out = 0.0;
     if (y_out) *y_out = 0.0;
     if (w_out) *w_out = 0.0;
     if (h_out) *h_out = 0.0;
-    set_unsup(err_ptr, err_len, "input_main_display_bounds");
+    set_unsup(err_ptr, err_len, "input_display_bounds");
     return PLANCK_DARWIN_ERR_UNSUPPORTED;
 }
 

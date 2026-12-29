@@ -60,3 +60,145 @@ Each streaming scenario runs `planck-host -synth` against `planck-client -headle
 | `pkg/transport` `BenchmarkPacerWait` | 5,890 ns | 247 MB/s | 0 |
 | `pkg/transport` `BenchmarkSessionVideo/loss0pct` | 4,457 us | 72 pkts/frame | 0 |
 | `pkg/transport` `BenchmarkSessionVideo/loss2pct` | 6,373 us | 87 pkts/frame | 50 |
+
+## Linux to Windows over Tailscale
+
+The [cross-machine comparison](blood-port-comparison.md#linux-to-windows-over-tailscale)
+uses the same Go revision as the loopback baseline. Both pairs capture the
+same animated X11 screen on Linux and decode on a separate Windows machine.
+The built-in synthetic sources advance the pattern differently. Go's Linux
+host renders frame `i*8` in BGRA and Blood renders frame `i` in NV12.
+Xvfb keeps the motion and source pixels independent of that choice.
+
+### Repeat the paired run
+
+On arch-cachy, run the Linux commands and SSH sessions serially inside
+one scoped shell. Keep the lock until both endpoints have stopped. The Bash
+commands below use job control to manage Xvfb. Run the PowerShell blocks
+in a separate SSH session on Zeph while the Linux shell holds the lock.
+
+```nu
+let root = ($nu.home-path | path join dev agentic-scratchpads planck)
+mkdir ($root | path join k65-perf)
+flock ($root | path join k65-linux.lock) systemd-run --user --scope -p MemoryMax=6G env BLOOD_JOBS=2 bash
+```
+
+Build Go from `4b022cd` using Go 1.27.4 and Blood from `0e5cd2b` using
+Blood 0.0.22. Use separate clean source trees and install the executables in
+the directories below. The host can cross-compile the Go client. Copy that
+executable to the Windows directory before running it.
+
+```bash
+# Linux, from the Go tree
+bin="$HOME/.local/share/toolbox/planck/k65-perf"
+mkdir -p "$bin"
+CGO_ENABLED=0 go build -o "$bin/go-host" ./cmd/planck-host
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o "$bin/go-client.exe" ./cmd/planck-client
+
+# Linux, from the Blood tree
+BLOOD_JOBS=2 blood build --release -o "$bin/blood-host" blood/cmd/planck_host
+```
+
+On Windows use the x64 MSVC 18 Insiders environment with the
+[ngtcp2 and OpenSSL paths](../blood-port/gaps/quic-mtls.md#windows-x64-build).
+Keep the OpenSSL DLL directory and `$HOME\.blood\bin` on PATH. The
+Windows build used ngtcp2 1.26.0 from `$HOME\.local\share\toolbox\planck`.
+
+```powershell
+$env:BLOOD_JOBS = '1'
+$env:BLOOD_STD_STORE = "$HOME\.blood\v0.0.22\share\blood\std-store"
+$env:BLOOD_SYSROOT = "$env:BLOOD_STD_STORE\sysroot.k2"
+$bin = "$HOME\.local\share\toolbox\planck\k65-perf"
+New-Item -ItemType Directory -Force $bin | Out-Null
+blood build --release -o "$bin\blood-client.exe" blood/cmd/planck_client
+```
+
+Start the source once on an unused display. Keep the shell open and run
+the hosts there so they inherit the isolated X11 environment.
+
+```bash
+umask 077
+export DISPLAY=:195 PLANCK_CAPTURE_BACKEND=x11 XDG_SESSION_TYPE=x11
+unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+work="$HOME/dev/agentic-scratchpads/planck/k65-perf"
+mkdir -p "$work"
+export XAUTHORITY="$(mktemp "$work/auth.XXXXXX")"
+xauth add :195 . "$(mcookie)"
+[[ ! -e /tmp/.X195-lock && ! -S /tmp/.X11-unix/X195 ]] || exit 1
+xvfb="$HOME/.local/share/toolbox/planck/xvfb-21.1.26-1.1/usr/bin/Xvfb"
+"$xvfb" :195 -screen 0 1920x1080x24 -nolisten tcp -auth "$XAUTHORITY" -noreset &
+xpid=$!
+for n in {1..100}; do
+  xdpyinfo >/dev/null 2>&1 && break
+  sleep 0.05
+done
+kill -0 "$xpid" && xdpyinfo >/dev/null || exit 1
+gst-launch-1.0 -q videotestsrc is-live=true pattern=smpte horizontal-speed=4 \
+  ! video/x-raw,width=1920,height=1080,framerate=60/1 ! ximagesink sync=true &
+gpid=$!
+```
+
+Check that the bars are moving on `:195` before starting.
+Use a new private six-digit pairing PIN and empty config directories for
+each run. Set `kind` to `go` or `blood` at both ends. On Windows set
+`$addr` to the host's Tailscale IPv4 address and `$pin` to the same PIN.
+Wait for `host.ready` in the host config directory before launching the client.
+
+```bash
+kind=go
+addr=$(tailscale ip -4)
+cfg=$(mktemp -d "$work/host.XXXXXX")
+read -rs -p 'Pairing PIN ' pin
+extra=()
+if [[ $kind == blood ]]; then extra=(-file-transfer=false); fi
+"$bin/$kind-host" -listen "$addr:41951" -media-port 41952 -discovery-port 0 \
+  -no-audio -no-input -no-telemetry -clipboard off -pin "$pin" -config "$cfg" \
+  -fps 60 -codec hevc -chroma nv12 -bitrate 20000 -bitrate-mbps 20 \
+  -slices 1 -vdd off "${extra[@]}" >"$cfg/host.log" 2>&1 &
+hpid=$!
+```
+
+```powershell
+$kind = 'go'
+$cfg = "$HOME\dev\agentic-scratchpads\planck\k65-perf\$([guid]::NewGuid())"
+New-Item -ItemType Directory -Force $cfg | Out-Null
+$env:PLANCK_TRACE_CLIENT = "$cfg\client.csv"
+& "$bin\$kind-client.exe" -headless -json -connect "${addr}:41951" -pin $pin `
+  -res 1920x1080 -fps 60 -codec hevc -chroma nv12 -bitrate 20000 -bitrate-mbps 20 `
+  -slices 1 -vdd off -no-audio -duration 12s -config $cfg > "$cfg\summary.json"
+```
+
+After each client exits, stop its host with `kill -TERM "$hpid"` and
+`wait "$hpid"`. After the last run stop the generator and Xvfb with
+`kill "$gpid" "$xpid"`. Keep raw logs, configs and JSON private.
+
+Use the client JSON for frame counters and latency percentiles. Use the same
+denominator for both clients and sum the trace's compressed frame sizes.
+Go computes its JSON bitrate from submitted video bytes. Blood counts
+received media datagrams, which include transport overhead.
+
+```powershell
+$s = Get-Content "$cfg\summary.json" -Raw | ConvertFrom-Json
+$bytes = (Import-Csv "$cfg\client.csv" | Measure-Object bytes -Sum).Sum
+$s.frames_decoded / $s.duration_s
+8 * $bytes / 1e6 / $s.duration_s
+$s | Select-Object encode_ms, decode_ms, e2e_ms, frames_lost, frames_dropped
+```
+
+For the comparison, run Go, Blood, Blood, Go, Go, Blood with a new host
+and client process each time. Use the same animated display throughout.
+Time the host launch until `host.ready` appears, checking every 5 ms.
+Time each executable with `-version` once to warm up, then take the
+median of ten process launches through exit. Use `stat -c %s` on Linux
+and `(Get-Item $exe).Length` on Windows for bytes.
+
+For Linux CPU and peak RSS use `os.wait4` as in
+[the Go benchmark](../../scripts/bench-go-linux.sh), adding user and
+system seconds and converting `ru_maxrss` from KiB to MiB. On Windows,
+launch with `System.Diagnostics.Process.Start`, retain the process handle,
+and refresh `PeakWorkingSet64` every 50 ms until exit. Take the largest
+observed value in bytes and divide by 1,048,576. Use
+`TotalProcessorTime.TotalSeconds` for CPU seconds and
+`(ExitTime - StartTime).TotalSeconds` for elapsed seconds. On both systems
+report 100 times CPU seconds divided by process lifetime, with one fully
+busy core equal to 100%. Exclude Xvfb, GStreamer and SSH processes.

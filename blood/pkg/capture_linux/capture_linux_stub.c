@@ -108,6 +108,13 @@ int32_t planck_x11_source_grab(uint8_t *src, uint64_t *presented_ns_out, uint64_
     return -11;
 }
 
+const uint8_t *planck_x11_source_pixels(
+    uint8_t *src, uint32_t width, uint32_t height, uint32_t pitch, size_t *size
+) {
+    (void)src; (void)width; (void)height; (void)pitch; (void)size;
+    return NULL;
+}
+
 int32_t planck_x11_source_copy_pixels(uint8_t *src, uint8_t *dst, size_t dst_len) {
     (void)src; (void)dst; (void)dst_len;
     return -11;
