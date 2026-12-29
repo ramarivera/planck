@@ -232,36 +232,95 @@ static uint64_t edge_time_ns(void) {
     return t / f * 1000000000ULL + t % f * 1000000000ULL / f;
 }
 
+extern void *ui_win_hwnd_for_host(uint64_t host);
+extern float blood_ui_ui_scale(uint64_t host);
+
 static HWND key_owner;
+static uint64_t key_host;
+
+static int32_t to_sixteenths(int pixels) {
+    // As the toolkit places the left button's clicks.
+    float ui = blood_ui_ui_scale(key_host);
+    UINT dpi = GetDpiForWindow(key_owner);
+    double scale = (dpi ? dpi : 96) / 96.0 * (ui > 0 ? ui : 1);
+    double v = pixels / (scale < 0.5 ? 0.5 : scale) * 16;
+    return (int32_t)(v < 0 ? v - 0.5 : v + 0.5);
+}
+
+static int button_message(UINT msg, WPARAM wp, int *down) {
+    *down = msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
+    switch (msg) {
+    case WM_RBUTTONDOWN: case WM_RBUTTONUP: return 2;
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP: return 3;
+    case WM_XBUTTONDOWN: case WM_XBUTTONUP: return HIWORD(wp) == XBUTTON1 ? 4 : HIWORD(wp) == XBUTTON2 ? 5 : 0;
+    }
+    return 0;
+}
+
 static LRESULT CALLBACK key_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                  UINT_PTR id, DWORD_PTR data) {
     (void)data;
+    const WPARAM others = MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2;
+    int down, button = button_message(msg, wp, &down);
     if (msg == WM_KILLFOCUS || msg == WM_NCDESTROY) {
-        RemoveWindowSubclass(hwnd, key_proc, id);
-        key_owner = NULL;
         edge_count = 0;
-    } else if (hwnd == GetFocus() && GetAncestor(hwnd, GA_ROOT) == GetForegroundWindow()
-               && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP)) {
-        int down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-        if (!down || !(lp & (1L << 30))) {
-            // Set-1 scan code and E0 flag, with VK only for scanless keys.
-            window_edge((((uint32_t)lp >> 16) & 0x1ffu) | (((uint32_t)wp & 255u) << 16), down);
+        if (edge_mode) edge_mode = 2;
+        if (msg == WM_NCDESTROY) {
+            RemoveWindowSubclass(hwnd, key_proc, id);
+            key_owner = NULL;
+        }
+    } else if (hwnd == GetFocus() && GetAncestor(hwnd, GA_ROOT) == GetForegroundWindow()) {
+        if (button) {
+            // Hear the release wherever the pointer goes, as the toolkit does for the left button.
+            if (down) SetCapture(hwnd);
+            else if (!(wp & (others | MK_LBUTTON)) && GetCapture() == hwnd) ReleaseCapture();
+            button_edge((uint32_t)button, down, to_sixteenths((short)LOWORD(lp)), to_sixteenths((short)HIWORD(lp)));
+        } else if (edge_mode == 1 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP)) {
+            int pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            if (!pressed || !(lp & (1L << 30))) {
+                // Set-1 scan code and E0 flag, with VK only for scanless keys.
+                window_edge((((uint32_t)lp >> 16) & 0x1ffu) | (((uint32_t)wp & 255u) << 16), pressed);
+            }
         }
     }
-    return DefSubclassProc(hwnd, msg, wp, lp);
+    // Windows turns an unhandled side button into a Back or Forward command of this PC.
+    if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) return TRUE;
+    LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+    // The toolkit lets go of the mouse with the left button, whatever else is down.
+    if (msg == WM_LBUTTONUP && (wp & others) && hwnd == GetFocus()) SetCapture(hwnd);
+    return result;
 }
 
-int32_t planck_gui_keys_enable(int32_t enable) {
-    HWND hwnd = enable ? GetFocus() : NULL;
-    WCHAR name[64];
-    if (hwnd && (GetAncestor(hwnd, GA_ROOT) != GetForegroundWindow() ||
-                 !GetClassNameW(hwnd, name, 64) || lstrcmpW(name, L"BloodUiWindowClass") != 0)) hwnd = NULL;
-    if (!hwnd) edge_count = 0;
+int32_t planck_gui_keys_enable(uint64_t host, int32_t mode) {
+    const int32_t asked = mode;
+    HWND hwnd = mode > 0 ? (HWND)ui_win_hwnd_for_host(host) : NULL;
+    if (mode == 1 && hwnd && (hwnd != GetFocus() || GetAncestor(hwnd, GA_ROOT) != GetForegroundWindow())) mode = 2;
     if (key_owner != hwnd) {
-        if (key_owner) RemoveWindowSubclass(key_owner, key_proc, 2);
+        if (key_owner) {
+            RemoveWindowSubclass(key_owner, key_proc, 2);
+            // Nothing else ends a capture taken for one of our buttons.
+            if (GetCapture() == key_owner && GetKeyState(VK_LBUTTON) >= 0) ReleaseCapture();
+        }
         key_owner = NULL;
         edge_count = 0;
         if (hwnd && SetWindowSubclass(hwnd, key_proc, 2, 0)) key_owner = hwnd;
     }
-    return !enable || key_owner != NULL;
+    if (!key_owner) mode = 0;
+    if (!mode) edge_count = 0;
+    edge_mode = mode;
+    key_host = host;
+    return asked <= 0 || mode == asked;
+}
+
+// The buttons down now, as 1 << planck.input.Button. These states are of the
+// physical buttons, and the messages of the ones the user swapped them for.
+int32_t planck_gui_buttons_down(uint64_t host) {
+    (void)host;
+    int swap = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    const int keys[] = {swap ? VK_RBUTTON : VK_LBUTTON, swap ? VK_LBUTTON : VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+    int32_t held = 0;
+    for (int i = 0; i < 5; i++) {
+        if (GetAsyncKeyState(keys[i]) & 0x8000) held |= 2 << i;
+    }
+    return held;
 }
