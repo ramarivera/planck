@@ -45,8 +45,8 @@ static LRESULT toolkit(UINT msg) {
 #define GetKeyState(k) physical[k]
 #undef GetSystemMetrics
 #define GetSystemMetrics(m) ((m) == SM_SWAPBUTTON ? swapped : 0)
-#define SetWindowSubclass(h, f, i, d) (subclasses++, TRUE)
-#define RemoveWindowSubclass(h, f, i) (subclasses--, TRUE)
+#define SetWindowSubclass(h, f, i, d) ((void)(f), subclasses++, TRUE)
+#define RemoveWindowSubclass(h, f, i) ((void)(f), subclasses--, TRUE)
 #define DefSubclassProc(h, m, w, l) toolkit(m)
 #include "../cmd/planck_gui/pointer_win.c"
 
