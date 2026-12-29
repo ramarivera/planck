@@ -1,0 +1,149 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// Virtual slot -> client pad index, or -1 for an empty slot. The revision
+/// changes even when a reconnect or a command leaves the same assignments.
+pub struct HostGamepadSlotSnapshot {
+    pub revision: u64 = 0,
+    pub active: bool = false,
+    pub slots: [i32; 4] = [-1i32; 4],
+    pub pending: bool = false,
+    pub error: str = "",
+}
+
+@derive(Copy)
+pub enum HostSlotCommand {
+    Reorder { from: u64, to: u64 },
+    Reset,
+}
+
+pub struct SlotExchange {
+    priv snapshot: HostGamepadSlotSnapshot = HostGamepadSlotSnapshot {},
+    priv command: Option<HostSlotCommand> = .None,
+}
+
+/// The GUI and one host worker share the exchange. Only the session owns
+/// VirtualPads. Never hold the lock during a call into the driver.
+pub linear struct HostGamepadSlots {
+    priv state: std.sync.Shared<std.sync.Mutex<SlotExchange>>,
+}
+
+pub fn HostGamepadSlots.new() -> HostGamepadSlots {
+    HostGamepadSlots { state: std.sync.Shared.new_mutex(SlotExchange {}) }
+}
+
+/// A scoped fork can capture the shared mutex directly, but not a linear wrapper.
+pub fn HostGamepadSlots.worker_state(b: HostGamepadSlots) -> std.sync.Shared<std.sync.Mutex<SlotExchange>> {
+    b.state.share()
+}
+
+pub fn HostGamepadSlots.from_worker(state: std.sync.Shared<std.sync.Mutex<SlotExchange>>) -> HostGamepadSlots {
+    HostGamepadSlots { state: state.share() }
+}
+
+pub fn HostGamepadSlots.share(b: HostGamepadSlots) -> HostGamepadSlots {
+    HostGamepadSlots { state: b.state.share() }
+}
+
+pub fn HostGamepadSlots.close(move b: HostGamepadSlots) {
+    let HostGamepadSlots { state } = move b
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn HostGamepadSlots.snapshot(b: HostGamepadSlots) -> HostGamepadSlotSnapshot {
+    b.state.with_mutex { mut s => s.snapshot.clone() }
+}
+
+priv const SLOTS_CHANGED: str = "Controller slots changed. Try again."
+
+/// Accepted means queued. The next pump publishes the actual result.
+pub fn HostGamepadSlots.request(b: HostGamepadSlots, revision: u64, cmd: HostSlotCommand) -> Option<str> {
+    b.state.with_mutex { mut s =>
+        if !s.snapshot.active { return .Some("No active gamepad session.") }
+        if revision != s.snapshot.revision { return .Some(SLOTS_CHANGED) }
+        if s.snapshot.pending { return .Some("A controller change is already pending.") }
+        if cmd is .Reorder { from, to } {
+            if from >= 4u64 || to >= 4u64 || from == to || s.snapshot.slots[from] < 0i32 {
+                return .Some("Choose an occupied controller slot and a different destination.")
+            }
+        }
+        s.command = .Some(cmd)
+        s.snapshot.pending = true
+        s.snapshot.error = ""
+        .None
+    }
+}
+
+pub fn HostGamepadSlots.set_session_active(b: HostGamepadSlots, active: bool) {
+    b.state.with_mutex { mut s =>
+        let cancelled = s.snapshot.pending
+        s.command = .None
+        s.snapshot = HostGamepadSlotSnapshot { active, revision: s.snapshot.revision + 1u64 }
+        if cancelled { s.snapshot.error = "Session ended before the controller change could run." }
+    }
+}
+
+// Input received since the last frame may have filled the destination.
+// Reject a queued edit against that old layout instead of swapping a new pad.
+priv fn HostGamepadSlots.take_command(b: HostGamepadSlots, slots: [i32; 4], error: str) -> Option<HostSlotCommand> {
+    b.state.with_mutex { mut s =>
+        let cmd = s.command.take()
+        if s.snapshot.slots != slots {
+            s.snapshot.error = if cmd.is_some() { SLOTS_CHANGED } else { error.clone() }
+            s.snapshot.revision += 1u64
+            s.snapshot.pending = false
+            s.snapshot.slots = slots
+            return .None
+        }
+        // A failed input report must not prevent resetting a broken device.
+        if cmd.is_none() && !error.is_empty() { s.snapshot.error = error.clone() }
+        cmd
+    }
+}
+
+priv fn slot_error(e: planck.gamepad.Error) -> str {
+    match e {
+        .Io { code, msg } => "$msg (error $code)"
+        .Unsupported { msg } | .BadInput { msg } | .BadMapping { msg }
+        | .BadPadType { msg } | .BadSlot { msg } => msg.clone()
+        .NotConnected => "Virtual controller disconnected."
+        .Closed => "Virtual controller bus closed."
+        .NoFreeSlot => "No free controller slot."
+    }
+}
+
+pub fn HostSessionEvents.flush_gamepad_slots(mut h: HostSessionEvents, b: HostGamepadSlots)
+needs { planck.gamepad.PadBus } {
+    let error = ""
+    for ev in h.gamepads.pending {
+        if (try h.gamepads.pads.submit(ev.index, pad_state(ev))) is .Err(e) {
+            h.input_errors += 1u64
+            error = "Controller input failed: ${slot_error(e)}"
+        }
+    }
+    h.gamepads.pending.clear()
+    let .Some(cmd) = b.take_command(h.gamepads.slots(), error) else { return }
+    error = ""
+    match cmd {
+        .Reset => {
+            if (try h.gamepads.pads.reset_slots()) is .Err(e) { error = "Reset slots failed: ${slot_error(e)}" }
+        }
+        .Reorder { from, to } => {
+            if (try h.gamepads.pads.reorder_slot(from, to)) is .Err(e) { error = "Move controller failed: ${slot_error(e)}" }
+        }
+    }
+    if !error.is_empty() { h.input_errors += 1u64 }
+    // Both operations can change assignments even if a driver call fails.
+    let actual = h.gamepads.slots()
+    b.state.with_mutex { mut s =>
+        s.snapshot.slots = actual
+        s.snapshot.error = error.clone()
+        s.snapshot.pending = false
+        s.snapshot.revision += 1u64
+    }
+}
+
+/// Supply the window's exchange before accepting the first client.
+pub fn Host.attach_gamepad_slots(mut h: Host, slots: HostGamepadSlots) {
+    std.mem.replace(mut h.gamepad_slots, slots.share()).close()
+}
