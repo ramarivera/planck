@@ -86,6 +86,7 @@ pub linear struct Client {
     priv audio: AudioReceiver,
     priv last_phase_ns: u64,
     priv last_report_ns: u64,
+    priv routes: Option<RouteWatch>,
 }
 
 /// Returns the peer host's SHA-256 certificate fingerprint.
@@ -169,8 +170,21 @@ pub fn Client.ping(
 }
 
 /// Pumps one iteration of transport media/control and decodes any newly arrived frames.
-/// Returns `true` while the session remains open, `false` once closed.
-pub fn Client.pump_once(
+/// Returns `true` while the stream goes on, `false` once it ended. With routes
+/// attached, a session that stalls or drops is replaced instead of ending it.
+pub fn Client.pump_once(mut c: Client, timeout_ms: u64) -> bool needs {
+    planck.gamepad.EvdevSys, std.sys.Fs,
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} fails { SessionError } {
+    let step = try c.pump_session(timeout_ms)
+    if c.session.is_closed() && timeout_ms > 0u64 { std.sys.Clock.sleep(std.time.millis(1i64)) }
+    c.follow_route(move step)?
+}
+
+priv fn Client.pump_session(
     mut c: Client,
     timeout_ms: u64,
 ) -> bool needs {
@@ -307,7 +321,11 @@ pub fn Client.send_input(
     if ev.kind is .Gamepad && (!c.cfg.gamepad.enabled || !c.cfg.permits_gamepads()) { return }
     let w = ev.to_wire() catch { _ => fail err(.Input, "session: invalid client input event") }
     c.input_sync.note(ev, planck.transport_core.mono_ns())
-    c.session.send_input(w) catch { e => fail err_from_transport(e) }
+    // The pump deals with a lost route. The new one gets the held state.
+    if (try c.session.send_input(w)) is .Err(e) {
+        if c.routes.is_some() { return }
+        fail err_from_transport(e)
+    }
     c.input_sent += 1u64
 }
 
@@ -457,6 +475,7 @@ priv fn Client.run_headless(mut c: Client, disconnect: bool) -> ClientRunResult 
     let duration_s = (end_ns - start_ns).to_f64() / 1_000_000_000.0
     let final_stats = c.stats()
     // Snapshot connection stats first. Trace I/O and worker shutdown can block.
+    c.stop_routes()
     if disconnect { c.session.begin_close(.Normal, "client closed") }
     let summary = build_headless_summary(
         final_stats,
@@ -528,7 +547,9 @@ pub fn Client.close(
         last_phase_ns: _,
         last_report_ns: _,
         clipboard,
+        routes,
     } = move c
+    close_routes(move routes)
     files.close()
     session.cancel_file()
     clipboard.disconnected()

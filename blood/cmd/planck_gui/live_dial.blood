@@ -174,7 +174,7 @@ fn dial_worker(jobs: std.sync.Channel<DialJob>, replies: std.sync.Sink<DialReply
 fn LiveBackend.dial_view(b: LiveBackend) -> LiveBackend {
     LiveBackend {
         config_dir: b.config_dir.clone(), client: b.client.clone(), gamepad: b.gamepad.clone(),
-        hosts: b.hosts.clone(), status: b.status.clone(), worker_attached: true, handshake_ms: b.handshake_ms,
+        hosts: b.hosts.clone(), replies: b.replies.clone(), status: b.status.clone(), worker_attached: true, handshake_ms: b.handshake_ms,
     }
 }
 
@@ -287,10 +287,7 @@ fn LiveBackend.finish_pairing(
     b.paired_now = true
     if planck.session.socket_address(paired.address) is .Some(addr) {
         match try dial_options(b, addr, paired.host_id, paired.fingerprint) {
-            .Ok(cfg) => {
-                cfg.disable_files = false
-                b.video_dial = .Some(VideoDial { host_id: paired.host_id.clone(), address: addr, cfg: move cfg })
-            }
+            .Ok(cfg) => b.video_dial = .Some(stream_dial(b, paired.host_id, addr, move cfg))
             .Err(e) => s.connect_error = e.message.clone()
         }
     }
@@ -308,11 +305,32 @@ priv fn dial_name(b: LiveBackend, dial: VideoDial) -> str {
     dial.address.text()
 }
 
+/// The workers a stream leans on. They outlive each stream.
+linear struct StreamWorkers {
+    clipboard: planck.session.ClipboardPump,
+    files: planck.session.FileWorker,
+    routes: planck.session.RouteWorker,
+}
+
+fn StreamWorkers.new(cfg: planck.config.ClientConfig) -> StreamWorkers {
+    StreamWorkers {
+        clipboard: planck.session.ClipboardPump.new(planck.session.client_clipboard_config(cfg)),
+        files: planck.session.FileWorker.new(), routes: planck.session.RouteWorker.new(),
+    }
+}
+
+fn StreamWorkers.close(move w: StreamWorkers) {
+    let StreamWorkers { clipboard, files, routes } = move w
+    routes.close()
+    files.close()
+    clipboard.close()
+}
+
 /// Hands the window's next connect, pairing or cancellation to the workers
 /// and takes in what they finished. True when the window must be drawn.
 fn tick_dial(
     mut sh: ui.Window, mut app: LiveApp, mut dialer: Dialer, mut slot: Option<planck.session.Client>,
-    clipboard: planck.session.ClipboardPump, files: planck.session.FileWorker, viewport: ui.Size,
+    helpers: StreamWorkers, viewport: ui.Size,
 ) -> bool needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, ui.WindowHost,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.decode_vaapi.Native,
@@ -361,7 +379,7 @@ fn tick_dial(
         .Connected(client) => {
             app.backend.paired_now = false
             close_video(slot.take())
-            start_stream(sh, mut app, mut client, clipboard, files)
+            start_stream(sh, mut app, mut client, helpers)
             close_video(std.mem.replace(mut slot, .Some(move client)))
         }
     }
@@ -370,17 +388,22 @@ fn tick_dial(
 
 /// Gives a connected client the window. The picture follows from its first frame.
 priv fn start_stream(
-    sh: ui.Window, mut app: LiveApp, mut client: planck.session.Client,
-    clipboard: planck.session.ClipboardPump, files: planck.session.FileWorker,
-) needs { NativeVideoWindow, planck.win_io.Native, planck.transport_core.Native } {
+    sh: ui.Window, mut app: LiveApp, mut client: planck.session.Client, helpers: StreamWorkers,
+) needs {
+    NativeVideoWindow, planck.win_io.Native, planck.transport_core.Native,
+    planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
     begin_stream_fullscreen(mut app)
-    client.attach_clipboard(clipboard)
-    client.attach_files(files)
+    client.attach_clipboard(helpers.clipboard)
+    client.attach_files(helpers.files)
     client.enable_window_picture(NativeVideoWindow.hwnd(sh.host_handle()))
     install_displays(mut app, client.display_selection())
     if app.backend.dialing.take() is .Some(dial) {
         app.backend.video_host_id = dial.host_id.clone()
         app.backend.video_fingerprint = dial_fingerprint(dial)
+        app.backend.video_target = dial.target.clone()
+        app.backend.video_overrides = dial.overrides.clone()
+        client.attach_routes(helpers.routes, dial.target, dial.overrides, planck.session.RouteOptions {})
     }
     app.backend.video_started_ns = planck.transport_core.mono_ns()
 }
