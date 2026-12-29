@@ -9,7 +9,7 @@ export WGPU_PREFIX=${WGPU_PREFIX:-"$HOME/.local/share/toolbox/planck/wgpu-native
 out=${1:-"$PWD/planck-gui"}
 out=$(realpath -m -- "$out")
 blood pkg fetch
-scratch="$HOME/dev/agentic-scratchpads/planck/$(git branch --show-current)"
+scratch=${BLOOD_GUI_SCRATCH:-"$HOME/dev/agentic-scratchpads/planck/$(git branch --show-current)"}
 mkdir -p "$scratch"
 stage=$(mktemp -d "$scratch/gui.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -27,11 +27,11 @@ done < <(awk -F'"' '/hash: "blake3:/ { hash=substr($2,8) } /path: "pkg\// { prin
 cd "$stage"
 # The pinned UI discards key releases, secondary clicks and horizontal scroll.
 # Add physical transitions alongside normal text input in this copy only.
-chmod u+w pkg/ui/linux/{x11_linux.c,wayland_linux.c,shell_linux.h}
+chmod u+w pkg/ui/linux/{x11_linux.c,wayland_linux.c,shell_linux.h,shell_linux.c}
 patch --batch --fuzz=0 -p0 < "$OLDPWD/scripts/blood-ui-linux-input.patch"
 # Build the pointer protocol bindings into the same staged shell as the window.
-chmod u+w pkg/ui/linux pkg/ui/linux/{shell,protocols}_linux.c
-cp blood/cmd/planck_gui/{pointer_linux,cursor_linux,cursor_wayland}.h pkg/ui/linux/
+chmod u+w pkg/ui/linux pkg/ui/linux/protocols_linux.c
+cp blood/cmd/planck_gui/{pointer_linux,cursor_linux,cursor_wayland,drop_linux,drop_x11,drop_wayland}.h pkg/ui/linux/
 for proto in relative-pointer pointer-constraints; do
     xml="$(pkg-config --variable=pkgdatadir wayland-protocols)/unstable/$proto/$proto-unstable-v1.xml"
     wayland-scanner client-header "$xml" "pkg/ui/linux/$proto.h"
@@ -40,6 +40,26 @@ for proto in relative-pointer pointer-constraints; do
 done
 sed -i '/^#include "x11_linux.c"/i#include "pointer_linux.h"' pkg/ui/linux/shell_linux.c
 sed -i '/^        uint8_t type = ev->response_type/i\        if ((ev->response_type \& 0x7Fu) == XCB_GE_GENERIC) planck_x11_motion(s, ev);' pkg/ui/linux/x11_linux.c
+if [[ "${1:-}" == --test-drop ]]; then
+    # Exercise the staged toolkit callbacks. Never connect to the desktop.
+    unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+    clang -std=c23 -Wall -Wextra -Wshadow -Werror -O1 -ffunction-sections -fdata-sections \
+        -I pkg/ui/linux -include "$OLDPWD/scripts/blood-ui-linux-libs.h" \
+        -D_POSIX_C_SOURCE=200809L blood/tests/drop_linux_test.c pkg/ui/linux/protocols_linux.c \
+        -Wl,--gc-sections -lxcb -lxcb-randr -lxcb-xinput -lxcb-render -lxkbcommon \
+        -lwayland-client -lwayland-server -lwayland-cursor -lm -o drop-test
+    export XAUTHORITY="$stage/test.auth"
+    touch "$XAUTHORITY"
+    cookie=$(mcookie)
+    xauth add :0 . "$cookie"
+    coproc Xvfb -extension GLX -displayfd 1 -screen 0 640x480x24 -nolisten tcp -auth "$XAUTHORITY"
+    xvfb=$COPROC_PID
+    trap 'kill "$xvfb" 2>/dev/null || true; wait "$xvfb" || true; rm -rf -- "$stage"' EXIT
+    read -r display <&"${COPROC[0]}"
+    xauth add ":$display" . "$cookie"
+    PLANCK_TEST_XVFB=":$display" ./drop-test
+    exit 0
+fi
 sed -i 's|"blood/cmd/\*"|"blood/cmd/*", "pkg/**"|' workspace.blood
 sed -i 's/name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: \["blood_ui_live_relayout_cb"\]/name: "ui", allow_ffi: true/; s/name: "ui.tokens", source: .Blood/name: "ui.tokens"/' blood/{cmd/planck_gui,pkg/ui_app}/package.blood
 if [[ "${1:-}" == --test ]]; then

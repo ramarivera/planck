@@ -1,0 +1,69 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// Separate the transport request from the VA-API setting. Repeated ACKs
+/// carry the former, even after the driver needed a lower setting.
+@derive(Copy)
+struct HostAuBudget {
+    target: u32 = 0u32,
+    start_ns: i64 = 0i64,
+    bytes: u64 = 0u64,
+    prior: f64 = 0.0,
+}
+
+fn HostAuBudget.for_stream(vaapi: bool, params: HostVideoParams) -> HostAuBudget {
+    if vaapi && params.source is .LiveDisplay { .. } && params.codec is .Hevc && params.chroma is .Nv12 {
+        return HostAuBudget { target: params.bitrate_kbps }
+    }
+    HostAuBudget {}
+}
+
+/// Apply the existing transport deadband to cumulative changes in the
+/// request, never to the corrected setting. Scale both up and down without
+/// imposing the stream's initial bitrate as a ceiling.
+fn HostAuBudget.retarget(mut b: HostAuBudget, requested: u32, applied: u32) -> u32 {
+    let prev = if b.target == 0u32 { applied } else { b.target }
+    let diff = if requested >= prev { requested - prev } else { prev - requested }
+    if diff.to_u64() * 100u64 < prev.to_u64() * BITRATE_DEADBAND_PCT {
+        return applied
+    }
+    if b.target == 0u32 { return requested }
+    b = HostAuBudget { target: requested }
+    let scaled = applied.to_u64() * requested.to_u64() / prev.to_u64()
+    std.num.clamp(scaled.to_u32(), MIN_BITRATE_KBPS, requested)
+}
+
+/// Count complete access units after the first time sample. Two disjoint
+/// windows distinguish sustained excess from a single large recovery IDR.
+/// Once corrected, use longer windows to avoid chasing the encoder's bursts.
+fn HostAuBudget.observe(mut b: HostAuBudget, now_ns: i64, size: u64, applied: u32) -> u32 {
+    if b.target == 0u32 { return applied }
+    let window = if applied == b.target { 500_000_000i64 } else { 1_000_000_000i64 }
+    let elapsed = now_ns - b.start_ns
+    if b.start_ns == 0i64 || elapsed < 0i64 || elapsed > window * 2i64 {
+        b = HostAuBudget { target: b.target, start_ns: now_ns }
+        return applied
+    }
+    b.bytes += size
+    if elapsed < window { return applied }
+
+    // One kbps permits one byte per 8,000,000 ns.
+    let ratio = b.bytes.to_f64() * 8_000_000.0 / (elapsed.to_f64() * b.target.to_f64())
+    let prior = b.prior
+    b.start_ns = now_ns
+    b.bytes = 0u64
+    b.prior = ratio
+    if prior > 1.05 && ratio > 1.05 {
+        // Use the smaller error and bound the size of one driver reset.
+        let factor = std.f64.max(0.8, 1.0 / std.f64.min(prior, ratio))
+        b.prior = 0.0
+        return std.num.max(MIN_BITRATE_KBPS, (applied.to_f64() * factor).to_u32())
+    }
+    // A mostly idle desktop tells us nothing about the driver's bias.
+    // Recover gradually only when both windows carried substantial video.
+    if applied < b.target && prior >= 0.5 && prior < 0.9 && ratio >= 0.5 && ratio < 0.9 {
+        b.prior = 0.0
+        return std.num.min(b.target, applied + applied / 20u32)
+    }
+    applied
+}

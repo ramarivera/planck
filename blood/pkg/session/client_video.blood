@@ -428,6 +428,10 @@ pub fn ClientVideoDecoder.decode_frame(
         return
     }
 
+    let local_present = if clock_ready && meta.info.capture_ts > 0i64 { meta.info.capture_ts - clock_offset_ns } else { 0i64 }
+    let input_id = 0i64
+    let decoded_at = 0i64
+    let present_call = PresentCall {}
     let dec_start = planck.transport_core.mono_ns().to_i64()
     let dec = std.mem.replace(mut v.decoder, .None)
     let outcome: DecodeOutcome = match move dec {
@@ -477,13 +481,25 @@ pub fn ClientVideoDecoder.decode_frame(
             out
         }
         .D3d11 { dev, dec: d } => {
-            let dec_res = try d.decode(data, meta.info.capture_ts)
+            // Media Foundation can return a picture from an earlier access
+            // unit. Carry a unique token through its sample timestamp.
+            if v.desktop {
+                v.window.prepare(dev.d3d)
+                if v.window.surface.is_some() {
+                    input_id = v.window.history.reserve(meta.info.frame_id, local_present)
+                }
+                dec_start = planck.transport_core.mono_ns().to_i64()
+            }
+            let pts = if v.desktop { input_id } else { meta.info.capture_ts }
+            let dec_res = try d.decode(data, pts)
             let out: DecodeOutcome = match dec_res {
                 .Ok(df) => {
                     let w = df.width
                     let h = df.height
                     if v.desktop {
-                        let native = v.window.submit(dev.d3d, df)
+                        let ready = planck.transport_core.mono_ns().to_i64()
+                        let native = v.window.submit(df, mut present_call)
+                        if native { decoded_at = ready }
                         // Keep the sample leased through submission or the same-frame RGBA fallback.
                         let ok = !native && d.read_rgba(df, mut v.rgba)
                         v.picture_ready = ok
@@ -500,7 +516,9 @@ pub fn ClientVideoDecoder.decode_frame(
             out
         }
     }
-    let done_ns = planck.transport_core.mono_ns().to_i64()
+    // A native submit can block on DXGI. Keep its time out of decode
+    // metrics, even when the submitted picture belongs to an earlier AU.
+    let done_ns = if decoded_at > 0i64 { decoded_at } else { planck.transport_core.mono_ns().to_i64() }
     // Like Go's countingSink, count every submitted access unit even if it yields no picture.
     v.submitted_bytes += data.len()
     let decode_ns = if done_ns >= dec_start { done_ns - dec_start } else { 0i64 }
@@ -511,9 +529,8 @@ pub fn ClientVideoDecoder.decode_frame(
 
     if v.tracer.enabled() {
         let complete_ns = if meta.arrival_ts > 0i64 { meta.arrival_ts } else { dequeue_ns }
-        let local_present = if clock_ready && meta.info.capture_ts > 0i64 { meta.info.capture_ts - clock_offset_ns } else { 0i64 }
         let local_enc_end = if clock_ready && meta.info.encode_ts > 0i64 { meta.info.encode_ts - clock_offset_ns } else { 0i64 }
-        let _ = v.tracer.add(move ClientTraceRow {
+        let row = v.tracer.add(move ClientTraceRow {
             frame: meta.info.frame_id,
             key: meta.info.keyframe,
             bytes: data.len(),
@@ -533,6 +550,13 @@ pub fn ClientVideoDecoder.decode_frame(
             glass_at: 0i64,
             gpu_done_at: 0i64,
         })
+        if input_id > 0i64 { v.window.history.bind(input_id, row) }
+    }
+    // Bind this input's row before accounting for synchronous output.
+    // Delayed output resolves through its own previously bound token.
+    if present_call.id > 0i64 {
+        v.window.history.presented(present_call, mut v.present_win, mut v.tracer)
+        v.poll_window()
     }
 }
 
@@ -619,6 +643,7 @@ pub fn ClientVideoDecoder.reset_stats(mut v: ClientVideoDecoder) {
     v.decode_win.reset()
     v.frame_times.reset()
     v.present_win.reset()
+    v.window.history.clear()
     v.e2e_win.reset()
     v.rate = RateTracker.new()
     v.phase.reset()
@@ -652,6 +677,7 @@ pub fn ClientVideoDecoder.flush_recovery(
 pub fn ClientVideoDecoder.close(
     move v: ClientVideoDecoder,
 ) needs { std.sys.Fs, planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.win_io.Native } {
+    v.poll_window()
     let ClientVideoDecoder {
         codec: _,
         chroma: _,

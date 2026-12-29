@@ -1,0 +1,104 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+priv fn live_budget() -> HostAuBudget {
+    HostAuBudget.for_stream(true, HostVideoParams { source: .LiveDisplay { display_id: "" } })
+}
+
+priv fn budget_half_second(mut b: HostAuBudget, start: i64, fps: u64, bytes: u64, rate: u32) -> u32 {
+    let next = rate
+    for i in 1u64..=(fps / 2u64) {
+        next = b.observe(start + (i * 1_000_000_000u64 / fps).to_i64(), bytes, next)
+    }
+    next
+}
+
+test "disabled AU feedback preserves ordinary transport changes and deadband" {
+    let params = HostVideoParams { source: .LiveDisplay { display_id: "" } }
+    let off = HostAuBudget.for_stream(false, params)
+    assert off.target == 0u32
+    assert HostAuBudget.for_stream(true, HostVideoParams {}).target == 0u32
+    params.codec = .H264
+    assert HostAuBudget.for_stream(true, params).target == 0u32
+    params.codec = .Hevc
+    params.chroma = .P010
+    assert HostAuBudget.for_stream(true, params).target == 0u32
+    for i in 1i64..8i64 {
+        assert off.observe(i * 500_000_000i64, 3_000_000u64, 20_000u32) == 20_000u32
+    }
+    assert off.retarget(20_999u32, 20_000u32) == 20_000u32
+    assert off.retarget(21_000u32, 20_000u32) == 21_000u32
+    assert off.retarget(10_000u32, 21_000u32) == 10_000u32
+}
+
+test "VA-API AU feedback corrects sustained excess at 60 and 120 fps" {
+    for fps in [60u64, 120u64] {
+        let b = live_budget()
+        let t = 1_000_000_000i64
+        let rate = b.observe(t, 900_000u64, 20_000u32)
+        let bytes = 3_000_000u64 / fps
+        rate = budget_half_second(mut b, t, fps, bytes, rate)
+        assert rate == 20_000u32
+        rate = budget_half_second(mut b, t + 500_000_000i64, fps, bytes, rate)
+        assert rate == 16_666u32
+        assert b.retarget(20_000u32, rate) == rate
+        // Alternating hardware bursts average 20 Mbps. Avoid an RC reset.
+        for i in 2i64..8i64 {
+            let size = if i % 2i64 == 0i64 { 2_250_000u64 } else { 2_750_000u64 }
+            assert b.observe(i * t + t, size, rate) == rate
+        }
+    }
+}
+
+test "VA-API AU feedback ignores isolated recovery IDR and capture pauses" {
+    let b = live_budget()
+    let rate = 20_000u32
+    let half = 500_000_000i64
+    for i in 1i64..9i64 {
+        let bytes = if i == 3i64 || i == 8i64 { 2_000_000u64 } else { 1_250_000u64 }
+        assert b.observe(i * half, bytes, rate) == rate
+    }
+    assert b.observe(15i64 * half, 2_000_000u64, rate) == rate
+    assert b.observe(16i64 * half, 2_000_000u64, rate) == rate
+    assert b.observe(17i64 * half, 2_000_000u64, rate) == 16_000u32
+}
+
+test "VA-API AU feedback follows adaptive upshift beyond start and resets sampling" {
+    let b = live_budget()
+    assert b.retarget(20_900u32, 20_000u32) == 20_000u32
+    assert b.retarget(30_000u32, 20_000u32) == 30_000u32
+    assert b.observe(1i64, 1_000u64, 30_000u32) == 30_000u32
+    assert b.observe(500_000_001i64, 3_000_000u64, 30_000u32) == 30_000u32
+    assert b.retarget(10_000u32, 30_000u32) == 10_000u32
+    assert b.observe(1_000_000_001i64, 3_000_000u64, 10_000u32) == 10_000u32
+    assert b.observe(1_500_000_001i64, 3_000_000u64, 10_000u32) == 10_000u32
+    assert b.observe(2_000_000_001i64, 3_000_000u64, 10_000u32) == 8_000u32
+    assert b.retarget(35_000u32, 8_000u32) == 28_000u32
+    assert b.target == 35_000u32
+    assert b.retarget(500u32, 28_000u32) == 500u32
+    assert b.retarget(150_000u32, 500u32) == 150_000u32
+}
+
+test "VA-API AU feedback holds through idle then recovers on active undershoot" {
+    let b = live_budget()
+    let rate = 16_000u32
+    let t = 1_000_000_000i64
+    for i in 1i64..6i64 {
+        assert b.observe(i * t, 500u64, rate) == rate
+    }
+    assert b.observe(6i64 * t, 2_000_000u64, rate) == rate
+    assert b.observe(7i64 * t, 2_000_000u64, rate) == 16_800u32
+}
+
+test "VA-API AU feedback never undercuts the encoder floor or raises above target" {
+    let b = live_budget()
+    assert b.retarget(500u32, 20_000u32) == 500u32
+    for i in 1i64..6i64 {
+        assert b.observe(i * 500_000_000i64, 500_000u64, 500u32) == 500u32
+    }
+    assert b.retarget(20_000u32, 500u32) == 20_000u32
+    let t = 1_000_000_000i64
+    assert b.observe(t, 1_000u64, 19_500u32) == 19_500u32
+    assert b.observe(2i64 * t, 2_000_000u64, 19_500u32) == 19_500u32
+    assert b.observe(3i64 * t, 2_000_000u64, 19_500u32) == 20_000u32
+}

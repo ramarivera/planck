@@ -213,3 +213,5 @@ int32_t planck_gui_confine(uint64_t host, int32_t enable, double vw, double vh,
     [NSApp postEvent:event atStart:NO];
     return 1;
 }
+
+#import "drop_mac.h"

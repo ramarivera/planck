@@ -1,0 +1,91 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+test "delayed D3D output and refresh follow the input token across wire and ring reuse" {
+    let h = DisplayHistory {}
+    let t = ClientTracer.from_path("memory")
+    let w = LatencyWindow.new(8u64)
+    let phase = planck.phaselock.Estimator.new()
+    let a = h.reserve(0u32, 500i64)
+    h.bind(a, t.add(move ClientTraceRow { frame: 0u32, done: 700i64 }))
+    let b = h.reserve(0u32, 0i64)
+    h.bind(b, t.add(move ClientTraceRow { frame: 0u32, done: 800i64 }))
+    // Decode of B returned A. Only A was submitted successfully.
+    let call = PresentCall { id: a, start: 1000i64, end_ns: 1001000i64 }
+    h.presented(call, mut w, mut t)
+    h.presented(call, mut w, mut t)
+    assert w.len() == 1u64 && w.last() == 1.0
+    assert t.rows[0u64].present_at == 1000i64 && t.rows[0u64].present_ns == 1000000i64
+    assert t.rows[1u64].present_at == 0i64
+    h.refresh(b.to_u64(), 90i64, 10i64, 10000000000i64, mut t, mut phase)
+    h.refresh(a.to_u64(), 90i64, 0i64, 10000000000i64, mut t, mut phase)
+    assert t.rows[0u64].glass_at == 0i64 && t.rows[1u64].glass_at == 0i64
+    h.refresh(a.to_u64(), 90i64, 10i64, 10000000000i64, mut t, mut phase)
+    h.refresh(a.to_u64(), 95i64, 10i64, 10000000000i64, mut t, mut phase)
+    assert t.rows[0u64].glass_at == 9000000000i64 && t.rows[0u64].done == 700i64
+
+    assert h.glass.len() == 1u64 && h.e2e_glass.len() == 1u64
+    assert h.glass.last() == ns_to_ms(9000000000i64 - call.start)
+    assert h.e2e_glass.last() == ns_to_ms(9000000000i64 - 500i64)
+    assert !phase.report().valid && t.rows[0u64].gpu_done_at == 0i64
+    while h.serial < b + 256i64 { let _ = h.reserve(0u32, 0i64) }
+    let c = h.serial
+    assert !h.ready(b) && h.ready(c)
+    h.bind(c, 1i64)
+    h.presented(PresentCall { id: c, start: 1i64, end_ns: 2i64 }, mut w, mut t)
+    h.refresh(b.to_u64(), 90i64, 10i64, 10000000000i64, mut t, mut phase)
+    assert t.rows[1u64].glass_at == 0i64
+    h.clear()
+    let next = h.reserve(0u32, 0i64)
+    assert next > c && !h.ready(c)
+    h.refresh(c.to_u64(), 90i64, 10i64, 10000000000i64, mut t, mut phase)
+    assert t.rows[1u64].glass_at == 0i64
+}
+
+test "display latency survives disabled tracing without assuming clock sync or GPU timing" {
+    let h = DisplayHistory {}
+    let phase = planck.phaselock.Estimator.new()
+    let t = ClientTracer.from_path("")
+    let w = LatencyWindow.new(8u64)
+    let id = h.reserve(std.u32.MAX, 0i64)
+    h.presented(PresentCall { id, start: 10_000_000i64, end_ns: 10_500_000i64 }, mut w, mut t)
+    assert w.last() == 0.5 && h.glass.len() == 0u64
+    let now = 15_000_000i64
+    h.refresh(id.to_u64(), 9i64, 1000i64, now, mut t, mut phase)
+    h.refresh(id.to_u64(), 16i64, 1000i64, now, mut t, mut phase)
+    h.refresh(id.to_u64(), std.i64.MAX, 1i64, now, mut t, mut phase)
+    h.refresh(id.to_u64(), std.i64.MAX, std.i64.MAX, now, mut t, mut phase)
+    assert h.glass.len() == 0u64 && h.e2e_glass.len() == 0u64
+    h.refresh(id.to_u64(), 123456i64, 10000000i64, now, mut t, mut phase)
+    assert h.glass.len() == 1u64 && h.glass.last() == ns_to_ms(2345600i64)
+    assert h.e2e_glass.len() == 0u64 && t.rows.is_empty()
+    assert !phase.report().valid && phase.report().samples == 0i64
+}
+
+test "stream control and surface replacement discard pending refreshes without reusing IDs" {
+    provide {
+        std.sys.Host, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_vt.Native,
+        planck.decode_d3d11.Native, planck.win.Native, planck.win_io.Native,
+    } {
+        let v = ClientVideoDecoder.open_null(.Hevc, .Nv12, 640u32, 360u32, 60u32)
+        defer v.close()
+        let old = v.window.history.reserve(42u32, 1i64)
+        v.window.history.presented(PresentCall { id: old, start: 10i64, end_ns: 20i64 },
+            mut v.present_win, mut v.tracer)
+        let p = planck.defaults.ResolvedProfile {
+            codec: .HEVC, bit_depth: 8i64, width: 640i64, height: 360i64, fps: 60i64,
+        }
+        let stream = planck.wire.Stream { epoch: 1u8, profile: std.bytes.of_str(std.json.encode(p)) }
+        let _ = v.switch_stream(stream, planck.wire.SessionConfig {}, "")?
+        let next = v.window.history.reserve(42u32, 1i64)
+        assert next > old
+        v.window.history.refresh(old.to_u64(), 30i64, 1000000000i64, 50i64, mut v.tracer, mut v.phase)
+        assert v.window.history.glass.len() == 0u64 && v.window.history.ready(next)
+        v.window.attach(0u64)
+        assert !v.window.history.ready(next)
+        let after = v.window.history.reserve(42u32, 1i64)
+        assert after > next
+        v.reset_stats()
+        assert !v.window.history.ready(after) && v.present_win.len() == 0u64
+    }
+}
