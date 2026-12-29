@@ -6,30 +6,66 @@ pub extern service NativePointer {
     fn cursor_dpi(host: u64) -> u32 = "planck_gui_cursor_dpi";
     fn keys_enable(enable: i32) -> i32 = "planck_gui_keys_enable";
     fn keys_read(through: u64, mut code: u32) -> i32 = "planck_gui_keys_read";
+    // Scene points. Returns 1 for held, 2 for pending enter, 0 for released
+    // or unavailable, and -1 if a previous Windows clip still needs restoring.
+    fn confine(host: u64, enable: i32, vw: f64, vh: f64, x: f64, y: f64, w: f64, h: f64) -> i32 = "planck_gui_confine";
     fn poll(host: u64, enable: i32, mut dx: f64, mut dy: f64) -> i32 = "planck_gui_pointer";
 }
 
-fn release_pointer(host: u64) needs { NativePointer } {
-    let x = 0.0f64
-    let y = 0.0f64
-    let _ = NativePointer.poll(host, 0, mut x, mut y)
+fn StreamInput.drop_pointer(mut s: StreamInput, host: u64) needs { NativePointer } {
+    if !s.grabbed && !s.confined { return }
+    if s.grabbed {
+        let x = 0.0f64
+        let y = 0.0f64
+        let _ = NativePointer.poll(host, 0, mut x, mut y)
+    }
+    if s.confined {
+        s.confined = NativePointer.confine(host, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) < 0
+    }
+    s.awaiting_enter = false
+    s.grabbed = false
+    s.pointer = .None
+    s.remainder_x = 0.0
+    s.remainder_y = 0.0
 }
 
-fn StreamInput.sync_pointer(mut s: StreamInput, host: u64, mut app: LiveApp) needs { NativePointer } {
-    let wanted = s.focused && accepts_input(app) && app.ui.bridge.cursor_lock is .RelativeRaw
-    if !wanted && !s.grabbed { return }
+fn StreamInput.pointer_mode(s: StreamInput, app: LiveApp, connected: bool) -> planck.ui_app.CursorLockMode {
+    if !connected || !s.focused || !accepts_input(app) || app.ui.telemetry.connecting ||
+        app.ui.telemetry.reconnecting { return .Released }
+    app.ui.bridge.cursor_lock
+}
+
+fn StreamInput.release_changed(mut s: StreamInput, host: u64, mode: planck.ui_app.CursorLockMode) needs { NativePointer } {
+    if (s.grabbed && !(mode is .RelativeRaw)) || (s.confined && !(mode is .Confined)) {
+        s.drop_pointer(host)
+    }
+}
+
+fn StreamInput.sync_pointer(mut s: StreamInput, host: u64, mut app: LiveApp, connected: bool, vp: ui.Size) needs { NativePointer } {
+    let mode = s.pointer_mode(app, connected)
+    s.release_changed(host, mode)
+    if mode is .Released { return }
+    if mode is .Confined {
+        let video = app.ui.bridge.video
+        let r = video_rect(vp, video.frame_width, video.frame_height)
+        if r.w <= 0.0 || r.h <= 0.0 { s.drop_pointer(host); return }
+        let status = NativePointer.confine(host, 1, vp.w.to_f64(), vp.h.to_f64(),
+            r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64())
+        s.confined = status != 0
+        s.awaiting_enter = status == 2
+        if status <= 0 {
+            app.ui.bridge.cursor_lock = .Released
+            app.backend.error = "Absolute mouse confinement is unavailable"
+        }
+        return
+    }
+    if s.confined { return }
     let dx = 0.0f64
     let dy = 0.0f64
-    let ok = NativePointer.poll(host, if wanted { 1 } else { 0 }, mut dx, mut dy)
-    if !wanted || ok == 0 {
-        s.grabbed = false
-        s.pointer = .None
-        s.remainder_x = 0.0
-        s.remainder_y = 0.0
-        if wanted {
-            app.ui.bridge.cursor_lock = .Released
-            app.backend.error = "Relative mouse capture is unavailable"
-        }
+    if NativePointer.poll(host, 1, mut dx, mut dy) == 0 {
+        s.drop_pointer(host)
+        app.ui.bridge.cursor_lock = .Released
+        app.backend.error = "Relative mouse capture is unavailable"
         return
     }
     if !s.grabbed {
@@ -50,4 +86,36 @@ fn StreamInput.delta(mut s: StreamInput, x: f32, y: f32) {
     if dx != 0i16 || dy != 0i16 {
         s.pending.push(planck.input.Event { kind: .MouseMoveRel, mouse_rel: planck.input.MouseMoveRel { dx, dy } })
     }
+}
+
+// A captured but visible host cursor (for example an RTS) still uses absolute
+// input. A user release lasts across visibility changes in the same capture.
+fn update_capture(mut app: LiveApp, state: Option<planck.wire.CursorState>) {
+    let captured = state is .Some(next) && next.captured
+    let changed = captured != app.backend.pointer_captured
+    app.backend.cursor.state = state
+    app.backend.pointer_captured = captured
+    if changed { app.backend.cursor.paused = false }
+    if !captured {
+        if changed { app.ui.bridge.cursor_lock = .Released }
+        return
+    }
+    if !changed && app.ui.bridge.cursor_lock is .Released { return }
+    app.ui.bridge.cursor_lock = if state is .Some(c) && c.visible { .Confined } else { .RelativeRaw }
+}
+
+// Refocus alone must never trap the pointer again. Consume the re-lock
+// click on the picture, leaving buttons in the overlay for the local UI.
+fn StreamInput.resume_confined(s: StreamInput, ev: ui.engine.HostEvent, scene: ui.Scene<planck.ui_app.Msg>, mut app: LiveApp) -> bool {
+    if !app.backend.cursor.paused { return false }
+    if !(app.ui.bridge.cursor_lock is .Released) { app.backend.cursor.paused = false; return false }
+    if !s.focused || !accepts_input(app) || ev.kind != ui.engine.EV_DOWN { return false }
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    let video = app.ui.bridge.video
+    if !video_rect(scene.vp(), video.frame_width, video.frame_height).contains(x, y) ||
+        scene.pick(.Control, x, y).is_some() { return false }
+    app.backend.cursor.paused = false
+    app.ui.bridge.cursor_lock = .Confined
+    true
 }
