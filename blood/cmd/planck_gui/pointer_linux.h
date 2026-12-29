@@ -228,6 +228,19 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
     return 1;
 }
 
-// X11 and Wayland deliver their physical keys in the toolkit event batch.
-int32_t planck_gui_keys_enable(int32_t enable) { (void)enable; return 1; }
-int32_t planck_gui_keys_read(uint64_t through, uint32_t *code) { (void)through; (void)code; return 0; }
+// X11 and Wayland deliver their physical keys and first three buttons in the
+// toolkit event batch. Only Back and Forward come through the edge queue.
+int32_t planck_gui_keys_enable(uint64_t host, int32_t mode) {
+    (void)host;
+    if (mode <= 0) edge_count = 0;
+    edge_mode = mode > 0 ? mode : 0;
+    return 1;
+}
+
+// The buttons down now, as 1 << planck.input.Button, or -1 if the display
+// can't tell. A release can go to nobody when another client takes the mouse.
+int32_t planck_gui_buttons_down(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s) return -1;
+    return s->xcb ? x11_buttons_down(s) : (int32_t)wayland_buttons;
+}
