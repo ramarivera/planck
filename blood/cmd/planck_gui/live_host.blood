@@ -176,6 +176,8 @@ fn serve_host(
     let cfg = job.cfg
     let wake = prevent_sleep(job.stay_awake)?
     defer wake.close()
+    let listener = planck.session.HostDiscovery.open(cfg.listen_addr.ip(), job.discovery_port)?
+    defer listener.close()
     let host = planck.session.Host.start(cfg)?
     defer host.stop()
     let state = planck.ui_app.HostingState {
@@ -183,37 +185,15 @@ fn serve_host(
         fingerprint: planck.quic_mtls.fingerprint_hex(host.fingerprint()),
         address: host.local_addr().text(),
     }
-    let beacon = planck.discovery.Beacon {
-        host_id: host.host_id.clone(), name: cfg.name.clone(), control_port: host.local_addr().port(),
-        cert_fingerprint: state.fingerprint.clone(), os: host.capabilities.os.clone(),
-    }
-    for e in host.capabilities.encoders { beacon.gpus.push(e.adapter.name.clone()) }
-    let port = job.discovery_port
-    let cancel = std.tasks.CancelSource.new()
-    defer std.tasks.CancelSource.close(move cancel)
+    let beacon = host.beacon()
     let rev = job.revision
-    let fd = planck.discovery.open_udp(std.sys.SocketAddr.from_ip(cfg.listen_addr.ip(), port), planck.discovery.UdpOptions {}) catch {
-        e => fail planck.session.err(.Io, "Discovery port $port: $e")
-    }
-    defer std.sys.Net.close_quiet(move fd)
     let clipboard = host.clipboard_worker()
     defer clipboard.close()
-    let initial = state.clone()
     let shared = std.sync.Shared.new_mutex<LiveHostTracker>(LiveHostTracker { state: state.clone() })
     defer { std.sync.Shared.release_mutex_with(move shared) { move _ => () } }
-    clipboard.with_worker() { scope {
-        let discovery = fork {
-            if port != 0u16 {
-                let result = try planck.discovery.serve(fd, beacon, cancel)
-                if result is .Err(e) && !(e is .Cancelled) {
-                    let failed = initial.clone()
-                    failed.error = "LAN discovery failed: $e"
-                    let _ = events.try_send(.Hosting { revision: rev, state: move failed })
-                }
-            }
-        }
+    let result = clipboard.with_worker() { try listener.with_worker(beacon) { stopped =>
         let _ = events.try_send(.Hosting { revision: rev, state: state.clone() })
-        while !planck.session.StopFlag.is_stopped() {
+        while !stopped.is_cancelled() && !planck.session.StopFlag.is_stopped() {
             let kick_base = kick_generation.load(.Acquire)
             let observer_shared = std.sync.Shared.share(shared)
             let served = provide {
@@ -250,9 +230,8 @@ fn serve_host(
             }
             let _ = events.try_send(.Hosting { revision: rev, state: move snap })
         }
-        cancel.cancel()
-        let _ = discovery.join_ok()
     } }
+    if result is .Err(e) { fail planck.session.err(.Io, "LAN discovery failed: $e") }
 }
 
 fn host_worker_with_lock(

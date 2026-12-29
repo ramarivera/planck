@@ -1,0 +1,80 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// Bind before Host.start publishes host.ready. A disabled listener owns no socket.
+pub linear struct HostDiscovery {
+    priv socket: Option<std.os.Fd>,
+    priv targets: Vec<std.sys.SocketAddr>,
+}
+
+pub fn HostDiscovery.open(ip: std.sys.IpAddr, port: u16) -> HostDiscovery needs {
+    std.sys.Net, planck.discovery.DiscSys,
+} fails { SessionError } {
+    if port == 0u16 { return HostDiscovery { socket: .None, targets: [] } }
+    let bind = std.sys.SocketAddr.from_ip(ip, port)
+    // A listener restricted to a specific interface must never announce on
+    // unrelated interfaces. Unicast probes still work on its bound address.
+    let broadcast = bind == std.sys.SocketAddr.unspecified(port)
+    let fd = planck.discovery.open_udp(bind, planck.discovery.UdpOptions { broadcast }) catch {
+        e => fail err(.Io, "Discovery port $port: $e")
+    }
+    let targets: Vec<std.sys.SocketAddr> = []
+    if broadcast {
+        targets = planck.discovery.broadcast_addrs(port)
+        if port != planck.discovery.DEFAULT_PORT {
+            for dst in planck.discovery.broadcast_addrs(planck.discovery.DEFAULT_PORT) { targets.push(dst) }
+        }
+    }
+    HostDiscovery { socket: .Some(move fd), targets: move targets }
+}
+
+pub fn HostDiscovery.close(move d: HostDiscovery) needs { std.sys.Net } {
+    let HostDiscovery { socket, targets: _ } = move d
+    match move socket {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+pub fn Host.beacon(h: Host) -> planck.discovery.Beacon {
+    let b = planck.discovery.Beacon {
+        host_id: h.host_id.clone(), name: h.cfg.name.clone(), control_port: h.local_addr().port(),
+        cert_fingerprint: planck.quic_mtls.fingerprint_hex(h.fingerprint()), os: h.capabilities.os.clone(),
+    }
+    for e in h.capabilities.encoders { b.gpus.push(e.adapter.name.clone()) }
+    b
+}
+
+/// Keep the session loop on its owning thread. Only the socket and the
+/// immutable announcement data cross into the two discovery tasks.
+@inline
+pub fn HostDiscovery.with_worker(d: HostDiscovery, beacon: planck.discovery.Beacon, stream: std.tasks.CancelToken -> ()) needs {
+    std.sys.Net, std.sys.Poll, std.tasks.Tasks,
+} fails { planck.discovery.DiscoveryError } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let socket: view Option<std.os.Fd> = d.socket
+    let targets = d.targets.clone()
+    let result = scope {
+        let responder = fork {
+            let res: Result<(), planck.discovery.DiscoveryError> = if socket is .Some(fd) {
+                try planck.discovery.serve(fd, beacon, cancel)
+            } else { .Ok(()) }
+            if res is .Err(e) && !(e is .Cancelled) { cancel.cancel() }
+            move res
+        }
+        let announcer = fork {
+            let res: Result<(), planck.discovery.DiscoveryError> = if !targets.is_empty() && socket is .Some(fd) {
+                try planck.discovery.announce(fd, beacon, targets.view_of(), 2_000u64, cancel)
+            } else { .Ok(()) }
+            if res is .Err(e) && !(e is .Cancelled) { cancel.cancel() }
+            move res
+        }
+        stream(cancel.token())
+        cancel.cancel()
+        let served = responder.join_ok()
+        let sent = announcer.join_ok()
+        if sent is .Err(e) && !(e is .Cancelled) { move sent } else { move served }
+    }
+    if result is .Err(e) && !(e is .Cancelled) { fail e }
+}

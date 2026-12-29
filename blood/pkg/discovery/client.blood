@@ -63,6 +63,7 @@ pub fn Announcement.candidate(a: Announcement) -> Candidate {
 
 priv fn unmap_socket_addr(a: std.sys.SocketAddr) -> std.sys.SocketAddr {
     let ip: std.sys.IpAddr = planck.tailscale.unmap_ip(a.ip())
+    if ip == a.ip() { return a }
     std.sys.SocketAddr.from_ip(ip, a.port())
 }
 
@@ -262,9 +263,27 @@ pub fn probe(
     }
 }
 
-/// Probes every address in `dst` (e.g. `broadcast_addrs(DEFAULT_PORT)`), resending three times
-/// (at 0 ms, +100 ms, +300 ms), reporting every reply via `on_found` until `timeout_ns` expires
-/// or `cancel` fires.
+priv fn probe_socket(v6: bool, mut poller: std.sys.Poller, token: u64) -> std.os.Fd needs {
+    std.sys.Net, std.sys.Poll, DiscSys,
+} fails { DiscoveryError } {
+    let bind = if v6 { std.sys.SocketAddr.unspecified_v6(0u16) } else { std.sys.SocketAddr.unspecified(0u16) }
+    let fd = open_udp(bind, UdpOptions { broadcast: !v6 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail DiscoveryError.Io { message: "discovery: prepare probe socket: $e" },
+    }
+    move fd
+}
+
+priv fn close_probes(move sockets: Vec<std.os.Fd>) needs { std.sys.Net } {
+    std.Vec.drain_with(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// Probe both address families with one deadline and deliver replies on the
+/// caller's thread. Retry at +100 and +300 ms, then listen until timeout.
 pub fn probe_all(
     dst: [std.sys.SocketAddr],
     timeout_ns: u64,
@@ -272,14 +291,8 @@ pub fn probe_all(
     on_found: Announcement -> (),
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, DiscSys } fails { DiscoveryError } {
     if dst.is_empty() { return }
-    let fd: std.os.Fd = open_udp(std.sys.SocketAddr.unspecified(0u16), UdpOptions { broadcast: true, reuse: false })?
-    defer std.sys.Net.close_quiet(move fd)
-
-    try {
-        std.sys.Net.set_nonblocking(fd, true)?
-    } catch {
-        e => fail DiscoveryError.Io { message: "discovery: probe_all set_nonblocking: $e" },
-    }
+    let sockets: Vec<std.os.Fd> = Vec.new_linear()
+    defer close_probes(move sockets)
     let poller: std.sys.Poller = try {
         std.sys.Poll.open()?
     } catch {
@@ -287,11 +300,19 @@ pub fn probe_all(
     }
     defer { let _ = try std.sys.Poll.close(mut poller) }
 
-    let tok: std.sys.Token = std.sys.Token { raw: POLL_TOKEN_UDP }
-    try {
-        std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))?
-    } catch {
-        e => fail DiscoveryError.Io { message: "discovery: probe_all poll register: $e" },
+    let groups: Vec<Vec<std.sys.SocketAddr>> = []
+    for v6 in [false, true] {
+        let group: Vec<std.sys.SocketAddr> = []
+        for raw in dst {
+            let addr = unmap_socket_addr(raw)
+            if addr.is_v6() == v6 { group.push(addr) }
+        }
+        if group.is_empty() { continue }
+        // An unavailable family must not prevent the other one from working.
+        match try probe_socket(v6, mut poller, POLL_TOKEN_UDP + sockets.len()) {
+            .Ok(fd) => { sockets.push_linear(move fd); groups.push(move group) }
+            .Err(e) => { if group.len() == dst.len() || (v6 && sockets.is_empty()) { fail e } }
+        }
     }
 
     let sent: Map<u64, u64> = Map.new()
@@ -309,46 +330,33 @@ pub fn probe_all(
         if deadline_ns > 0 && now >= deadline_ns { return }
 
         if round < 3 && now >= next_round_ns {
-            for i in 0..dst.len() {
-                let nonce: u64 = random_nonce()
-                let pkt: Vec<u8> = encode_message(Message {
-                    version: PROTOCOL_VERSION,
-                    kind: .Probe,
-                    nonce,
-                    beacon: .None,
-                })?
-                sent.insert(nonce, std.sys.Clock.now())
-                match try std.sys.Net.send_to(fd, dst[i], pkt) {
-                    .Ok(_) | .Err(_) => {}
+            for idx in 0u64..sockets.len() {
+                for addr in groups[idx] {
+                    let nonce = random_nonce()
+                    let pkt = encode_message(Message { kind: .Probe, nonce })?
+                    sent.insert(nonce, std.sys.Clock.now())
+                    let _ = try std.sys.Net.send_to(sockets[idx], addr, pkt)
                 }
             }
             round += 1
             next_round_ns = std.sys.Clock.now() + round * PROBE_RETRY_NS
         }
 
-        let drained: bool = false
-        while !drained {
-            buf.clear()
-            let recv_res: Result<std.sys.DatagramInfo, std.sys.IoError> =
-                try std.sys.Net.recv_from(fd, mut buf, MAX_MESSAGE_LEN + 1)
-            match recv_res {
-                .Ok(info) => {
-                    if (try decode_message(buf.view_of())) is .Ok(m) && (m.kind is .Reply) {
-                        if sent.lookup(m.nonce) is .Some(sent_at) {
-                            if m.beacon is .Some(b) {
-                                let recv_ts: u64 = std.sys.Clock.now()
-                                let rtt: u64 = if recv_ts > sent_at { recv_ts - sent_at } else { 1 }
-                                on_found(Announcement {
-                                    beacon: b,
-                                    addr: unmap_socket_addr(info.addr),
-                                    kind: .LanDirect,
-                                    rtt_ns: rtt,
-                                })
-                            }
-                        }
-                    }
-                }
-                .Err(_) => drained = true,
+        for idx in 0u64..sockets.len() {
+            // Return to the deadline and the other socket under a busy LAN.
+            for _ in 0u64..64u64 {
+                if cancel.is_cancelled() { return }
+                buf.clear()
+                let .Ok(info) = (try std.sys.Net.recv_from(sockets[idx], mut buf, MAX_MESSAGE_LEN + 1)) else { break }
+                let .Ok(m) = (try decode_message(buf.view_of())) else { continue }
+                if !(m.kind is .Reply) { continue }
+                let .Some(sent_at) = sent.lookup(m.nonce) else { continue }
+                let .Some(beacon) = m.beacon else { continue }
+                let now = std.sys.Clock.now()
+                on_found(Announcement {
+                    beacon, addr: unmap_socket_addr(info.addr),
+                    rtt_ns: if now > sent_at { now - sent_at } else { 1u64 },
+                })
             }
         }
 

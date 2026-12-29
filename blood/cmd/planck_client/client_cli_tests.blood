@@ -132,3 +132,93 @@ test "headless clipboard is opt-in and directions are client-relative" {
     assert !recv.clipboard.send && recv.clipboard.receive
     assert (try parse_args(["-headless", "-connect", "127.0.0.1", "-clipboard", "invalid"])) is .Err(_)
 }
+
+test "discovery matches names and exact IDs and filters invalid offers and route choices" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.discovery.DiscSys } {
+        let o = ClientCliOptions { discover: "sTuDiO" }
+        let b = planck.discovery.Beacon {
+            host_id: "host-A", name: "Studio", control_port: 43210u16,
+            cert_fingerprint: planck.quic_mtls.fingerprint_hex([1u8; 32]),
+        }
+        assert matches_host(o, b)
+        o.discover = "host-a"
+        assert !matches_host(o, b)
+        o.discover = "host-A"
+        assert matches_host(o, b)
+        o.discover = "*"
+        assert matches_host(o, b)
+        b.control_port = 0u16
+        assert !matches_host(o, b)
+        b.control_port = 43210u16
+        b.cert_fingerprint = "broken"
+        assert !matches_host(o, b)
+        let ts = std.sys.IpAddr.parse("100.72.0.4")?
+        let v6 = std.sys.IpAddr.parse("fd7a:115c:a1e0::3")?
+        let st = planck.tailscale.Status {
+            backend_state: "Running", peers: [
+                planck.tailscale.Node { online: true, direct: false, tailscale_ips: [v6, ts] },
+                planck.tailscale.Node { online: false, direct: true, tailscale_ips: [std.sys.IpAddr.parse("100.72.0.5")?] },
+            ],
+        }
+        assert path_for(ts, st) is .TailscaleRelay
+        assert path_for(v6, st) is .TailscaleRelay
+        assert path_for(ts, planck.tailscale.Status {}) is .TailscaleDirect
+        o.path_mode = .Tailscale
+        o.discovery_port = 41006u16
+        let auto = probe_targets(o, st)
+        assert auto.len() == 1 && auto[0] == std.sys.SocketAddr.from_ip(ts, 41006u16)
+        assert needs_tailnet_status(o)
+        o.discovery_addrs = [std.sys.SocketAddr.localhost(45678u16)]
+        assert probe_targets(o, st) == o.discovery_addrs
+        assert !needs_tailnet_status(o)
+        o.discovery_addrs.push(std.sys.SocketAddr.from_ip(v6, 45679u16))
+        assert needs_tailnet_status(o)
+        o.connect = "127.0.0.1"
+        assert (try resolve_target(o)) is .Err(CliError { message }) && message.contains("lan-direct")
+        o.reset = true
+        assert resolve_target(o)?.path is .LAN
+        o.calibrate = true
+        assert (try resolve_target(o)) is .Err(_)
+        o.path_mode = .Lan
+        assert !needs_tailnet_status(o)
+        o.connect = "100.72.0.4"
+        assert (try resolve_target(o)) is .Err(CliError { message }) && message.contains("tailscale-direct")
+    }
+}
+
+test "CLI discovery uses one timeout for mixed IP targets and pins the responding host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.discovery.DiscSys } {
+        let silent = planck.discovery.open_udp(std.sys.SocketAddr.localhost(0u16), planck.discovery.UdpOptions {})?
+        defer std.sys.Net.close_quiet(move silent)
+        let dead = std.sys.SocketAddr.localhost(std.sys.Net.local_port(silent)?)
+        let fp = [7u8; 32]
+        let b = planck.discovery.Beacon {
+            host_id: "desk", name: "Studio", control_port: 42009u16,
+            cert_fingerprint: planck.quic_mtls.fingerprint_hex(fp),
+        }
+        for bind in [std.sys.SocketAddr.localhost(0u16), std.sys.SocketAddr.parse("[::1]:0")?] {
+            let fd = planck.discovery.open_udp(bind, planck.discovery.UdpOptions {})?
+            let port = std.sys.Net.local_port(fd) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+            std.sys.Net.close_quiet(move fd)
+            let listener = planck.session.HostDiscovery.open(bind.ip(), port)?
+            defer listener.close()
+            let o = ClientCliOptions {
+                discover: "sTuDiO", path_mode: .Lan, timeout_ms: 2_000u64,
+                discovery_addrs: [dead, std.sys.SocketAddr.from_ip(bind.ip(), port)],
+            }
+            let found: Option<Target> = .None
+            let start = std.sys.Clock.now()
+            listener.with_worker(b) { stopped =>
+                if (try resolve_target(o)) is .Ok(t) { found = .Some(t) }
+            }?
+            assert std.sys.Clock.now() - start < 1_800_000_000u64
+            assert found is .Some(t) && t.addr == std.sys.SocketAddr.from_ip(bind.ip(), b.control_port)
+                && t.key == b.host_id && t.path is .LAN && t.policy == planck.quic_mtls.HostPolicy.pinned(fp)
+        }
+        let off = planck.session.HostDiscovery.open(dead.ip(), 0u16)?
+        defer off.close()
+        let ran = false
+        off.with_worker(b) { stopped => ran = !stopped.is_cancelled() }?
+        assert ran
+    }
+}

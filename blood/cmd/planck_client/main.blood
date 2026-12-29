@@ -79,53 +79,6 @@ priv fn reset_routes(m: PathMode) -> Vec<str> {
     }
 }
 
-/// Resolves `-connect` or `-discover` into a `(SocketAddr, host_key)` target pair.
-priv fn resolve_target(
-    o: ClientCliOptions,
-) -> (std.sys.SocketAddr, str) needs {
-    std.sys.Net,
-    std.sys.Dns,
-    std.sys.Clock,
-    std.sys.Poll,
-    std.sys.Random,
-} fails { CliError } {
-    if !o.connect.is_empty() {
-        let addr = parse_connect_addr(o.connect)?
-        return (addr, "addr:${addr}")
-    }
-    let cancel = std.tasks.CancelSource.new()
-    defer std.tasks.CancelSource.close(move cancel)
-
-    // Probe explicit discovery addresses if provided, otherwise broadcast on LAN discovery port
-    let targets: Vec<std.sys.SocketAddr> = if !o.discovery_addrs.is_empty() {
-        o.discovery_addrs.clone()
-    } else {
-        match try std.sys.SocketAddr.parse("255.255.255.255:${o.discovery_port}") {
-            .Ok(bcast) => [bcast],
-            .Err(_) => [],
-        }
-    }
-    let timeout_ns = std.num.max(o.timeout_ms, 1_000u64) * 1_000_000u64
-    for taddr in targets {
-        match try planck.discovery.probe(taddr, timeout_ns, cancel) {
-            .Ok((beacon, _)) => {
-                if o.discover == beacon.name || o.discover == beacon.host_id || o.discover == "*" {
-                    let port = if beacon.control_port > 0u16 {
-                        beacon.control_port
-                    } else {
-                        planck.config.DEFAULT_CONTROL_PORT
-                    }
-                    let ctrl = std.sys.SocketAddr.from_ip(taddr.ip(), port)
-                    let key = if !beacon.host_id.is_empty() { beacon.host_id } else { "addr:${ctrl}" }
-                    return (ctrl, key)
-                }
-            }
-            .Err(_) => {}
-        }
-    }
-    fail CliError { message: "discovery did not find host \"${o.discover}\"" }
-}
-
 /// JSON envelope emitted by `-calibrate` / `-reset` with `-json` (matching Go `calibrateOutput`).
 @derive(Show)
 pub struct CalibrateOutput {
@@ -193,6 +146,7 @@ priv fn print_calibration_summary(out: CalibrateOutput) needs { std.sys.Stdio } 
 }
 
 priv fn run_headless(o: ClientCliOptions) -> u8 needs {
+    planck.discovery.DiscSys, std.sys.Unix, std.sys.Process,
     std.tasks.Tasks, planck.clipboard.CmdRunner, planck.encode_vt.Native,
     std.sys.Fs,
     std.sys.Env,
@@ -224,7 +178,7 @@ priv fn run_headless(o: ClientCliOptions) -> u8 needs {
             return 1u8
         }
     }
-    let (target_addr, _) = resolve_target(o) catch {
+    let target = resolve_target(o) catch {
         CliError { message } => {
             std.sys.Stdio.eprintln("planck-client: $message")
             return 1u8
@@ -238,13 +192,13 @@ priv fn run_headless(o: ClientCliOptions) -> u8 needs {
         clipboard: o.clipboard,
         overrides: o.overrides.clone(),
         pin: o.pin.clone(),
-        host_policy: .AnyVerifiedPeer,
+        host_policy: target.policy,
         adapter: o.adapter.clone(),
         trace_client_path: trace_path,
         handshake_timeout_ms: o.timeout_ms,
         media_timeout_ms: std.num.min(o.timeout_ms, 5_000u64),
         disable_files: o.disable_files,
-        lan_path: !(o.path_mode is .Tailscale),
+        lan_path: target.path is .LAN, tailscale_relay: target.path is .TailscaleRelay,
         max_duration_ms: o.duration_ms,
         mic_tone: o.mic_tone,
         no_audio: o.no_audio, silent_audio: o.silent_audio,
@@ -252,7 +206,7 @@ priv fn run_headless(o: ClientCliOptions) -> u8 needs {
         client_caps_override: .Some(headless_capabilities(o.adapter)),
     }
 
-    let client = planck.session.Client.connect(target_addr, cfg) catch {
+    let client = planck.session.Client.connect(target.addr, cfg) catch {
         se => {
             if (se.kind is .AuthDenied) && o.pin.is_empty() {
                 std.sys.Stdio.eprintln("planck-client: ${se.detail}: pass the PIN planck-host shows with -pin")
@@ -300,6 +254,8 @@ priv fn run_headless(o: ClientCliOptions) -> u8 needs {
 }
 
 priv fn run_calibrate(o: ClientCliOptions) -> u8 needs {
+    planck.discovery.DiscSys, std.sys.Unix, std.sys.Process,
+    std.tasks.Tasks,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Net,
@@ -330,13 +286,14 @@ priv fn run_calibrate(o: ClientCliOptions) -> u8 needs {
             return 1u8
         }
     }
-    let (target_addr, host_key) = resolve_target(o) catch {
+    let target = resolve_target(o) catch {
         CliError { message } => {
             std.sys.Stdio.eprintln("planck-client: $message")
             return 1u8
         }
     }
 
+    let host_key = target.key.clone()
     let out = CalibrateOutput { host_key: host_key.clone() }
     if o.reset {
         let routes = reset_routes(o.path_mode)
@@ -369,13 +326,13 @@ priv fn run_calibrate(o: ClientCliOptions) -> u8 needs {
                 config_dir: dir.clone(),
                 name: resolve_device_name(dir, o.name),
                 pin: o.pin.clone(),
-                host_policy: .AnyVerifiedPeer,
+                host_policy: target.policy,
                 adapter: o.adapter.clone(),
                 handshake_timeout_ms: o.timeout_ms,
                 media_timeout_ms: std.num.min(o.timeout_ms, 5_000u64),
-                lan_path: !(o.path_mode is .Tailscale),
+                lan_path: target.path is .LAN, tailscale_relay: target.path is .TailscaleRelay,
             },
-            target: target_addr,
+            target: target.addr,
         }
         let last_step = ""
         let cal_res = dialer.run(planck.calibrate.Options { client: caps, user }) { p =>
@@ -428,6 +385,7 @@ priv fn run_desktop_mode() -> u8 needs { std.sys.Stdio } {
 
 /// CLI entrypoint taking injected host services so tests can exercise flag paths.
 pub fn run_cli_args(args: [str]) -> u8 needs {
+    planck.discovery.DiscSys, std.sys.Unix, std.sys.Process,
     std.tasks.Tasks, planck.clipboard.CmdRunner, planck.encode_vt.Native,
     std.sys.Fs,
     std.sys.Env,
@@ -476,6 +434,7 @@ pub fn run_cli_args(args: [str]) -> u8 needs {
 /// Production binary entry point for `planck_client`.
 pub fn main() -> u8 {
     provide {
+        planck.discovery.DiscSys,
         std.sys.Host, std.tasks.PoolTasks, planck.clipboard.OwnerNative, planck.clipboard.LiveCmdRunner, planck.encode_vt.Native,
         planck.quic_mtls.Native,
         planck.transport_core.Native,

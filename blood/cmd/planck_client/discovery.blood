@@ -1,0 +1,198 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.client_cli
+
+struct Target {
+    addr: std.sys.SocketAddr,
+    key: str,
+    path: planck.ratectl.Path,
+    policy: planck.quic_mtls.HostPolicy = .AnyVerifiedPeer,
+}
+
+fn path_for(ip: std.sys.IpAddr, st: planck.tailscale.Status) -> planck.ratectl.Path {
+    let path = planck.ratectl.classify_addr(ip)
+    if path is .TailscaleDirect && st.backend_state == "Running" {
+        for p in st.peers {
+            for addr in p.tailscale_ips {
+                if addr == planck.tailscale.unmap_ip(ip) && !p.direct { return .TailscaleRelay }
+            }
+        }
+    }
+    path
+}
+
+priv fn local_status(timeout_ms: u64) -> planck.tailscale.Status needs {
+    std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Process,
+} {
+    let ts = planck.tailscale.Client.new().with_timeout_ms(std.num.min(250u64, timeout_ms))
+    match try ts.status_or_cli() {
+        .Ok(status) => status,
+        .Err(_) => planck.tailscale.Status {},
+    }
+}
+
+fn probe_targets(o: ClientCliOptions, st: planck.tailscale.Status) -> Vec<std.sys.SocketAddr> needs {
+    planck.discovery.DiscSys,
+} {
+    if !o.discovery_addrs.is_empty() { return o.discovery_addrs.clone() }
+    let addrs: Vec<std.sys.SocketAddr> = []
+    if !(o.path_mode is .Tailscale) { addrs = planck.discovery.broadcast_addrs(o.discovery_port) }
+    if !(o.path_mode is .Lan) && st.backend_state == "Running" {
+        for p in st.peers {
+            if !p.online { continue }
+            let preferred: Option<std.sys.IpAddr> = .None
+            for ip in p.tailscale_ips {
+                preferred = .Some(ip)
+                if ip is .V4(_) { break }
+            }
+            if preferred is .Some(ip) { addrs.push(std.sys.SocketAddr.from_ip(ip, o.discovery_port)) }
+        }
+    }
+    addrs
+}
+
+// Explicit probes replace automatic scans, but still need the local daemon's
+// route information when the address belongs to a tailnet peer.
+fn needs_tailnet_status(o: ClientCliOptions) -> bool {
+    if o.path_mode is .Lan { return false }
+    if o.discovery_addrs.is_empty() { return true }
+    for dst in o.discovery_addrs {
+        if planck.ratectl.classify_addr(dst.ip()) is .TailscaleDirect { return true }
+    }
+    false
+}
+
+fn matches_host(o: ClientCliOptions, b: planck.discovery.Beacon) -> bool {
+    !b.host_id.is_empty() && b.control_port != 0u16
+        && (o.discover == "*" || o.discover == b.host_id || std.text.eq_fold(o.discover, b.name))
+        && (try planck.quic_mtls.parse_fingerprint_hex(b.cert_fingerprint)) is .Ok(_)
+}
+
+// All probes share a deadline. Give other paths to the same host up to 300 ms
+// to reply, without letting a different machine with the same name join the race.
+priv fn collect_paths(
+    o: ClientCliOptions, st: planck.tailscale.Status, deadline: u64,
+    replies: std.sync.Channel<planck.discovery.Announcement>,
+) -> Vec<planck.discovery.Announcement> needs { std.sys.Clock, std.tasks.Tasks } {
+    let until = deadline
+    let paths: Vec<planck.discovery.Announcement> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        let .Ok(a) = replies.recv_timeout(until - now) else { break }
+        if !matches_host(o, a.beacon) { continue }
+        let path = path_for(a.addr.ip(), st)
+        if !path_allowed(o.path_mode, planck.session.discovery_path_str(path)) { continue }
+        a.kind = match path {
+            // Go races non-tailnet candidates in the first tier. Public
+            // addresses still negotiate a WAN profile and the smaller MTU.
+            .LAN | .Unknown => .LanDirect,
+            .TailscaleDirect => .TailscaleDirect,
+            .TailscaleRelay => .TailscaleDerp,
+        }
+        if paths.is_empty() {
+            until = std.num.min(deadline, std.sys.Clock.now() + 300_000_000u64)
+        } else if a.beacon.host_id != paths[0u64].beacon.host_id
+            || !std.text.eq_fold(a.beacon.cert_fingerprint, paths[0u64].beacon.cert_fingerprint) {
+            continue
+        }
+        let duplicate = false
+        for other in paths {
+            if a.addr == other.addr { duplicate = true; break }
+        }
+        if !duplicate { paths.push(move a) }
+    }
+    paths
+}
+
+priv fn scan(
+    o: ClientCliOptions, st: planck.tailscale.Status, deadline: u64,
+) -> Vec<planck.discovery.Announcement> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, planck.discovery.DiscSys,
+} fails { CliError } {
+    let targets = probe_targets(o, st)
+    let listen = o.discovery_addrs.is_empty() && !(o.path_mode is .Tailscale)
+    let port = o.discovery_port
+    let now = std.sys.Clock.now()
+    if now >= deadline || (!listen && targets.is_empty()) { return [] }
+    let budget = deadline - now
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let replies = std.sync.Channel.new<planck.discovery.Announcement>(128u64)
+    defer { std.sync.Channel.close(replies); std.sync.Channel.release(move replies) }
+    let (found, probes) = scope {
+        let active = fork {
+            let result = try planck.discovery.probe_all(targets.view_of(), budget, cancel) { a =>
+                let _ = replies.try_send(a.clone())
+            }
+            if result is .Err(_) && !listen { std.sync.Channel.close(replies) }
+            move result
+        }
+        let passive = fork {
+            if listen {
+                // Another listener may already own the port. Active probes
+                // still receive replies on their own ephemeral sockets.
+                let bind = std.sys.SocketAddr.unspecified(port)
+                if (try planck.discovery.open_udp(bind, planck.discovery.UdpOptions { reuse: true })) is .Ok(fd) {
+                    defer std.sys.Net.close_quiet(move fd)
+                    let _ = try planck.discovery.listen(fd, cancel) { a =>
+                        let _ = replies.try_send(a.clone())
+                    }
+                }
+            }
+        }
+        let found = collect_paths(o, st, deadline, replies)
+        cancel.cancel()
+        let probes = active.join_ok()
+        let _ = passive.join_ok()
+        (move found, move probes)
+    }
+    if found.is_empty() && probes is .Err(e) { fail CliError { message: "discovery probe failed: $e" } }
+    move found
+}
+
+fn resolve_target(o: ClientCliOptions) -> Target needs {
+    std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Unix,
+    std.sys.Process, std.tasks.Tasks, planck.discovery.DiscSys,
+} fails { CliError } {
+    let timeout = std.num.max(o.timeout_ms, 1u64)
+    let st = planck.tailscale.Status {}
+    if !o.connect.is_empty() {
+        let addr = parse_connect_addr(o.connect)?
+        let path = planck.ratectl.classify_addr(addr.ip())
+        let route = planck.session.discovery_path_str(path)
+        if (!o.reset || o.calibrate) && !path_allowed(o.path_mode, route) {
+            fail CliError { message: "target uses $route, but -path-mode is ${o.path_mode.as_str()}" }
+        }
+        if path is .TailscaleDirect && (!o.reset || o.calibrate) {
+            path = path_for(addr.ip(), local_status(timeout))
+        }
+        return Target { addr, key: "addr:${addr.text()}", path }
+    }
+    let deadline = std.sys.Clock.now() + timeout * 1_000_000u64
+    if needs_tailnet_status(o) { st = local_status(timeout) }
+    let paths = scan(o, st, deadline)?
+    if paths.is_empty() { fail CliError { message: "discovery did not find host \"${o.discover}\"" } }
+    let first = paths[0u64].clone()
+    let fp = planck.quic_mtls.parse_fingerprint_hex(first.beacon.cert_fingerprint) catch {
+        _ => fail CliError { message: "invalid discovery fingerprint" }
+    }
+    let addr = first.addr.with_port(first.beacon.control_port)
+    let now = std.sys.Clock.now()
+    if paths.len() > 1u64 && now < deadline {
+        let candidates: Vec<planck.discovery.Candidate> = []
+        for a in paths { candidates.push(a.candidate()) }
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let race = provide { planck.discovery.Prober.Udp } {
+            try planck.discovery.Racer {}.race(candidates.view_of(), deadline - now, cancel)
+        }
+        if race is .Ok(won) && won.control_addr.port() != 0u16
+            && std.text.eq_fold(first.beacon.cert_fingerprint, won.beacon.cert_fingerprint) {
+            addr = won.control_addr
+        }
+    }
+    Target {
+        addr, key: first.beacon.host_id.clone(), path: path_for(addr.ip(), st),
+        policy: planck.quic_mtls.HostPolicy.pinned(fp),
+    }
+}
