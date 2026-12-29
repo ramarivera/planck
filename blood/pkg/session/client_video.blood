@@ -9,7 +9,7 @@ namespace planck.session
 priv const CLIENT_PLI_MIN_INTERVAL_NS: u64 = 200_000_000u64
 
 /// Active client hardware decoder backend.
-priv linear enum ClientHardwareDecoder {
+linear enum ClientHardwareDecoder {
     None,
     Vaapi(planck.decode_vaapi.Decoder),
     VideoToolbox(planck.decode_vt.Decoder),
@@ -196,7 +196,7 @@ priv fn close_client_decoder(
     }
 }
 
-priv fn put_back_client_decoder(
+fn put_back_client_decoder(
     mut slot: ClientHardwareDecoder,
     move dec: ClientHardwareDecoder,
 ) needs { planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native } {
@@ -247,6 +247,34 @@ pub linear struct ClientVideoDecoder {
     priv last_pli_ns: u64,
 }
 
+fn open_client_decoder(
+    codec: planck.encode.Codec,
+    chroma: planck.encode.Chroma,
+    width: u32,
+    height: u32,
+    fps: u32,
+    adapter_match: str,
+) -> ClientHardwareDecoder needs {
+    std.sys.Fs, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_vt.Native,
+    planck.decode_d3d11.Native, planck.win.Native,
+} fails { SessionError } {
+    if planck.decode_vt.is_darwin() {
+        let vt_cfg = vt_decode_config(codec, chroma, width, height, fps)?
+        let vt_dec = planck.decode_vt.Decoder.open(vt_cfg) catch { e => fail err_from_vt_dec(e) }
+        .VideoToolbox(move vt_dec)
+    } else if planck.decode_d3d11.is_windows() {
+        open_d3d11_decoder(codec, chroma, width, height, fps, adapter_match)?
+    } else {
+        let vcodec = vaapi_decode_codec(codec)?
+        let adapter = select_vaapi_decode_adapter(adapter_match)
+        let va_dec = planck.decode_vaapi.Decoder.open(
+            adapter,
+            planck.decode_vaapi.Config { codec: vcodec },
+        ) catch { e => fail err_from_vaapi_dec(e) }
+        .Vaapi(move va_dec)
+    }
+}
+
 /// Opens a hardware decoder pipeline (macOS VideoToolbox on Darwin, Linux VA-API
 /// otherwise) for the negotiated stream parameters.
 pub fn ClientVideoDecoder.open(
@@ -269,21 +297,7 @@ pub fn ClientVideoDecoder.open(
     let eff_h = if height > 0u32 { height } else { 1080u32 }
     let eff_fps = if fps > 0u32 { fps } else { 60u32 }
 
-    let decoder: ClientHardwareDecoder = if planck.decode_vt.is_darwin() {
-        let vt_cfg = vt_decode_config(codec, chroma, eff_w, eff_h, eff_fps)?
-        let vt_dec = planck.decode_vt.Decoder.open(vt_cfg) catch { e => fail err_from_vt_dec(e) }
-        .VideoToolbox(move vt_dec)
-    } else if planck.decode_d3d11.is_windows() {
-        open_d3d11_decoder(codec, chroma, eff_w, eff_h, eff_fps, adapter_match)?
-    } else {
-        let vcodec = vaapi_decode_codec(codec)?
-        let adapter = select_vaapi_decode_adapter(adapter_match)
-        let va_dec = planck.decode_vaapi.Decoder.open(
-            adapter,
-            planck.decode_vaapi.Config { codec: vcodec },
-        ) catch { e => fail err_from_vaapi_dec(e) }
-        .Vaapi(move va_dec)
-    }
+    let decoder = open_client_decoder(codec, chroma, eff_w, eff_h, eff_fps, adapter_match)?
 
     let period_ns = (1_000_000_000u64 / eff_fps.to_u64()).to_i64()
     let phase = planck.phaselock.Estimator.new()
@@ -603,6 +617,7 @@ pub fn ClientVideoDecoder.flush_recovery(
     mut v: ClientVideoDecoder,
     mut sess: planck.transport.Session,
     now_ns: u64,
+    waiting_key: bool,
 ) needs {
     planck.quic_mtls.Native,
     planck.transport_core.Native,
@@ -616,7 +631,7 @@ pub fn ClientVideoDecoder.flush_recovery(
         v.has_pending_inv = false
         sess.send_ref_invalidate(from_id, through_id) catch { e => fail err_from_transport(e) }
     }
-    if v.need_pli && (v.last_pli_ns == 0u64 || now_ns - v.last_pli_ns >= CLIENT_PLI_MIN_INTERVAL_NS) {
+    if (waiting_key || v.need_pli) && (v.last_pli_ns == 0u64 || now_ns - v.last_pli_ns >= CLIENT_PLI_MIN_INTERVAL_NS) {
         v.need_pli = false
         v.last_pli_ns = now_ns
         sess.send_pli() catch { e => fail err_from_transport(e) }
