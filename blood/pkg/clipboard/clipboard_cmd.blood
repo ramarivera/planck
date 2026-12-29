@@ -21,6 +21,8 @@ pub service ToolLookup default LiveToolLookup {
 
 /// Injectable process runner service for clipboard CLI tools (shareable so `CmdBoard.watch` works inside `fork`).
 pub shareable service CmdRunner default LiveCmdRunner {
+    fn watch_start(wayland: bool) -> u64;
+    fn watch_end(handle: u64) -> bool;
     /// Runs `name args...` with optional `stdin`; captures at most `max_out + 1` stdout bytes when `stdin` is `.None`.
     fn run(stdin: Option<Vec<u8>>, max_out: u64, timeout_ms: u64, name: str, args: Vec<str>) -> Vec<u8> fails { Error };
 }
@@ -169,12 +171,14 @@ pub fn CmdBoard.open() -> CmdBoard needs { std.sys.Env, ToolLookup } fails { Err
 priv fn CmdBoard.targets(b: CmdBoard) -> Vec<str> needs { CmdRunner } fails { Error } {
     if b.wayland {
         let out = CmdRunner.run(.None, 65_536u64, CMD_TIMEOUT_MS, TOOL_WL_PASTE, ["--list-types"])?
+        if out.len() > 65_536 { fail Error.TooLarge }
         return split_ascii_fields(std.text.from_utf8_lossy(out.view_of()))
     }
     if b.xsel {
         return ["UTF8_STRING"]
     }
     let out = CmdRunner.run(.None, 65_536u64, CMD_TIMEOUT_MS, TOOL_XCLIP, ["-selection", "clipboard", "-o", "-t", "TARGETS"])?
+    if out.len() > 65_536 { fail Error.TooLarge }
     split_ascii_fields(std.text.from_utf8_lossy(out.view_of()))
 }
 
@@ -191,16 +195,33 @@ priv fn CmdBoard.fetch(b: CmdBoard, target: str) -> Vec<u8> needs { CmdRunner } 
 /// Reads the current clipboard item; returns `.None` when empty, concealed, or unsupported.
 /// Items larger than `MAX_SIZE` return `.Some(Item { format, data: [], size })`.
 pub fn CmdBoard.read(b: CmdBoard) -> Option<Item> needs { CmdRunner } {
-    let targets = match try b.targets() {
-        .Ok(ts) => ts,
-        .Err(_) => return .None,
+    b.read_checked(false) ?? .None
+}
+
+/// A failed query must not replace the baseline. Recheck the target list
+/// after fetching, since the owner may attach a sensitive marker mid-read.
+pub fn CmdBoard.read_checked(b: CmdBoard, recheck: bool) -> Option<Item> needs { CmdRunner } fails { Error } {
+    if !recheck { return b.sample(false)? }
+    let watch = CmdRunner.watch_start(b.wayland)
+    if watch == 0 { fail Error.Command { tool: "clipboard", msg: "cannot monitor selection owner" } }
+    let result = try b.sample(true)
+    let stable = CmdRunner.watch_end(watch)
+    if !stable { return .None }
+    match move result {
+        .Ok(item) => move item
+        .Err(e) => fail move e
     }
+}
+
+priv fn CmdBoard.sample(b: CmdBoard, recheck: bool) -> Option<Item> needs { CmdRunner } fails { Error } {
+    let targets = b.targets()?
     let .Some(pick) = pick_target(targets.view_of(), b.wayland) else {
         return .None
     }
-    let raw = match try b.fetch(pick.target) {
-        .Ok(d) => d,
-        .Err(_) => return .None,
+    let raw = b.fetch(pick.target)?
+    if recheck {
+        let after = b.targets()?
+        if pick_target(after.view_of(), b.wayland) != .Some(pick.clone()) { return .None }
     }
     if raw.len() > MAX_SIZE {
         return .Some(Item { format: pick.format, data: [], size: raw.len() })

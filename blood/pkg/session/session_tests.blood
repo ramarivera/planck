@@ -182,6 +182,7 @@ test "clipboard suppression and peer isolation" {
     assert clip.take_outgoing(fp2, true).is_none()
 
     clip.on_local_change(planck.clipboard.Item.new(.Text, b"world".to_vec()))
+    assert clip.take_outgoing(fp1, false).is_none()
     let out = clip.take_outgoing(fp1, true)
     assert out.is_some()
     // Same origin echo is ignored
@@ -526,4 +527,52 @@ test "pure: only valid client input extends idle disconnect" {
     assert !timer.expired(120_000_000_099u64, 1u64, 1u64)
     assert timer.expired(120_000_000_100u64, 1u64, 1u64)
     assert !timer.expired(180_000_000_100u64, 1u64, 0u64)
+}
+
+test "clipboard permissions require agreement in each direction and default closed" {
+    let both = stored_clipboard_config("both")
+    let off = planck.clipboard.ClipboardConfig {}
+    assert clip_permissions(both, planck.wire.PeerState {}) == off
+    for direction in ["off", "host-to-client", "client-to-host", "both"] {
+        let host = stored_clipboard_config(direction)
+        for send in [false, true] {
+            for receive in [false, true] {
+                let client = planck.wire.PeerState { clipboard_send: send, clipboard_recv: receive }
+                let allowed = clip_permissions(host, client)
+                assert allowed.send == (host.send && receive)
+                assert allowed.receive == (host.receive && send)
+            }
+        }
+    }
+}
+
+test "clipboard disabled and failed writes never count as received or poison a retry" {
+    let ctl = SessionClipboard.with_origin([1u8; 16], stored_clipboard_config("off"))
+    defer ctl.close()
+    let clip = planck.wire.Clip.new(.Text, [2u8; 16], b"disposable".to_vec())
+    let calls = 0u64
+    let blocked = ctl.apply_incoming(clip) { _ => calls += 1 }
+    assert !blocked && calls == 0
+    ctl.set_config(stored_clipboard_config("both"))
+    let failed = try ctl.apply_incoming(clip) { _ => fail err(.Io, "busy") }
+    assert failed.is_err() && ctl.stats().received == 0
+    let written = ctl.apply_incoming(clip) { _ => calls += 1 }
+    assert written && calls == 1 && ctl.stats().received == 1
+}
+
+test "clipboard and mic changes advertise one complete peer state" {
+    let local = planck.clipboard.ClipboardConfig { send: true }
+    let exchange = ClipExchange { requested: local }
+    let mic = MicStats { device: "Planck Virtual Microphone" }
+    let .Some(first) = exchange.changed_state(local, mic) else { fail err(.Config, "missing initial state") }
+    assert first.clipboard_send && !first.clipboard_recv && first.mic_device == mic.device
+    exchange.advertised = .Some(move first)
+    assert exchange.changed_state(local, mic).is_none()
+    local.send = false
+    let .Some(off) = exchange.changed_state(local, mic) else { fail err(.Config, "missing revocation") }
+    assert !off.clipboard_send && off.mic_device == mic.device
+    exchange.advertised = .Some(move off)
+    mic.device = ""
+    mic.hint = "disabled"
+    assert exchange.changed_state(local, mic) is .Some(next) && next.mic_device.is_empty() && next.mic_hint == "disabled"
 }

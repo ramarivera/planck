@@ -1,0 +1,84 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.transport
+
+// stream_write_all drives the socket until all bytes clear congestion and
+// flow control. Limit a clipboard submission to one chunk per exchange.
+priv fn ControlConn.queue_clip(
+    mut c: ControlConn, id: planck.quic_mtls.StreamId, data: [u8],
+) -> u64 needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    if !std.Vec.is_empty_linear(c.clients) {
+        return c.clients[0].stream_write(id, data, false) catch { e => fail map_quic_err(move e) }
+    }
+    if std.Vec.is_empty_linear(c.hubs) { fail .Closed }
+    let conn_id = c.conn_id
+    let result = std.sync.Shared.with_mutex(c.hubs[0]) { mut h =>
+        try h.server.stream_write(conn_id, id, data, false)
+    }
+    match move result {
+        .Ok(n) => n
+        .Err(e) => fail map_quic_err(move e)
+    }
+}
+
+pub fn Session.clipboard_busy(s: Session) -> bool { !s.clip_header.is_empty() || !s.clip_tx.is_empty() }
+
+pub fn Session.cancel_clipboard(mut s: Session) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    s.clip_header = []
+    s.clip_tx = []
+    s.clip_offset = 0
+    let .Some(id) = s.clip_tx_stream.take() else { return }
+    let conn_id = s.control.conn_id
+    if !std.Vec.is_empty_linear(s.control.clients) {
+        let _ = try s.control.clients[0].stream_reset(id, 0)
+    } else if !std.Vec.is_empty_linear(s.control.hubs) {
+        std.sync.Shared.with_mutex(s.control.hubs[0]) { mut h =>
+            let _ = try h.server.stream_reset(conn_id, id, 0)
+        }
+    }
+}
+
+pub fn Session.advance_clipboard(mut s: Session) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    let .Some(id) = s.clip_tx_stream else { return }
+    if !s.clip_header.is_empty() {
+        let n = s.control.queue_clip(id, s.clip_header.view_of()[s.clip_offset..s.clip_header.len()]) catch {
+            e => { s.cancel_clipboard(); fail move e }
+        }
+        s.clip_offset += n
+        if s.clip_offset < s.clip_header.len() { return }
+        s.clip_header = []
+        s.clip_offset = 0
+    }
+    if s.clip_tx.is_empty() { return }
+    let end = std.num.min(s.clip_offset + 65_536, s.clip_tx.len())
+    let n = s.control.queue_clip(id, s.clip_tx.view_of()[s.clip_offset..end]) catch {
+        e => { s.cancel_clipboard(); fail move e }
+    }
+    s.clip_offset += n
+    if s.clip_offset == s.clip_tx.len() {
+        s.clip_tx = []
+        s.clip_offset = 0
+    }
+}
+
+/// Queue one framed item. Call advance_clipboard while clipboard_busy and
+/// the peer still permits sending. The frame loop never copies the payload.
+pub fn Session.send_clipboard(
+    mut s: Session, move clip: planck.wire.Clip,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    if s.closed { fail .Closed }
+    if s.clipboard_busy() { fail Error.Protocol { detail: "clipboard transfer pending" } }
+    if !clip.format.is_valid() { fail Error.Wire(.ClipFormat { format: clip.format.to_u8() }) }
+    if clip.data.len() > planck.wire.MAX_CLIP { fail Error.Wire(.ClipTooLarge) }
+    let out = std.bytes.Bytes.with_capacity(1 + planck.wire.CLIP_HEADER_LEN)
+    if s.clip_tx_stream.is_none() { out.push_byte(planck.wire.STREAM_CLIPBOARD) }
+    let header = planck.wire.ClipHeader {
+        format: clip.format, origin: clip.origin, hash: clip.hash, len: clip.data.len().to_u32(),
+    }
+    let bytes = [0u8; 53]
+    header.put(mut bytes)
+    out.push_bytes(bytes)
+    if s.clip_tx_stream.is_none() { s.clip_tx_stream = .Some(s.control.open_uni_stream()?) }
+    s.clip_header = std.bytes.Bytes.into_vec(move out)
+    s.clip_tx = move clip.data
+    s.advance_clipboard()?
+}

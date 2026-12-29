@@ -165,6 +165,8 @@ priv struct FakeToolsState {
     calls: Vec<str>,
     written: Map<str, Vec<u8>>,
     fail: bool,
+    owner_changed: bool = false,
+    conceal_after_fetch: bool = false,
 }
 
 priv fn fake_tools_new(move tools: Vec<str>) -> std.sync.Shared<std.sync.Mutex<FakeToolsState>> {
@@ -206,6 +208,10 @@ priv layer MockToolLookup(move st: std.sync.Shared<std.sync.Mutex<FakeToolsState
 priv layer MockCmdRunner(move st: std.sync.Shared<std.sync.Mutex<FakeToolsState>>): CmdRunner {
     defer drop_fake_tools(move st)
 
+    fn watch_start(_wayland: bool) -> u64 { 1u64 }
+    fn watch_end(_handle: u64) -> bool {
+        std.sync.Shared.with_mutex(st) { mut s => !s.owner_changed }
+    }
     fn run(stdin: Option<Vec<u8>>, max_out: u64, _timeout_ms: u64, name: str, args: Vec<str>) -> Vec<u8> fails { Error } {
         let cmd_str = if args.is_empty() {
             name.clone()
@@ -226,6 +232,7 @@ priv layer MockCmdRunner(move st: std.sync.Shared<std.sync.Mutex<FakeToolsState>
                 for k in s.content.keys_view() {
                     ts.push(k.clone())
                 }
+                if s.conceal_after_fetch && s.calls.len() > 1 { ts.push(PASSWORD_MANAGER_HINT.clone()) }
                 ts.sort()
                 let out = std.text.join(ts, "\n")
                 out.push("\n")
@@ -566,4 +573,38 @@ test "wire.Clip conversion and ClipSyncEngine loop/route-switch behavior" {
     std.test.assert_eq("sent", eng_a.stats().sent, 1u64)
     std.test.assert_eq("skipped", eng_a.stats().skipped, 1u64)
     std.test.assert_eq("received", eng_b.stats().received, 1u64)
+}
+
+test "clipboard rechecks for a password manager marker before sharing fetched bytes" {
+    for wayland in [false, true] {
+        let st = fake_tools_new(["wl-paste", "xclip"])
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.content.insert("UTF8_STRING", b"disposable".to_vec())
+            s.conceal_after_fetch = true
+        }
+        let runner = std.sync.Shared.share(st)
+        defer std.sync.Shared.release_mutex(move st)
+        provide { CmdRunner = MockCmdRunner(move runner) } {
+            let b = CmdBoard.with_tools(ToolChoice { wayland }, 10)
+            assert (b.read_checked(true)?) is .None
+            assert std.sync.Shared.with_mutex(st) { mut s => s.calls.len() } == 3
+            fake_set_fail(st, true)
+            assert (try b.read_checked(true)) is .Err(.Command { .. })
+        }
+    }
+}
+
+test "clipboard discards an intervening owner even with identical target lists" {
+    let st = fake_tools_new(["xclip"])
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.content.insert("UTF8_STRING", b"intervening".to_vec())
+        s.owner_changed = true
+    }
+    let runner = std.sync.Shared.share(st)
+    defer std.sync.Shared.release_mutex(move st)
+    provide { CmdRunner = MockCmdRunner(move runner) } {
+        let b = CmdBoard.with_tools(ToolChoice {}, 10)
+        assert (b.read_checked(true)?) is .None
+        assert std.sync.Shared.with_mutex(st) { mut s => s.calls.len() } == 3
+    }
 }

@@ -16,17 +16,26 @@ pub layer LiveToolLookup: ToolLookup needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+pub shareable extern service OwnerNative {
+    priv fn start(wayland: i32) -> u64 = "planck_clip_watch_start"
+    priv fn end(handle: u64) -> i32 = "planck_clip_watch_end"
+}
+
 /// Production `CmdRunner` executing `wl-paste`/`wl-copy`/`xclip`/`xsel` via `std.sys.Process`.
 ///
 /// Write tools (`wl-copy`, `xclip -i`) keep a background selection server running, so their
 /// stdout and stderr are routed to `/dev/null` (`Stream.Null`) to prevent pipe-EOF hangs.
-pub layer LiveCmdRunner: CmdRunner needs { std.sys.Process } {
+pub layer LiveCmdRunner: CmdRunner needs { std.sys.Process, OwnerNative } {
+    fn watch_start(wayland: bool) -> u64 { OwnerNative.start(if wayland { 1 } else { 0 }) }
+    fn watch_end(handle: u64) -> bool { OwnerNative.end(handle) != 0 }
+
     fn run(stdin: Option<Vec<u8>>, max_out: u64, timeout_ms: u64, name: str, args: Vec<str>) -> Vec<u8> fails { Error } {
         let cmd = std.sys.command(name)
         for a in args.view_of() {
             std.sys.arg(mut cmd, a)
         }
-        cmd.stderr = .Null
+        let listing = args.contains("TARGETS") || args.contains("--list-types")
+        if !listing { cmd.stderr = .Null }
         if timeout_ms > 0u64 {
             std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
         }
@@ -60,8 +69,17 @@ pub layer LiveCmdRunner: CmdRunner needs { std.sys.Process } {
         } catch {
             e => fail Error.Command { tool: name.clone(), msg: "$e" }
         }
-        if out.truncated || out.stdout.len() > max_out {
+        if out.stdout.len() > max_out {
             return out.stdout
+        }
+        if out.truncated { fail Error.TooLarge }
+        // A missing selection is a valid empty baseline. Treat a display
+        // or process error as a failed sample, even with the same exit code.
+        if listing && out.status is .Code { code: 1u8 } && out.stdout.is_empty() {
+            let diagnostic = std.text.from_utf8_lossy(out.stderr.view_of())
+            if diagnostic.contains("target TARGETS not available") || diagnostic.contains("Nothing is copied") {
+                return []
+            }
         }
         if !exit_is_zero(out.status) {
             fail Error.Command { tool: name.clone(), msg: "non-zero exit: ${out.status}" }
