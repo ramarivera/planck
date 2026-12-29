@@ -108,3 +108,17 @@ directory and OpenSSL lib/VC/x64/MD to LIB, and the OpenSSL bin directory to
 PATH. Run `blood test --release blood/pkg/quic_mtls` before building
 `blood/cmd/planck_host` and `blood/cmd/planck_client`. Both executables
 need the matching OpenSSL DLLs at runtime.
+
+The Blood host, client and GUI also link Opus for desktop audio. Build
+[Xiph Opus 1.5.2](https://github.com/xiph/opus/tree/v1.5.2) at
+`ddbe48383984d56acd9e1ab6a090c54ca6b735a6` with the same x64 MSVC environment.
+Use CMake with Ninja, `CMAKE_BUILD_TYPE=Release` and `BUILD_SHARED_LIBS=OFF`,
+then install the build. Add the installed `include/opus` directory to both
+`INCLUDE` and `CPATH`, and the directory containing `opus.lib` to `LIB`.
+Redistribute the Opus license in the [third-party notices](../../../THIRD_PARTY_NOTICES.md).
+
+The host captures the selected output monitor. Use `-no-audio` to disable
+capture or `-audio-device` to select an endpoint. On the client, `-no-audio`
+disables negotiation and `-silent-audio` decodes without opening an output.
+Application exclusions require a macOS process tap. If a requested exclusion
+cannot be applied, video continues without desktop audio.

@@ -49,7 +49,7 @@ fn show_picture(
     mut sh: ui.Window, mut app: LiveApp, mut client: planck.session.Client, mut pixels: std.bytes.Bytes,
 ) -> bool needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
-    planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+    planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
     ui.WindowHost,
 } fails { planck.session.SessionError } {
     if app.backend.keyframe_pending {
@@ -60,6 +60,10 @@ fn show_picture(
         app.backend.attention_pending = false
         client.send_ctrl_alt_del()?
     }
+    let settings = app.ui.client_settings
+    client.cfg.silent_audio = !settings.audio_enabled
+    client.cfg.audio_volume = if settings.muted { 0.0 } else { settings.volume_pct.to_f64() / 100.0 }
+    if client.cfg.audio_device != settings.output_device { client.cfg.audio_device = settings.output_device.clone() }
     if !client.pump_once(0u64)? { fail planck.session.err(.Closed, "Host disconnected") }
     let .Some(size) = client.take_picture(mut pixels)? else { return false }
     let image = sh.replace_image(app.ui.bridge.video.image, pixels.view_of(), size.0.to_u64(), size.1.to_u64())
@@ -91,7 +95,8 @@ fn show_picture(
         bitrate_mbps: stats.kbps / 1000.0, target_bitrate_mbps: stats.max_bitrate_kbps.to_f64() / 1000.0,
         frames_received: stats.frames_received, frames_dropped: stats.frames_dropped, frames_lost: stats.frames_lost,
         keyframes: stats.keyframes, loss_pct: stats.loss_pct, fec_recovered: stats.slices_recovered,
-        fec_overhead_pct: stats.fec_parity_pct, audio_enabled: false,
+        fec_overhead_pct: stats.fec_parity_pct, audio_enabled: settings.audio_enabled && stats.audio_decoded > 0u64,
+        audio_jitter_ms: stats.audio_buffer_ms, audio_bitrate_kbps: 128, audio_underruns: stats.audio_underruns,
     }
     if stats.profile is .Some(profile) {
         app.ui.telemetry.target_fps = profile.fps.to_f64()
@@ -103,7 +108,7 @@ fn show_picture(
 
 fn close_video(move slot: Option<planck.session.Client>) needs {
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
-    planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+    planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
 } {
     match move slot {
         .Some(client) => client.close()
@@ -111,12 +116,24 @@ fn close_video(move slot: Option<planck.session.Client>) needs {
     }
 }
 
+// A session opened without audio has no host sender. Reuse its exact
+// address and pinned policy when the user requests audio for the first time.
+fn audio_redial(
+    enabled: bool, host_id: str, address: std.sys.SocketAddr, cfg: planck.session.ClientConfig,
+) -> Option<VideoDial> {
+    if !enabled || !cfg.no_audio { return .None }
+    let next = cfg.clone()
+    next.no_audio = false
+    next.silent_audio = false
+    .Some(VideoDial { host_id: host_id.clone(), address, cfg: move next })
+}
+
 fn tick_video(
     mut sh: ui.Window, mut app: LiveApp, mut slot: Option<planck.session.Client>, mut pixels: std.bytes.Bytes,
 ) -> bool needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, ui.WindowHost,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
-    planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, planck.decode_d3d11.Native,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, planck.decode_d3d11.Native,
     planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
 } {
     if app.backend.disconnect_video || app.backend.video_dial.is_some() {
@@ -135,6 +152,12 @@ fn tick_video(
         return true
     }
     let .Some(client) = slot.take() else { return false }
+    if audio_redial(app.ui.client_settings.audio_enabled, app.backend.video_host_id,
+        client.remote_addr, client.cfg) is .Some(dial) {
+        app.backend.video_dial = .Some(move dial)
+        close_video(std.mem.replace(mut slot, .Some(move client)))
+        return true
+    }
     match try show_picture(mut sh, mut app, mut client, mut pixels) {
         .Ok(updated) => {
             close_video(std.mem.replace(mut slot, .Some(move client)))

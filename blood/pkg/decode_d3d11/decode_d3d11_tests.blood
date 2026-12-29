@@ -446,6 +446,11 @@ test "live windows 1080p60 amf hardware hevc encode into d3d11 dxva decode" {
         let decoded: u64 = 0u64
         let total_bytes: u64 = 0u64
         let loop_err: str = ""
+        let rgba = std.bytes.Bytes.new()
+        let reference = std.bytes.Bytes.new()
+        let converted = 0u64
+        let gpu_ns = LatencyStats.new()
+        let cpu_ns = LatencyStats.new()
 
         for i in 0u64..30u64 {
             let tex = textures[i % textures.len()]
@@ -486,15 +491,22 @@ test "live windows 1080p60 amf hardware hevc encode into d3d11 dxva decode" {
                         loop_err = "d3d11 decoded unexpected geometry ${df.width}x${df.height}"
                         break
                     }
-                    if decoded == 0u64 {
-                        let rgba = std.bytes.Bytes.new()
-                        if !read_rgba(df, mut rgba) || rgba.len() != w64 * h64 * 4u64
-                            || rgba.view_of()[3u64] != 255u8 {
-                            dec.release(df)
-                            loop_err = "d3d11 failed to read the first HEVC picture as RGBA"
-                            break
-                        }
+                    let start = std.sys.Clock.now()
+                    let gpu_ok = convert_frame(mut dec, df, mut rgba)
+                    let mid = std.sys.Clock.now()
+                    let cpu_ok = read_rgba(df, mut reference)
+                    let end = std.sys.Clock.now()
+                    if !gpu_ok || !cpu_ok || rgba.len() != w64 * h64 * 4u64
+                        || rgba.view_of()[3u64] != 255u8 || !matching_pixels(rgba.view_of(), reference.view_of()) {
+                        dec.release(df)
+                        loop_err = "HEVC RGBA mismatch at frame $i, gpu=$gpu_ok cpu=$cpu_ok"
+                        break
                     }
+                    if converted > 0u64 {
+                        gpu_ns.record(mid - start)
+                        cpu_ns.record(end - mid)
+                    }
+                    converted += 1u64
                     dec.release(df)
                     decoded += 1u64
                 }
@@ -518,12 +530,75 @@ test "live windows 1080p60 amf hardware hevc encode into d3d11 dxva decode" {
         }
         dev.close()
 
+        if !loop_err.is_empty() { std.sys.Stdio.eprintln(loop_err) }
         assert loop_err.is_empty()
+        assert converted == decoded
+        std.sys.Stdio.eprintln("[D3D11 synthetic] matched=$converted gpu_p50_us=${gpu_ns.summarize().p50_ns / 1000u64} cpu_p50_us=${cpu_ns.summarize().p50_ns / 1000u64}")
         assert encoded == 30u64
         assert keyframes >= 2u64
         assert decoded >= 28u64
         std.sys.Stdio.eprintln(
             "[WIN LIVE AMF->D3D11 1080p60 HEVC] adapter=${adapter.name} dec=${dec_name} enc=${encoded} dec=${decoded} keyframes=${keyframes} bytes=${total_bytes} dec_p50_us=${sum.p50_ns / 1000u64}",
         )
+    }
+}
+
+priv fn matching_pixels(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "offscreen D3D11 conversion handles padded NV12 and P010 and visible size changes" {
+    provide { std.sys.Host, Native, planck.win.Native, planck.capture_win.Native } {
+        if !is_windows() { return }
+        let adapters = planck.capture_win.adapters()?
+        let cache = 0u64
+        defer { Native.free_converter(cache) }
+        for a in adapters {
+            if a.software || a.vendor != planck.gpu.Vendor.amd() { continue }
+            let dev = planck.capture_win.open_device(a.luid)?
+            defer dev.close()
+            for fmt in [planck.win.DXGI_FORMAT_NV12, planck.win.DXGI_FORMAT_P010] {
+                let ten = fmt == planck.win.DXGI_FORMAT_P010
+                let pitch = if ten { 128u32 } else { 64u32 }
+                let data = std.bytes.Bytes.new()
+                // 64x32, limited-range black, white and red. Put nonzero
+                // low bits in P010 to catch accidental byte swaps.
+                for row in 0u64..48u64 {
+                    for x in 0u64..64u64 {
+                        let sample: u8 = if row < 32u64 {
+                            if x < 2u64 { 16u8 } else if x < 4u64 { 235u8 } else { 63u8 }
+                        } else if x < 4u64 {
+                            128u8
+                        } else if x % 2u64 == 0u64 {
+                            102u8
+                        } else {
+                            240u8
+                        }
+                        if ten { data.push_byte(192u8) }
+                        data.push_byte(sample)
+                    }
+                }
+                let tex = planck.win.create_texture2d_init(dev.d3d, planck.win.Texture2DDesc {
+                    width: 64u32, height: 32u32, format: fmt,
+                }, data.view_of(), pitch)?
+                defer { let _ = try planck.win.com_release(tex) }
+                for w in [62u32, 54u32] {
+                    let n = w.to_u64() * 30u64 * 4u64
+                    let out = std.bytes.Bytes.zeroed(n)
+                    assert Native.convert_rgba(mut cache, tex, 1u32, w, 30u32, mut out.slice_mut(0u64, n)) != 0i32
+                    assert Native.convert_rgba(mut cache, tex, 0u32, w, 30u32, mut out.slice_mut(0u64, n)) == 0i32
+                    let p = out.view_of()
+                    assert p[0] == 0u8 && p[1] == 0u8 && p[2] == 0u8 && p[3] == 255u8
+                    assert p[8] == 255u8 && p[9] == 255u8 && p[10] == 255u8 && p[11] == 255u8
+                    assert p[n-4] == 255u8 && p[n-3] == 1u8 && p[n-2] == 0u8 && p[n-1] == 255u8
+                }
+            }
+            std.sys.Stdio.eprintln("[D3D11 offscreen] ${a.name} NV12/P010 64x32 to 62x30 and 54x30")
+            break
+        }
     }
 }
