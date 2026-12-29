@@ -10,9 +10,11 @@ priv const RING_SIZE: u64 = 16u64
 @derive(Copy, Eq, Show)
 pub struct PushResult {
     pub info: VideoInfo = VideoInfo.empty(),
+    pub parity_shard: bool = false,
     pub slice_ready: bool = false,
     pub slice_index: u64 = 0u64,
     pub recovered: bool = false,
+    pub frame_recovered: bool = false,
     pub frame_complete: bool = false,
     pub frame_bytes: u64 = 0u64,
 }
@@ -99,6 +101,7 @@ priv fn SliceSlot.out_len(s: SliceSlot) -> u64 {
 
 priv struct FrameSlot {
     active: bool,
+    first_arrival_ns: i64,
     info: VideoInfo,
     slices_ready: u64,
     recv: u64,
@@ -114,6 +117,7 @@ priv fn FrameSlot.new() -> FrameSlot {
     }
     FrameSlot {
         active: false,
+        first_arrival_ns: 0i64,
         info: VideoInfo.empty(),
         slices_ready: 0u64,
         recv: 0u64,
@@ -229,7 +233,7 @@ pub fn Decoder.push_with(
         d.invalid += 1u64
         fail .BadShard
     }
-    let res = PushResult { info: h.info }
+    let res = PushResult { info: h.info, parity_shard: h.shard_index >= h.data_shards }
     if d.started && !newer(frame_add(h.info.frame_id, REASSEMBLY_WINDOW.to_u32()), d.newest) {
         d.late += 1u64
         return res
@@ -278,18 +282,19 @@ pub fn Decoder.push_with(
         }
     }
 
-    d.ring[slot_idx].recv += 1u64
     let idx = h.shard_index.to_u64()
     let word = idx / 64u64
     let bit = 1u64 << (idx % 64u64)
-    if d.ring[slot_idx].slices[s_idx].blocks[b_idx].ready
-        || (d.ring[slot_idx].slices[s_idx].blocks[b_idx].present[word] & bit) != 0u64
-    {
+    if (d.ring[slot_idx].slices[s_idx].blocks[b_idx].present[word] & bit) != 0u64 {
         return res
     }
 
+    // Count each wire shard once, including late data after repair and
+    // trailing parity. Never overwrite or redeliver a completed block.
     d.ring[slot_idx].slices[s_idx].blocks[b_idx].present[word] =
         d.ring[slot_idx].slices[s_idx].blocks[b_idx].present[word] | bit
+    d.ring[slot_idx].recv += 1u64
+    if d.ring[slot_idx].slices[s_idx].blocks[b_idx].ready { return res }
     d.ring[slot_idx].slices[s_idx].blocks[b_idx].have += 1u64
     if idx < d_cnt {
         d.ring[slot_idx].slices[s_idx].blocks[b_idx].data_buf.copy_from_slice(
@@ -340,6 +345,12 @@ pub fn Decoder.push_with(
     if d.ring[slot_idx].slices_ready == d.ring[slot_idx].info.slice_count.to_u64() {
         res.frame_complete = true
         res.frame_bytes = d.ring[slot_idx].bytes
+        for i in 0u64..d.ring[slot_idx].slices_ready {
+            if d.ring[slot_idx].slices[i].recovered {
+                res.frame_recovered = true
+                break
+            }
+        }
     }
     res
 }
@@ -382,6 +393,20 @@ priv fn join_blocks(mut s: SliceSlot) {
         let bl = s.blocks[i].block_len
         s.joined.push_bytes(s.blocks[i].data_buf.view_range(0u64, bl))
     }
+}
+
+/// Keep the socket timestamp in the frame slot so reordered shards cannot
+/// overwrite another frame's first arrival, even when frame IDs wrap.
+pub fn Decoder.note_arrival(mut d: Decoder, frame_id: u32, at_ns: i64) {
+    let i = frame_id.to_u64() % RING_SIZE
+    if d.ring[i].active && d.ring[i].info.frame_id == frame_id && d.ring[i].first_arrival_ns == 0i64 {
+        d.ring[i].first_arrival_ns = at_ns
+    }
+}
+
+pub fn Decoder.first_arrival(d: Decoder, frame_id: u32) -> i64 {
+    let f = d.ring[frame_id.to_u64() % RING_SIZE]
+    if f.active && f.info.frame_id == frame_id { f.first_arrival_ns } else { 0i64 }
 }
 
 /// Returns a zero-copy view of a ready slice, or `.None` if not ready or evicted.
@@ -498,6 +523,7 @@ priv fn Decoder.advance_with(
 
 priv fn open_frame(mut f: FrameSlot, h: VideoHeader) {
     f.active = true
+    f.first_arrival_ns = 0i64
     f.info = h.info
     f.slices_ready = 0u64
     f.recv = 0u64

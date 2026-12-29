@@ -195,6 +195,48 @@ priv fn Session.handle_decrypted_datagram<H: SessionHandler>(
     }
 }
 
+// Successful evictions wait for a completion. A lost frame forces feedback
+// even when this packet only contributes part of a frame.
+struct PendingFinal {
+    has_final: bool = false,
+    lost: bool = false,
+    frame_id: u32 = 0u32,
+    recv: u64 = 0u64,
+    sent: u64 = 0u64,
+}
+
+priv fn add_video_final(mut p: PendingFinal, st: planck.fec.FrameStats) {
+    p.lost = p.lost || !st.complete
+    p.has_final = true
+    p.frame_id = st.frame_id
+    p.recv += std.num.min(st.recv_shards, st.sent_shards)
+    p.sent += st.sent_shards
+}
+
+priv fn take_video_feedback(mut p: PendingFinal, out: ShardOutcome, now_ns: u64) -> Option<planck.wire.Feedback> {
+    if !out.frame_complete && !p.lost { return .None }
+    // Partition both totals together. Only the last packet acknowledges
+    // completion or signals a lost frame, so neither event is repeated.
+    let packets = if p.sent > 0u64 { 1u64 + (p.sent - 1u64) / 65_535u64 } else { 1u64 }
+    let fb = planck.wire.Feedback {
+        frame_id: p.frame_id, has_final: p.has_final, final_frame_id: p.frame_id,
+        final_ok: p.has_final && (packets > 1u64 || !p.lost),
+        final_recv: (p.recv / packets).to_u16(), final_sent: (p.sent / packets).to_u16(),
+    }
+    if packets > 1u64 {
+        p.recv -= fb.final_recv.to_u64()
+        p.sent -= fb.final_sent.to_u64()
+        return .Some(fb)
+    }
+    p = PendingFinal {}
+    if out.frame_complete {
+        fb.frame_id = out.info.frame_id
+        fb.arrival_ts = now_ns.to_i64()
+        fb.bytes = out.frame_bytes.to_u32()
+    }
+    .Some(fb)
+}
+
 priv fn Session.deliver_pending_partial<H: SessionHandler>(
     mut s: Session,
     mut handler: H,
@@ -205,7 +247,8 @@ priv fn Session.deliver_pending_partial<H: SessionHandler>(
         return
     }
     let (missing, ok) = s.reassembler.assemble_partial(info.frame_id)
-    if !ok { return }
+    if !ok || s.reassembler.frame_buf.len() == 0u64 { return }
+    s.reassembler.frames_partial += 1u64
     s.has_delivered_frame = true
     s.last_delivered_frame = info.frame_id
     let meta = VideoFrameMeta {
@@ -213,6 +256,7 @@ priv fn Session.deliver_pending_partial<H: SessionHandler>(
         recovered: false,
         partial: true,
         missing_shards: missing,
+        first_packet_ns: s.reassembler.decoder.first_arrival(info.frame_id),
         bytes: s.reassembler.frame_buf.len(),
         arrival_ts: now_ns.to_i64(),
     }
@@ -224,10 +268,33 @@ priv fn Session.handle_video_datagram<H: SessionHandler>(
     mut handler: H,
     now_ns: u64,
 ) needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let res = try s.reassembler.push(s.rx_plain.view_of())
+    let res = try s.reassembler.push_at(s.rx_plain.view_of(), now_ns.to_i64())
     let .Ok(out) = res else { return }
 
     let intra = s.partial_video_enabled || (s.config.codec is .PyroWave)
+    let lost_first: u32 = 0u32
+    let lost_last: u32 = 0u32
+    let lost_count: u64 = 0u64
+
+    while s.reassembler.pop_finalized() is .Some(st) {
+        handler.on_frame_stats(st)
+        add_video_final(mut s.pending_final, st)
+        if st.sent_shards > 0u64 && st.recv_shards < st.sent_shards {
+            s.recent_loss = true
+        } else if st.sent_shards > 0u64 && st.recv_shards == st.sent_shards {
+            s.recent_loss = false
+        }
+        if !st.complete {
+            if lost_count == 0u64 {
+                lost_first = st.frame_id
+                lost_last = st.frame_id
+            } else {
+                lost_last = st.frame_id
+            }
+            lost_count += 1u64
+        }
+    }
+
     if intra {
         if s.has_pending_frame && newer_frame_id(out.info.frame_id, s.pending_frame_info.frame_id) {
             let prev = s.pending_frame_info
@@ -239,45 +306,13 @@ priv fn Session.handle_video_datagram<H: SessionHandler>(
         }
     }
 
-    let has_final = false
-    let fin_recv: u64 = 0u64
-    let fin_sent: u64 = 0u64
-    let fin_lost = false
-    let fin_id: u32 = 0u32
-    let lost_first: u32 = 0u32
-    let lost_last: u32 = 0u32
-    let lost_count: u64 = 0u64
-
-    while s.reassembler.pop_finalized() is .Some(st) {
-        handler.on_frame_stats(st)
-        has_final = true
-        fin_recv += st.recv_shards
-        fin_sent += st.sent_shards
-        fin_id = st.frame_id
-        if st.sent_shards > 0u64 && st.recv_shards < st.sent_shards {
-            s.recent_loss = true
-        } else if st.sent_shards > 0u64 && st.recv_shards == st.sent_shards {
-            s.recent_loss = false
-        }
-        if !st.complete {
-            fin_lost = true
-            if lost_count == 0u64 {
-                lost_first = st.frame_id
-                lost_last = st.frame_id
-            } else {
-                lost_last = st.frame_id
-            }
-            lost_count += 1u64
-        }
-    }
-
     if out.slice_ready {
         if s.reassembler.slice(out.info.frame_id, out.slice_index) is .Some(sl) {
             handler.on_video_slice(
                 VideoSliceMeta {
                     info: out.info,
                     slice_index: out.slice_index,
-                    recovered: out.recovered,
+                    recovered: out.slice_recovered,
                     frame_complete: out.frame_complete,
                     frame_bytes: out.frame_bytes,
                     arrival_ts: now_ns.to_i64(),
@@ -286,9 +321,6 @@ priv fn Session.handle_video_datagram<H: SessionHandler>(
             )
         }
     }
-
-    let fin_recv_u16 = std.num.min(fin_recv, 0xFFFFu64).to_u16()
-    let fin_sent_u16 = std.num.min(fin_sent, 0xFFFFu64).to_u16()
 
     if out.frame_complete {
         let late = false
@@ -305,40 +337,19 @@ priv fn Session.handle_video_datagram<H: SessionHandler>(
                 recovered: out.recovered,
                 partial: false,
                 missing_shards: 0u64,
+                first_packet_ns: s.reassembler.decoder.first_arrival(out.info.frame_id),
                 bytes: s.reassembler.frame_buf.len(),
                 arrival_ts: now_ns.to_i64(),
             }
             handler.on_video_frame(meta, s.reassembler.frame_buf.view_of())
         }
-        let fb = planck.wire.Feedback {
-            frame_id: out.info.frame_id,
-            arrival_ts: now_ns.to_i64(),
-            bytes: out.frame_bytes.to_u32(),
-            has_final,
-            final_ok: !fin_lost,
-            final_frame_id: fin_id,
-            final_recv: fin_recv_u16,
-            final_sent: fin_sent_u16,
-        }
+    }
+    while take_video_feedback(mut s.pending_final, out, now_ns) is .Some(fb) {
         match try s.send_feedback(fb) {
             .Ok(()) => (),
             .Err(_) => (),
         }
-    } else if has_final {
-        let fb = planck.wire.Feedback {
-            frame_id: 0u32,
-            arrival_ts: 0i64,
-            bytes: 0u32,
-            has_final: true,
-            final_ok: !fin_lost,
-            final_frame_id: fin_id,
-            final_recv: fin_recv_u16,
-            final_sent: fin_sent_u16,
-        }
-        match try s.send_feedback(fb) {
-            .Ok(()) => (),
-            .Err(_) => (),
-        }
+        if !s.pending_final.has_final { break }
     }
 
     if lost_count > 0u64 && !intra {

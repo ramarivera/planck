@@ -138,6 +138,7 @@ pub struct VideoFrameMeta {
     pub recovered: bool = false,
     pub partial: bool = false,
     pub missing_shards: u64 = 0u64,
+    pub first_packet_ns: i64 = 0i64,
     pub bytes: u64 = 0u64,
     pub arrival_ts: i64 = 0i64,
 }
@@ -159,6 +160,7 @@ pub struct ShardOutcome {
     pub info: planck.wire.VideoInfo = planck.wire.VideoInfo {},
     pub slice_ready: bool = false,
     pub slice_index: u64 = 0u64,
+    pub slice_recovered: bool = false,
     pub recovered: bool = false,
     pub frame_complete: bool = false,
     pub frame_bytes: u64 = 0u64,
@@ -178,8 +180,7 @@ pub struct Reassembler {
     pub slices_ready: u64,
     pub slices_recovered: u64,
     pub shards_received: u64,
-    priv last_frame_recovered: bool,
-    priv last_frame_id: u32,
+    pub parity_received: u64,
 }
 
 pub fn Reassembler.new(shard_size: u64) -> Reassembler {
@@ -193,34 +194,38 @@ pub fn Reassembler.new(shard_size: u64) -> Reassembler {
         slices_ready: 0u64,
         slices_recovered: 0u64,
         shards_received: 0u64,
-        last_frame_recovered: false,
-        last_frame_id: 0u32,
+        parity_received: 0u64,
     }
+}
+
+/// Received parity overhead relative to data shards. A loss-free stream can
+/// still carry redundancy, including parity arriving after frame completion.
+pub fn Reassembler.fec_parity_pct(r: Reassembler) -> f64 {
+    if r.shards_received <= r.parity_received { return 0.0 }
+    100.0 * r.parity_received.to_f64() / (r.shards_received - r.parity_received).to_f64()
 }
 
 /// Consumes one decrypted video shard datagram (`KIND_VIDEO`), updating stats and queueing any
 /// evicted frame stats for `pop_finalized()`.
 pub fn Reassembler.push(mut r: Reassembler, plain: [u8]) -> ShardOutcome fails { Error } {
-    r.shards_received += 1u64
+    r.push_at(plain, 0i64)?
+}
+
+pub fn Reassembler.push_at(mut r: Reassembler, plain: [u8], at_ns: i64) -> ShardOutcome fails { Error } {
     let pr = r.decoder.push(plain) catch { e => fail map_fec_err(e) }
+    r.shards_received += 1u64
+    if pr.parity_shard { r.parity_received += 1u64 }
     let info = fec_to_wire_video_info(pr.info)
+    if at_ns > 0i64 { r.decoder.note_arrival(info.frame_id, at_ns) }
     if pr.slice_ready {
         r.slices_ready += 1u64
         if pr.recovered {
             r.slices_recovered += 1u64
         }
-        if r.last_frame_id != info.frame_id {
-            r.last_frame_id = info.frame_id
-            r.last_frame_recovered = pr.recovered
-        } else if pr.recovered {
-            r.last_frame_recovered = true
-        }
     }
-    let frame_rec = false
     if pr.frame_complete {
         r.frames_complete += 1u64
-        frame_rec = r.last_frame_recovered || pr.recovered
-        if frame_rec {
+        if pr.frame_recovered {
             r.frames_recovered += 1u64
         }
     }
@@ -228,7 +233,8 @@ pub fn Reassembler.push(mut r: Reassembler, plain: [u8]) -> ShardOutcome fails {
         info,
         slice_ready: pr.slice_ready,
         slice_index: pr.slice_index,
-        recovered: if pr.frame_complete { frame_rec } else { pr.recovered },
+        recovered: if pr.frame_complete { pr.frame_recovered } else { pr.recovered },
+        slice_recovered: pr.recovered,
         frame_complete: pr.frame_complete,
         frame_bytes: pr.frame_bytes,
         has_evicted: false,
@@ -251,11 +257,7 @@ pub fn Reassembler.assemble_frame(mut r: Reassembler, frame_id: u32) -> bool {
 /// shards with zeros. Returns `(missing_shards, ok)`.
 pub fn Reassembler.assemble_partial(mut r: Reassembler, frame_id: u32) -> (u64, bool) {
     r.frame_buf.clear()
-    let (missing, ok) = r.decoder.append_partial(mut r.frame_buf, frame_id)
-    if ok {
-        r.frames_partial += 1u64
-    }
-    (missing, ok)
+    r.decoder.append_partial(mut r.frame_buf, frame_id)
 }
 
 /// Pops the oldest finalized `FrameStats` evicted from the reassembly window.
