@@ -54,6 +54,7 @@ priv fn Host.make_hooks(h: Host) -> HostServerHooks {
         pin_limiter: h.pin_limiter.duplicate(),
         host_caps: h.capabilities.clone(),
         policy_only: h.cfg.policy.clone(),
+        no_audio: h.cfg.no_audio,
         forced_codec: h.cfg.codec,
         forced_chroma: h.cfg.chroma,
         forced_width: h.cfg.width,
@@ -200,6 +201,8 @@ priv fn Host.run_network_calibration_session(
         rtt_ms: ns_to_ms(tstats.rtt_ns),
         fec_loss_pct: tstats.fec_loss * 100.0,
         clipboard: h.clipboard.stats(),
+        input_events: events.input_events,
+        input_errors: events.input_errors,
         profile: resolved_profile.clone(),
         sessions: h.sessions_served,
         last_error: events.goodbye_reason,
@@ -216,7 +219,11 @@ priv fn Host.run_accepted_session(
     mode: CalibrationMode,
     resolved_profile: Option<planck.defaults.ResolvedProfile>,
 ) -> HostStats needs {
-    std.sys.Fs,
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.darwin_io.Native, planck.win_io.Native,
+    std.sys.Env,
+    std.sys.Fs, std.sys.Random,
+    planck.audio.Native,
     std.sys.Net,
     std.sys.Clock,
     std.sys.Poll,
@@ -229,7 +236,6 @@ priv fn Host.run_accepted_session(
     planck.capture_darwin.Native,
     planck.capture_win.Native,
     planck.win.Native,
-    planck.gamepad.EvdevSys, planck.win_io.Native,
     StopFlag,
     KickFlag,
 } fails { SessionError } {
@@ -240,10 +246,71 @@ priv fn Host.run_accepted_session(
         h.cfg.trace_input_path,
     )
     events.gamepads.settings.allow = h.cfg.permits_gamepads(mode, h.pairing.is_trusted(sess.peer_fingerprint))
+
+    if video.params.source is .LiveDisplay { display_id: id } { events.input_display = .Some(id.clone()) }
+    events.cursor_supported = sess.negotiated_feature(planck.wire.FEATURE_CURSOR_STATE)
+    events.forward_input = desktop_input_allowed(h.cfg, mode)
+    let input: DesktopInput = if events.forward_input { .Waiting(input_environment()) } else { .Closed }
+    provide {
+        planck.gamepad.EvdevSys.Live, planck.input.XTestSys.Live, planck.input.PortalSys.Live,
+        planck.input.UinputPadBus(std.sync.Shared.new_mutex(planck.gamepad.UinputPadPool.new())),
+    } {
+        let result = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile)
+        input.flush(mut events, .ReleaseHeld)
+        input.close(mut events)
+        match move result {
+            .Ok(stats) => {
+                stats.input_errors = events.input_errors
+                stats
+            }
+            .Err(e) => fail move e
+        }
+    }
+}
+
+priv fn Host.stream_video(
+    mut h: Host,
+    move sess: planck.transport.Session,
+    move video: HostVideoPipeline,
+    mut events: HostSessionEvents, mut input: DesktopInput,
+    mode: CalibrationMode,
+    resolved_profile: Option<planck.defaults.ResolvedProfile>,
+) -> HostStats needs {
+    planck.audio.Native, std.sys.Fs, std.sys.Random,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.gamepad.EvdevSys, planck.gamepad.PadBus,
+    planck.input.XTestSys, planck.input.PortalSys,
+    StopFlag,
+    KickFlag,
+} fails { SessionError } {
+    let start_ns = planck.transport_core.mono_ns()
     let pads = HostPadDevices.new()
     defer pads.close(mut events)
-
-    let start_ns = planck.transport_core.mono_ns()
+    let advertise_mic = mode is .None && sess.negotiated_feature(planck.wire.FEATURE_PEER_STATE)
+    let dev = host_mic_device(advertise_mic, h.cfg.mic_device, mut events.mic)
+    let receiver = MicReceiver.new(move dev)
+    defer receiver.close()
+    let mic_sent = false
+    let audio: Option<AudioSender> = .None
+    let audio_error = ""
+    if !h.cfg.no_audio && sess.config.audio_channels == 2u8 {
+        match try AudioSender.open(h.cfg) {
+            .Ok(sender) => close_sender(std.mem.replace(mut audio, .Some(move sender)))
+            .Err(e) => audio_error = e.detail.clone()
+        }
+    }
+    defer close_sender(move audio)
     let last_stats_sent_ns = start_ns
     let idle = InputIdle { last_ns: start_ns }
     let close_reason = "session finished"
@@ -283,6 +350,7 @@ priv fn Host.run_accepted_session(
         }
 
         pads.flush(mut events, mut sess)
+        input.flush(mut events, .Received)
         let flush_res = try flush_host_events(mut events, mut video, mut sess, h.clipboard)
         if flush_res is .Err(fe) {
             if fe.kind is .Closed {
@@ -299,6 +367,30 @@ priv fn Host.run_accepted_session(
             close_reason = "Idle disconnect timeout"
             events.goodbye_reason = close_reason.clone()
             break
+        }
+        let available = !events.mic.device.is_empty()
+        receiver.pump(mut events.mic_queue, mut events.mic, step_now)
+        if available && events.mic.device.is_empty() { mic_sent = false }
+        if advertise_mic && !mic_sent {
+            let cfg = h.clipboard.config()
+            let state = planck.wire.PeerState {
+                clipboard_send: cfg.send, clipboard_recv: cfg.receive,
+                mic_device: events.mic.device.clone(), mic_hint: events.mic.hint.clone(),
+            }
+            mic_sent = (try sess.send_control(.PeerState(move state))).is_ok()
+        }
+        match audio.take() {
+            .Some(sender) => {
+                match try sender.pump(mut sess, mut events.audio_packets) {
+                    .Ok(()) => close_sender(std.mem.replace(mut audio, .Some(move sender)))
+                    .Err(e) => {
+                        sender.close()
+                        if e.kind is .Closed { break }
+                        audio_error = e.detail.clone()
+                    }
+                }
+            }
+            .None => {}
         }
         let send_res = try video.step_and_send(mut sess, step_now)
         if send_res is .Err(se) {
@@ -347,11 +439,11 @@ priv fn Host.run_accepted_session(
         keyframes: video.keyframes,
         dropped: video.dropped,
         plis: events.plis,
-        audio_packets: events.audio_packets,
-        mic: events.mic,
+        audio_packets: events.audio_packets, audio_error,
+        mic: events.mic.clone(),
         clipboard: h.clipboard.stats(),
         input_events: events.input_events,
-        input_errors: events.input_errors,
+        input_applied: events.input_applied,
         report: events.last_report,
         profile: resolved_profile.clone(),
         sessions: h.sessions_served,
@@ -370,6 +462,10 @@ pub fn Host.accept_and_serve_synth_cancellable(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.darwin_io.Native, planck.win_io.Native,
+    std.sys.Env,
+    planck.audio.Native,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Clock,
@@ -385,7 +481,6 @@ pub fn Host.accept_and_serve_synth_cancellable(
     planck.capture_darwin.Native,
     planck.capture_win.Native,
     planck.win.Native,
-    planck.gamepad.EvdevSys, planck.win_io.Native,
     StopFlag,
 } fails { SessionError } {
     let hooks = h.make_hooks()
@@ -425,6 +520,10 @@ pub fn Host.accept_and_serve_synth(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.darwin_io.Native, planck.win_io.Native,
+    std.sys.Env,
+    planck.audio.Native,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Clock,
@@ -440,7 +539,6 @@ pub fn Host.accept_and_serve_synth(
     planck.capture_darwin.Native,
     planck.capture_win.Native,
     planck.win.Native,
-    planck.gamepad.EvdevSys, planck.win_io.Native,
 } fails { SessionError } {
     provide { StopFlag.Never } {
         h.accept_and_serve_synth_cancellable(accept_timeout_ms)?
@@ -454,6 +552,7 @@ pub fn Host.accept_and_serve_one_observed(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Net,
@@ -469,7 +568,6 @@ pub fn Host.accept_and_serve_one_observed(
     planck.capture_darwin.Native,
     planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
     planck.encode_amf.Native, planck.capture_win.Native, planck.win.Native,
-    planck.gamepad.EvdevSys,
     StopFlag,
     KickFlag,
     SessionObserver,
@@ -550,6 +648,7 @@ pub fn Host.accept_and_serve_one_cancellable(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Net,
@@ -567,7 +666,6 @@ pub fn Host.accept_and_serve_one_cancellable(
     planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
     planck.capture_win.Native,
     planck.win.Native,
-    planck.gamepad.EvdevSys,
     StopFlag,
 } fails { SessionError } {
     provide { KickFlag.Never, SessionObserver.None } {
@@ -581,6 +679,7 @@ pub fn Host.accept_and_serve_one(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Net,
@@ -598,7 +697,6 @@ pub fn Host.accept_and_serve_one(
     planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native,
     planck.capture_win.Native,
     planck.win.Native,
-    planck.gamepad.EvdevSys,
 } fails { SessionError } {
     provide { StopFlag.Never } {
         h.accept_and_serve_one_cancellable(accept_timeout_ms)?

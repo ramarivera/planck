@@ -1,0 +1,126 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+// The first valid packet fixes the codec and frame size for this stream.
+// Keep the transport callback free of device opens and blocking I/O.
+struct MicQueue {
+    frame_ns: u64 = 0u64,
+    raw: bool = false,
+    jitter: Option<planck.audio.JitterBuffer> = .None,
+}
+
+fn MicQueue.push(mut q: MicQueue, mut stats: MicStats, hdr: planck.wire.AudioHeader, payload: [u8]) {
+    if !(hdr.flow is .Mic) || stats.device.is_empty() { return }
+    let raw = hdr.codec is .Pcm16
+    let frame = if hdr.frame_quarter_ms == 0u8 {
+        planck.audio.DEFAULT_FRAME_DURATION_NS
+    } else {
+        hdr.frame_quarter_ms.to_u64() * 250_000u64
+    }
+    let valid = if raw {
+        frame == planck.audio.MIC_PCM_FRAME_DURATION_NS && payload.len() == 480u64
+    } else {
+        hdr.codec is .Opus && frame == planck.audio.DEFAULT_FRAME_DURATION_NS
+            && !payload.is_empty() && payload.len() <= planck.audio.MAX_PACKET_SIZE
+    }
+    if !valid || (q.frame_ns != 0u64 && (q.raw != raw || q.frame_ns != frame)) {
+        stats.dropped += 1u64
+        return
+    }
+    if q.frame_ns == 0u64 {
+        q.raw = raw
+        q.frame_ns = frame
+        q.jitter = .Some(planck.audio.JitterBuffer.new(planck.audio.JitterConfig {
+            frame_duration_ns: frame, target_depth_ns: 2u64 * frame, max_depth_ns: 40_000_000u64,
+        }))
+    }
+    let .Some(j) = q.jitter.take() else { return }
+    j.push(hdr.seq.to_u16(), payload)
+    q.jitter = .Some(move j)
+    stats.packets += 1u64
+}
+
+linear struct MicReceiver {
+    priv dev: planck.audio.VirtualMic,
+    priv sink: Option<MicSink> = .None,
+    priv opus: Option<planck.audio.OpusDecoder> = .None,
+    priv pcm: planck.audio.PcmDecoder = planck.audio.PcmDecoder.new(planck.audio.MIC_PCM_FRAME_DURATION_NS, 1u64),
+    priv playout: planck.audio.Playout = planck.audio.Playout.new(),
+    priv next_ns: u64 = 0u64,
+}
+
+fn MicReceiver.new(move dev: planck.audio.VirtualMic) -> MicReceiver {
+    MicReceiver { dev: move dev }
+}
+
+priv fn close_mic_decoder(move slot: Option<planck.audio.OpusDecoder>) needs { planck.audio.Native } {
+    match move slot { .Some(d) => d.close(), .None => {} }
+}
+
+fn MicReceiver.close(move m: MicReceiver) needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
+} {
+    let MicReceiver { sink, opus, .. } = move m
+    close_mic_sink(move sink)
+    close_mic_decoder(move opus)
+}
+
+priv fn MicReceiver.decode(
+    mut m: MicReceiver, raw: bool, mut j: planck.audio.JitterBuffer, mut samples: [i16],
+) -> planck.audio.PopStatus needs { planck.audio.Native } fails { planck.audio.Error } {
+    if raw { return m.playout.next_pcm(mut j, mut m.pcm, mut samples)? }
+    let .Some(d) = m.opus.take() else { fail planck.audio.Error.Closed }
+    let result = try m.playout.next_opus(mut j, mut d, mut samples)
+    close_mic_decoder(std.mem.replace(mut m.opus, .Some(move d)))
+    match move result { .Ok(st) => st, .Err(e) => fail move e }
+}
+
+priv fn MicReceiver.play(
+    mut m: MicReceiver, raw: bool, frame: u64, mut j: planck.audio.JitterBuffer, mut stats: MicStats, now: u64,
+) needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native,
+} fails { SessionError } {
+    if m.next_ns == 0u64 {
+        if !raw {
+            let d = planck.audio.OpusDecoder.open_channels(frame, 1u64) catch { e => fail err(.Audio, "$e") }
+            close_mic_decoder(std.mem.replace(mut m.opus, .Some(move d)))
+        }
+        m.next_ns = now
+    }
+    if now - m.next_ns > 5u64 * frame { m.next_ns = now }
+    let samples = [0i16; 480]
+    while m.next_ns <= now {
+        m.next_ns += frame
+        let st = m.decode(raw, mut j, mut samples) catch { _e => { stats.dropped += 1u64; continue } }
+        if st is .Buffering { continue }
+        if st is .Missing { stats.concealed += 1u64 }
+        if m.sink.is_none() {
+            if !(st is .Packet) { continue }
+            let s = MicSink.open(m.dev)?
+            close_mic_sink(std.mem.replace(mut m.sink, .Some(move s)))
+            stats.active = true
+            stats.muted = false
+        }
+        if !write_mic(mut m.sink, samples[0..planck.audio.frame_samples(frame)]) {
+            fail err(.Audio, "Writing to the virtual microphone failed")
+        }
+    }
+}
+
+fn MicReceiver.pump(mut m: MicReceiver, mut q: MicQueue, mut stats: MicStats, now: u64) needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native,
+} {
+    if stats.device.is_empty() || now < m.next_ns { return }
+    let .Some(j) = q.jitter.take() else { return }
+    m.play(q.raw, q.frame_ns, mut j, mut stats, now) catch {
+        e => {
+            close_mic_sink(m.sink.take())
+            stats.active = false
+            stats.muted = true
+            stats.device = ""
+            stats.hint = "Virtual mic unavailable: ${e.detail}"
+            return
+        }
+    }
+    q.jitter = .Some(move j)
+}

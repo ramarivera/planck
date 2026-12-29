@@ -88,11 +88,11 @@ int32_t planck_pulse_unload_module(uint32_t module_idx, uint32_t timeout_ms) {
 
 void *planck_pulse_player_open(
     const uint8_t *sink_name, size_t sink_len,
-    uint32_t channels, uint32_t device_buffer_ms, uint32_t max_queue_ms,
+    uint32_t channels, uint32_t device_buffer_ms, uint32_t max_queue_ms, uint32_t virtual_mic,
     uint32_t timeout_ms, int32_t *err_out
 ) {
     (void)sink_name; (void)sink_len; (void)channels;
-    (void)device_buffer_ms; (void)max_queue_ms; (void)timeout_ms;
+    (void)virtual_mic; (void)device_buffer_ms; (void)max_queue_ms; (void)timeout_ms;
     if (err_out) *err_out = PULSE_ERR_CONNECT;
     return NULL;
 }

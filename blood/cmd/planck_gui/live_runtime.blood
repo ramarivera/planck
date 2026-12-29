@@ -32,7 +32,7 @@ fn LiveApp.run_pending(mut app: LiveApp) needs {
     planck.gamepad.EvdevSys,
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
-    planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix,
     planck.discovery.DiscSys, planck.encode_vt.Native,
 } {
     let b = std.mem.replace(mut app.backend, LiveBackend {})
@@ -110,7 +110,7 @@ fn calibration_worker(
     planck.gamepad.EvdevSys,
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
-    planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native,
 } {
     loop {
         let .Ok(job) = (try jobs.recv()) else { break }
@@ -143,6 +143,7 @@ fn calibration_worker(
 fn run_live_window(
     mut sh: ui.Window, mut scene: ui.Scene<planck.ui_app.Msg>, mut app: LiveApp,
 ) needs {
+    NativePointer, planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.encode_amf.Native, planck.encode_vpl.Native, planck.vdd.Native, planck.audio.Native,
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
@@ -176,6 +177,9 @@ fn run_live_window(
         }
         let ev = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 32]
         let active: Option<planck.session.Client> = .None
+        let input = StreamInput { mac: planck.encode_vt.is_darwin(), windows: planck.win_io.is_windows() }
+        let window = sh.host_handle()
+        defer release_pointer(window)
         let pixels = std.bytes.Bytes.new()
         let alive = true
         while alive {
@@ -183,14 +187,33 @@ fn run_live_window(
                 apply_event(mut app, move event)
                 scene.invalidate()
             }
+            if app.backend.disconnect_video || app.backend.video_dial.is_some() {
+                input.pause()
+                if input.grabbed { release_pointer(window); input.grabbed = false }
+                let _ = input.send(mut active)
+            }
             if tick_video(mut sh, mut app, mut active, mut pixels) { scene.invalidate() }
+            if active.is_none() {
+                input.pause()
+                input.pending.clear()
+            }
+            input.sync_pointer(window, mut app)
             let kind = scene.step_host_with(app, mut sh, live_draw)
             if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(scene.wants_frame()) {
                 let _ = sh.present(mut scene, kind, scene.wants_frame())
             }
             let count = sh.poll_window(if active.is_some() { 2u64 } else { 16u64 }, mut ev, mut scene, ui.OutlineText {})
             for i in 0u64..count {
+                input.route(ev[i], scene, app)
+                if input.grabbed && (ev[i].kind == ui.engine.EV_DOWN || ev[i].kind == ui.engine.EV_UP ||
+                    ev[i].kind == ui.engine.EV_MOVE || ev[i].kind == ui.engine.EV_SCROLL) { continue }
                 alive = sh.route_event_with(ev[i], mut scene, mut app, live_draw, live_on)
+                if !alive || !accepts_input(app) { input.pause() }
+                if input.grabbed && (!alive || !input.focused || !accepts_input(app) || !(app.ui.bridge.cursor_lock is .RelativeRaw)) {
+                    release_pointer(window)
+                    input.grabbed = false
+                    input.pointer = .None
+                }
                 if !alive { break }
                 if app.backend.copy_diagnostics {
                     app.backend.copy_diagnostics = false
@@ -225,6 +248,12 @@ fn run_live_window(
                     cgen.store(app.backend.calibration_revision, .Release)
                     schedule_calibration(mut app, calibrations)
                 }
+            }
+            input.windows_releases(app.ui.client_settings)
+            if !input.send(mut active) {
+                close_video(active.take())
+                stop_picture(mut sh, mut app, "Couldn't send input to the host")
+                scene.invalidate()
             }
         }
         close_video(move active)

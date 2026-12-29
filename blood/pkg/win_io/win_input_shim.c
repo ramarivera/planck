@@ -40,6 +40,7 @@ typedef struct win_in_api {
     pfn_call_next_hook call_next_hook;
     pfn_get_fg_wnd get_fg_wnd;
     pfn_get_async_key get_async_key;
+    pfn_get_async_key get_key;
     pfn_clip_cursor clip_cursor;
     pfn_set_cursor_pos set_cursor_pos;
     pfn_show_cursor show_cursor;
@@ -96,6 +97,7 @@ static BOOL CALLBACK in_init_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
         g_in_api.unhook = (pfn_unhook)(void *)GetProcAddress(u32, "UnhookWindowsHookEx");
         g_in_api.call_next_hook = (pfn_call_next_hook)(void *)GetProcAddress(u32, "CallNextHookEx");
         g_in_api.get_fg_wnd = (pfn_get_fg_wnd)(void *)GetProcAddress(u32, "GetForegroundWindow");
+        g_in_api.get_key = (pfn_get_async_key)(void *)GetProcAddress(u32, "GetKeyState");
         g_in_api.get_async_key = (pfn_get_async_key)(void *)GetProcAddress(u32, "GetAsyncKeyState");
         g_in_api.clip_cursor = (pfn_clip_cursor)(void *)GetProcAddress(u32, "ClipCursor");
         g_in_api.set_cursor_pos = (pfn_set_cursor_pos)(void *)GetProcAddress(u32, "SetCursorPos");
@@ -114,6 +116,11 @@ static BOOL CALLBACK in_init_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
 
 static void ensure_in_api(void) {
     (void)InitOnceExecuteOnce(&g_in_once, in_init_once_cb, NULL, NULL);
+}
+
+int32_t planck_winio_window_key_down(uint16_t vk) {
+    ensure_in_api();
+    return g_in_api.get_key && g_in_api.get_key((int)vk) < 0;
 }
 
 int32_t planck_winio_input_get_repeat_params(

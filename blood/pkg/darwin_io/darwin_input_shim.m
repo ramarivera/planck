@@ -46,11 +46,15 @@ int32_t planck_darwin_input_is_trusted(uint32_t *trusted_out) {
     return PLANCK_DARWIN_OK;
 }
 
-int32_t planck_darwin_input_main_display_bounds(
+int32_t planck_darwin_input_display_bounds(
+    uint32_t display_id,
     double *x_out, double *y_out, double *w_out, double *h_out,
     uint8_t *err_ptr, size_t err_len) {
-    (void)err_ptr; (void)err_len;
-    CGRect b = CGDisplayBounds(CGMainDisplayID());
+    CGRect b = CGDisplayBounds(display_id ? display_id : CGMainDisplayID());
+    if (CGRectIsEmpty(b)) {
+        set_err(err_ptr, err_len, "captured display unavailable");
+        return PLANCK_DARWIN_ERR_INVALID;
+    }
     if (x_out) *x_out = (double)b.origin.x;
     if (y_out) *y_out = (double)b.origin.y;
     if (w_out) *w_out = (double)b.size.width;

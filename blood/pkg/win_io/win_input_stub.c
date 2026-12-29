@@ -21,6 +21,8 @@ static void win_in_stub_unsup(uint8_t *err_ptr, size_t err_len, const char *op) 
     err_ptr[pos] = 0;
 }
 
+int32_t planck_winio_window_key_down(uint16_t vk) { (void)vk; return 0; }
+
 int32_t planck_winio_input_get_repeat_params(
     uint32_t *delay_val_out, uint32_t *speed_val_out,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {

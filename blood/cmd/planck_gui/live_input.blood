@@ -1,0 +1,256 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+/// Lives on the GUI thread. Never transfer holds or a relative-motion origin
+/// across a focus, overlay or session boundary.
+struct StreamInput {
+    mac: bool = false,
+    swap: bool = false,
+    windows: bool = false,
+    focused: bool = true,
+    active: bool = false,
+    physical_mods: u8 = 0u8,
+    held: planck.input.Held = planck.input.Held.new(),
+    pending: Vec<planck.input.Event> = [],
+    pointer: Option<(f32, f32)> = .None,
+    remainder_x: f32 = 0.0,
+    remainder_y: f32 = 0.0,
+    grabbed: bool = false,
+    relative: bool = false,
+    wheel_x: i64 = 0i64,
+    wheel_y: i64 = 0i64,
+}
+
+fn accepts_input(app: LiveApp) -> bool {
+    app.ui.screen is .Stream && app.ui.telemetry.connected && !app.ui.stream_menu_open &&
+        !app.ui.calibration.open && !app.ui.drop_active && !app.backend.disconnect_video &&
+        app.backend.video_dial.is_none()
+}
+
+fn StreamInput.pause(mut s: StreamInput) {
+    if !s.active { return }
+    s.active = false
+    s.physical_mods = 0u8
+    s.pointer = .None
+    s.remainder_x = 0.0
+    s.remainder_y = 0.0
+    s.wheel_x = 0i64
+    s.wheel_y = 0i64
+    for ev in s.held.release() { s.pending.push(if s.swap { planck.input.swap_cmd_ctrl(ev) } else { ev }) }
+}
+
+fn StreamInput.send(mut s: StreamInput, mut slot: Option<planck.session.Client>) -> bool needs {
+    std.sys.Net, planck.transport_core.Native, std.sys.Fs, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native,
+    planck.gamepad.EvdevSys, planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    if s.pending.is_empty() { return true }
+    let .Some(client) = slot.take() else { s.pending.clear(); return false }
+    let ok = true
+    for ev in s.pending {
+        if (try client.send_input(ev)).is_err() { ok = false }
+    }
+    s.pending.clear()
+    close_video(std.mem.replace(mut slot, .Some(move client)))
+    ok
+}
+
+fn StreamInput.key(mut s: StreamInput, usage: u16, pressed: bool, settings: planck.ui_app.ClientSettings) {
+    let mods = s.physical_mods
+    if usage >= planck.input.KEY_LEFT_CONTROL && usage <= planck.input.KEY_RIGHT_GUI {
+        let bit = 1u8 << (usage - planck.input.KEY_LEFT_CONTROL).to_u8()
+        if pressed { s.physical_mods |= bit } else { s.physical_mods &= (0xffu8 ^ bit) }
+    }
+    if s.held.key_down(usage) == pressed { return }
+    if pressed {
+        let ctrl = (mods & 0x11u8) != 0u8
+        let shift = (mods & 0x22u8) != 0u8
+        let alt = (mods & 0x44u8) != 0u8
+        let meta = (mods & 0x88u8) != 0u8
+        let primary = if s.mac { meta } else { ctrl }
+        if primary && alt && !shift && (usage == planck.input.KEY_P || usage == planck.input.KEY_M ||
+            usage == planck.input.KEY_F || usage == planck.input.KEY_G || usage == planck.input.KEY_H) { return }
+        if !s.mac && ((ctrl && usage == planck.input.KEY_Q) || (mods == 0u8 && usage == planck.input.KEY_F11)) { return }
+        let remote_meta = if s.swap {
+            usage == planck.input.KEY_LEFT_CONTROL || usage == planck.input.KEY_RIGHT_CONTROL
+        } else { usage == planck.input.KEY_LEFT_GUI || usage == planck.input.KEY_RIGHT_GUI }
+        if !settings.system_keys && (remote_meta ||
+            (alt && usage == planck.input.KEY_TAB)) { return }
+        for raw in settings.never_send {
+            let chord = planck.ui_app.parse_chord(raw)
+            if ctrl == chord.ctrl && alt == chord.alt && shift == chord.shift && meta == chord.meta &&
+                planck.input.key_by_name(chord.key) is .Some(k) && k == usage { return }
+        }
+    }
+    let ev = planck.input.Event { kind: .Key, key: planck.input.KeyEvent {
+        usage, pressed, system_key_capture: settings.system_keys,
+    } }
+    s.held.note(ev)
+    ev.key.modifiers = s.held.modifiers()
+    s.pending.push(if s.swap { planck.input.swap_cmd_ctrl(ev) } else { ev })
+}
+
+// Blood 0.0.22 sends text scalars for printable keys on macOS and Windows.
+fn scalar_usage(code: i32) -> Option<u16> {
+    match code {
+        ui.engine.HOST_KEY_ENTER => return .Some(planck.input.KEY_ENTER)
+        ui.engine.HOST_KEY_TAB => return .Some(planck.input.KEY_TAB)
+        ui.engine.HOST_KEY_ESCAPE => return .Some(planck.input.KEY_ESCAPE)
+        ui.engine.HOST_KEY_SPACE => return .Some(planck.input.KEY_SPACE)
+        ui.engine.HOST_KEY_BACKSPACE => return .Some(planck.input.KEY_BACKSPACE)
+        ui.engine.HOST_KEY_UP => return .Some(planck.input.KEY_UP)
+        ui.engine.HOST_KEY_DOWN => return .Some(planck.input.KEY_DOWN)
+        ui.engine.HOST_KEY_LEFT => return .Some(planck.input.KEY_LEFT)
+        ui.engine.HOST_KEY_RIGHT => return .Some(planck.input.KEY_RIGHT)
+        ui.engine.HOST_KEY_DELETE => return .Some(planck.input.KEY_DELETE)
+        ui.engine.HOST_KEY_HOME => return .Some(planck.input.KEY_HOME)
+        ui.engine.HOST_KEY_END => return .Some(planck.input.KEY_END)
+        ui.engine.HOST_KEY_PAGE_UP => return .Some(planck.input.KEY_PAGE_UP)
+        ui.engine.HOST_KEY_PAGE_DOWN => return .Some(planck.input.KEY_PAGE_DOWN)
+        _ => {}
+    }
+    if code >= ui.engine.HOST_KEY_F1 && code <= ui.engine.HOST_KEY_F12 {
+        return .Some(planck.input.KEY_F1 + (code - ui.engine.HOST_KEY_F1).to_u16())
+    }
+    if code < 33 || code > 126 { return .None }
+    let shifted = "!@#$%^&*()_+{}|:\"~<>?"
+    let base = "1234567890-=[]\\;'`,./"
+    for i in 0u64..shifted.len() {
+        if shifted.byte(i) == code.to_u8() { return planck.input.key_by_name(base[i..i+1u64]) }
+    }
+    let name = std.text.from_utf8([code.to_u8()]) ?? ""
+    planck.input.key_by_name(name)
+}
+
+fn StreamInput.keyboard(mut s: StreamInput, ev: ui.engine.HostEvent, settings: planck.ui_app.ClientSettings) {
+    let up = ev.kind == ui.engine.EV_KEY_UP
+    if !s.mac && !s.windows {
+        // The Linux build adds a physical key transition (a = 0, b = evdev
+        // code) before the ordinary UI shortcut/text event. Ignore the latter.
+        if (up || ev.kind == ui.engine.EV_KEY) && ev.a == 0 && ev.b > 0 && ev.b <= 65535 &&
+            planck.input.hid_from_evdev(ev.b.to_u16()) is .Some(usage) {
+            s.key(usage, !up, settings)
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_MODS {
+        for i in 0u16..4u16 {
+            let bit = if s.mac && i == 0u16 { 3u16 } else if s.mac && i == 3u16 { 0u16 } else { i }
+            s.key(planck.input.KEY_LEFT_CONTROL + i, (ev.mods & (1u32 << bit.to_u32())) != 0u32, settings)
+        }
+        return
+    }
+    if (ev.mods & ui.engine.MOD_REPEAT) != 0u32 { return }
+    let code = if ev.kind == ui.engine.EV_TEXT { ev.b } else { ev.a }
+    if scalar_usage(code) is .Some(usage) { s.key(usage, !up, settings) }
+}
+
+// The Windows UI omits WM_KEYUP. Query only the GUI thread's already
+// forwarded keys after it has consumed the current batch of window messages.
+fn StreamInput.windows_releases(mut s: StreamInput, settings: planck.ui_app.ClientSettings) needs { planck.win_io.Native } {
+    if !s.windows || !s.active || !s.held.any_key_down() { return }
+    for usage in 1u16..planck.input.KEY_LEFT_CONTROL {
+        if s.held.key_down(usage) && !planck.win_io.window_key_down(usage) { s.key(usage, false, settings) }
+    }
+}
+
+fn video_rect(vp: ui.Size, w: u32, h: u32) -> ui.Rect {
+    if w == 0u32 || h == 0u32 { return ui.Rect.zero() }
+    let scale = std.num.min(vp.w / w.to_f32(), vp.h / h.to_f32())
+    let width = w.to_f32() * scale
+    let height = h.to_f32() * scale
+    ui.Rect.new((vp.w - width) / 2.0, (vp.h - height) / 2.0, width, height)
+}
+
+fn normalized_pixel(p: f32, origin: f32, extent: f32) -> u16 {
+    if extent <= 1.0 { return 0u16 }
+    let fraction = std.num.clamp((p - origin) / (extent - 1.0), 0.0, 1.0)
+    std.f32.round(fraction * 65535.0).to_u16()
+}
+
+// A discrete wheel tick is 24 points, encoded in sixteenths of a point.
+// Carry sub-unit precision across touchpad events.
+fn scroll_units(mut rest: i64, raw: i64) -> i16 {
+    let total = rest + raw * 120i64
+    rest = total % 384i64
+    std.num.clamp(total / 384i64, -32768i64, 32767i64).to_i16()
+}
+
+fn StreamInput.pointer_event(mut s: StreamInput, ev: ui.engine.HostEvent, rect: ui.Rect, local: bool, mode: planck.ui_app.CursorLockMode) {
+    if ev.kind == ui.engine.EV_SCROLL {
+        if !s.grabbed && (s.pointer.is_none() || local) { return }
+        let dx = scroll_units(mut s.wheel_x, -ev.a.to_i64())
+        let dy = scroll_units(mut s.wheel_y, ev.b.to_i64())
+        if dx != 0i16 || dy != 0i16 {
+            s.pending.push(planck.input.Event { kind: .MouseWheel, wheel: planck.input.MouseWheel { dx, dy } })
+        }
+        return
+    }
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    let inside = s.grabbed || (!local && rect.contains(x, y))
+    let relative = mode is .RelativeRaw
+    if !s.grabbed && (!inside || relative != s.relative) {
+        s.pointer = .None
+        s.remainder_x = 0.0
+        s.remainder_y = 0.0
+        s.relative = relative
+    }
+    if s.grabbed {
+        if ev.kind == ui.engine.EV_MOVE { return }
+    } else if inside {
+        if relative {
+            if s.pointer is .Some((px, py)) {
+                s.delta(x - px, y - py)
+            }
+        } else {
+            s.pending.push(planck.input.Event { kind: .MouseMoveAbs, mouse_abs: planck.input.MouseMoveAbs {
+                x: normalized_pixel(x, rect.x, rect.w), y: normalized_pixel(y, rect.y, rect.h),
+            } })
+        }
+        s.pointer = .Some((x, y))
+    } else {
+        s.pointer = .None
+    }
+    if ev.kind == ui.engine.EV_MOVE { return }
+    let button: planck.input.Button = match ui.engine.button_from_mods(ev.mods) {
+        .Middle => .Middle
+        .Right => .Right
+        _ => .Left
+    }
+    let pressed = ev.kind == ui.engine.EV_DOWN
+    if (pressed && !inside) || s.held.button_down(button) == pressed { return }
+    let event = planck.input.Event { kind: .MouseButton, button: planck.input.MouseButton { button, pressed } }
+    s.held.note(event)
+    s.pending.push(event)
+}
+
+fn StreamInput.route(mut s: StreamInput, ev: ui.engine.HostEvent, scene: ui.Scene<planck.ui_app.Msg>, app: LiveApp) {
+    if ev.kind == ui.engine.EV_BLUR { s.focused = false }
+    if ev.kind == ui.engine.EV_FOCUS { s.focused = true }
+    if !s.focused || !accepts_input(app) || ev.kind == ui.engine.EV_QUIT || ev.kind == ui.engine.EV_MENU {
+        s.pause()
+        return
+    }
+    // Remap only outgoing events. Local shortcuts and holds use the physical
+    // keys, and releases must use the same mapping as the press.
+    if !s.held.any_key_down() && (ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_MODS || ev.kind == ui.engine.EV_TEXT) {
+        s.swap = false
+        if app.ui.client_settings.swap_cmd_ctrl {
+            for host in app.backend.hosts {
+                if host.id == app.backend.video_host_id {
+                    s.swap = planck.input.swaps_cmd_ctrl(if s.mac { "darwin" } else if s.windows { "windows" } else { "linux" }, host.os)
+                    break
+                }
+            }
+        }
+    }
+    s.active = true
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_MODS {
+        s.keyboard(ev, app.ui.client_settings)
+    } else if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP || ev.kind == ui.engine.EV_SCROLL {
+        let video = app.ui.bridge.video
+        let rect = video_rect(scene.vp(), video.frame_width, video.frame_height)
+        let local = ev.kind != ui.engine.EV_SCROLL && scene.pick(.Control, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0).is_some()
+        s.pointer_event(ev, rect, local, app.ui.bridge.cursor_lock)
+    }
+}
