@@ -1,0 +1,107 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+test "native: Quick Connect matches MagicDNS short, full and machine names and prefers IPv4" {
+    let v6 = std.sys.IpAddr.parse("fd7a:115c:a1e0::1")?
+    let v4 = std.sys.IpAddr.parse("100.64.0.1")?
+    let b = LiveBackend {}
+    b.status.peers = [planck.tailscale.Node {
+        host_name: "Studio-PC", dns_name: "Desk.Example.ts.net.", tailscale_ips: [v6, v4],
+    }]
+    for query in ["DESK", "studio-pc", "desk.example.TS.NET."] {
+        expect_quick(b, query, "", "100.64.0.1:41001")
+    }
+    for query in ["des", "example", "desk.example", "desk:42000"] {
+        expect_quick(b, query, "", query)
+    }
+    b.status.peers[0].tailscale_ips = [v6]
+    expect_quick(b, "Desk", "", "[fd7a:115c:a1e0::1]:41001")
+    b.status.self_node = b.status.peers[0].clone()
+    b.status.peers[0].tailscale_ips = []
+    expect_quick(b, "Desk", "", "Desk")
+}
+
+test "native: Quick Connect uses the current host card and port for known MagicDNS addresses" {
+    let b = LiveBackend {}
+    let ip = std.sys.IpAddr.parse("100.64.0.1")?
+    b.status.peers = [planck.tailscale.Node { host_name: "desk", tailscale_ips: [ip] }]
+    for h in [
+        planck.ui_app.HostInfo { id: "known", paired: true, address: "100.64.0.1:49000" },
+        planck.ui_app.HostInfo { id: "known", paired: true, address: "10.0.0.1:49000", tailscale_ip: "100.64.0.1" },
+        planck.ui_app.HostInfo { id: "known", paired: true, address: "[::ffff:100.64.0.1]:49000" },
+    ] {
+        b.hosts = [h.clone()]
+        expect_quick(b, "desk", "known", h.address)
+    }
+}
+
+test "native: Quick Connect merges only a matching or missing Tailscale route with a paired LAN card" {
+    let b = LiveBackend {}
+    let ip = std.sys.IpAddr.parse("100.64.0.1")?
+    b.status.peers = [planck.tailscale.Node { host_name: "desk", dns_name: "desk.one.", tailscale_ips: [ip] }]
+    for addr in ["100.64.0.1:49000", "", "100.64.0.2:49000"] {
+        b.client.pinned_hosts.insert("pinned", planck.config.PinnedHost {
+            host_id: "pinned", name: "Desk", last_addr: "10.0.0.1:49000", last_tailscale_addr: addr.clone(),
+        })
+        b.hosts = merge_hosts(b.client, [], b.status)
+        if addr == "100.64.0.2:49000" {
+            let .Err(e) = (try quick_connect(b, "desk")) else { assert false; return }
+            assert e.message.contains("pinned") && e.message.contains("100.64.0.1:41001")
+        } else {
+            expect_quick(b, "desk", "pinned", "10.0.0.1:49000")
+            if !addr.is_empty() { expect_quick(b, "desk.one", "pinned", "10.0.0.1:49000") }
+        }
+    }
+}
+
+test "native: Quick Connect reports distinct peers and does not queue a dial for ambiguous names" {
+    let b = LiveBackend {}
+    let a = std.sys.IpAddr.parse("100.64.0.1")?
+    let c = std.sys.IpAddr.parse("100.64.0.2")?
+    b.status.peers = [
+        planck.tailscale.Node { host_name: "desk", dns_name: "desk.one.", tailscale_ips: [a] },
+        planck.tailscale.Node { host_name: "desk", dns_name: "desk.other.", tailscale_ips: [a] },
+    ]
+    expect_quick(b, "desk", "", "100.64.0.1:41001")
+    b.status.peers[1].tailscale_ips = [c]
+    let app = LiveApp.from_backend(move b)
+    let _ = live_on(mut app, .QuickConnectChanged("desk"), ui.Cmds.new<planck.ui_app.Msg>())
+    let _ = live_on(mut app, .QuickConnectSubmit, ui.Cmds.new<planck.ui_app.Msg>())
+    assert app.backend.pending is .None && app.ui.screen is .Hosts
+    assert app.ui.connect_error.contains("Several hosts match")
+    assert app.ui.connect_error.contains("100.64.0.1:41001") && app.ui.connect_error.contains("100.64.0.2:41001")
+    expect_quick(app.backend, "desk.one", "", "100.64.0.1:41001")
+}
+
+test "native: Quick Connect keeps a paired LAN card distinct when multiple peers share its name" {
+    let b = LiveBackend {}
+    b.client.pinned_hosts.insert("pinned", planck.config.PinnedHost {
+        host_id: "pinned", name: "Desk", last_addr: "10.0.0.1:49000",
+    })
+    for addr in ["100.64.0.1", "100.64.0.2"] {
+        b.status.peers.push(planck.tailscale.Node {
+            host_name: "Desk", tailscale_ips: [std.sys.IpAddr.parse(addr)?],
+        })
+    }
+    b.hosts = merge_hosts(b.client, [], b.status)
+    let .Err(e) = (try quick_connect(b, "desk")) else { assert false; return }
+    assert e.message.contains("pinned") && e.message.contains("100.64.0.1:41001") && e.message.contains("100.64.0.2:41001")
+}
+
+test "native: Quick Connect recognizes both a current IPv6 card and a saved IPv6 route on dual-stack peers" {
+    let v6 = std.sys.IpAddr.parse("fd7a:115c:a1e0::10")?
+    let v4 = std.sys.IpAddr.parse("100.64.0.10")?
+    let b = LiveBackend {}
+    b.status.peers = [planck.tailscale.Node {
+        host_name: "studio", dns_name: "studio.lab.ts.net.", tailscale_ips: [v4, v6],
+    }]
+    for addr in ["[fd7a:115c:a1e0::10]:49001", "10.0.0.1:49002"] {
+        b.client.pinned_hosts.insert("saved", planck.config.PinnedHost {
+            host_id: "saved", name: "Studio", last_addr: addr.clone(),
+            last_tailscale_addr: if addr.starts_with("[") { "" } else { "[fd7a:115c:a1e0::10]:49001" },
+        })
+        b.hosts = merge_hosts(b.client, [], b.status)
+        expect_quick(b, "studio.lab.ts.net", "saved", addr)
+        expect_quick(b, "studio", "saved", addr)
+    }
+}
