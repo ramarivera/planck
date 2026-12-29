@@ -15,6 +15,10 @@ void ui_gpu_resize(UiGpu *g, uint32_t w, uint32_t h, float scale) {
     abort();
 }
 uint32_t ui_gpu_max_dim(const UiGpu *g) { (void)g; abort(); }
+uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t id, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
+    (void)g; (void)id; (void)rgba; (void)len; (void)w; (void)h;
+    abort();
+}
 
 static int32_t tick(void) { return planck_gui_drop(host, 1, output, sizeof output); }
 static void disable(void) { assert(planck_gui_drop(host, 0, NULL, 0) == 0); }
@@ -137,6 +141,37 @@ static void check_batch(void) {
     assert(tick() == 0);
 }
 
+static void test_destroy(void) {
+    xcb_window_t win = viewer.xwin;
+    uint32_t mask = XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+    xcb_change_window_attributes(viewer.xcb, win, XCB_CW_EVENT_MASK, &mask);
+    xcb_change_window_attributes(viewer.xcb, from, XCB_CW_EVENT_MASK, &mask);
+    sync_x(viewer.xcb);
+    unsigned tail = viewer.tail;
+
+    // Neither a SendEvent impersonating the server nor a real notification
+    // for another window on this connection ends the viewer.
+    union { xcb_destroy_notify_event_t event; char wire[32]; } fake = {
+        .event = { .response_type = XCB_DESTROY_NOTIFY, .event = win, .window = win }
+    };
+    xcb_send_event(source, 0, win, 0, fake.wire);
+    xcb_destroy_window(source, from);
+    pump();
+    assert(!viewer.dead && viewer.xwin == win && viewer.tail == tail);
+
+    // Like xdotool windowclose, destroy the actual drawable from another client.
+    xcb_destroy_window(source, win);
+    pump();
+    assert(viewer.dead && viewer.xwin == XCB_NONE);
+    assert(viewer.tail == (tail + 1) % INBOX_CAP && viewer.inbox[tail].kind == EV_QUIT);
+    assert(tick() == -2 && !viewer.planck_drop);
+    // A final decoded image may still arrive before the app drains EV_QUIT.
+    viewer.gpu = (UiGpu *)&viewer;
+    assert(!blood_linux_image(host, 0, output, 4, 1, 1));
+    viewer.gpu = NULL;
+    puts("Xvfb passed: ignored synthetic and unrelated destroys, quit on viewer destruction");
+}
+
 static void test_x(void) {
     assert(!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY"));
     const char *display = getenv("PLANCK_TEST_XVFB");
@@ -156,6 +191,7 @@ static void test_x(void) {
     viewer.wm_delete = from;
     message(viewer.wm_protocols, 0, 0, 0);
     pump();
+    assert(!viewer.dead && viewer.xwin != XCB_NONE);
     assert(viewer.head != viewer.tail && viewer.inbox[viewer.head].kind == EV_QUIT);
     chunk(req, batch, sizeof batch - 1);
     notify(req, true);
@@ -214,6 +250,7 @@ static void test_x(void) {
     sync_x(source);
     assert(!xcb_poll_for_event(source));
     disable();
+    test_destroy();
     xcb_disconnect(source);
     xcb_disconnect(viewer.xcb);
     viewer.xcb = NULL;
@@ -226,8 +263,8 @@ int main(void) {
     assert(!pthread_mutex_init(&viewer.mu, NULL));
     host = ui_host_table_alloc(&g_shells, &viewer);
     assert(host);
-    test_x();
     test_wayland();
+    test_x();
     assert(ui_host_table_close(&g_shells, host, NULL, NULL));
     assert(tick() == -2);
     pthread_mutex_destroy(&viewer.mu);
