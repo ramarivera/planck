@@ -178,6 +178,12 @@ fn run_live_window(
     let audio_replies = std.sync.Channel.new<AudioReply>(1u64)
     defer audio_jobs.release()
     defer audio_replies.release()
+    let dials = std.sync.Channel.new<DialJob>(0u64)
+    let dialer = Dialer.new(dials)
+    let dialed = dialer.replies.sink()
+    defer dials.close_drain { move job => job.close() }
+    defer dialer.close()
+    defer dialed.release()
     let discoveries = std.sync.Channel.new<DiscoveryJob>(1u64)
     let cancel = std.tasks.CancelSource.new()
     defer discoveries.release()
@@ -211,6 +217,12 @@ fn run_live_window(
     app.backend.discovery.request()
     files.with_worker() { clipboard.with_worker() { scope {
         let discovering = fork { discovery_worker(discoveries, events, cancel) }
+        let dialing = fork {
+            provide { std.sys.Env.Fixed(env.clone()) } { dial_worker(dials, dialed) }
+        }
+        let redialing = fork {
+            provide { std.sys.Env.Fixed(env.clone()) } { dial_worker(dials, dialed) }
+        }
         let measuring = fork { encoder_worker(encoder_jobs, encoder_replies, encoder_gen) }
         let enumerating_hardware = fork {
             provide { std.sys.Env.Fixed(env.clone()) } {
@@ -275,7 +287,7 @@ fn run_live_window(
                 scene.invalidate()
             }
             shortcuts.sync(mut sh, app.backend)
-            if tick_encoder(mut app.ui, active.is_some() || app.backend.video_dial.is_some(),
+            if tick_encoder(mut app.ui, active.is_some() || app.backend.video_dial.is_some() || app.backend.dialing.is_some(),
                 planck.transport_core.mono_ns(), encoder_jobs, encoder_replies, encoder_gen) { scene.invalidate() }
             if sync_host_slots(mut app, slots) { scene.invalidate() }
             let viewing = viewing_gamepads(app)
@@ -294,7 +306,8 @@ fn run_live_window(
                 input.drop_pointer(window)
                 let _ = input.send(mut active, mut trace)
             }
-            if tick_video(mut sh, mut app, mut active, mut pixels, clipboard, files, mut drops, scene.vp()) {
+            if tick_dial(mut sh, mut app, mut dialer, mut active, clipboard, files, scene.vp()) { scene.invalidate() }
+            if tick_video(mut sh, mut app, mut active, mut pixels, mut drops, scene.vp()) {
                 scene.invalidate()
             }
             if app.ui.drop_active { input.pause() }
@@ -419,6 +432,7 @@ fn run_live_window(
         hgen.store(std.u64.MAX, .Release)
         cgen.store(std.u64.MAX, .Release)
         cancel.cancel()
+        dialer.stop()
         discoveries.close()
         encoder_gen.store(std.u64.MAX, .Release)
         encoder_jobs.close()
@@ -429,6 +443,8 @@ fn run_live_window(
         hosts.close()
         calibrations.close()
         audio_jobs.close()
+        let _ = dialing.join_ok()
+        let _ = redialing.join_ok()
         let _ = hosting.join_ok()
         let _ = calibrating.join_ok()
         let _ = enumerating.join_ok()
