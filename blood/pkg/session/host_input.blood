@@ -90,7 +90,7 @@ fn DesktopInput.close(move input: DesktopInput, mut events: HostSessionEvents) n
 }
 
 @derive(Copy)
-enum InputBatch { Received, ReleaseHeld }
+enum InputBatch { Received, ReleaseHeld, ReleaseKeys }
 
 fn note_injection(mut events: HostSessionEvents, ev: planck.input.Event, ok: bool, batch: InputBatch) {
     if !ok {
@@ -102,6 +102,7 @@ fn note_injection(mut events: HostSessionEvents, ev: planck.input.Event, ok: boo
             events.cursor_motion.target = ev.mouse_abs
         }
         events.held.note(ev)
+        if ev.kind is .Key { events.key_watch.note(ev.key.pressed, events.held.any_key_down()) }
     }
 }
 
@@ -156,6 +157,8 @@ fn DesktopInput.flush(mut slot: DesktopInput, mut events: HostSessionEvents, bat
     planck.transport_core.Native,
 } {
     if batch is .ReleaseHeld { events.pending_input = events.held.release() }
+    // The mouse buttons stay: Go lets go of the keys alone.
+    if batch is .ReleaseKeys { events.pending_input = events.held.release_keys() }
     if events.pending_input.is_empty() && !(slot is .Mac(_) | .Windows(_)) { return }
     let prev = std.mem.replace(mut slot, .Closed)
     let device = match move prev {
@@ -166,6 +169,9 @@ fn DesktopInput.flush(mut slot: DesktopInput, mut events: HostSessionEvents, bat
     let next: DesktopInput = match move device {
         .Closed | .Waiting(_) => {
             events.input_errors += events.pending_input.len()
+            for i in 0u64..events.pending_input.len() {
+                events.watch.after(batch, i, events.pending_input[i], false, "", [], .None)
+            }
             .Closed
         }
         .Linux(dev) => {
@@ -173,23 +179,33 @@ fn DesktopInput.flush(mut slot: DesktopInput, mut events: HostSessionEvents, bat
                 let ev = events.pending_input[i]
                 if dev.relative_only() && !portal_accept(mut events, ev) {
                     events.input_errors += 1u64
+                    events.watch.after(batch, i, ev, false, "", [], .None)
                     continue
                 }
-                note_injection(mut events, ev, (try dev.inject(ev)).is_ok(), batch)
+                let before = events.watch.before(batch, ev)
+                let done = try dev.inject(ev)
+                note_injection(mut events, ev, done.is_ok(), batch)
+                events.watch.after(batch, i, ev, done.is_ok(), if done is .Err(e) { "$e" } else { "" }, [], before)
             }
             .Linux(move dev)
         }
         .Mac(dev) => {
             for i in 0u64..events.pending_input.len() {
                 let ev = events.pending_input[i]
-                note_injection(mut events, ev, (try dev.inject(ev, now)).is_ok(), batch)
+                let before = events.watch.before(batch, ev)
+                let done = try dev.inject(ev, now)
+                note_injection(mut events, ev, done.is_ok(), batch)
+                events.watch.after(batch, i, ev, done.is_ok(), if done is .Err(e) { "$e" } else { "" }, [], before)
             }
             if batch is .Received && (try dev.tick_repeat(now)).is_err() { events.input_errors += 1u64 }
             .Mac(move dev)
         }
         .Windows(dev) => {
+            dev.trace_enabled = events.watch.on
             for i in 0u64..events.pending_input.len() {
                 let ev = events.pending_input[i]
+                let before = events.watch.before(batch, ev)
+                dev.trace_log.clear()
                 // SAS has no matching SendInput key-down to release or repeat.
                 let ok = match windows_action(mut events, ev) {
                     .SecureAttention(release) => {
@@ -211,12 +227,14 @@ fn DesktopInput.flush(mut slot: DesktopInput, mut events: HostSessionEvents, bat
                     .Inject => (try dev.inject(ev, now)).is_ok()
                 }
                 note_injection(mut events, ev, ok, batch)
+                events.watch.after(batch, i, ev, ok, "", dev.trace_log.view_of(), before)
             }
             if batch is .Received && (try dev.tick_repeat(now)).is_err() { events.input_errors += 1u64 }
             .Windows(move dev)
         }
     }
     events.pending_input.clear()
+    events.watch.marks.clear()
     let old = std.mem.replace(mut slot, move next)
     old.close(mut events)
 }

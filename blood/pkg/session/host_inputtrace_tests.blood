@@ -1,0 +1,100 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+fn point(x: i32, y: i32) -> Option<TracePoint> { .Some(TracePoint { x, y }) }
+
+test "a traced mouse event has the fields Go writes and keys never appear" {
+    let move_to = planck.input.Event { kind: .MouseMoveAbs, mouse_abs: planck.input.MouseMoveAbs { x: 7u16, y: 0u16 } }
+    assert host_input_json(9u32, move_to, true, "", [], point(1i32, 2i32), point(3i32, 4i32))
+        == .Some("{\"seq\":9,\"type\":\"mouse_abs\",\"x\":7,\"y\":0,\"injected\":true,\"before\":{\"x\":1,\"y\":2},\"after\":{\"x\":3,\"y\":4}}")
+    let up = planck.input.Event { kind: .MouseButton, button: planck.input.MouseButton { button: .X1, pressed: false } }
+    let call = planck.input.SentMouse { flags: 256u32, dx: 0i32, dy: 0i32, mouse_data: 1u32 }
+    assert host_input_json(10u32, up, false, "denied", [call], .None, .None)
+        == .Some("{\"seq\":10,\"type\":\"button\",\"button\":\"x1\",\"injected\":false,\"err\":\"denied\",\"sent\":[{\"flags\":256,\"dx\":0,\"dy\":0,\"mouse_data\":1}]}")
+    let key = planck.input.Event { kind: .Key, key: planck.input.KeyEvent { usage: planck.input.KEY_A, pressed: true } }
+    assert host_input_json(11u32, key, true, "", [], .None, .None).is_none()
+}
+
+test "a cursor that moves on its own is a jump, one the host moved is not" {
+    let w = InputWatch { on: true }
+    let rel = planck.input.Event { kind: .MouseMoveRel }
+    w.injection(1u32, rel, true, "", [], point(0i32, 0i32), point(50i32, 0i32))
+    w.injection(2u32, rel, true, "", [], point(52i32, 0i32), point(60i32, 0i32))
+    assert w.lines.len() == 2u64
+    w.injection(3u32, rel, true, "", [], point(90i32, 0i32), point(91i32, 0i32))
+    assert w.lines.len() == 4u64 && w.lines[2].kind == "cursor_jump"
+    assert w.lines[2].fields.contains("\"source\":\"input_gap\"") && w.lines[2].fields.contains("\"dx\":30")
+
+    // Read before the system had applied the move, which then shows up late.
+    w.injection(4u32, rel, true, "", [], point(91i32, 0i32), point(91i32, 0i32))
+    w.injection(5u32, rel, true, "", [], point(120i32, 0i32), point(91i32, 0i32))
+    assert w.lines.len() == 6u64
+
+    w.lines.clear()
+    let s = planck.capture_linux.CursorState { visible: true, x: 91i32 }
+    let m = planck.wire.CursorState { visible: true }
+    w.poll(s, m, false, "emit")
+    w.poll(s, m, false, "same")
+    assert w.lines.len() == 1u64 && w.lines[0].kind == "cursor_poll" && w.lines[0].fields.contains("\"action\":\"emit\"")
+    s.x = 200i32
+    w.poll(s, m, false, "same")
+    assert w.lines.len() == 3u64 && w.lines[2].fields.contains("\"source\":\"poll\"")
+}
+
+test "the host traces while the client asks and stops with its stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("planck-itrace-")?
+        defer { let _ = try dir.close() }
+        let trace = std.sync.Shared.new_mutex(HostInputTrace.new(dir.path(), false))
+        defer std.sync.Shared.release_mutex_with(move trace) { move t => t.close() }
+        let turn = std.sync.Shared.new_mutex(StreamTurn {})
+        defer std.sync.Shared.release_mutex(move turn)
+        let ran = scope {
+            let task = fork { run_input_trace(trace, turn) }
+            // Off until asked.
+            std.sys.Clock.sleep(std.time.millis(50i64))
+            let quiet = !std.sync.Shared.with_mutex(trace) { mut t => t.rec.on() }
+            std.sync.Shared.with_mutex(trace) { mut t => t.ask(true) }
+            let started = wait_for_trace(trace, true)
+            std.sync.Shared.with_mutex(trace) { mut t => t.rec.emit_json("host_input", "{\"seq\":1}") }
+            std.sync.Shared.with_mutex(trace) { mut t => t.ask(false) }
+            let stopped = wait_for_trace(trace, false)
+            std.sync.Shared.with_mutex(trace) { mut t => t.ask(true) }
+            let again = wait_for_trace(trace, true)
+            std.sync.Shared.with_mutex(turn) { mut t => t.gone = true }
+            task.join_ok()
+            quiet && started && stopped && again
+        }
+        assert ran
+        // The stream's end is the end of the client's request.
+        assert !std.sync.Shared.with_mutex(trace) { mut t => t.asked || t.rec.on() }
+        let logs = planck.inputtrace.dir(dir.path())
+        let files = planck.inputtrace.trace_files(logs, .Host)
+        assert files.len() == 2u64
+        let text = std.sys.Fs.read_text(std.path.join(logs, files[0].name))?
+        for kind in ["trace_start", "trace_control", "host_input", "trace_stop"] { assert text.contains("\"kind\":\"$kind\"") }
+        assert text.contains("\"forced\":false,\"client_asked\":true")
+    }
+}
+
+fn wait_for_trace(trace: std.sync.Shared<std.sync.Mutex<HostInputTrace>>, on: bool) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..200u64 {
+        if std.sync.Shared.with_mutex(trace, { mut t => t.rec.on() }) == on { return true }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+test "a client's trace request reaches the host and only then marks its input" {
+    let e = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    e.forward_input = true
+    let input = planck.wire.Input { kind: .Key, code: planck.input.KEY_A, down: true, seq: 1u32 }
+    planck.transport.SessionHandler.on_input(mut e, input)
+    assert e.watch.marks.is_empty()
+    planck.transport.SessionHandler.on_control(mut e, .InputTrace(planck.wire.InputTrace { on: true }))
+    assert e.trace_asked == .Some(true)
+    e.watch.on = true
+    input.seq = 2u32
+    planck.transport.SessionHandler.on_input(mut e, input)
+    assert e.watch.marks.len() == 1u64 && e.watch.marks[0].seq == 2u32 && e.watch.marks[0].at == 1u64
+}
