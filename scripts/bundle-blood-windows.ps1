@@ -137,8 +137,8 @@ try {
     # What a static OpenSSL uses of Windows. A window program has no console.
     $openssl = 'crypt32.lib advapi32.lib user32.lib'
     $noConsole = '/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup'
-    Build-Program "planck-client $version" 'blood/cmd/planck_gui' $client "`"$work\planck-client.syso`" $openssl $noConsole"
-    Build-Program "planck-host $version" 'blood/cmd/planck_host' $hostExe "`"$work\planck-host.syso`" $openssl"
+    Build-Program "planck-client $version" 'blood/cmd/planck_gui' $client "`"$work\planck-client.res`" $openssl $noConsole"
+    Build-Program "planck-host $version" 'blood/cmd/planck_host' $hostExe "`"$work\planck-host.res`" $openssl"
     Invoke-Checked 'check the resources' { cmd.exe /d /c "`"$winres`" check `"$client`" `"$hostExe`" 2>&1" }
     if ($Installer) { Build-Program 'service setup' 'blood/cmd/planck_service_setup' $helper $noConsole }
     foreach ($exe in $client, $hostExe) {
