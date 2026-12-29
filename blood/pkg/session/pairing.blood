@@ -27,7 +27,10 @@ impl std.Json for PairedClient {
         w.begin_object()
         w.field_str("name", x.name)
         w.field_str("method", x.method)
-        w.field_str("pairedAt", x.paired_at)
+        // Go refuses the whole file over an empty time, and reads a missing one as zero.
+        if !x.paired_at.is_empty() {
+            w.field_str("pairedAt", x.paired_at)
+        }
         if !x.last_seen.is_empty() {
             w.field_str("lastSeen", x.last_seen)
         }
@@ -38,13 +41,22 @@ impl std.Json for PairedClient {
         std.Json.from_json_at<PairedClient>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PairedClient fails { std.json.Bad } {
-        let cur = std.json.Cursor.new(bytes[at..bytes.len()])
+        // Strict, as Go is: a damaged entry must not pass for a trusted device.
         let pc = PairedClient {}
-        if (try cur.field("name")) is .Ok(f) { if (try f.as_str()) is .Ok(s) { pc.name = s } }
-        if (try cur.field("method")) is .Ok(f) { if (try f.as_str()) is .Ok(s) { pc.method = s } }
-        if (try cur.field("pairedAt")) is .Ok(f) { if (try f.as_str()) is .Ok(s) { pc.paired_at = s } }
-        if (try cur.field("lastSeen")) is .Ok(f) { if (try f.as_str()) is .Ok(s) { pc.last_seen = s } }
-        std.json.skip_value_at(bytes, mut at, depth)?
+        let r = session_obj_enter(bytes, mut at, depth, "PairedClient")?
+        defer { at = r.at }
+        while session_obj_next_key(bytes, mut r)? is .Some(key) {
+            let vat: u64 = r.at
+            match key {
+                "name" => pc.name = std.Json.from_json_at<str>(bytes, mut vat, r.next_depth)?
+                "method" => pc.method = std.Json.from_json_at<str>(bytes, mut vat, r.next_depth)?
+                "pairedAt" => pc.paired_at = std.Json.from_json_at<str>(bytes, mut vat, r.next_depth)?
+                "lastSeen" => pc.last_seen = std.Json.from_json_at<str>(bytes, mut vat, r.next_depth)?
+                _ => std.json.skip_value_at(bytes, mut vat, r.next_depth)?
+            }
+            r.at = vat
+            if !session_obj_after_value(bytes, mut r)? { break }
+        }
         pc
     }
     fn absent() -> PairedClient fails { std.json.Bad } { PairedClient {} }
@@ -98,10 +110,10 @@ impl std.Json for PairingFile {
             }
         }
         if !has_struct {
+            // The original file was a bare fingerprint map. Anything else is
+            // damage, which must not read as "every device was revoked".
             let p: u64 = start
-            if (try std.Json.from_json_at<Map<str, PairedClient>>(bytes, mut p, depth)) is .Ok(m) {
-                pf.clients = move m
-            }
+            pf.clients = std.Json.from_json_at<Map<str, PairedClient>>(bytes, mut p, depth)?
         }
         pf
     }
@@ -140,14 +152,18 @@ pub fn PairingStore.reload(mut s: PairingStore) needs { std.sys.Fs } fails { Ses
     if s.path.is_empty() {
         return
     }
-    let exists = std.sys.Fs.exists(s.path) catch { e => fail err_from_io(e, "pairing exists") }
-    if !exists {
-        return
-    }
-    let raw = std.sys.Fs.read(s.path) catch { e => fail err_from_io(e, "pairing read") }
-    let at: u64 = 0u64
-    let disk = std.Json.from_json_at<PairingFile>(raw.view_of(), mut at, 0u64) catch {
-        std.json.Bad { .. } => fail err(.Config, "session: malformed ${s.path}")
+    // As in Go, a file someone deleted trusts no one.
+    let disk = match try std.sys.Fs.read(s.path) {
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail err_from_io(e, "pairing read") }
+            PairingFile {}
+        }
+        .Ok(raw) => {
+            let at: u64 = 0u64
+            std.Json.from_json_at<PairingFile>(raw.view_of(), mut at, 0u64) catch {
+                std.json.Bad { .. } => fail err(.Config, "session: malformed ${s.path}")
+            }
+        }
     }
     let pkeys = s.pending_revoked.keys_view()
     for k in pkeys {
@@ -181,49 +197,111 @@ pub fn PairingStore.trusted_fingerprints(s: PairingStore) -> Vec<[u8; 32]> {
     out
 }
 
+/// Locks a stable sibling, not the file every save replaces, the same way
+/// Go's `beginLocked` does, so neither program overwrites the other's change.
+/// Closing the descriptor releases the lock.
+priv fn PairingStore.begin(mut s: PairingStore) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
+    if s.path.is_empty() { return .None }
+    if (try std.path.parent(s.path)) is .Ok(dir) && !dir.is_empty() {
+        planck.config.make_private_dir(dir) catch { e => fail err_from_io(e, "pairing mkdir") }
+    }
+    let lock_path = std.path.OsPath.from_str("${s.path}.lock")
+    let fd = std.sys.Fs.open_mode_os(lock_path, .ReadWriteCreate, 384u32) catch {
+        e => fail err_from_io(e, "pairing lock")
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let deadline = std.sys.Clock.now() + 1_000_000_000u64
+    loop {
+        let locked = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        if locked is .Ok(_) { break }
+        if locked is .Err(e) && !(e.kind is .WouldBlock) { fail err_from_io(e, "pairing lock") }
+        if std.sys.Clock.now() > deadline { fail err(.Io, "session: pairing file busy") }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    s.reload()?
+    .Some(move fd)
+}
+
+priv fn unlock(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move held is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+/// Trusts `fp`. Only the PIN brings back a device someone revoked.
 pub fn PairingStore.add(
     mut s: PairingStore,
     fp: [u8; 32],
     client: PairedClient,
-) needs { std.sys.Fs } fails { SessionError } {
-    let key = planck.quic_mtls.fingerprint_hex(fp)
+) needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
+    let held = s.begin()?
+    let result = try s.add_locked(planck.quic_mtls.fingerprint_hex(fp), client)
+    unlock(move held)
+    if result is .Err(e) { fail e.clone() }
+}
+
+priv fn PairingStore.add_locked(mut s: PairingStore, key: str, client: PairedClient) needs { std.sys.Fs } fails { SessionError } {
     if s.revoked.contains(key) && client.method != "pin" {
         fail err(.AuthDenied, "device revoked: enter the host's PIN")
     }
-    s.clients.insert(key.clone(), client.clone())
-    let _ = s.revoked.remove(key)
-    let _ = s.pending_revoked.remove(key)
-    s.save()?
+    let clients = s.clients.clone()
+    let revoked = s.revoked.clone()
+    clients.insert(key.clone(), client.clone())
+    let _ = revoked.remove(key)
+    s.publish(move clients, move revoked)?
 }
 
+/// Checks trust and records the connection in one transaction. As in Go, a
+/// trusted device still gets in when only recording the time failed.
+pub fn PairingStore.seen(
+    mut s: PairingStore, fp: [u8; 32], now: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
+    let held = s.begin()?
+    let known = s.clients.lookup(planck.quic_mtls.fingerprint_hex(fp))
+    if known is .Some(c) {
+        let clients = s.clients.clone()
+        clients.insert(planck.quic_mtls.fingerprint_hex(fp), PairedClient {
+            name: c.name.clone(), method: c.method.clone(), paired_at: c.paired_at.clone(), last_seen: now.clone(),
+        })
+        let _ = try s.publish(move clients, s.revoked.clone())
+    }
+    unlock(move held)
+    known.is_some()
+}
+
+/// Forgets the device even when saving fails: this store refuses it from now on.
 pub fn PairingStore.revoke(
     mut s: PairingStore,
     fp_hex: str,
-) -> bool needs { std.sys.Fs } fails { SessionError } {
-    let key = ascii_lower_hex(fp_hex)
-    let existed = s.clients.remove(key).is_some()
-    if existed {
-        s.revoked.insert(key.clone(), true)
-        s.pending_revoked.insert(key, true)
-        s.save()?
-    }
-    existed
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
+    s.revoke_where([ascii_lower_hex(fp_hex)])? > 0u64
 }
 
-pub fn PairingStore.revoke_all(mut s: PairingStore) needs { std.sys.Fs } fails { SessionError } {
-    let keys = s.clients.keys_view()
-    let to_revoke: Vec<str> = []
-    for k in keys {
-        to_revoke.push(k.clone())
+pub fn PairingStore.revoke_all(mut s: PairingStore) needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
+    let _ = s.revoke_where([])?
+}
+
+/// Every device when `keys` is empty.
+priv fn PairingStore.revoke_where(mut s: PairingStore, keys: Vec<str>) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
+    let begun = try s.begin()
+    let gone: Vec<str> = []
+    for k in s.clients.keys_view() {
+        if keys.is_empty() || keys.contains(k) { gone.push(k.clone()) }
     }
-    for k in to_revoke {
+    for k in gone {
         let _ = s.clients.remove(k)
         s.revoked.insert(k.clone(), true)
         s.pending_revoked.insert(k.clone(), true)
     }
-    if !to_revoke.is_empty() {
-        s.save()?
+    match move begun {
+        .Err(e) => fail move e
+        .Ok(held) => {
+            let saved: Result<(), SessionError> = if s.pending_revoked.is_empty() { .Ok(()) } else {
+                try s.publish(s.clients.clone(), s.revoked.clone())
+            }
+            unlock(move held)
+            if saved is .Err(e) { fail e.clone() }
+        }
     }
+    gone.len()
 }
 
 priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
@@ -233,32 +311,17 @@ priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn PairingStore.save(mut s: PairingStore) needs { std.sys.Fs } fails { SessionError } {
-    if s.path.is_empty() {
-        s.pending_revoked = Map.new()
-        return
+/// Saves first: trust that could not be written is never acted on.
+priv fn PairingStore.publish(
+    mut s: PairingStore, move clients: Map<str, PairedClient>, move revoked: Map<str, bool>,
+) needs { std.sys.Fs } fails { SessionError } {
+    if !s.path.is_empty() {
+        let encoded = std.json.encode(PairingFile { clients: clients.clone(), revoked: revoked.clone() })
+        // Flushed, renamed into place and readable by its owner alone.
+        std.sys.Fs.write(s.path, std.bytes.of_str("$encoded\n")) catch { e => fail err_from_io(e, "pairing write") }
     }
-    if (try std.path.parent(s.path)) is .Ok(dir) && !dir.is_empty() {
-        planck.config.make_private_dir(dir) catch { e => fail err_from_io(e, "pairing mkdir") }
-    }
-    let pf = PairingFile {
-        clients: s.clients.clone(),
-        revoked: s.revoked.clone(),
-    }
-    let encoded = std.json.encode(pf)
-    let out = std.bytes.Bytes.with_capacity(encoded.len() + 1u64)
-    out.push_str(encoded)
-    out.push_byte('\n')
-    let tmp = "${s.path}.tmp"
-    let data = std.bytes.Bytes.into_vec(move out)
-    std.sys.Fs.write(tmp, data) catch { e => fail err_from_io(e, "pairing write tmp") }
-    std.sys.Fs.rename(tmp, s.path) catch {
-        e => {
-            let removed = try_remove_file(tmp)
-            let _ = removed
-            fail err_from_io(e, "pairing rename")
-        }
-    }
+    s.clients = move clients
+    s.revoked = move revoked
     s.pending_revoked = Map.new()
 }
 
@@ -305,7 +368,8 @@ priv struct PinFailure {
 }
 
 /// Rate-limits failed PIN guesses (3rd failure backs off 1s, 4th 2s, 5th rotates PIN
-/// and locks globally for 60s, matching Go `Host.checkPIN`).
+/// and locks globally for 60s, matching Go `Host.checkPIN`). Keyed by address: a client
+/// can make a new certificate for every guess.
 pub struct PinLimiter {
     priv per_ip: Map<str, PinFailure>,
     priv global: PinFailure,
@@ -313,10 +377,6 @@ pub struct PinLimiter {
 
 pub fn PinLimiter.new() -> PinLimiter {
     PinLimiter { per_ip: Map.new(), global: PinFailure {} }
-}
-
-pub fn PinLimiter.duplicate(l: PinLimiter) -> PinLimiter {
-    PinLimiter { per_ip: l.per_ip.clone(), global: l.global }
 }
 
 /// Evaluates one PIN attempt at monotonic time `now_ns`. Returns `(allowed, should_rotate_pin)`.

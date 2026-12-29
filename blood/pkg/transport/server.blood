@@ -22,10 +22,15 @@ pub struct AuthDecision {
     pub ok: bool = false,
     pub identity: str = "",
     pub message: str = "",
+    /// Replaces the pairing PIN before any other client is checked.
+    pub next_pin: Option<str> = .None,
 }
 
-/// Extensible server hooks matching Go `ServerConfig`'s `Authorize`, `Negotiate`, `Resolve`,
-/// and `BeforeMedia` callbacks.
+/// Time a client has to open its control stream and authenticate, as in Go.
+priv const AUTH_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+/// Extensible server hooks matching Go `ServerConfig`'s `Authorize`, `Negotiate` and `Resolve`
+/// callbacks. `SessionGate` has the ones that may block, `BeforeMedia` included.
 pub trait ServerHooks {
     fn authorize(
         mut h: Self,
@@ -55,11 +60,6 @@ pub trait ServerHooks {
     ) -> ResolveResult fails { Error } {
         ResolveResult { config: req.requested }
     }
-
-    fn before_media(
-        mut h: Self,
-        mut session: Session,
-    ) fails { Error } {}
 }
 
 /// Built-in `ServerHooks` supporting trusted paired fingerprints, optional active PIN, or
@@ -277,28 +277,49 @@ pub fn Server.accept_with<H: ServerHooks>(
     mut hooks: H,
     timeout_ms: u64,
 ) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { Error } {
-    provide { PeerLink.Disabled } {
+    provide { PeerLink.Disabled, SessionGate.Hooks } {
         s.accept_with_peer_link(mut hooks, timeout_ms)?
     }
 }
 
-/// The live host supplies a local interface lookup for each accepted peer.
+/// The live host supplies a local interface lookup for each accepted peer
+/// and a `SessionGate` for its trust decisions.
 pub fn Server.accept_with_peer_link<H: ServerHooks>(
     mut s: Server,
     mut hooks: H,
     timeout_ms: u64,
-) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, PeerLink } fails { Error } {
+) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, PeerLink, SessionGate } fails { Error } {
     let deadline_ns = std.u64.saturating_add(
         planck.transport_core.mono_ns(),
         timeout_ms * 1_000_000u64,
     )
+    s.accept_loop(mut hooks, deadline_ns, false)?
+}
+
+/// Accepts the next client while a session of this server streams on another
+/// task, until `SessionGate.keep_accepting` says to stop.
+///
+/// The streaming session drives the same QUIC socket. This loop therefore
+/// never waits for packets while it holds the socket's lock.
+pub fn Server.accept_beside_session<H: ServerHooks>(
+    mut s: Server,
+    mut hooks: H,
+) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, PeerLink, SessionGate } fails { Error } {
+    s.accept_loop(mut hooks, std.u64.MAX, true)?
+}
+
+priv fn Server.accept_loop<H: ServerHooks>(
+    mut s: Server,
+    mut hooks: H,
+    deadline_ns: u64,
+    beside: bool,
+) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, PeerLink, SessionGate } fails { Error } {
     loop {
         let now = planck.transport_core.mono_ns()
-        if now >= deadline_ns {
+        if now >= deadline_ns || !SessionGate.keep_accepting(now) {
             fail .Timeout
         }
-        let rem_ms = (deadline_ns - now) / 1_000_000u64
-        let wait_ms = if rem_ms == 0u64 { 1u64 } else if rem_ms > 5u64 { 5u64 } else { rem_ms }
+        let wait_ms = if beside { 0u64 } else { std.num.clamp((deadline_ns - now) / 1_000_000u64, 1u64, 5u64) }
 
         let drv: Result<(), Error> = std.sync.Shared.with_mutex(s.hub) { mut h =>
             try {
@@ -331,6 +352,9 @@ pub fn Server.accept_with_peer_link<H: ServerHooks>(
                     }
                 }
             }
+        }
+        if beside {
+            std.sys.Clock.sleep(std.time.millis(if s.pending.is_empty() { 5i64 } else { 1i64 }))
         }
     }
 }
