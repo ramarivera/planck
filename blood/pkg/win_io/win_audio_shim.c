@@ -263,8 +263,7 @@ int32_t planck_winio_audio_capture_read(
     if (InterlockedCompareExchange(&c->stopped, 0, 0) != 0) {
         return PLANCK_WIN_ERR_CLOSED;
     }
-    DWORD wait_ms = (timeout_ms > 0u) ? timeout_ms : 10u;
-    (void)WaitForSingleObject(c->event, wait_ms);
+    if (timeout_ms) (void)WaitForSingleObject(c->event, timeout_ms);
     if (InterlockedCompareExchange(&c->stopped, 0, 0) != 0) {
         return PLANCK_WIN_ERR_CLOSED;
     }
