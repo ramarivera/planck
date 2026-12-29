@@ -112,6 +112,12 @@ try {
     Stop-Process -Id $worker.ProcessId -Force
     Wait-Until { $w = Get-Worker; $w -and $w.ProcessId -ne $worker.ProcessId } 15 'a killed worker comes back'
 
+    # What Windows sees when the service fails: gone without reporting a stop.
+    $worker = Get-Worker
+    Stop-Process -Id (Get-CimInstance Win32_Service -Filter "Name='$name'").ProcessId -Force
+    Wait-Until { -not (Get-Process -Id $worker.ProcessId -ErrorAction SilentlyContinue) } 5 'no worker outlives its service'
+    Wait-Until { $w = Get-Worker; (Get-Service $name).Status -eq 'Running' -and $w -and $w.ProcessId -ne $worker.ProcessId } 25 'Windows restarts a service that died'
+
     # LocalSystem's own profile is where the default settings folder would be.
     $system = Join-Path $env:SystemRoot 'System32\config\systemprofile\AppData\Roaming\planck'
     Check ((Test-Path -LiteralPath (Join-Path $config 'host.json')) -and (Test-Path -LiteralPath $system) -eq $hadSystem) 'the host keeps its settings in the service folder only'

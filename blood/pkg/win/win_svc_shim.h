@@ -13,6 +13,8 @@
 int32_t planck_win_svc_begin(const uint8_t *name, size_t name_len, uint32_t *winerr_out);
 // 0 timeout, 1 stop requested, 2 console session changed, 3 worker exited.
 int32_t planck_win_svc_wait(uint64_t worker, uint32_t timeout_ms, uint32_t *winerr_out);
+// Reports an orderly stop for 0. After any other code the caller must end the
+// process, which Windows then takes for a crash and recovers from.
 void planck_win_svc_end(uint32_t exit_code);
 
 // step_out names the call that failed (see worker_step in winsvc_run.blood).
