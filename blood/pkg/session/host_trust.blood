@@ -16,6 +16,7 @@ struct HostTrust {
     require_lan_pin: bool = true,
     tailscale_same_user: bool = false,
     whois_retry_ns: u64 = 0u64,
+    board: SignInBoard = SignInBoard {},
 }
 
 /// What the pairing file and the PIN alone can settle.
@@ -93,11 +94,27 @@ fn HostTrust.decide_tailnet(
         }
         .Refused => deny(NOT_PAIRED)
         .Unreachable => {
-            // A daemon that hangs would hold up every other handshake for
-            // each client that names it.
+            // Clients naming a daemon that hangs must not keep every lookup busy.
             t.whois_retry_ns = now_ns + WHOIS_BACKOFF_NS
             deny(NOT_PAIRED)
         }
+    }
+}
+
+/// The host's whole answer to one sign-in, or `wait` until the daemon's is in.
+fn HostTrust.answer(
+    mut t: HostTrust, info: planck.transport.AuthInfo, now_ns: u64,
+) -> planck.transport.AuthDecision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !t.board.has(info.conn_id) {
+        match t.decide(info, now_ns) {
+            .Decided(d) => return d
+            .AskTailnet => ()
+        }
+    }
+    let peer = std.sys.SocketAddr.from_ip(planck.linkinfo.unmap_ip(info.peer_addr.ip()), info.peer_addr.port())
+    match t.board.poll(info.conn_id, peer.text(), now_ns) {
+        .Some(who) => t.decide_tailnet(info, who, now_ns)
+        .None => planck.transport.AuthDecision { wait: true }
     }
 }
 
@@ -173,18 +190,9 @@ fn take_turn(turn: std.sync.Shared<std.sync.Mutex<StreamTurn>>, name: str) needs
 
 /// `turn` is the stream running beside this acceptor, or an idle one.
 layer HostGate(trust: std.sync.Shared<std.sync.Mutex<HostTrust>>, turn: std.sync.Shared<std.sync.Mutex<StreamTurn>>): planck.transport.SessionGate
-needs { std.sys.Fs, std.sys.Clock, std.sys.Random, planck.transport_core.Native, SessionObserver, PeerWhois } {
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random, planck.transport_core.Native, SessionObserver } {
     fn authorize(info: planck.transport.AuthInfo) -> Option<planck.transport.AuthDecision> {
-        let answer = std.sync.Shared.with_mutex(trust) { mut t => t.decide(info, planck.transport_core.mono_ns()) }
-        let decision = match move answer {
-            .Decided(d) => d
-            .AskTailnet => {
-                // Ask without the lock: the host's window reads the PIN under it.
-                let peer = std.sys.SocketAddr.from_ip(planck.linkinfo.unmap_ip(info.peer_addr.ip()), info.peer_addr.port())
-                let who = PeerWhois.same_user(peer.text())
-                std.sync.Shared.with_mutex(trust) { mut t => t.decide_tailnet(info, who, planck.transport_core.mono_ns()) }
-            }
-        }
+        let decision = std.sync.Shared.with_mutex(trust) { mut t => t.answer(info, planck.transport_core.mono_ns()) }
         if decision.next_pin is .Some(pin) { SessionObserver.on_pin_change(pin) }
         .Some(move decision)
     }
