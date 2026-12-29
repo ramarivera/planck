@@ -207,7 +207,8 @@ No OS drag-enter, drag-leave, or dropped-file-path event is emitted by `shell_li
 
 ### Bridge Design in `planck.ui_app`
 
-- `hotkeys.blood` stores canonical modifier chords (`Ctrl`, `Alt`, `Shift`, `Cmd`) and supports editing both global/local hotkeys and the `Never send to host` list regardless of OS modifier remapping.
+- `hotkeys.blood` keeps Go's action names, defaults and refusals, and `client.json` stores the same chords (`Ctrl+Alt+Shift+Super+K`).
+- Stop Hosting and Kick Client are registered with the desktop while hosting. The toolkit does this on macOS and Windows but stubs it on Linux, so `scripts/blood-ui-linux-input.patch` adds X11 key grabs (`hotkeys_linux.h`) and the GlobalShortcuts portal for Wayland (`hotkey_portal_linux.c`).
 - Clipboard copy (`copy_text`) and native desktop operations are routed through `trait UiBackend` so Linux builds can bind XDG portals / `wl-clipboard` / `xclip` without depending on `ui.desktop`.
 
 ---

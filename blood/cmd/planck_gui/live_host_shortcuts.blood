@@ -1,0 +1,232 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+// Stop Hosting and Kick Client as desktop-wide shortcuts. Port of registerGlobals and updateKeys
+// in cmd/planck-client/backend_keys.go.
+namespace planck.gui_cli
+
+const HOST_ACTIONS: [planck.ui_app.HotkeyAction; 2] = [.StopHosting, .KickClient]
+
+/// A host hotkey as the desktop takes it. `code` is a Mac key code (A is zero), a Windows virtual
+/// key or an X11 keysym, and none for a key this desktop can't register.
+@derive(Copy, Eq, Show)
+struct HostKey {
+    bound: bool = false,
+    code: Option<u32> = .None,
+    mods: ui.Mods = ui.Mods {},
+}
+
+fn host_key(raw: str, os: std.os.Os) -> HostKey {
+    let c = planck.config.parse_chord(raw) catch { planck.config.BadChord { .. } => return HostKey { bound: true } }
+    if c.is_empty() { return HostKey {} }
+    let key = HostKey { bound: true, mods: planck.ui_app.window_mods(c, os is .MacOs) }
+    if !planck.ui_app.global_key(c.key, os) { return key }
+    let .Some(usage) = planck.input.key_by_name(c.key) else { return key }
+    key.code = match os {
+        .MacOs => planck.input.mac_from_hid(usage).map { move code => code.to_u32() }
+        .Windows => planck.input.windows_from_hid(usage).map { move pair => pair.0.to_u32() }
+        _ => keysym(c.key)
+    }
+    key
+}
+
+/// X11's name for a chord's key. The toolkit finds the key that types it in the current layout, as
+/// Go does, and the desktop portal takes the same names.
+fn keysym(key: str) -> Option<u32> {
+    if key.len() == 1 {
+        let b = key.byte(0)
+        return .Some((if b >= 'A' && b <= 'Z' { b + 32 } else { b }).to_u32())
+    }
+    match key {
+        "Space" => .Some(0x20u32)
+        "Backspace" => .Some(0xff08u32)
+        "Tab" => .Some(0xff09u32)
+        "Enter" => .Some(0xff0du32)
+        "ScrollLock" => .Some(0xff14u32)
+        "Escape" => .Some(0xff1bu32)
+        "Home" => .Some(0xff50u32)
+        "Left" => .Some(0xff51u32)
+        "Up" => .Some(0xff52u32)
+        "Right" => .Some(0xff53u32)
+        "Down" => .Some(0xff54u32)
+        "PageUp" => .Some(0xff55u32)
+        "PageDown" => .Some(0xff56u32)
+        "End" => .Some(0xff57u32)
+        "PrintScreen" => .Some(0xff61u32)
+        "Insert" => .Some(0xff63u32)
+        "CapsLock" => .Some(0xffe5u32)
+        "Delete" => .Some(0xffffu32)
+        "VolumeDown" => .Some(0x1008ff11u32)
+        "VolumeMute" => .Some(0x1008ff12u32)
+        "VolumeUp" => .Some(0x1008ff13u32)
+        _ => {
+            if !key.starts_with("F") { return .None }
+            let n = std.num.parse_u64(key[1..key.len()]) ?? 0
+            if n >= 1 && n <= 24 { .Some(0xffbdu32 + n.to_u32()) } else { .None }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct HostKeys { keys: [HostKey; 2] = [HostKey {}; 2] }
+
+fn host_keys(c: planck.config.ClientConfig, os: std.os.Os) -> HostKeys {
+    HostKeys { keys: [host_key(stored_hotkey(c, .StopHosting), os), host_key(stored_hotkey(c, .KickClient), os)] }
+}
+
+/// What the desktop holds for us. A zero id is a key it doesn't hold.
+@derive(Copy, Eq, Show)
+struct HostGrabs {
+    want: HostKeys = HostKeys {},
+    ids: [u32; 2] = [0u32; 2],
+}
+
+/// Keeps the grabs `old` already has, whichever action has the chord now, so that the old set
+/// stays in force until the new one is accepted and saved.
+fn HostGrabs.reuse(old: HostGrabs, want: HostKeys) -> HostGrabs {
+    let next = HostGrabs { want }
+    for i in 0..2 {
+        for j in 0..2 {
+            let id = old.ids[j]
+            if id != 0u32 && id != next.ids[0] && old.want.keys[j] == want.keys[i] { next.ids[i] = id }
+        }
+    }
+    next
+}
+
+/// The first action whose changed chord the desktop refused. An unchanged one was already logged.
+fn HostGrabs.refused(next: HostGrabs, old: HostGrabs) -> Option<u64> {
+    for i in 0..2 {
+        if next.want.keys[i].bound && next.ids[i] == 0u32 && next.want.keys[i] != old.want.keys[i] { return .Some(i) }
+    }
+    .None
+}
+
+/// Registered while hosting and only then.
+struct HostShortcuts {
+    os: std.os.Os,
+    hosting: bool = false,
+    held: HostGrabs = HostGrabs {},
+    serial: u32 = 0u32,
+    /// The last refusal shown. Messages stay up, so an accepted chord takes it down.
+    refusal: str = "",
+    /// The chords before the last edit, for the actions it changed. Wayland desktops ask the user
+    /// and answer after the save, so a refusal then puts these back.
+    undo: [Option<str>; 2] = [.None, .None],
+    undoing: bool = false,
+}
+
+fn HostShortcuts.grab(mut s: HostShortcuts, mut sh: ui.Window, want: HostKeys) -> HostGrabs needs { ui.WindowHost } {
+    let next = s.held.reuse(want)
+    for i in 0..2 {
+        let key = want.keys[i]
+        if next.ids[i] != 0u32 || (i == 1 && key == want.keys[0]) { continue }
+        let .Some(code) = key.code else { continue }
+        // A fresh id, within RegisterHotKey's range, never matches a press queued for an old grab.
+        s.serial = s.serial % 0xbfffu32 + 1u32
+        if sh.register_hotkey(s.serial, code, key.mods) { next.ids[i] = s.serial }
+    }
+    next
+}
+
+/// Lets go of `old`'s grabs that `held` doesn't share.
+fn HostShortcuts.release(s: HostShortcuts, mut sh: ui.Window, old: HostGrabs) needs { ui.WindowHost } {
+    for id in old.ids {
+        if id != 0u32 && s.held.ids[0] != id && s.held.ids[1] != id { let _ = sh.unregister_hotkey(id) }
+    }
+}
+
+/// Follows hosting. A chord the desktop refuses here is only logged, as in Go: hosting goes on
+/// without it.
+fn HostShortcuts.sync(mut s: HostShortcuts, mut sh: ui.Window, b: LiveBackend) needs { ui.WindowHost, std.sys.Stdio } {
+    if s.hosting == b.hosting.running { return }
+    s.hosting = b.hosting.running
+    let next = if s.hosting { s.grab(mut sh, host_keys(b.client, s.os)) } else { HostGrabs {} }
+    let old = s.held
+    s.held = next
+    s.undo = [.None, .None]
+    s.undoing = false
+    s.release(mut sh, old)
+    for i in 0..2 {
+        if next.want.keys[i].bound && next.ids[i] == 0u32 {
+            let a = HOST_ACTIONS[i]
+            std.sys.Stdio.eprintln("planck-gui: hotkey ${a.id()} (${stored_hotkey(b.client, a)}): the desktop refused it")
+        }
+    }
+}
+
+/// Call before a settings save. While hosting, a chord the desktop refuses is not saved: the save
+/// becomes an error and the old chords stay registered. Otherwise pass the result to `commit`.
+fn HostShortcuts.before_save(mut s: HostShortcuts, mut sh: ui.Window, mut b: LiveBackend) -> Option<HostGrabs> needs { ui.WindowHost } {
+    if !s.hosting { return .None }
+    let .SaveClient(settings) = b.pending else { return .None }
+    let c = b.client.clone()
+    patch_client_settings(mut c, client_settings(b.client), settings)
+    let want = host_keys(c, s.os)
+    if want == s.held.want { return .None }
+    let next = s.grab(mut sh, want)
+    let .Some(i) = next.refused(s.held) else {
+        for n in 0..2 {
+            // Never undo an undo: the desktop could refuse both chords forever.
+            s.undo[n] = if s.undoing || want.keys[n] == s.held.want.keys[n] { .None } else { .Some(stored_hotkey(b.client, HOST_ACTIONS[n])) }
+        }
+        s.undoing = false
+        return .Some(next)
+    }
+    s.release(mut sh, next)
+    let kept = stored_hotkey(b.client, HOST_ACTIONS[i])
+    b.pending = .None
+    s.refusal = "${stored_hotkey(c, HOST_ACTIONS[i])} is taken by another app. ${kept_text(HOST_ACTIONS[i], kept)}"
+    b.error = s.refusal.clone()
+    .None
+}
+
+priv fn kept_text(action: planck.ui_app.HotkeyAction, chord: str) -> str {
+    "${action.label()} ${if chord.is_empty() { "stays unset" } else { "keeps $chord" }}."
+}
+
+/// Call after the save, which may have failed or stopped hosting.
+fn HostShortcuts.commit(mut s: HostShortcuts, mut sh: ui.Window, mut app: LiveApp, staged: Option<HostGrabs>) needs { ui.WindowHost } {
+    let .Some(next) = staged else { return }
+    if host_keys(app.backend.client, s.os) == next.want {
+        if app.ui.toast.message == s.refusal { app.ui.toast.visible = false }
+        let old = s.held
+        s.held = next
+        s.release(mut sh, old)
+    } else {
+        s.release(mut sh, next)
+    }
+}
+
+/// Takes the desktop's hotkey events. Hosting may have stopped since the press.
+fn HostShortcuts.handle(mut s: HostShortcuts, ev: ui.engine.HostEvent, mut app: LiveApp) -> bool {
+    if ev.kind != ui.engine.EV_HOTKEY { return false }
+    if ev.a < 0 { s.declined((0 - ev.a).to_u32(), mut app) }
+    if ev.a <= 0 || !app.backend.hosting.running || !app.ui.hosting.running { return true }
+    let id = ev.a.to_u32()
+    if id == s.held.ids[0] {
+        let _ = live_on(mut app, .ToggleHosting, ui.Cmds.new<planck.ui_app.Msg>())
+    } else if id == s.held.ids[1] {
+        let _ = live_on(mut app, .KickConnectedClient, ui.Cmds.new<planck.ui_app.Msg>())
+    }
+    true
+}
+
+/// The desktop or the user turned down a chord after it was saved. Saves the one from before the
+/// edit again. A chord nobody just edited stays as it is: the toolkit logged the refusal.
+fn HostShortcuts.declined(mut s: HostShortcuts, id: u32, mut app: LiveApp) {
+    for i in 0..2 {
+        if s.held.ids[i] != id { continue }
+        let .Some(chord) = s.undo[i].clone() else { return }
+        let action = HOST_ACTIONS[i]
+        let refused = stored_hotkey(app.backend.client, action)
+        let settings = client_settings(app.backend.client)
+        for n in 0..settings.hotkeys.len() {
+            if settings.hotkeys[n].0 == action { settings.hotkeys[n] = (action, chord.clone()) }
+        }
+        app.backend.pending = .SaveClient(move settings)
+        s.undoing = true
+        app.ui.toast = planck.ui_app.ToastState {
+            visible: true, is_error: true, message: "The desktop didn't allow $refused. ${kept_text(action, chord)}",
+        }
+        return
+    }
+}
