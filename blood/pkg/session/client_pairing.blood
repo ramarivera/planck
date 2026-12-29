@@ -52,23 +52,38 @@ pub fn saved_host_key(
 /// certificate. Recheck the latest file before updating any route addresses.
 fn remember_host(
     cfg: ClientConfig, remote: std.sys.SocketAddr, path: planck.ratectl.Path, name: str, fingerprint: [u8; 32],
-) needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
     let fp = planck.quic_mtls.fingerprint_hex(fingerprint)
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
-    let result = try planck.config.update_client_config(cfg.config_dir) { mut c =>
+    let result: Result<str, planck.config.ConfigError> = try {
+        let c = planck.config.load_client_config(cfg.config_dir)?
         let key = saved_host_key(c, cfg.host_key, cfg.remember_addr, remote, fp)?
-        if key != cfg.host_key { fail planck.config.ConfigError.InvalidPin { message: "Host pairing changed during connection" } }
+        // A manual PIN connection to a new address may identify an existing
+        // record only after the handshake. Keep its original key and settings.
+        if key != cfg.host_key && cfg.pin.is_empty() {
+            fail planck.config.ConfigError.InvalidPin { message: "Host pairing changed during connection" }
+        }
         let h = if c.pinned_hosts.contains(key) {
             c.check_pin(key, fp)?
         } else {
             if cfg.pin.is_empty() { fail planck.config.ConfigError.UnknownHost { host_id: key.clone() } }
             planck.config.PinnedHost { host_id: key.clone(), cert_fingerprint: fp.clone(), paired_at: now.clone() }
         }
+        if h.host_id != key {
+            fail planck.config.ConfigError.InvalidPin { message: "Invalid saved host identifier for $key" }
+        }
         if !name.is_empty() { h.name = name.clone() }
         h.last_addr = cfg.remember_addr.clone()
         if path is .LAN { h.last_lan_addr = remote.text() }
         if path is .TailscaleDirect || path is .TailscaleRelay { h.last_tailscale_addr = remote.text() }
-        c.pin(h)?
+        // Avoid a durable file replacement on the media start path when
+        // reconnecting to a host whose record is already current.
+        let current = c.pinned_hosts.get_view(key) is .Some(prev) && prev == h
+        if !current {
+            c.pin(h)?
+            planck.config.save_client_config(cfg.config_dir, c)?
+        }
+        key
     }
-    if result is .Err(e) { fail err_from_config(e) }
+    match result { .Ok(key) => key, .Err(e) => fail err_from_config(e) }
 }
