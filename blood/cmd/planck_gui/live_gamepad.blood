@@ -1,25 +1,79 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.gui_cli
 
-fn sync_gamepads(mut app: LiveApp, mut client: planck.session.Client) -> bool
-needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Native } {
-    let updated = false
-    if app.backend.pad_test.take() is .Some(id) {
-        if !client.test_rumble(id) {
-            app.ui.toast = planck.ui_app.ToastState {
-                visible: true, is_error: true, message: "Rumble is disabled or unavailable on this controller",
-            }
-        }
-        updated = true
+fn viewing_gamepads(app: LiveApp) -> bool {
+    app.ui.screen is .Settings && app.ui.settings_tab is .Gamepad
+}
+
+fn clear_pad_preview(mut app: LiveApp) -> bool {
+    if app.ui.gamepads.is_empty() && app.ui.pad_mapping.pad_id.is_empty() && app.backend.pad_test.is_none() {
+        return false
     }
-    if !(app.ui.screen is .Settings) || !(app.ui.settings_tab is .Gamepad) { return updated }
-    let now = planck.transport_core.mono_ns()
-    if now < app.backend.next_pad_preview_ns { return updated }
-    app.backend.next_pad_preview_ns = now + 33_000_000u64
+    app.backend.pad_test = .None
     app.ui.gamepads.clear()
     app.ui.gamepad_state = planck.ui_app.GamepadState {}
-    for (info, state) in client.gamepads() {
-        if app.ui.gamepads.is_empty() {
+    app.ui.pad_mapping = planck.ui_app.PadMappingEditor {}
+    true
+}
+
+// Settings can learn before connecting. Close its local capture on departure
+// so a live stream is always the only reader of its devices.
+fn close_preview(move slot: Option<planck.session.ClientPads>)
+needs { planck.gamepad.EvdevSys, planck.win_io.Native } {
+    match move slot {
+        .Some(pads) => pads.close()
+        .None => {}
+    }
+}
+
+fn preview_gamepads(
+    mut app: LiveApp, mut slot: Option<planck.session.ClientPads>, mut cfg: planck.session.GamepadClientSettings,
+) -> bool needs {
+    planck.gamepad.EvdevSys, planck.win_io.Native, planck.decode_vt.Native,
+    std.sys.Clock, std.sys.Fs, planck.transport_core.Native,
+} {
+    if !viewing_gamepads(app) || !app.ui.client_settings.gamepad.enabled {
+        close_preview(slot.take())
+        return clear_pad_preview(mut app)
+    }
+    if slot.is_none() || app.backend.pad_settings_changed {
+        cfg = planck.session.desktop_client_pads(app.backend.client.desktop ?? planck.config.DesktopPreferences {})
+        app.backend.pad_settings_changed = false
+    }
+    let pads = match slot.take() {
+        .Some(current) => move current
+        .None => planck.session.ClientPads.open(cfg.enabled)
+    }
+    let _ = pads.poll(cfg, planck.transport_core.mono_ns())
+    let changed = sync_gamepads(mut app, mut pads, cfg)
+    close_preview(std.mem.replace(mut slot, .Some(move pads)))
+    changed
+}
+
+fn sync_gamepads(
+    mut app: LiveApp, mut pads: planck.session.ClientPads, cfg: planck.session.GamepadClientSettings,
+) -> bool needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Native, std.sys.Fs } {
+    if !viewing_gamepads(app) || !cfg.enabled {
+        if pads.learning_active() { pads.cancel_gamepad_binding() }
+        return clear_pad_preview(mut app)
+    }
+    let now = planck.transport_core.mono_ns()
+    if now < app.backend.next_pad_preview_ns && app.ui.pad_mapping.pending.is_none() && app.backend.pad_test.is_none() {
+        return false
+    }
+    app.backend.next_pad_preview_ns = now + 33_000_000u64
+    if app.backend.pad_test.take() is .Some(id) && !pads.test_rumble(cfg, id) {
+        app.ui.toast = planck.ui_app.ToastState {
+            visible: true, is_error: true, message: "Rumble is disabled or unavailable on this controller",
+        }
+    }
+    app.ui.gamepads.clear()
+    app.ui.gamepad_state = planck.ui_app.GamepadState {}
+    let selected: Option<planck.gamepad.ControllerInfo> = .None
+    for (info, state) in pads.gamepads() {
+        let id = "${info.id}"
+        let chosen = app.ui.pad_mapping.pad_id == id && app.ui.pad_mapping.guid == info.guid
+        if app.ui.gamepads.is_empty() || chosen {
             app.ui.gamepad_state = planck.ui_app.GamepadState {
                 lx: state.lx.to_f32() / 32768.0, ly: -state.ly.to_f32() / 32768.0,
                 rx: state.rx.to_f32() / 32768.0, ry: -state.ry.to_f32() / 32768.0,
@@ -28,8 +82,123 @@ needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Nat
             }
         }
         app.ui.gamepads.push(planck.ui_app.GamepadInfo {
-            id: "${info.id}", name: info.name.clone(), slot: info.slot.to_i64(),
+            id, guid: info.guid.clone(), name: info.name.clone(), slot: info.slot.to_i64(),
         })
+        if chosen {
+            let custom = cfg.saved_mapping(info.guid)
+            let mapping = if custom is .Some(i) { cfg.mappings[i].clone() } else { pads.default_mapping(info) }
+            let target = app.ui.pad_mapping.target
+            app.ui.pad_mapping.binding = binding_description(mapping, target)
+            app.ui.pad_mapping.custom = custom.is_some()
+            app.ui.pad_mapping.active = state.input_active(target)
+            selected = .Some(info.clone())
+        }
     }
+    sync_mapping(mut app, mut pads, selected)
     true
+}
+
+fn binding_description(mapping: planck.gamepad.Mapping, index: u64) -> str {
+    let parts: Vec<str> = []
+    let full = mapping.bindings[index].format()
+    let source = mapping.bindings[index]
+    if source.kind is .Button {
+        parts.push("Button ${source.index} ($full)")
+    } else if !full.is_empty() { parts.push(move full) }
+    for i in 0u64..2u64 {
+        let half = mapping.halves[index][i].format()
+        if !half.is_empty() { parts.push(if i == 0u64 { "+ $half" } else { "- $half" }) }
+    }
+    if parts.is_empty() { "Unmapped" } else { std.text.join(parts, ", ") }
+}
+
+fn finish_mapping(mut app: LiveApp, error: str) {
+    let msg = planck.ui_app.Msg.PadMappingFinished { serial: app.ui.pad_mapping.serial, error: error.clone() }
+    let _ = live_on(mut app, move msg, ui.Cmds.new<planck.ui_app.Msg>())
+}
+
+fn sync_mapping(
+    mut app: LiveApp, mut pads: planck.session.ClientPads, selected: Option<planck.gamepad.ControllerInfo>,
+) needs { std.sys.Fs, planck.transport_core.Native } {
+    if !app.ui.pad_mapping.busy { return }
+    let pending = app.ui.take_pad_mapping()
+    if app.ui.pad_mapping.action is .CancelLearn {
+        pads.cancel_gamepad_binding()
+        finish_mapping(mut app, "")
+        return
+    }
+    let .Some(info) = selected else {
+        pads.cancel_gamepad_binding()
+        finish_mapping(mut app, "Controller disconnected.")
+        return
+    }
+    let binding: Option<planck.gamepad.Binding> = .None
+    if pending is .Some(request) {
+        if request.action is .Learn {
+            if !pads.map_gamepad_button(request.pad_id, request.target) {
+                finish_mapping(mut app, "Could not start learning on this controller.")
+            }
+            return
+        }
+    } else {
+        let .Some(result) = pads.take_gamepad_binding() else {
+            if !pads.learning_active() { finish_mapping(mut app, "Learning timed out. Try again.") }
+            return
+        }
+        if result.id != info.id || result.target.index() != app.ui.pad_mapping.target {
+            finish_mapping(mut app, "Controller changed. Try again.")
+            return
+        }
+        binding = .Some(result.binding)
+    }
+    let error = persist_mapping(mut app.backend, info, pads.default_mapping(info), app.ui.pad_mapping, binding)
+    if error.is_empty() {
+        app.ui.client_settings.gamepad = client_settings(app.backend.client).gamepad
+        app.backend.pad_settings_changed = true
+        app.backend.next_pad_preview_ns = 0u64
+    }
+    finish_mapping(mut app, error)
+}
+
+// Edit the latest database from disk. A second window may have saved a
+// different binding or a different model since this viewer was opened.
+fn persist_mapping(
+    mut b: LiveBackend, info: planck.gamepad.ControllerInfo, fallback: planck.gamepad.Mapping,
+    editor: planck.ui_app.PadMappingEditor, binding: Option<planck.gamepad.Binding>,
+) -> str needs { std.sys.Fs } {
+    let error = b.edit_client() { mut cfg =>
+        let desktop = cfg.desktop.take() ?? planck.config.DesktopPreferences {}
+        let db = desktop.sdl_mapping
+        let changed = try {
+            if editor.action is .Reset {
+                planck.session.reset_gamepad_mapping(db, info.guid)?
+            } else if editor.action is .ImportSDL {
+                planck.session.import_gamepad_mapping(db, info, editor.draft)?
+            } else {
+                let profile = planck.session.desktop_client_pads(desktop)
+                let m = if profile.saved_mapping(info.guid) is .Some(i) {
+                    profile.mappings[i].clone()
+                } else { fallback.clone() }
+                let target = planck.gamepad.parse_input(planck.ui_app.PAD_MAPPING_TARGETS[editor.target])?
+                if binding is .Some(value) {
+                    m.map_input(target, value)
+                    planck.session.save_gamepad_mapping(db, info, move m)?
+                } else {
+                    planck.session.unmap_gamepad_input(db, info, move m, target)?
+                }
+            }
+        }
+        match move changed {
+            .Ok(saved) => desktop.sdl_mapping = move saved
+            .Err(.BadMapping { msg }) => return .Some(move msg)
+            .Err(_) => return .Some("Could not save this controller mapping.")
+        }
+        cfg.desktop = .Some(move desktop)
+        .None
+    }
+    if error is .Some(message) {
+        b.error = ""
+        return message.clone()
+    }
+    ""
 }
