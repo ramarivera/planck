@@ -1,11 +1,14 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 
 /// Monotonic nanosecond pacing clock and hybrid sleep+spin waiter.
-/// Matches Planck Go `pkg/transport/clock.go` (`spinThreshold = 200 µs`).
 namespace planck.transport_core
 
-/// Threshold below which `sleep_until_mono` spins instead of invoking an OS timer sleep (`200 µs`).
+/// Default final spin window, retained for non-Linux targets.
 pub const SPIN_THRESHOLD_NS: u64 = 200_000u64
+
+/// Linux uses a shorter spin window to limit active waiting while retaining
+/// a guard for timer slack and wake-up latency.
+priv const LINUX_SPIN_THRESHOLD_NS: u64 = 50_000u64
 
 /// Returns a monotonic timestamp in nanoseconds with zero heap allocations.
 @inline
@@ -13,19 +16,30 @@ pub fn mono_ns() -> u64 {
     std.perf.now_ns()
 }
 
-/// Sleeps until `mono_ns() >= deadline_ns`, yielding to the OS scheduler while more than
-/// `SPIN_THRESHOLD_NS` (200 µs) remains and spinning for the final window to hit microsecond
-/// pacing deadlines without oversleeping.
+/// Returns the coarse sleep interval. Zero means the deadline has passed
+/// or the remaining interval is within the final spin window.
+@inline
+priv fn pacing_sleep_ns(now_ns: u64, deadline_ns: u64, spin_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { return 0u64 }
+    let rem = deadline_ns - now_ns
+    if rem <= spin_ns { return 0u64 }
+    rem - spin_ns
+}
+
+/// Sleeps until `mono_ns() >= deadline_ns`. Recheck the original monotonic
+/// deadline after every sleep, including an early or interrupted wake.
 pub fn sleep_until_mono(deadline_ns: u64) needs { std.sys.Clock } {
+    let spin_ns = if std.os.target() is .Linux {
+        LINUX_SPIN_THRESHOLD_NS
+    } else {
+        SPIN_THRESHOLD_NS
+    }
     loop {
         let now = mono_ns()
         if now >= deadline_ns { return }
-        let rem = deadline_ns - now
-        if rem > SPIN_THRESHOLD_NS {
-            std.sys.Clock.sleep(std.time.nanos(rem - SPIN_THRESHOLD_NS))
-        } else {
-            break
-        }
+        let sleep_ns = pacing_sleep_ns(now, deadline_ns, spin_ns)
+        if sleep_ns == 0u64 { break }
+        std.sys.Clock.sleep(std.time.nanos(sleep_ns))
     }
     while mono_ns() < deadline_ns {}
 }
