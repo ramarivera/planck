@@ -10,7 +10,7 @@
 static HWND gui = (HWND)1, front = (HWND)1;
 void *ui_win_hwnd_for_host(uint64_t host) { return host == 9 ? gui : NULL; }
 static RECT desktop = {-1920, 0, 1920, 1080};
-static RECT current, client = {0, 0, 1200, 900};
+static RECT simulated_clip, simulated_client = {0, 0, 1200, 900};
 static LONG origin = -1500;
 static DWORD flags;
 static int writes, hooks, fail_write, fail_map, clears;
@@ -27,7 +27,7 @@ static BOOL put(const RECT *r) {
     if (fail_write) return FALSE;
     writes++;
     if (!r) clears++;
-    current = r ? *r : desktop;
+    simulated_clip = r ? *r : desktop;
     return TRUE;
 }
 
@@ -51,11 +51,11 @@ static int map_points(POINT *p) {
 #define IsIconic(h) FALSE
 #define GetClassNameW(h, n, s) lstrcpyW(n, L"BloodUiWindowClass")
 #define GetGUIThreadInfo(t, i) ((i)->flags = flags, TRUE)
-#define GetClientRect(h, r) (*(r) = client, TRUE)
+#define GetClientRect(h, r) (*(r) = simulated_client, TRUE)
 #define MapWindowPoints(h, d, p, n) map_points(p)
 #define GetSystemMetrics(m) ((m) == SM_XVIRTUALSCREEN ? -1920 : \
     (m) == SM_YVIRTUALSCREEN ? 0 : (m) == SM_CXVIRTUALSCREEN ? 3840 : 1080)
-#define GetClipCursor(r) (*(r) = current, TRUE)
+#define GetClipCursor(r) (*(r) = simulated_clip, TRUE)
 #define ClipCursor(r) put(r)
 #define SetWindowSubclass(h, f, i, d) (++hooks == 1)
 #define RemoveWindowSubclass(h, f, i) ((void)--hooks)
@@ -71,13 +71,13 @@ static int tick(int on) {
 int main(void) {
     RECT prior = {-1100, 0, -100, 900};
     RECT expected = {-1100, 75, -450, 825};
-    current = prior;
-    assert(tick(1) == 1 && EqualRect(&current, &expected));
+    simulated_clip = prior;
+    assert(tick(1) == 1 && EqualRect(&simulated_clip, &expected));
     assert(tick(1) == 1 && writes == 1);
-    client.right = 1000;
-    assert(tick(1) == 1 && current.right == -625);
+    simulated_client.right = 1000;
+    assert(tick(1) == 1 && simulated_clip.right == -625);
     confine_proc(gui, WM_KILLFOCUS, 0, 0, 4, 0);
-    assert(EqualRect(&current, &prior) && clears == 0);
+    assert(EqualRect(&simulated_clip, &prior) && clears == 0);
     front = NULL;
     assert(tick(1) == 0 && hooks == 0);
     front = gui;
@@ -85,12 +85,12 @@ int main(void) {
     assert(tick(1) == 0);
     flags = 0;
     assert(tick(1) == 1);
-    current = desktop;
+    simulated_clip = desktop;
     assert(tick(1) == 0 && writes == 4);
     assert(tick(0) == 0 && hooks == 0);
 
     origin = 0;
-    assert(tick(1) == 1 && current.left == 125);
+    assert(tick(1) == 1 && simulated_clip.left == 125);
     fail_write = 1;
     assert(tick(0) == -1 && hooks == 1);
     fail_write = 0;
