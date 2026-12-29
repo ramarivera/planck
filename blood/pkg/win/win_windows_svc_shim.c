@@ -30,7 +30,6 @@ static struct {
     HANDLE ready, stop, session, finished, dispatcher;
     volatile LONG connected;
     DWORD dispatch_error;
-    DWORD exit_code;
 } g_svc;
 
 static wchar_t *widen(const uint8_t *s, size_t len) {
@@ -99,7 +98,7 @@ static void WINAPI service_main(DWORD argc, LPWSTR *argv) {
     InterlockedExchange(&g_svc.connected, 1);
     SetEvent(g_svc.ready);
     WaitForSingleObject(g_svc.finished, INFINITE);
-    report(SERVICE_STOPPED, g_svc.exit_code, 0);
+    report(SERVICE_STOPPED, 0, 0);
 }
 
 static DWORD WINAPI dispatch(LPVOID arg) {
@@ -136,7 +135,10 @@ int32_t planck_win_svc_begin(const uint8_t *name, size_t name_len, uint32_t *win
 
 void planck_win_svc_end(uint32_t exit_code) {
     if (!InterlockedExchange(&g_svc.connected, 0)) return;
-    g_svc.exit_code = exit_code;
+    // Windows restarts a service that ends without reporting that it stopped.
+    // After an orderly stop with an exit code it would need to be told to, and
+    // not every installer does. The caller now ends the process.
+    if (exit_code != 0) return;
     SetEvent(g_svc.finished);
     WaitForSingleObject(g_svc.dispatcher, 5000);
 }
