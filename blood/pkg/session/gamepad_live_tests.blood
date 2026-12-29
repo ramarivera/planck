@@ -1,0 +1,254 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+// Replace only the kernel boundary. Both ends run their real device drivers,
+// packet codecs, session handlers and encrypted transport on localhost.
+@derive(Copy)
+priv struct PadFixture {
+    pressed: bool = false,
+    axis: bool = false,
+    released: bool = false,
+    uploaded: bool = false,
+    motors: bool = false,
+    played: bool = false,
+    stopped: bool = false,
+    destroyed: bool = false,
+    closed: u64 = 0u64,
+}
+
+priv fn fixture_bit(mut buf: [u8], code: u16) {
+    buf[code.to_u64() / 8u64] |= 1u8 << (code % 8u16).to_u8()
+}
+
+priv fn release_fixture(move fixture: std.sync.Shared<std.sync.Mutex<PadFixture>>) {
+    std.sync.Shared.release_mutex(move fixture)
+}
+
+priv layer MemoryPads(move shared: std.sync.Shared<std.sync.Mutex<PadFixture>>): planck.gamepad.EvdevSys {
+    defer release_fixture(move shared)
+
+    fn open(path: [u8], _mode: i32, _nonblock: i32, mut fd: i32) -> i32 {
+        fd = if path.eq(b"/dev/uinput") { 41i32 } else { 42i32 }
+        0i32
+    }
+    fn close(_fd: i32) -> i32 {
+        shared.with_mutex { mut st => st.closed += 1u64 }
+        0i32
+    }
+    fn read(fd: i32, mut buf: [u8], mut n: u64) -> i32 {
+        n = 0u64
+        if fd != 41i32 || buf.len() < 48u64 { return planck.gamepad.ERRNO_AGAIN }
+        let trigger = shared.with_mutex { mut st =>
+            if st.uploaded || !st.pressed { return false }
+            st.uploaded = true
+            true
+        }
+        if !trigger { return planck.gamepad.ERRNO_AGAIN }
+        planck.gamepad.EvdevEvent {
+            kind: planck.gamepad.EV_UINPUT, code: planck.gamepad.UI_FF_UPLOAD, value: 7i32,
+        }.put_at(mut buf, 0u64)
+        planck.gamepad.EvdevEvent {
+            kind: planck.gamepad.EV_FF, code: 2u16, value: 1i32,
+        }.put_at(mut buf, 24u64)
+        n = 48u64
+        0i32
+    }
+    fn write(fd: i32, buf: [u8], mut n: u64) -> i32 {
+        shared.with_mutex { mut st =>
+            for i in 0u64..(buf.len() / 24u64) {
+                let ev = planck.gamepad.EvdevEvent.parse(buf[i * 24u64..(i + 1u64) * 24u64])
+                if fd == 41i32 && ev.kind == planck.gamepad.EV_KEY && ev.code == planck.gamepad.BTN_SOUTH {
+                    if ev.value == 1i32 { st.pressed = true }
+                    if ev.value == 0i32 && st.pressed { st.released = true }
+                }
+                if fd == 41i32 && ev.kind == planck.gamepad.EV_ABS && ev.code == planck.gamepad.ABS_X && ev.value == 32767i32 {
+                    st.axis = true
+                }
+                if fd == 42i32 && ev.kind == planck.gamepad.EV_FF && ev.code == 2u16 {
+                    if ev.value == 1i32 { st.played = true }
+                    if ev.value == 0i32 && st.played { st.stopped = true }
+                }
+            }
+        }
+        n = buf.len()
+        0i32
+    }
+    fn ioctl_int(fd: i32, req: u64, _arg: u64) -> i32 {
+        if fd == 41i32 && req == planck.gamepad.ui_dev_destroy() {
+            shared.with_mutex { mut st => st.destroyed = true }
+        }
+        0i32
+    }
+    fn ioctl_buf(fd: i32, req: u64, mut buf: [u8]) -> i32 {
+        if fd == 41i32 && req == planck.gamepad.ui_begin_ff_upload() && buf.len() >= 104u64 {
+            std.bytes.store_u16_le_slice(mut buf, 8u64, planck.gamepad.FF_RUMBLE)
+            std.bytes.store_u16_le_slice(mut buf, 10u64, 2u16)
+            std.bytes.store_u16_le_slice(mut buf, 18u64, 125u16)
+            std.bytes.store_u16_le_slice(mut buf, 24u64, 0xC0C0u16)
+            std.bytes.store_u16_le_slice(mut buf, 26u64, 0x2525u16)
+        } else if fd == 41i32 && req == planck.gamepad.ui_begin_ff_erase() && buf.len() >= 12u64 {
+            std.bytes.store_u32_le_slice(mut buf, 8u64, 2u32)
+        } else if req == planck.gamepad.eviocgbit(0u32, 4u32) {
+            fixture_bit(mut buf, planck.gamepad.EV_KEY)
+            fixture_bit(mut buf, planck.gamepad.EV_ABS)
+            fixture_bit(mut buf, planck.gamepad.EV_FF)
+        } else if req == planck.gamepad.eviocgbit(1u32, 96u32) || req == planck.gamepad.eviocgkey(96u32) {
+            fixture_bit(mut buf, planck.gamepad.BTN_SOUTH)
+        } else if req == planck.gamepad.eviocgbit(3u32, 8u32) {
+            fixture_bit(mut buf, planck.gamepad.ABS_X)
+            fixture_bit(mut buf, planck.gamepad.ABS_Y)
+        } else if req == planck.gamepad.eviocgbit(21u32, 16u32) {
+            fixture_bit(mut buf, planck.gamepad.FF_RUMBLE)
+        } else if (req == planck.gamepad.eviocgabs(0u32) || req == planck.gamepad.eviocgabs(1u32)) && buf.len() >= 24u64 {
+            std.bytes.store_u32_le_slice(mut buf, 4u64, 0xFFFF8000u32)
+            std.bytes.store_u32_le_slice(mut buf, 8u64, 32767u32)
+            if req == planck.gamepad.eviocgabs(0u32) {
+                std.bytes.store_u32_le_slice(mut buf, 0u64, 32767u32)
+            }
+        } else if fd == 42i32 && req == planck.gamepad.eviocsff() && buf.len() >= 48u64 {
+            let correct = std.bytes.load_u16_le(buf, 16u64) == 0xC0C0u16 && std.bytes.load_u16_le(buf, 18u64) == 0x2525u16
+            shared.with_mutex { mut st => st.motors = correct }
+            std.bytes.store_u16_le_slice(mut buf, 2u64, 2u16)
+        }
+        0i32
+    }
+    fn poll_read(_fd: i32, _timeout_ms: i32, mut ready: i32) -> i32 {
+        ready = 0i32
+        0i32
+    }
+}
+
+test "gamepad policy and reordered snapshots are isolated from keyboard input" {
+    let host = HostConfig {}
+    assert !host.permits_gamepads(.None, true)
+    host.inject_input = true
+    assert host.permits_gamepads(.None, true) && !host.permits_gamepads(.Network, true)
+    host.allow_all = true
+    assert !host.permits_gamepads(.None, false)
+    host.gamepad.allow = false
+    assert !host.permits_gamepads(.None, true)
+    let opts = ClientConfig {}
+    assert !opts.permits_gamepads()
+    opts.host_policy = planck.quic_mtls.HostPolicy.pinned([42u8; 32])
+    assert opts.permits_gamepads()
+    opts.calibrate = .Network
+    assert !opts.permits_gamepads()
+    let h = HostSessionEvents.new(false, "", GamepadHostSettings { allow: false }, "")
+    let input = planck.wire.Input { kind: .Gamepad, pad: 0u8, seq: 2u32 }
+    planck.transport.SessionHandler.on_input(mut h, input)
+    assert h.gamepads.pending.is_empty() && h.input_events == 0u64
+    h.gamepads.settings = desktop_host_pads(planck.config.DesktopPreferences { allow_guest_pads: false, virtual_type: "ds4" })
+    assert h.gamepads.settings.pad_type is .Ds4
+    input.pad = 1u8
+    planck.transport.SessionHandler.on_input(mut h, input)
+    assert h.gamepads.pending.is_empty()
+    input.pad = 0u8
+    planck.transport.SessionHandler.on_input(mut h, input)
+    input.seq = 1u32
+    input.buttons = planck.gamepad.BUTTON_A
+    planck.transport.SessionHandler.on_input(mut h, input)
+    assert h.gamepads.pending.len() == 1u64 && h.gamepads.pending[0].buttons == 0u32
+    let cfg = desktop_client_pads(planck.config.DesktopPreferences { gamepad_enabled: false, rumble: false, invert_y: true })
+    assert !cfg.enabled && cfg.calibration.rumble_off && cfg.calibration.invert_right_y && !cfg.calibration.invert_left_y
+    let c = ClientSessionEvents.new()
+    planck.transport.SessionHandler.on_rumble(mut c, planck.wire.Rumble { pad: 2u8, seq: 7u32 })
+    planck.transport.SessionHandler.on_rumble(mut c, planck.wire.Rumble { pad: 1u8, seq: 8u32 })
+    assert c.gamepads.pending_rumble[1] && c.gamepads.pending_rumble[2]
+    assert !c.gamepads.accept_rumble(planck.wire.Rumble { pad: 2u8, seq: 7u32 })
+}
+
+test "gamepad authenticated evdev to uinput and back through two live sessions" {
+    let fixture = std.sync.Shared.new_mutex(PadFixture {})
+    defer std.sync.Shared.release_mutex(move fixture)
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.win_io.Native, MemoryPads(move fixture.share()),
+    } {
+        let dir = std.r#test.TempDir.with_prefix("planck-pad-")?
+        defer { let _ = try dir.close() }
+        std.sys.write_text(std.path.join(dir.path(), "event0"), "")?
+        let host_id = planck.quic_mtls.Identity.generate("pad-host")?
+        let client_id = planck.quic_mtls.Identity.generate("pad-client")?
+        let host_fp = host_id.fingerprint()
+        let client_fp = client_id.fingerprint()
+        let port = std.sync.Channel.new<u64>(1u64)
+        defer port.release()
+        let result: Result<bool, planck.transport.Error> = scope {
+            let server = fork {
+                let tx = port.sink()
+                defer tx.release()
+                let config = planck.transport.ServerConfig {
+                    identity: host_id.clone(), name: "pad-host", trusted_fingerprints: [client_fp],
+                }
+                let res: Result<bool, planck.transport.Error> = try {
+                    let listener = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), config) catch {
+                        e => { let _ = tx.send(std.u64.MAX); fail move e }
+                    }
+                    defer listener.close()
+                    let _ = tx.send(listener.local_addr().port().to_u64())
+                    let sess = listener.accept(5_000u64)?
+                    defer sess.close(.Normal, "host done")
+                    let ev = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+                    let dev = HostPadDevices.new()
+                    dev.is_windows = false
+                    defer dev.close(mut ev)
+                    let end = planck.transport_core.mono_ns() + 5_000_000_000u64
+                    while planck.transport_core.mono_ns() < end && !ev.peer_closed {
+                        let _ = sess.pump(mut ev, 5u64)?
+                        dev.flush(mut ev, mut sess)
+                        if ev.input_events >= 2u64 { break }
+                    }
+                    ev.gamepads.slots()[0] == 0i32 && ev.input_errors == 0u64
+                }
+                res
+            }
+            errdefer { let _ = server.join_ok() }
+            let n = port.recv()?
+            assert n != std.u64.MAX
+            let client = planck.transport.dial(std.sys.SocketAddr.localhost(n.to_u16()), planck.transport.ClientConfig {
+                identity: client_id.clone(), name: "pad-client", host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                session_config: planck.wire.SessionConfig { width: 1280u16, height: 720u16, fps: 60u16, bitrate_kbps: 8000u32, slices: 1u8 },
+            })?
+            defer client.close(.Normal, "client done")
+            let ev = ClientSessionEvents.new()
+            let pads = ClientPads { windows: .None, linux: .Some(planck.gamepad.EvdevCapture.open_dir(dir.path())) }
+            defer pads.close()
+            let cfg = desktop_client_pads(planck.config.DesktopPreferences {})
+            let now = planck.transport_core.mono_ns()
+            assert pads.pump(cfg, mut ev.gamepads, mut client, now)? == 1u64
+            while ev.last_rumble.is_none() && planck.transport_core.mono_ns() < now + 4_000_000_000u64 {
+                let _ = client.pump(mut ev, 5u64)?
+            }
+            assert ev.last_rumble is .Some(r) && r.pad == 0u8 && r.low == 0xC0C0u16 && r.high == 0x2525u16 && r.duration_ms == 125u16
+            let _ = pads.pump(cfg, mut ev.gamepads, mut client, now + 5_000_000u64)?
+            cfg.enabled = false
+            let old = std.mem.replace(mut pads, ClientPads { windows: .None })
+            old.close()
+            assert pads.pump(cfg, mut ev.gamepads, mut client, now + 10_000_000u64)? == 1u64
+            server.join_ok()
+        }
+        assert result?
+        fixture.with_mutex { mut st =>
+            assert st.pressed && st.axis && st.released
+            assert st.uploaded && st.motors && st.played && st.stopped
+            assert st.destroyed && st.closed == 2u64
+        }
+        std.sys.Stdio.eprintln("gamepad mTLS loopback: A down, LX=32767, motors=192/37, disable neutral, motor stop, virtual unplug, both devices closed")
+    }
+}
+
+test "gamepad force feedback erase stops only the current effect" {
+    let fixture = std.sync.Shared.new_mutex(PadFixture {})
+    provide { MemoryPads(move fixture) } {
+        let ff = planck.gamepad.UinputFFState.new()
+        ff.effects.insert(1i16, planck.gamepad.UinputFFRumble { strong: 1u16 })
+        ff.effects.insert(2i16, planck.gamepad.UinputFFRumble { weak: 17u16, duration_ms: 100u16 })
+        let play = planck.gamepad.EvdevEvent { kind: planck.gamepad.EV_FF, code: 2u16, value: 3i32 }
+        assert ff.handle_event(41i32, play) is .Some(r) && r.duration_ms == 300u16
+        let stop = planck.gamepad.EvdevEvent { kind: planck.gamepad.EV_FF, code: 1u16, value: 0i32 }
+        assert ff.handle_event(41i32, stop).is_none()
+        let erase = planck.gamepad.EvdevEvent { kind: planck.gamepad.EV_UINPUT, code: planck.gamepad.UI_FF_ERASE }
+        assert ff.handle_event(41i32, erase) == .Some(planck.gamepad.UinputFFRumble {})
+        assert ff.handle_event(41i32, play).is_none()
+    }
+}

@@ -118,7 +118,8 @@ int32_t planck_evdev_ioctl_int(int32_t fd, uint64_t req, uint64_t arg) {
 int32_t planck_evdev_ioctl_buf(int32_t fd, uint64_t req, uint8_t *buf, size_t len) {
     void *ptr = (len == 0) ? NULL : (void *)buf;
     for (;;) {
-        if (ioctl((int)fd, (unsigned long)req, ptr) == 0) {
+        /* EVIOCGNAME, EVIOCGBIT and EVIOCGKEY return byte counts. */
+        if (ioctl((int)fd, (unsigned long)req, ptr) >= 0) {
             return 0;
         }
         int err = errno;

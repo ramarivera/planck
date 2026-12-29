@@ -104,10 +104,19 @@ int32_t planck_winio_vigem_is_installed(uint32_t *installed_out) {
     return PLANCK_WIN_OK;
 }
 
+/* Notification IOCTLs must stay armed while the session pumps video. Both
+ * buffers and the OVERLAPPED must live until completion or cancellation. */
+typedef struct vigem_notification {
+    OVERLAPPED ov;
+    uint8_t buf[16];
+    BOOL pending;
+} vigem_notification;
+
 typedef struct vigem_bus_ctx {
     HANDLE h;
     HANDLE ev;
     CRITICAL_SECTION cs;
+    vigem_notification notifications[VIGEM_MAX_SER + 1];
 } vigem_bus_ctx;
 
 static DWORD vigem_ioctl_sync(vigem_bus_ctx *b, DWORD code, const void *in, DWORD in_len, void *out, DWORD out_len) {
@@ -290,6 +299,55 @@ int32_t planck_winio_vigem_submit_raw(
     return PLANCK_WIN_OK;
 }
 
+static void vigem_stop_notification(vigem_bus_ctx *b, uint32_t serial) {
+    vigem_notification *req = &b->notifications[serial];
+    if (req->pending) {
+        DWORD n;
+        (void)CancelIoEx(b->h, &req->ov);
+        (void)GetOverlappedResult(b->h, &req->ov, &n, TRUE);
+    }
+    if (req->ov.hEvent) CloseHandle(req->ov.hEvent);
+    memset(req, 0, sizeof(*req));
+}
+
+static DWORD vigem_next_notification(vigem_bus_ctx *b, uint32_t serial, BOOL ds4,
+                                     DWORD timeout_ms, uint8_t *buf) {
+    vigem_notification *req = &b->notifications[serial];
+    DWORD n = 0;
+    if (!req->pending) {
+        HANDLE ev = req->ov.hEvent;
+        if (!ev) ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!ev) return GetLastError();
+        memset(&req->ov, 0, sizeof(req->ov));
+        req->ov.hEvent = ev;
+        ResetEvent(ev);
+        memset(req->buf, 0, sizeof(req->buf));
+        DWORD sz = ds4 ? 16u : 12u;
+        DWORD code = ds4 ? VIGEM_IOCTL_DS4_NOTIFY : VIGEM_IOCTL_XUSB_NOTIFY;
+        memcpy(req->buf, &sz, 4u);
+        memcpy(req->buf + 4, &serial, 4u);
+        if (!DeviceIoControl(b->h, code, req->buf, sz, req->buf, sz, &n, &req->ov)) {
+            DWORD rc = GetLastError();
+            if (rc != ERROR_IO_PENDING) return rc;
+            req->pending = TRUE;
+        }
+    }
+    if (req->pending) {
+        DWORD w = WaitForSingleObject(req->ov.hEvent, timeout_ms);
+        if (w == WAIT_TIMEOUT) return ERROR_IO_INCOMPLETE;
+        if (w == WAIT_FAILED) return GetLastError();
+        if (!GetOverlappedResult(b->h, &req->ov, &n, FALSE)) {
+            DWORD rc = GetLastError();
+            req->pending = rc == ERROR_IO_INCOMPLETE;
+            return rc;
+        }
+        req->pending = FALSE;
+    }
+    if (n < 10u) return ERROR_INVALID_DATA;
+    memcpy(buf, req->buf, 10u);
+    return ERROR_SUCCESS;
+}
+
 int32_t planck_winio_vigem_poll_rumble(
     void *bus_ctx, uint32_t serial, uint32_t is_ds4,
     uint8_t *large_out, uint8_t *small_out, uint32_t *has_event_out,
@@ -306,48 +364,17 @@ int32_t planck_winio_vigem_poll_rumble(
     if (win32_err_out) {
         *win32_err_out = 0;
     }
-    if (!bus_ctx || serial == 0) {
+    if (!bus_ctx || serial == 0 || serial > VIGEM_MAX_SER) {
         return PLANCK_WIN_ERR_INVALID;
     }
     vigem_bus_ctx *b = (vigem_bus_ctx *)bus_ctx;
-    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!ev) {
-        return PLANCK_WIN_ERR_WIN32;
-    }
-    OVERLAPPED ov;
-    memset(&ov, 0, sizeof(ov));
-    ov.hEvent = ev;
-    uint8_t buf[16];
-    memset(buf, 0, sizeof(buf));
-    DWORD sz = is_ds4 ? 16u : 12u;
-    DWORD code = is_ds4 ? VIGEM_IOCTL_DS4_NOTIFY : VIGEM_IOCTL_XUSB_NOTIFY;
-    memcpy(buf, &sz, 4u);
-    memcpy(buf + 4, &serial, 4u);
-    DWORD n = 0;
-    BOOL ok = DeviceIoControl(b->h, code, buf, sz, buf, sz, &n, &ov);
-    DWORD rc = ERROR_SUCCESS;
-    if (!ok) {
-        DWORD e = GetLastError();
-        if (e != ERROR_IO_PENDING) {
-            rc = e;
-        } else {
-            DWORD w = WaitForSingleObject(ev, timeout_ms);
-            if (w == WAIT_TIMEOUT) {
-                (void)CancelIoEx(b->h, &ov);
-                (void)GetOverlappedResult(b->h, &ov, &n, TRUE);
-                CloseHandle(ev);
-                return PLANCK_WIN_OK;
-            }
-            if (!GetOverlappedResult(b->h, &ov, &n, TRUE)) {
-                rc = GetLastError();
-            }
-        }
-    }
-    CloseHandle(ev);
+    uint8_t buf[10];
+    EnterCriticalSection(&b->cs);
+    DWORD rc = vigem_next_notification(b, serial, is_ds4 != 0u, timeout_ms, buf);
+    LeaveCriticalSection(&b->cs);
+    if (rc == ERROR_IO_INCOMPLETE) return PLANCK_WIN_OK;
     if (rc != ERROR_SUCCESS) {
-        if (win32_err_out) {
-            *win32_err_out = rc;
-        }
+        if (win32_err_out) *win32_err_out = rc;
         vg_write_err(err_ptr, err_len, "ViGEmBus notification", rc);
         return PLANCK_WIN_ERR_WIN32;
     }
@@ -377,12 +404,13 @@ int32_t planck_winio_vigem_unplug(
     if (win32_err_out) {
         *win32_err_out = 0;
     }
-    if (!bus_ctx || serial == 0) {
+    if (!bus_ctx || serial == 0 || serial > VIGEM_MAX_SER) {
         return PLANCK_WIN_ERR_INVALID;
     }
     vigem_bus_ctx *b = (vigem_bus_ctx *)bus_ctx;
     vigem_serial_req req = {8u, serial};
     EnterCriticalSection(&b->cs);
+    vigem_stop_notification(b, serial);
     DWORD rc = vigem_ioctl_sync(b, VIGEM_IOCTL_UNPLUG, &req, 8u, NULL, 0u);
     LeaveCriticalSection(&b->cs);
     if (rc != ERROR_SUCCESS) {
@@ -400,6 +428,7 @@ void planck_winio_vigem_close(void *bus_ctx) {
         return;
     }
     vigem_bus_ctx *b = (vigem_bus_ctx *)bus_ctx;
+    for (uint32_t i = 1; i <= VIGEM_MAX_SER; ++i) vigem_stop_notification(b, i);
     if (b->ev) {
         CloseHandle(b->ev);
     }
