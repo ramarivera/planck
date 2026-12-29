@@ -126,12 +126,12 @@ void *planck_darwin_audio_tap_open(
             memset(&asbd, 0, sizeof(asbd));
             UInt32 asbd_size = sizeof(asbd);
             st = AudioObjectGetPropertyData(tap_id, &fmt_addr, 0, NULL, &asbd_size, &asbd);
-            if (st != noErr || asbd.mFormatID != kAudioFormatLinearPCM ||
+            if (st != noErr || asbd.mSampleRate != 48000.0 || asbd.mFormatID != kAudioFormatLinearPCM ||
                 (asbd.mFormatFlags & kAudioFormatFlagIsFloat) == 0 ||
                 asbd.mBitsPerChannel != 32) {
                 AudioHardwareDestroyProcessTap(tap_id);
                 if (err_code_out) *err_code_out = PLANCK_DARWIN_ERR_FORMAT;
-                set_err(err_ptr, err_len, "process tap format is not 32-bit float LPCM");
+                set_err(err_ptr, err_len, "process tap requires 48 kHz 32-bit float LPCM");
                 return NULL;
             }
 
@@ -264,7 +264,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
     const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
-    if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM ||
+    if (!asbd || asbd->mSampleRate != 48000.0 || asbd->mFormatID != kAudioFormatLinearPCM ||
         (asbd->mFormatFlags & kAudioFormatFlagIsFloat) == 0 ||
         asbd->mBitsPerChannel != 32) {
         atomic_fetch_add(&self->rejected, 1);
