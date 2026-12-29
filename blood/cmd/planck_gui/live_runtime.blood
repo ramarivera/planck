@@ -22,6 +22,7 @@ struct CalibrationJob {
 }
 
 enum WorkerEvent {
+    Discovered(DiscoveryResult)
     PadStatus(planck.gamepad.PadDriverStatus)
     Hosting { revision: u64, state: planck.ui_app.HostingState }
     Progress { revision: u64, snapshot: CalibrationProgress }
@@ -65,6 +66,11 @@ fn schedule_calibration(mut app: LiveApp, jobs: std.sync.Channel<CalibrationJob>
 
 fn apply_event(mut app: LiveApp, move ev: WorkerEvent) needs { std.sys.Fs } {
     match move ev {
+        .Discovered(result) => {
+            let b = std.mem.replace(mut app.backend, LiveBackend {})
+            b.finish_discovery(mut app.ui, move result)
+            app.backend = move b
+        }
         .PadStatus(status) => {
             app.ui.virtual_pad = planck.ui_app.VirtualPadStatus {
                 available: status.installed, driver: status.driver_name.clone(),
@@ -168,6 +174,15 @@ fn run_live_window(
     let audio_replies = std.sync.Channel.new<AudioReply>(1u64)
     defer audio_jobs.release()
     defer audio_replies.release()
+    let discoveries = std.sync.Channel.new<DiscoveryJob>(1u64)
+    let cancel = std.tasks.CancelSource.new()
+    defer discoveries.release()
+    defer std.tasks.CancelSource.close(move cancel)
+    let hardware = HardwareCache {}
+    let hardware_jobs = std.sync.Channel.new<u8>(1u64)
+    let hardware_results = std.sync.Channel.new<HardwareSnapshot>(1u64)
+    defer hardware_jobs.release()
+    defer hardware_results.release()
     let hosts = std.sync.Channel.unbounded<HostJob>()
     let calibrations = std.sync.Channel.unbounded<CalibrationJob>()
     let events = std.sync.Channel.unbounded<WorkerEvent>()
@@ -179,9 +194,15 @@ fn run_live_window(
     let cgen = std.sync.Atomic.new(0u64)
     let env = std.sys.Env.snapshot()
     app.backend.worker_attached = true
-    let _ = live_on(mut app, .RefreshHosts, ui.Cmds.new<planck.ui_app.Msg>())
-    app.run_pending()
+    // LiveBackend.open already loaded settings and saved hosts.
+    app.backend.discovery.request()
     files.with_worker() { clipboard.with_worker() { scope {
+        let discovering = fork { discovery_worker(discoveries, events, cancel) }
+        let enumerating_hardware = fork {
+            provide { std.sys.Env.Fixed(env.clone()) } {
+                hardware_worker(hardware_jobs, hardware_results, cancel)
+            }
+        }
         let probing = fork {
             while (try probes.recv()) is .Ok(_) {
                 let _ = events.try_send(.PadStatus(planck.session.host_virtual_pad_status()))
@@ -226,6 +247,11 @@ fn run_live_window(
             if app.ui.screen is .Settings && app.ui.settings_tab is .Audio {
                 app.backend.audio_queue.schedule(audio_jobs, app.ui.exclude_picker_open, planck.transport_core.mono_ns())
             }
+            if hardware_results.try_recv() is .Ok(snapshot) {
+                if hardware.apply(mut app.ui, move snapshot, planck.transport_core.mono_ns()) {
+                    scene.invalidate()
+                }
+            }
             while events.try_recv() is .Ok(event) {
                 apply_event(mut app, move event)
                 scene.invalidate()
@@ -269,6 +295,11 @@ fn run_live_window(
             let kind = scene.step_host_with(app, mut sh, live_draw)
             if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(scene.wants_frame()) {
                 let _ = sh.present(mut scene, kind, scene.wants_frame())
+                hardware.painted = true
+            }
+            if hardware.painted { app.backend.schedule_discovery(discoveries) }
+            if !hardware.refreshing && (!hardware.completed || app.ui.screen is .Settings) {
+                hardware.request(planck.transport_core.mono_ns(), app.ui.screen is .Settings, hardware_jobs)
             }
             let target = cursor_target(input, scene, app)
             remote_applied = app.backend.cursor.apply(window, target, remote_applied)
@@ -352,6 +383,9 @@ fn run_live_window(
         sh.release_image(app.ui.bridge.video.image)
         hgen.store(std.u64.MAX, .Release)
         cgen.store(std.u64.MAX, .Release)
+        cancel.cancel()
+        discoveries.close()
+        hardware_jobs.close()
         probes.close()
         let _ = probing.join_ok()
         hosts.close()
@@ -360,6 +394,9 @@ fn run_live_window(
         let _ = hosting.join_ok()
         let _ = calibrating.join_ok()
         let _ = enumerating.join_ok()
+        let _ = discovering.join_ok()
+        let _ = enumerating_hardware.join_ok()
+        hardware_results.close()
         audio_replies.close()
     } } }
 }

@@ -1,0 +1,103 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv const HARDWARE_TTL_NS: u64 = 5_000_000_000u64
+
+/// Owned by the probe task until sent. No window or application state crosses
+/// the worker boundary.
+struct HardwareSnapshot {
+    encoders: Vec<planck.ui_app.EncoderInfo> = [],
+    displays: Vec<planck.ui_app.DisplayInfo> = [],
+}
+
+/// The window owns the refresh policy and keeps the last good lists in AppState.
+/// A request remains outstanding until its result is consumed, even if a probe
+/// takes longer than the refresh interval.
+@derive(Copy)
+struct HardwareCache {
+    painted: bool = false,
+    refreshing: bool = false,
+    completed: bool = false,
+    completed_ns: u64 = 0u64,
+}
+
+fn HardwareCache.request(
+    mut cache: HardwareCache, now: u64, settings: bool, jobs: std.sync.Channel<u8>,
+) {
+    if !cache.painted || cache.refreshing { return }
+    if cache.completed {
+        if !settings || now < cache.completed_ns { return }
+        if now - cache.completed_ns < HARDWARE_TTL_NS { return }
+    }
+    cache.refreshing = jobs.try_send(0u8).is_ok()
+}
+
+fn HardwareCache.apply(
+    mut cache: HardwareCache, mut s: planck.ui_app.AppState, move snapshot: HardwareSnapshot, now: u64,
+) -> bool {
+    cache.refreshing = false
+    cache.completed = true
+    cache.completed_ns = now
+    // The best-effort session probes return empty lists on failure. A failed
+    // category must neither erase a good answer nor prevent the other updating.
+    let changed = false
+    if !snapshot.encoders.is_empty() && snapshot.encoders != s.encoders {
+        s.encoders = move snapshot.encoders
+        changed = true
+    }
+    if !snapshot.displays.is_empty() && snapshot.displays != s.displays {
+        s.displays = move snapshot.displays
+        changed = true
+    }
+    changed
+}
+
+fn hardware_worker(
+    jobs: std.sync.Channel<u8>, results: std.sync.Channel<HardwareSnapshot>, stop: std.tasks.CancelSource,
+) needs {
+    planck.win.Native, planck.win_io.Native, planck.capture_win.Native, planck.encode_amf.Native,
+    planck.encode_vpl.Native, planck.vdd.Native, planck.audio.Native,
+    std.sys.Fs, std.sys.Env, planck.gpu.Native, planck.encode_vt.Native, planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+    planck.darwin_io.Native,
+} {
+    loop {
+        let .Ok(_) = (try jobs.recv()) else { break }
+        if stop.is_cancelled() { break }
+        let snapshot = HardwareSnapshot {}
+        let mac = planck.encode_vt.is_darwin()
+        let windows = planck.encode_amf.is_windows()
+        let enc = if mac {
+            planck.session.probe_darwin_encoders()
+        } else if windows {
+            planck.session.probe_win_encoders("")
+        } else {
+            planck.session.probe_linux_encoders("")
+        }
+        if stop.is_cancelled() { break }
+        for e in enc {
+            let codecs: Vec<str> = []
+            for c in e.codecs { codecs.push(c.codec.as_str()) }
+            snapshot.encoders.push(planck.ui_app.EncoderInfo {
+                id: e.adapter.name.clone(), name: e.adapter.name.clone(),
+                vendor: planck.gpu.Vendor.new(e.adapter.vendor).label(),
+                hw_codecs: move codecs, measured_ms: e.encode_p50_micros.to_f64() / 1000.0,
+            })
+        }
+        let ds = if mac {
+            planck.session.probe_darwin_displays(false, 0u32, 0u32, 0u32)
+        } else if windows {
+            planck.session.probe_win_displays(false, 0u32, 0u32, 0u32, "")
+        } else {
+            planck.session.probe_linux_displays(false, 0u32, 0u32, 0u32, "")
+        }
+        if stop.is_cancelled() { break }
+        for d in ds {
+            snapshot.displays.push(planck.ui_app.DisplayInfo {
+                id: d.id.clone(), name: d.name.clone(), width: d.width, height: d.height,
+                refresh_hz: d.refresh_hz, primary: d.primary, hdr_capable: d.hdr,
+            })
+        }
+        if results.try_send(move snapshot).is_err() { break }
+    }
+}
