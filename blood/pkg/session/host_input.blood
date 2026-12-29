@@ -1,0 +1,137 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// Only an authenticated video session may open native devices. The allow-all
+/// hook explicitly bypasses both PIN validation and the paired device store.
+fn desktop_input_allowed(cfg: HostConfig, mode: CalibrationMode) -> bool {
+    cfg.inject_input && !cfg.allow_all && mode is .None
+}
+
+linear enum DesktopInput {
+    Closed,
+    Waiting(planck.input.InjectEnv),
+    Linux(planck.input.LinuxInjector),
+    Mac(planck.darwin_io.CgInjector),
+    Windows(planck.win_io.SendInputInjector),
+}
+
+fn input_environment() -> planck.input.InjectEnv needs { std.sys.Env } {
+    planck.input.InjectEnv {
+        forced: std.sys.Env.var("PLANCK_INJECT_BACKEND") ?? "",
+        display: std.sys.Env.var("DISPLAY") ?? "",
+        wayland: std.sys.Env.var("WAYLAND_DISPLAY") ?? "",
+        session_type: std.sys.Env.var("XDG_SESSION_TYPE") ?? "",
+    }
+}
+
+priv fn open_desktop_input(env: planck.input.InjectEnv) -> DesktopInput needs {
+    std.sys.Random, planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native,
+    planck.gamepad.EvdevSys, planck.input.XTestSys, planck.input.PortalSys,
+} {
+    if planck.encode_vt.is_darwin() {
+        return match try planck.darwin_io.CgInjector.open() {
+            .Ok(mac) => .Mac(move mac)
+            .Err(_) => .Closed
+        }
+    }
+    if planck.win_io.is_windows() {
+        return .Windows(planck.win_io.SendInputInjector.new())
+    }
+    match try planck.input.LinuxInjector.open_with_env(env) {
+        .Ok(linux) => .Linux(move linux)
+        .Err(_) => .Closed
+    }
+}
+
+fn DesktopInput.close(move input: DesktopInput, mut events: HostSessionEvents) needs {
+    planck.darwin_io.Native, planck.gamepad.EvdevSys, planck.gamepad.PadBus,
+    planck.input.XTestSys, planck.input.PortalSys,
+} {
+    match move input {
+        .Closed | .Waiting(_) => {}
+        .Linux(dev) => { if (try dev.close()).is_err() { events.input_errors += 1u64 } }
+        .Mac(dev) => dev.close()
+        .Windows(dev) => dev.close()
+    }
+}
+
+@derive(Copy)
+enum InputBatch { Received, ReleaseHeld }
+
+fn note_injection(mut events: HostSessionEvents, ev: planck.input.Event, ok: bool, batch: InputBatch) {
+    if !ok {
+        events.input_errors += 1u64
+    } else if batch is .Received {
+        events.input_applied += 1u64
+        events.held.note(ev)
+    }
+}
+
+/// The portal grants relative pointer motion without a ScreenCast stream.
+/// Anchor the first sample, then convert successive positions to pixel deltas.
+fn portal_motion(mut last: Option<(i32, i32)>, pos: planck.input.MouseMoveAbs, width: u32, height: u32) -> Option<planck.input.Event> {
+    let x = std.f64.round(planck.input.scale_abs(pos.x, 0.0, width.to_f64())).to_i32()
+    let y = std.f64.round(planck.input.scale_abs(pos.y, 0.0, height.to_f64())).to_i32()
+    let previous = std.mem.replace(mut last, .Some((x, y)))
+    let .Some((px, py)) = previous else { return .None }
+    .Some(planck.input.Event {
+        kind: .MouseMoveRel,
+        mouse_rel: planck.input.MouseMoveRel {
+            dx: std.num.clamp(x - px, -32768, 32767).to_i16(),
+            dy: std.num.clamp(y - py, -32768, 32767).to_i16(),
+        },
+    })
+}
+
+/// A pump may dispatch multiple datagrams. Apply them in order outside the
+/// effect-free transport callbacks. Keep the device until the session ends.
+fn DesktopInput.flush(mut slot: DesktopInput, mut events: HostSessionEvents, batch: InputBatch) needs {
+    std.sys.Random, planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native,
+    planck.gamepad.EvdevSys, planck.gamepad.PadBus, planck.input.XTestSys, planck.input.PortalSys,
+    planck.transport_core.Native,
+} {
+    if batch is .ReleaseHeld { events.pending_input = events.held.release() }
+    if events.pending_input.is_empty() { return }
+    let prev = std.mem.replace(mut slot, .Closed)
+    let device = match move prev {
+        .Waiting(env) => open_desktop_input(env)
+        other => move other
+    }
+    let now = planck.transport_core.mono_ns()
+    let next: DesktopInput = match move device {
+        .Closed | .Waiting(_) => {
+            events.input_errors += events.pending_input.len()
+            .Closed
+        }
+        .Linux(dev) => {
+            for i in 0u64..events.pending_input.len() {
+                let ev = events.pending_input[i]
+                if ev.kind is .MouseMoveAbs && dev.relative_only() {
+                    let .Some(delta) = portal_motion(mut events.portal_last, ev.mouse_abs, events.video_width, events.video_height) else { continue }
+                    ev = delta
+                } else if ev.kind is .MouseMoveRel {
+                    events.portal_last = .None
+                }
+                note_injection(mut events, ev, (try dev.inject(ev)).is_ok(), batch)
+            }
+            .Linux(move dev)
+        }
+        .Mac(dev) => {
+            for i in 0u64..events.pending_input.len() {
+                let ev = events.pending_input[i]
+                note_injection(mut events, ev, (try dev.inject(ev, now)).is_ok(), batch)
+            }
+            .Mac(move dev)
+        }
+        .Windows(dev) => {
+            for i in 0u64..events.pending_input.len() {
+                let ev = events.pending_input[i]
+                note_injection(mut events, ev, (try dev.inject(ev, now)).is_ok(), batch)
+            }
+            .Windows(move dev)
+        }
+    }
+    events.pending_input.clear()
+    let old = std.mem.replace(mut slot, move next)
+    old.close(mut events)
+}

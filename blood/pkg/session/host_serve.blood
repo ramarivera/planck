@@ -200,6 +200,8 @@ priv fn Host.run_network_calibration_session(
         rtt_ms: ns_to_ms(tstats.rtt_ns),
         fec_loss_pct: tstats.fec_loss * 100.0,
         clipboard: h.clipboard.stats(),
+        input_events: events.input_events,
+        input_errors: events.input_errors,
         profile: resolved_profile.clone(),
         sessions: h.sessions_served,
         last_error: events.goodbye_reason,
@@ -213,9 +215,13 @@ priv fn Host.run_accepted_session(
     mut h: Host,
     move sess: planck.transport.Session,
     move video: HostVideoPipeline,
+    mode: CalibrationMode,
     resolved_profile: Option<planck.defaults.ResolvedProfile>,
 ) -> HostStats needs {
-    std.sys.Fs,
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.darwin_io.Native, planck.win_io.Native,
+    std.sys.Env,
+    std.sys.Fs, std.sys.Random,
     std.sys.Net,
     std.sys.Clock,
     std.sys.Poll,
@@ -238,6 +244,52 @@ priv fn Host.run_accepted_session(
         h.cfg.trace_input_path,
     )
 
+    events.video_width = video.params.width
+    events.video_height = video.params.height
+    events.forward_input = desktop_input_allowed(h.cfg, mode)
+    let input: DesktopInput = if events.forward_input { .Waiting(input_environment()) } else { .Closed }
+    provide {
+        planck.gamepad.EvdevSys.Live, planck.input.XTestSys.Live, planck.input.PortalSys.Live,
+        planck.input.UinputPadBus(std.sync.Shared.new_mutex(planck.gamepad.UinputPadPool.new())),
+    } {
+        let result = try h.stream_video(move sess, move video, mut events, mut input, resolved_profile)
+        input.flush(mut events, .ReleaseHeld)
+        input.close(mut events)
+        match move result {
+            .Ok(stats) => {
+                stats.input_errors = events.input_errors
+                stats
+            }
+            .Err(e) => fail move e
+        }
+    }
+}
+
+priv fn Host.stream_video(
+    mut h: Host,
+    move sess: planck.transport.Session,
+    move video: HostVideoPipeline,
+    mut events: HostSessionEvents, mut input: DesktopInput,
+    resolved_profile: Option<planck.defaults.ResolvedProfile>,
+) -> HostStats needs {
+    std.sys.Fs, std.sys.Random,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.gamepad.EvdevSys, planck.gamepad.PadBus,
+    planck.input.XTestSys, planck.input.PortalSys,
+    StopFlag,
+    KickFlag,
+} fails { SessionError } {
     let start_ns = planck.transport_core.mono_ns()
     let last_stats_sent_ns = start_ns
     let idle = InputIdle { last_ns: start_ns }
@@ -277,6 +329,7 @@ priv fn Host.run_accepted_session(
             fail err_from_transport(te)
         }
 
+        input.flush(mut events, .Received)
         let flush_res = try flush_host_events(mut events, mut video, mut sess, h.clipboard)
         if flush_res is .Err(fe) {
             if fe.kind is .Closed {
@@ -345,11 +398,11 @@ priv fn Host.run_accepted_session(
         mic: events.mic,
         clipboard: h.clipboard.stats(),
         input_events: events.input_events,
-        input_errors: events.input_errors,
+        input_applied: events.input_applied,
         report: events.last_report,
         profile: resolved_profile.clone(),
         sessions: h.sessions_served,
-        last_error: events.goodbye_reason,
+        last_error: events.goodbye_reason.clone(),
     }
 
     video.close()
@@ -364,6 +417,9 @@ pub fn Host.accept_and_serve_synth_cancellable(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.darwin_io.Native, planck.win_io.Native,
+    std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Clock,
@@ -408,7 +464,7 @@ pub fn Host.accept_and_serve_synth_cancellable(
         }
     }
     provide { KickFlag.Never } {
-        h.run_accepted_session(move sess, move video, hooks.resolved_profile)?
+        h.run_accepted_session(move sess, move video, hooks.calibrate_mode, hooks.resolved_profile)?
     }
 }
 
@@ -418,6 +474,9 @@ pub fn Host.accept_and_serve_synth(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.darwin_io.Native, planck.win_io.Native,
+    std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Clock,
@@ -446,6 +505,7 @@ pub fn Host.accept_and_serve_one_observed(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Net,
@@ -522,7 +582,7 @@ pub fn Host.accept_and_serve_one_observed(
             fail move e
         }
     }
-    let res = try h.run_accepted_session(move sess, move video, hooks.resolved_profile)
+    let res = try h.run_accepted_session(move sess, move video, hooks.calibrate_mode, hooks.resolved_profile)
     let restore = try muted.restore()
     let ended_by_host = StopFlag.is_stopped() || KickFlag.is_kicked()
     SessionObserver.on_session_end(client_name, client_fp, ended_by_host)
@@ -541,6 +601,7 @@ pub fn Host.accept_and_serve_one_cancellable(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Net,
@@ -571,6 +632,7 @@ pub fn Host.accept_and_serve_one(
     mut h: Host,
     accept_timeout_ms: u64,
 ) -> HostStats needs {
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Net,

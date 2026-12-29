@@ -195,6 +195,8 @@ int32_t planck_winio_gpu_drs_read_pstate(
     uint32_t *is_set_out, int32_t *nv_status_out, uint8_t *err_ptr, size_t err_len);
 
 /* --- Input (SendInput, SendSAS, WH_KEYBOARD_LL Hook, Pointer Grab) --- */
+int32_t planck_winio_window_key_down(uint16_t vk);
+
 int32_t planck_winio_input_get_repeat_params(
     uint32_t *delay_val_out, uint32_t *speed_val_out,
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len);

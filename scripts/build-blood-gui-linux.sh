@@ -25,6 +25,10 @@ while read -r hash path; do
     cp -R ".blood/pkgs/$hash/." "$stage/$path/"
 done < <(awk -F'"' '/hash: "blake3:/ { hash=substr($2,8) } /path: "pkg\// { print hash, $2 }' package.lock)
 cd "$stage"
+# The pinned UI discards key releases, secondary clicks and horizontal scroll.
+# Add physical transitions alongside normal text input in this copy only.
+chmod u+w pkg/ui/linux/{x11,wayland}_linux.c
+patch --batch --fuzz=0 -p0 < "$OLDPWD/scripts/blood-ui-linux-input.patch"
 sed -i 's|"blood/cmd/\*"|"blood/cmd/*", "pkg/**"|' workspace.blood
 sed -i 's/name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: \["blood_ui_live_relayout_cb"\]/name: "ui", allow_ffi: true/; s/name: "ui.tokens", source: .Blood/name: "ui.tokens"/' blood/{cmd/planck_gui,pkg/ui_app}/package.blood
 if [[ "${1:-}" == --test ]]; then

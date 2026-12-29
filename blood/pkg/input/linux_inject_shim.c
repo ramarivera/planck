@@ -134,8 +134,7 @@ int32_t planck_xtest_fake_key(uint64_t handle, uint32_t keycode, int32_t press) 
         return 10;
     }
     PlanckXTest *h = (PlanckXTest *)(uintptr_t)handle;
-    h->fake_key(h->dpy, (unsigned int)keycode, (int)press, 0UL);
-    return 0;
+    return h->fake_key(h->dpy, (unsigned int)keycode, (int)press, 0UL) ? 0 : 1;
 }
 
 int32_t planck_xtest_fake_button(uint64_t handle, uint32_t button, int32_t press) {
@@ -143,8 +142,7 @@ int32_t planck_xtest_fake_button(uint64_t handle, uint32_t button, int32_t press
         return 10;
     }
     PlanckXTest *h = (PlanckXTest *)(uintptr_t)handle;
-    h->fake_button(h->dpy, (unsigned int)button, (int)press, 0UL);
-    return 0;
+    return h->fake_button(h->dpy, (unsigned int)button, (int)press, 0UL) ? 0 : 1;
 }
 
 int32_t planck_xtest_fake_motion(uint64_t handle, int32_t x, int32_t y) {
@@ -152,8 +150,7 @@ int32_t planck_xtest_fake_motion(uint64_t handle, int32_t x, int32_t y) {
         return 10;
     }
     PlanckXTest *h = (PlanckXTest *)(uintptr_t)handle;
-    h->fake_motion(h->dpy, -1, (int)x, (int)y, 0UL);
-    return 0;
+    return h->fake_motion(h->dpy, -1, (int)x, (int)y, 0UL) ? 0 : 1;
 }
 
 int32_t planck_xtest_fake_relative(uint64_t handle, int32_t dx, int32_t dy) {
@@ -161,8 +158,7 @@ int32_t planck_xtest_fake_relative(uint64_t handle, int32_t dx, int32_t dy) {
         return 10;
     }
     PlanckXTest *h = (PlanckXTest *)(uintptr_t)handle;
-    h->fake_relative(h->dpy, (int)dx, (int)dy, 0UL);
-    return 0;
+    return h->fake_relative(h->dpy, (int)dx, (int)dy, 0UL) ? 0 : 1;
 }
 
 int32_t planck_xtest_flush(uint64_t handle) {
