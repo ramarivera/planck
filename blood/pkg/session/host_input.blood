@@ -24,8 +24,26 @@ fn input_environment() -> planck.input.InjectEnv needs { std.sys.Env } {
     }
 }
 
-priv fn open_desktop_input(env: planck.input.InjectEnv) -> DesktopInput needs {
-    std.sys.Random, planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native,
+fn input_bounds(displays: [planck.capture.Display], id: str) -> Option<(planck.input.Rect, planck.input.Rect)> {
+    let target = planck.input.Rect {}
+    let desktop = planck.input.Rect {}
+    for d in displays {
+        if d.width == 0u32 || d.height == 0u32 { continue }
+        let rect = planck.input.Rect { x: d.x, y: d.y, w: d.width.to_i32(), h: d.height.to_i32() }
+        if d.id == id || (id.is_empty() && d.primary) { target = rect }
+        if desktop.is_zero() { desktop = rect; continue }
+        let x = std.num.min(rect.x, desktop.x)
+        let y = std.num.min(rect.y, desktop.y)
+        let w = std.num.max(rect.x + rect.w, desktop.x + desktop.w) - x
+        let h = std.num.max(rect.y + rect.h, desktop.y + desktop.h) - y
+        desktop = planck.input.Rect { x, y, w, h }
+    }
+    if target.is_zero() { return .None }
+    .Some((target, desktop))
+}
+
+priv fn open_desktop_input(env: planck.input.InjectEnv, display: Option<str>) -> DesktopInput needs {
+    planck.capture_win.Native, planck.win.Native, std.sys.Random, planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native,
     planck.gamepad.EvdevSys, planck.input.XTestSys, planck.input.PortalSys,
 } {
     if planck.encode_vt.is_darwin() {
@@ -35,7 +53,13 @@ priv fn open_desktop_input(env: planck.input.InjectEnv) -> DesktopInput needs {
         }
     }
     if planck.win_io.is_windows() {
-        return .Windows(planck.win_io.SendInputInjector.new())
+        let dev = planck.win_io.SendInputInjector.new()
+        if display is .Some(id) {
+            let outputs = planck.capture_win.displays() catch { _ => return .Closed }
+            let .Some((target, desktop)) = input_bounds(outputs.view_of(), id) else { return .Closed }
+            dev.set_target(target, desktop)
+        }
+        return .Windows(move dev)
     }
     match try planck.input.LinuxInjector.open_with_env(env) {
         .Ok(linux) => .Linux(move linux)
@@ -86,15 +110,15 @@ fn portal_motion(mut last: Option<(i32, i32)>, pos: planck.input.MouseMoveAbs, w
 /// A pump may dispatch multiple datagrams. Apply them in order outside the
 /// effect-free transport callbacks. Keep the device until the session ends.
 fn DesktopInput.flush(mut slot: DesktopInput, mut events: HostSessionEvents, batch: InputBatch) needs {
-    std.sys.Random, planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native,
+    planck.capture_win.Native, planck.win.Native, std.sys.Random, planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native,
     planck.gamepad.EvdevSys, planck.gamepad.PadBus, planck.input.XTestSys, planck.input.PortalSys,
     planck.transport_core.Native,
 } {
     if batch is .ReleaseHeld { events.pending_input = events.held.release() }
-    if events.pending_input.is_empty() { return }
+    if events.pending_input.is_empty() && !(slot is .Mac(_)) { return }
     let prev = std.mem.replace(mut slot, .Closed)
     let device = match move prev {
-        .Waiting(env) => open_desktop_input(env)
+        .Waiting(env) => open_desktop_input(env, events.input_display)
         other => move other
     }
     let now = planck.transport_core.mono_ns()
@@ -121,6 +145,7 @@ fn DesktopInput.flush(mut slot: DesktopInput, mut events: HostSessionEvents, bat
                 let ev = events.pending_input[i]
                 note_injection(mut events, ev, (try dev.inject(ev, now)).is_ok(), batch)
             }
+            if batch is .Received && (try dev.tick_repeat(now)).is_err() { events.input_errors += 1u64 }
             .Mac(move dev)
         }
         .Windows(dev) => {
