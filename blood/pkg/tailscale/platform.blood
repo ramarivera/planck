@@ -1,0 +1,87 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+namespace planck.tailscale
+
+priv const MAX_TIMEOUT_NS: u64 = 300_000_000_000
+priv const MAX_WIRE: u64 = 33_619_968 // body plus 64 KiB framing
+
+pub shareable extern service LocalApiNative {
+    priv fn open(mut handle: u64, ms: u32) -> i32 = "planck_ts_open"
+    priv fn close(handle: u64) = "planck_ts_close"
+    priv fn io(handle: u64, mut buf: [u8], writing: i32, ms: u32) -> i32 = "planck_ts_io"
+    priv fn discover(mut buf: [u8], mut port: u32, ms: u32) -> i32 = "planck_ts_discover"
+}
+
+priv fn request_deadline(now: u64, timeout: u64) -> u64 {
+    let budget = if timeout == 0 { DEFAULT_TIMEOUT_NS } else if timeout > MAX_TIMEOUT_NS { MAX_TIMEOUT_NS } else { timeout }
+    if now > 18_446_744_073_709_551_615u64 - budget { return now }
+    now + budget
+}
+
+priv fn native_ms(deadline: u64) -> u32 needs { std.sys.Clock } fails { TailscaleError } {
+    let left = remaining_ns(deadline) ?? 0u64
+    if left == 0 { fail TailscaleError.Timeout }
+    ((left + 999_999) / 1_000_000).to_u32()
+}
+
+priv fn darwin_proof(deadline: u64) -> Option<Endpoint> needs { LocalApiNative, std.sys.Clock } fails { TailscaleError } {
+    let buf = [0u8; 1024]
+    let port = 0u32
+    let n = LocalApiNative.discover(mut buf, mut port, native_ms(deadline)?)
+    if n == 0 { return .None }
+    if n < 0 || n >= 1024 || port == 0 || port > 65535 {
+        fail TailscaleError.NotRunning { detail: "invalid LocalAPI endpoint" }
+    }
+    let token = ((try std.text.from_utf8_slice(buf[0..n.to_u64()])).ok() ?? "").trim()
+    if token.is_empty() { fail TailscaleError.NotRunning { detail: "invalid LocalAPI proof" } }
+    .Some(.Tcp { addr: std.sys.SocketAddr.localhost(port.to_u16()), token: token.clone() })
+}
+
+// Only connection failures permit fallback. An HTTP rejection, malformed
+// response or exhausted deadline belongs to the daemon we already reached.
+priv fn darwin_exchange(
+    proof: Option<Endpoint>, socket: str, legacy_socket: str, path: str, deadline: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { TailscaleError } {
+    let candidates: Vec<Endpoint> = []
+    if proof is .Some(ep) { candidates.push(ep.clone()) }
+    candidates.push(.Unix { path: socket.clone() })
+    for ep in candidates {
+        let response = socket_exchange(ep, path, deadline) catch {
+            TailscaleError.NotRunning { .. } => continue
+            e => fail move e
+        }
+        return move response
+    }
+    socket_exchange(.Unix { path: legacy_socket.clone() }, path, deadline)?
+}
+
+priv fn pipe_exchange(path: str, deadline: u64) -> Vec<u8> needs { LocalApiNative, std.sys.Clock } fails { TailscaleError } {
+    let h = 0u64
+    let rc = LocalApiNative.open(mut h, native_ms(deadline)?)
+    if rc == -2 { fail TailscaleError.Timeout }
+    if rc != 0 { fail TailscaleError.NotRunning { detail: "LocalAPI pipe unavailable" } }
+    defer LocalApiNative.close(h)
+
+    let req = build_http_request(path, "")
+    let data = std.bytes.Bytes.into_vec(move req)
+    let sent = 0u64
+    let end = data.len()
+    while sent < end {
+        let n = LocalApiNative.io(h, mut data[sent..end], 1, native_ms(deadline)?)
+        if n == -2 { fail TailscaleError.Timeout }
+        if n <= 0 { fail TailscaleError.Io { message: "LocalAPI pipe write failed" } }
+        sent += n.to_u64()
+    }
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let buf = [0u8; 16384]
+    loop {
+        let n = LocalApiNative.io(h, mut buf, 0, native_ms(deadline)?)
+        if n == -2 { fail TailscaleError.Timeout }
+        if n < 0 { fail TailscaleError.Io { message: "LocalAPI pipe read failed" } }
+        if n == 0 { break }
+        if raw.len() + n.to_u64() > MAX_WIRE {
+            fail TailscaleError.Io { message: "LocalAPI response too large" }
+        }
+        raw.push_bytes(buf[0..n.to_u64()])
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
