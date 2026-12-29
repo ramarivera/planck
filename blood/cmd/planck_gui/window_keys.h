@@ -38,7 +38,10 @@ static inline void window_edge(uint32_t code, int down) {
 
 static inline void button_edge(uint32_t button, int down, int32_t a, int32_t b) {
     size_t last = (edge_head + edge_count + 255) % 256;
-    if (!button && edge_count && edge_count <= 256 && edge_queue[last].code == EDGE_BUTTON) {
+    // Fold a drag only once the GUI has fallen far behind. The new place counts
+    // from now, or it would overtake a scroll the toolkit queued in between.
+    if (!button && edge_count >= 128 && edge_count <= 256 && edge_queue[last].code == EDGE_BUTTON) {
+        edge_queue[last].ns = edge_time_ns();
         edge_queue[last].a = a;
         edge_queue[last].b = b;
         return;
