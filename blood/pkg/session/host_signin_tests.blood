@@ -18,17 +18,98 @@ fn signin_trust() -> std.sync.Shared<std.sync.Mutex<HostTrust>> {
     })
 }
 
-/// One sign-in through the gate the live host uses.
+/// One sign-in through the gate the live host uses, asked until it is settled.
 fn sign_in(
     trust: std.sync.Shared<std.sync.Mutex<HostTrust>>, device: u8, addr: str, method: planck.wire.AuthMethod,
 ) -> planck.transport.AuthDecision needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random, planck.transport_core.Native, PeerWhois,
+    std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, planck.transport_core.Native, PeerWhois,
 } {
+    let worker = SignInWorker { trust: std.sync.Shared.share(trust) }
+    defer worker.close()
+    worker.with_worker() {
+        loop {
+            let d = ask_once(trust, device, addr, method)
+            if !d.wait { break d }
+            std.sys.Clock.sleep(std.time.millis(2i64))
+        }
+    }
+}
+
+fn ask_once(
+    trust: std.sync.Shared<std.sync.Mutex<HostTrust>>, device: u8, addr: str, method: planck.wire.AuthMethod,
+) -> planck.transport.AuthDecision needs { std.sys.Fs, std.sys.Clock, std.sys.Random, planck.transport_core.Native } {
     let turn = std.sync.Shared.new_mutex(StreamTurn { idle: true })
     defer std.sync.Shared.release_mutex(move turn)
+    let info = auth_from(device, addr, method, false)
+    info.conn_id = device.to_u64()
     provide { SessionObserver.None, HostGate(trust, turn) } {
-        planck.transport.SessionGate.authorize(auth_from(device, addr, method, false)) ?? deny("undecided")
+        planck.transport.SessionGate.authorize(info) ?? deny("undecided")
     }
+}
+
+/// The daemon takes a while over one address and answers the others at once.
+priv layer SlowWhois(release: std.sync.Shared<std.sync.Atomic<bool>>): PeerWhois needs { std.sys.Clock } {
+    fn same_user(remote: str) -> WhoisAnswer {
+        if remote == "100.1.1.1:5" {
+            for _ in 0u64..2_000u64 {
+                let open = release.with { r => r.load(.Acquire) }
+                if open { break }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+        }
+        .SameUser { login: "me@example.org" }
+    }
+}
+
+test "a slow lookup delays only the client that asked for it" {
+    let release = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move release)
+    let trust = signin_trust()
+    defer std.sync.Shared.release_mutex(move trust)
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, SlowWhois(release) } {
+        let paired = std.sync.Shared.with_mutex(trust) { mut t =>
+            try t.pairing.add([9u8; 32], PairedClient { name: "tv", method: "pin" })
+        }
+        assert paired.is_ok()
+        // No worker, no sign-in: never a wait that nobody ends.
+        let alone = ask_once(trust, 1u8, "100.1.1.1:5", .Tailscale)
+        assert !alone.ok && !alone.wait
+
+        let worker = SignInWorker { trust: std.sync.Shared.share(trust) }
+        let fine = worker.with_worker() {
+            let first = ask_once(trust, 1u8, "100.1.1.1:5", .Tailscale)
+            let known = ask_once(trust, 9u8, "192.168.1.9:5", .Paired)
+            let other = ask_once(trust, 2u8, "100.1.1.2:5", .Tailscale)
+            for _ in 0u64..500u64 {
+                if !other.wait { break }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+                other = ask_once(trust, 2u8, "100.1.1.2:5", .Tailscale)
+            }
+            let still = ask_once(trust, 1u8, "100.1.1.1:5", .Tailscale)
+            release.with { r => r.store(true, .Release) }
+            let last = ask_once(trust, 1u8, "100.1.1.1:5", .Tailscale)
+            for _ in 0u64..500u64 {
+                if !last.wait { break }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+                last = ask_once(trust, 1u8, "100.1.1.1:5", .Tailscale)
+            }
+            first.wait && !first.ok && known.ok && other.ok && still.wait && last.ok
+        }
+        worker.close()
+        assert fine
+    }
+}
+
+test "an answer belongs to the connection that asked and expires" {
+    let b = SignInBoard { workers: 1u64 }
+    assert b.poll(1u64, "100.1.1.1:5", 0u64).is_none() && b.take() == .Some((1u64, "100.1.1.1:5")) && b.take().is_none()
+    b.answer(1u64, .SameUser { login: "me" })
+    assert b.poll(2u64, "100.1.1.1:5", 1u64).is_none() && b.lookups.len() == 2u64
+    assert b.poll(1u64, "100.1.1.1:5", 2u64) is .Some(.SameUser { .. }) && b.lookups.len() == 1u64
+    // A client that left is forgotten, and the list never grows past Go's handshake limit.
+    assert b.poll(3u64, "100.1.1.3:5", 7_000_000_000u64).is_none() && b.lookups.len() == 1u64
+    for id in 4u64..11u64 { assert b.poll(id, "100.1.1.4:5", 7_000_000_000u64).is_none() }
+    assert b.poll(11u64, "100.1.1.5:5", 7_000_000_000u64) is .Some(.Refused)
 }
 
 test "a personal device of the same Tailscale user signs in without a PIN" {
@@ -36,7 +117,7 @@ test "a personal device of the same Tailscale user signs in without a PIN" {
     defer std.sync.Shared.release_atomic(move asked)
     let trust = signin_trust()
     defer std.sync.Shared.release_mutex(move trust)
-    provide { std.sys.Host, planck.transport_core.Native, FixedWhois(asked, .SameUser { login: "me@example.org" }) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, FixedWhois(asked, .SameUser { login: "me@example.org" }) } {
         // Go: on the local network Tailscale's word does not replace the PIN.
         for lan in ["192.168.188.41:5", "10.0.0.7:5", "172.16.3.9:5", "169.254.1.1:5", "[fe80::1]:5", "[fd00::5]:5", "[::ffff:192.168.1.2]:5"] {
             let d = sign_in(trust, 1u8, lan, .Tailscale)
@@ -75,11 +156,11 @@ test "someone else's device stays out and a hung daemon is not asked again at on
     defer std.sync.Shared.release_atomic(move asked)
     let trust = signin_trust()
     defer std.sync.Shared.release_mutex(move trust)
-    provide { std.sys.Host, planck.transport_core.Native, FixedWhois(asked, .Refused) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, FixedWhois(asked, .Refused) } {
         assert !sign_in(trust, 1u8, "100.1.1.1:5", .Tailscale).ok
         assert !sign_in(trust, 1u8, "100.1.1.1:5", .Tailscale).ok && lookups(asked) == 2u64
     }
-    provide { std.sys.Host, planck.transport_core.Native, FixedWhois(asked, .Unreachable) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, FixedWhois(asked, .Unreachable) } {
         assert !sign_in(trust, 1u8, "100.1.1.1:5", .Tailscale).ok
         assert !sign_in(trust, 2u8, "100.1.1.2:5", .Tailscale).ok && lookups(asked) == 3u64
         std.sync.Shared.with_mutex(trust) { mut t => assert t.pairing.clients.is_empty() }
@@ -140,7 +221,7 @@ test "the daemon's answer decides who is the same user" {
 }
 
 test "a device revoked by another process loses its stream within the next check" {
-    provide { std.sys.Host, planck.transport_core.Native, PeerWhois.Nobody, SessionObserver.None } {
+    provide { std.sys.Host, planck.transport_core.Native, SessionObserver.None } {
         let dir = std.r#test.TempDir.with_prefix("planck-revoke-")?
         defer { let _ = try dir.close() }
         let path = std.path.join(dir.path(), PAIRED_CLIENTS_FILE)
