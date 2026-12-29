@@ -98,18 +98,21 @@ VA-API. The Windows decoder reported an AMD Radeon 780M.
 | Three 12 s runs per host | Blood `9e68f0e` | With sender |
 |---|---:|---:|
 | Decoded pictures in each run | 1,432 / 1,434 / 1,444 | 1,448 / 1,447 / 1,433 |
-| Captures starting before prior send finished | 0 of 4,350 | 22 of 4,359 |
-| Capture intervals over 12.5 ms | 12 | 5 |
+| Next `present` before prior `sendend` | 0 of 4,350 | 22 of 4,359 |
+| Next capture returned during prior send interval | 0 of 4,350 | 19 of 4,359 |
+| Gaps between consecutive `present` values over 12.5 ms | 12 | 5 |
 | Lost / dropped / partial frames, totals | 2 / 7 / 0 | 0 / 0 / 0 |
 | Median decoded pictures per elapsed second | 119.49 | 120.52 |
 | Median video payload, Mbps | 13.30 | 17.77 |
 | Median host CPU, % of one core | 7.72 | 7.19 |
 | Median of per-run p50 RTT, ms | 26.63 | 15.56 |
 
-Both host traces had contiguous frame IDs, and the six client traces
+All six host traces had contiguous frame IDs, and the six client traces
 matched all 8,638 decoded pictures. Neither client reported a sink error.
-Compare consecutive host rows using `next.present < previous.sendend`.
-The 12.5 ms threshold is 1.5 frame periods. The traces establish overlap.
+Blood's X11 source records `present` just before the image request.
+In 19 of the 22 pairs, the host had also received the next image before
+the previous send finished (`previous.encend <= next.acquired < previous.sendend`).
+That interval includes packet preparation and pacing.
 Network delay and the adaptive bitrate varied enough to prevent attributing
 the throughput or loss differences to the sender alone.
 
@@ -144,8 +147,10 @@ Go decoded 2,163 pictures, lost none and dropped nine. Blood decoded
 2,165 pictures, lost one and dropped three. The traces agreed with
 all six picture counts and payload rates. Both exceeded the configured
 20 Mbps cap. Neither reported a partial frame or a sink error.
-At 60 fps, nine Go captures and eight Blood captures overlapped the
-preceding send. Blood used less memory but more CPU on both endpoints.
+At 60 fps, `next.present < previous.sendend` held for 9 of 2,178 Go
+pairs and 8 of 2,179 Blood pairs. Both hosts recorded eight capture
+returns during the preceding frame's send interval. Blood used less
+memory but more CPU on both endpoints.
 
 ### Windows HEVC decoder and frame delivery, 2026-12-29
 
@@ -207,10 +212,10 @@ Go decoded 723 frames each time. Blood decoded 717, 696 and 706.
 The traces matched all six counts. Neither client reported losses,
 drops, partial frames or sink errors. Both exceeded the requested bitrate.
 
-For adjacent host trace rows, compare the next X11 capture's `present`
-with the current frame's `sendend`. Go began the next capture while the
-previous send was still in progress 246 times out of 2,170 transitions.
-Blood did so zero times out of 2,132. The send interval includes FEC,
+For adjacent host trace rows, `next.present < previous.sendend` held
+for 246 of 2,170 Go pairs and 0 of 2,132 Blood pairs. The next capture
+returned during the previous frame's send interval in 151 Go pairs
+and no Blood pairs. The send interval includes FEC,
 encryption and pacing. It doesn't measure the spacing of individual
 datagrams. RTT and host load also varied, so the runs don't isolate the
 effect of serializing capture and send.
