@@ -47,7 +47,7 @@ priv fn is_reserved_windows_device(raw_base: str) -> bool {
     }
     let base: view str = raw_base[0u64..end]
     let n = base.len()
-    if n < 3u64 || n > 6u64 {
+    if n < 3u64 || n > 7u64 {
         return false
     }
     let up = std.bytes.Bytes.with_capacity(n)
@@ -168,35 +168,6 @@ pub fn valid_file_offer(offer: planck.wire.FileOffer) -> bool {
     total == offer.total_bytes && total <= planck.wire.MAX_BATCH_BYTES
 }
 
-/// Computes a collision-free filename inside `parent_dir` (`foo.txt`, `foo (1).txt`, ...).
-pub fn choose_unique_dest(parent_dir: str, base_name: str) -> str needs { std.sys.Fs } fails { SessionError } {
-    let ext_idx: i64 = -1i64
-    let i = base_name.len()
-    while i > 0u64 {
-        i -= 1u64
-        if base_name.byte(i) == '.' {
-            ext_idx = i.to_i64()
-            break
-        }
-    }
-    let stem: str = if ext_idx > 0i64 { base_name[0u64..ext_idx.to_u64()].clone() } else { base_name.clone() }
-    let ext: str = if ext_idx > 0i64 { base_name[ext_idx.to_u64()..base_name.len()].clone() } else { "" }
-    let first = std.path.join(parent_dir, base_name)
-    let first_exists = std.sys.Fs.exists(first) catch { e => fail err_from_io(e, "file exists") }
-    if !first_exists {
-        return first
-    }
-    for n in 1u64..10_000u64 {
-        let candidate = "$stem ($n)$ext"
-        let full = std.path.join(parent_dir, candidate)
-        let exists = std.sys.Fs.exists(full) catch { e => fail err_from_io(e, "file exists") }
-        if !exists {
-            return full
-        }
-    }
-    fail err(.FileTransfer, FILE_INVALID_MSG)
-}
-
 /// Host-side receiver state machine for one active incoming file transfer batch.
 pub struct IncomingFileState {
     pub allowed: bool = false,
@@ -278,79 +249,41 @@ pub fn IncomingFileState.handle_cancel(mut st: IncomingFileState, c: planck.wire
 pub fn IncomingFileState.save_received(
     mut st: IncomingFileState,
     rf: planck.transport.ReceivedFile,
-) -> Option<planck.wire.FileProgress> needs { std.sys.Fs } {
-    let .Some(offer) = st.active_offer.clone() else { return .None }
-    if rf.header.transfer_id != offer.transfer_id || rf.header.file_index != st.next_index {
+) -> Option<planck.wire.FileProgress> needs { FileStorageNative } {
+    let .Some(header) = st.expected_file() else { return .None }
+    if rf.header.transfer_id != header.transfer_id || rf.header.file_index != header.file_index {
         return .None
     }
-    let idx = st.next_index.to_u64()
-    if idx >= offer.files.len() {
-        return .None
+    let file = StagedFile {}
+    defer file.close()
+    let saved = rf.header == header && rf.data.len() == header.declared_size
+        && std.crypto.ct_eq_fixed(std.crypto.sha256(rf.data.view_of()), rf.sha256)
+        && file.begin(st, header) && file.append(rf.data.view_of()) && file.finish(true)
+    .Some(st.complete_file(header, saved))
+}
+
+fn IncomingFileState.expected_file(st: IncomingFileState) -> Option<planck.wire.FileHeader> {
+    let .Some(off) = st.active_offer else { return .None }
+    if !st.allowed || st.next_index.to_u64() >= off.files.len() { return .None }
+    .Some(planck.wire.FileHeader {
+        transfer_id: off.transfer_id, file_index: st.next_index,
+        declared_size: off.files[st.next_index.to_u64()].size,
+    })
+}
+
+fn IncomingFileState.complete_file(
+    mut st: IncomingFileState, header: planck.wire.FileHeader, saved: bool,
+) -> planck.wire.FileProgress {
+    if saved {
+        st.bytes_received += header.declared_size
+        st.next_index += 1u32
     }
-    let entry = offer.files[idx]
-    if rf.header.declared_size != entry.size || rf.data.len() != entry.size || !valid_file_path(entry.path) {
-        st.cancel()
-        return .Some(planck.wire.FileProgress {
-            transfer_id: offer.transfer_id,
-            bytes_received: st.bytes_received,
-            files_completed: st.next_index,
-            done: true,
-            error: "Host could not verify or save the file",
-        })
+    let done = !saved || st.expected_file().is_none()
+    let progress = planck.wire.FileProgress {
+        transfer_id: header.transfer_id, bytes_received: st.bytes_received,
+        files_completed: st.next_index, done,
+        error: if saved { "" } else { "Host could not verify or save the file" },
     }
-    let write_res: Result<(), SessionError> = try {
-        let base_dir = if st.dest_dir.is_empty() { "." } else { st.dest_dir }
-        let parts = entry.path.split("/")
-        let cur_dir = base_dir.clone()
-        let p_i: u64 = 0u64
-        while p_i + 1u64 < parts.len() {
-            cur_dir = std.path.join(cur_dir, parts[p_i])
-            p_i += 1u64
-        }
-        std.sys.Fs.make_dir_all(cur_dir) catch { e => fail err_from_io(e, "filetransfer mkdir") }
-        let leaf = parts[parts.len() - 1u64]
-        let final_path = choose_unique_dest(cur_dir, leaf)?
-        let tmp_name = ".planck-part-${rf.header.transfer_id}-${rf.header.file_index}"
-        let tmp_path = std.path.join(cur_dir, tmp_name)
-        std.sys.Fs.write(tmp_path, rf.data) catch { e => fail err_from_io(e, "filetransfer write tmp") }
-        std.sys.Fs.rename(tmp_path, final_path) catch {
-            e => {
-                let removed = try_remove_file(tmp_path)
-                let _ = removed
-                fail err_from_io(e, "filetransfer publish")
-            }
-        }
-        .Ok(())
-    } catch { e => .Err(move e) }
-    match write_res {
-        .Err(_) => {
-            let tid = offer.transfer_id
-            let br = st.bytes_received
-            let fc = st.next_index
-            st.cancel()
-            .Some(planck.wire.FileProgress {
-                transfer_id: tid,
-                bytes_received: br,
-                files_completed: fc,
-                done: true,
-                error: "Host could not verify or save the file",
-            })
-        }
-        .Ok(()) => {
-            st.bytes_received += rf.header.declared_size
-            st.next_index += 1u32
-            let done = st.next_index.to_u64() == offer.files.len()
-            let prog = planck.wire.FileProgress {
-                transfer_id: offer.transfer_id,
-                bytes_received: st.bytes_received,
-                files_completed: st.next_index,
-                done,
-                error: "",
-            }
-            if done {
-                st.cancel()
-            }
-            .Some(prog)
-        }
-    }
+    if done { st.cancel() }
+    progress
 }
