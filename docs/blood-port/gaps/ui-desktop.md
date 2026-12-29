@@ -36,6 +36,8 @@ Install Clang, the desktop libraries in section 6 and [wgpu-native v29.0.1.1](ht
 ./scripts/build-blood-gui-linux.sh --test
 ```
 
+This development build keeps loading `libwgpu_native.so` from `WGPU_PREFIX`. `scripts/bundle-blood-linux.sh` builds the release programs, which contain it. The viewer also holds the command line of `blood/cmd/planck_client`, so `-headless`, `-calibrate` and `-reset` work in it.
+
 The script verifies the locked dependencies, copies them to a temporary workspace, and uses Clang library pragmas for the Linux UI. It leaves the dependency store unchanged. Native tests also need Blood's `pkg/verify`. Set `BLOOD_SOURCE` to an existing Blood checkout with the locked commit or the script fetches that commit for the test. The direct external build still fails as shown below.
 
 ### Observed Failure (Live Reproduction on `x86_64-pc-linux-gnu`, `blood 0.0.22`, `clang 23.1.5`)
@@ -209,6 +211,7 @@ No OS drag-enter, drag-leave, or dropped-file-path event is emitted by `shell_li
 
 - `hotkeys.blood` keeps Go's action names, defaults and refusals, and `client.json` stores the same chords (`Ctrl+Alt+Shift+Super+K`).
 - Stop Hosting and Kick Client are registered with the desktop while hosting. The toolkit does this on macOS and Windows but stubs it on Linux, so `scripts/blood-ui-linux-input.patch` adds X11 key grabs (`hotkeys_linux.h`) and the GlobalShortcuts portal for Wayland (`hotkey_portal_linux.c`).
+- Immersive mode sends Alt+Tab, the Windows key, Cmd+Tab and the like to the host, as `cmd/planck-client/syskeys*.go` does. `syskeys.h` holds the decision that the Windows hook (`syskeys_win.h`) and the macOS event tap (`syskeys_mac.h`) share. Linux (`syskeys_linux.h`) uses the compositor's shortcuts inhibitor on Wayland and a keyboard grab on X11. If the viewer's window loop stops for a second, the keyboard goes back to the desktop.
 - Clipboard copy (`copy_text`) and native desktop operations are routed through `trait UiBackend` so Linux builds can bind XDG portals / `wl-clipboard` / `xclip` without depending on `ui.desktop`.
 
 ---

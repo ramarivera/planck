@@ -2,6 +2,10 @@
 # Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 # Use the locked Blood 0.0.22 UI as a local workspace member for its Linux
 # system dependencies. Leave the verified package store and source tree intact.
+#
+# scripts/bundle-blood-linux.sh also sets, for a release build:
+#   PLANCK_HOST_OUT   build planck_host from the same copy, to this path
+#   PLANCK_STAMP      stamp the copy with "<commit> <build date>"
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export BLOOD_CC="$PWD/scripts/blood-ui-linux-cc.sh"
@@ -14,6 +18,8 @@ mkdir -p "$scratch"
 stage=$(mktemp -d "$scratch/gui.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 cp -R blood assets workspace.blood "$stage/"
+# shellcheck disable=SC2086
+[[ -z "${PLANCK_STAMP:-}" ]] || scripts/stamp-blood-version.sh "$stage" $PLANCK_STAMP
 # Recreate Blood's upstream directory layout for its relative batch paths.
 while read -r hash path; do
     [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid dependency hash" >&2; exit 1; }
@@ -30,16 +36,16 @@ chmod u+w pkg/ui/linux/{x11_linux.c,wayland_linux.c,shell_linux.h,shell_linux.c,
 patch --batch --fuzz=0 -p0 < "$OLDPWD/scripts/blood-ui-linux-input.patch"
 # Build the pointer protocol bindings into the same staged shell as the window.
 chmod u+w pkg/ui/linux pkg/ui/linux/protocols_linux.c
-cp blood/cmd/planck_gui/{fullscreen_linux,pacing_linux,pointer_linux,buttons_linux,window_keys,cursor_linux,cursor_wayland,drop_linux,drop_x11,drop_wayland,hotkeys_linux,hotkey_portal_linux}.h pkg/ui/linux/
-for proto in relative-pointer pointer-constraints; do
+cp blood/cmd/planck_gui/{fullscreen_linux,pacing_linux,pointer_linux,buttons_linux,window_keys,syskeys,syskeys_linux,cursor_linux,cursor_wayland,drop_linux,drop_x11,drop_wayland,hotkeys_linux,hotkey_portal_linux}.h pkg/ui/linux/
+for proto in relative-pointer pointer-constraints keyboard-shortcuts-inhibit; do
     xml="$(pkg-config --variable=pkgdatadir wayland-protocols)/unstable/$proto/$proto-unstable-v1.xml"
     wayland-scanner client-header "$xml" "pkg/ui/linux/$proto.h"
     wayland-scanner private-code "$xml" "pkg/ui/linux/$proto.c"
     printf '\n#undef WL_PRIVATE\n#include "%s.c"\n' "$proto" >> pkg/ui/linux/protocols_linux.c
 done
-sed -i '/^#include "x11_linux.c"/i#include "fullscreen_linux.h"\n#include "hotkeys_linux.h"\n#include "pacing_linux.h"\n#include "pointer_linux.h"' pkg/ui/linux/shell_linux.c
+sed -i '/^#include "x11_linux.c"/i#include "fullscreen_linux.h"\n#include "hotkeys_linux.h"\n#include "pacing_linux.h"\n#include "pointer_linux.h"\n#include "syskeys_linux.h"' pkg/ui/linux/shell_linux.c
 sed -i '/^        uint8_t type = ev->response_type/i\        if ((ev->response_type \& 0x7Fu) == XCB_GE_GENERIC) planck_x11_motion(s, ev);' pkg/ui/linux/x11_linux.c
-if [[ "${1:-}" == --test-drop || "${1:-}" == --test-hotkeys || "${1:-}" == --test-buttons ]]; then
+if [[ "${1:-}" == --test-?* ]]; then
     # Exercise the staged toolkit callbacks. Never connect to the desktop.
     unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
     name=${1#--test-}
@@ -90,4 +96,5 @@ else
     # The release dependency store excludes the upstream test runner.
     sed -i '/test_deps: .*"verify"/d' pkg/ui/package.blood
     blood build --release blood/cmd/planck_gui -o "$out"
+    [[ -z "${PLANCK_HOST_OUT:-}" ]] || blood build --release blood/cmd/planck_host -o "$PLANCK_HOST_OUT"
 fi
