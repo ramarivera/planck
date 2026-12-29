@@ -61,6 +61,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
     throw 'This test needs an elevated shell.'
 }
 $failure = $null
+$hadSystem = Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\config\systemprofile\AppData\Roaming\planck')
 try {
     New-Item -ItemType Directory $dir | Out-Null
     Copy-Item -Path (Join-Path $HostDir '*') -Destination $dir -Recurse
@@ -110,6 +111,10 @@ try {
 
     Stop-Process -Id $worker.ProcessId -Force
     Wait-Until { $w = Get-Worker; $w -and $w.ProcessId -ne $worker.ProcessId } 15 'a killed worker comes back'
+
+    # LocalSystem's own profile is where the default settings folder would be.
+    $system = Join-Path $env:SystemRoot 'System32\config\systemprofile\AppData\Roaming\planck'
+    Check ((Test-Path -LiteralPath (Join-Path $config 'host.json')) -and (Test-Path -LiteralPath $system) -eq $hadSystem) 'the host keeps its settings in the service folder only'
 
     Setup 'commit' | Out-Null
     Setup 'prepare' | Out-Null
