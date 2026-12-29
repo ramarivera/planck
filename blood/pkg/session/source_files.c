@@ -2,6 +2,10 @@
 #ifndef _WIN32
 #define _GNU_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+/* The Darwin SDK hides O_NOFOLLOW in strict POSIX mode. */
+#define _DARWIN_C_SOURCE 1
+#endif
 #define _FILE_OFFSET_BITS 64
 #endif
 #include <stddef.h>
