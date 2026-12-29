@@ -1,0 +1,197 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+// Header interaction and placement from internal/ui/stream_metrics.go.
+namespace planck.ui_app
+
+priv const METRICS_INSET: f32 = 12.0
+priv const METRICS_KEEP_OUT: f32 = 28.0
+priv const METRICS_SNAP: f32 = 20.0
+priv const METRICS_SLOP: f32 = 4.0
+
+/// The saved placement stays unchanged until a completed drag.
+@derive(Copy, Eq, Show)
+pub struct MetricsDrag {
+    pub pressing: bool = false
+    pub dragging: bool = false
+    pub press_at: PointF = PointF {}
+    pub press_pos: PointF = PointF {}
+    pub pos: PointF = PointF {}
+    pub measured_mode: MetricsMode = .Off
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub header_height: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetricsPointer {
+    Press
+    Move
+    Release
+    Cancel
+}
+
+/// Click leaves the existing Compact, Expand and Close actions to the scene.
+@derive(Copy, Eq, Show)
+pub enum MetricsPointerResult {
+    Ignore
+    Pending
+    Click
+    Drag
+    Cancelled
+}
+
+/// Bounds are expressed as the available viewport after reserving the dock
+/// strip. Translate into this viewport for the shared clamp and snap helpers.
+priv fn metrics_viewport(edge: DockEdge, vw: f32, vh: f32) -> RectF {
+    let extra = METRICS_KEEP_OUT - METRICS_INSET
+    let r = RectF { w: vw, h: vh }
+    match edge {
+        .Left => { r.x = extra; r.w -= extra }
+        .Right => r.w -= extra
+        .Top => { r.y = extra; r.h -= extra }
+        .Bottom => r.h -= extra
+        .None => ()
+    }
+    r
+}
+
+priv fn metrics_bound(p: PointF, w: f32, h: f32, area: RectF, snap: bool) -> PointF {
+    let x = p.x - area.x
+    let y = p.y - area.y
+    let pt = if snap {
+        snap_corner(x, y, w, h, area.w, area.h, METRICS_INSET, METRICS_SNAP)
+    } else {
+        PointF { x, y }
+    }
+    // A viewport smaller than the panel has only one legal origin.
+    let bounded = clamp_point(pt.x, pt.y, w, h, area.w, area.h, METRICS_INSET)
+    PointF { x: bounded.x + area.x, y: bounded.y + area.y }
+}
+
+/// The first layout uses an estimate until the scene reports its Hug sizes.
+/// Subsequent layouts resolve each saved axis against the actual panel.
+pub fn metrics_rect(s: AppState, vw: f32, vh: f32) -> RectF {
+    if s.screen != .Stream || s.metrics_mode == .Off { return RectF {} }
+    let d = s.metrics_drag
+    let compact = s.metrics_mode == .Compact
+    let measured = d.measured_mode == s.metrics_mode && d.width > 0.0 && d.height > 0.0
+    let w: f32 = if measured { d.width } else if compact { 520.0 } else { 344.0 }
+    let h: f32 = if measured { d.height } else if compact { 50.0 } else { 253.0 }
+    let origin = if d.dragging {
+        d.pos
+    } else {
+        s.client_settings.overlay.hud.resolve(vw - w, vh - h)
+    }
+    let area = metrics_viewport(s.client_settings.overlay.dock_edge, vw, vh)
+    let pt = metrics_bound(origin, w, h, area, false)
+    RectF { x: pt.x, y: pt.y, w, h }
+}
+
+pub fn metrics_panel_id(mode: MetricsMode) -> ui.Id {
+    let layer = ui.key("planck_root").child("stream_root").child("metrics_layer")
+    if mode == .Compact { layer.child("metrics_compact") } else { layer.child("metrics_full") }
+}
+
+/// Re-anchor when a new layout changes the natural size of the HUD.
+pub fn metrics_layout(mut s: AppState, scene: ui.Scene<Msg>, vw: f32, vh: f32) -> bool {
+    let old = s.bridge.overlay_rest.hud_rect
+    s.viewport_w = vw
+    s.viewport_h = vh
+    if s.screen != .Stream || s.metrics_mode == .Off {
+        s.metrics_drag = MetricsDrag {}
+        s.bridge.overlay_rest = s.compute_overlay_rest()
+        return false
+    }
+    let compact = s.metrics_mode == .Compact
+    let id = metrics_panel_id(s.metrics_mode)
+    if scene.rect_of(id) is .Some(panel) {
+        let head_h: f32 = 0.0
+        if compact {
+            head_h = panel.h
+        } else if scene.rect_of(id.child("mf_hdr")) is .Some(head) {
+            head_h = head.y + head.h - panel.y
+        }
+        if panel.w > 0.0 && panel.h > 0.0 && head_h > 0.0 {
+            s.metrics_drag.measured_mode = s.metrics_mode
+            s.metrics_drag.width = panel.w
+            s.metrics_drag.height = panel.h
+            s.metrics_drag.header_height = clamp_f32(head_h, 0.0, panel.h)
+        }
+    }
+    let current = metrics_rect(s, vw, vh)
+    if s.metrics_drag.dragging {
+        s.metrics_drag.pos = PointF { x: current.x, y: current.y }
+    }
+    s.bridge.overlay_rest = s.compute_overlay_rest()
+    old != current
+}
+
+priv fn metrics_header_contains(s: AppState, r: RectF, p: PointF) -> bool {
+    if s.metrics_drag.measured_mode != s.metrics_mode { return false }
+    p.x >= r.x && p.x < r.x + r.w &&
+        p.y >= r.y && p.y < r.y + s.metrics_drag.header_height
+}
+
+priv fn metrics_clear_press(mut s: AppState) {
+    s.metrics_drag.pressing = false
+    s.metrics_drag.dragging = false
+    s.metrics_drag.press_at = PointF {}
+    s.metrics_drag.press_pos = PointF {}
+    s.metrics_drag.pos = PointF {}
+}
+
+/// Only the release of a drag changes the stored anchor. A click stays
+/// with the scene so its button still receives the normal release.
+pub fn metrics_pointer(mut s: AppState, kind: MetricsPointer, p: PointF) -> MetricsPointerResult {
+    if kind == .Cancel || s.screen != .Stream || s.metrics_mode == .Off {
+        if !s.metrics_drag.pressing { return .Ignore }
+        metrics_clear_press(mut s)
+        s.bridge.overlay_rest = s.compute_overlay_rest()
+        return .Cancelled
+    }
+    let vw = s.viewport_w
+    let vh = s.viewport_h
+    let r = metrics_rect(s, vw, vh)
+    if kind == .Press {
+        if s.metrics_drag.pressing || !metrics_header_contains(s, r, p) { return .Ignore }
+        s.metrics_drag.pressing = true
+        s.metrics_drag.press_at = p
+        s.metrics_drag.press_pos = PointF { x: r.x, y: r.y }
+        s.bridge.overlay_rest = s.compute_overlay_rest()
+        return .Pending
+    }
+    if !s.metrics_drag.pressing { return .Ignore }
+    let dx = p.x - s.metrics_drag.press_at.x
+    let dy = p.y - s.metrics_drag.press_at.y
+    if !s.metrics_drag.dragging && dx * dx + dy * dy < METRICS_SLOP * METRICS_SLOP {
+        if kind == .Move { return .Pending }
+        metrics_clear_press(mut s)
+        s.bridge.overlay_rest = s.compute_overlay_rest()
+        return .Click
+    }
+    let origin = s.metrics_drag.press_pos
+    let area = metrics_viewport(s.client_settings.overlay.dock_edge, vw, vh)
+    let pos = metrics_bound(PointF { x: origin.x + dx, y: origin.y + dy }, r.w, r.h, area, kind == .Release)
+    if kind == .Release {
+        let m = METRICS_INSET
+        let (x, dx) = metrics_axis_at(pos.x, vw - r.w, area.x + m, area.x + area.w - r.w - m, m)
+        let (y, dy) = metrics_axis_at(pos.y, vh - r.h, area.y + m, area.y + area.h - r.h - m, m)
+        s.client_settings.overlay.hud = MetricsPlacement { x, y, dx, dy }
+        metrics_clear_press(mut s)
+    } else {
+        s.metrics_drag.dragging = true
+        s.metrics_drag.pos = pos
+    }
+    s.bridge.overlay_rest = s.compute_overlay_rest()
+    .Drag
+}
+
+/// A separate stack child keeps HUD movement out of menu and button layout.
+pub fn draw_metrics_layer(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme) {
+    if s.metrics_mode == .Off { return }
+    let vp = v.vp()
+    let r = metrics_rect(s, vp.w, vp.h)
+    let pad = ui.Insets { left: r.x, top: r.y }
+    v.col("metrics_layer", ui.Box { w: .Fill, h: .Fill, align: .Start, pad }, |mut v| {
+        draw_stream_metrics_hud(mut v, s, t)
+    })
+}
