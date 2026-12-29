@@ -1,0 +1,151 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+priv struct SlotBusLog {
+    reports: Vec<(u64, u32)> = [],
+    removed: Vec<u64> = [],
+    reject: bool = false,
+}
+
+priv layer SlotTestBus(log: view std.sync.Mutex<SlotBusLog>): planck.gamepad.PadBus {
+    fn plug(_typ: planck.gamepad.PadType, id: u64) -> u64 fails { planck.gamepad.Error } {
+        id
+    }
+    fn submit(handle: u64, state: planck.gamepad.State) fails { planck.gamepad.Error } {
+        let reject = log.with { mut st =>
+            st.reports.push((handle, state.buttons))
+            st.reject
+        }
+        if reject { fail .NotConnected }
+    }
+    fn unplug(handle: u64) fails { planck.gamepad.Error } {
+        let reject = log.with { mut st =>
+            st.removed.push(handle)
+            st.reject
+        }
+        if reject { fail .NotConnected }
+    }
+    fn close_bus() fails { planck.gamepad.Error } {}
+}
+
+priv fn slot_report(mut h: HostSessionEvents, pad: u8, buttons: u32) {
+    h.queue_gamepad(planck.wire.Input { kind: .Gamepad, pad, buttons, seq: 1u32 })
+}
+
+test "host slots publish received pads and serialize reorder and reset between pumps" {
+    let bridge = HostGamepadSlots.new()
+    defer bridge.close()
+    let h = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    let log = std.sync.Mutex.new(SlotBusLog {})
+    provide { SlotTestBus(log) } {
+        assert !bridge.snapshot().active && bridge.request(bridge.snapshot().revision, .Reset).is_some()
+        bridge.set_session_active(h.gamepads.settings.allow)
+        let empty = bridge.snapshot()
+        assert empty.active && !empty.pending && empty.slots[0] == -1i32
+        assert bridge.request(empty.revision, .Reorder { from: 0u64, to: 1u64 }).is_some()
+        slot_report(mut h, 3u8, planck.gamepad.BUTTON_A)
+        slot_report(mut h, 1u8, planck.gamepad.BUTTON_B)
+        h.flush_gamepad_slots(bridge)
+        let first = bridge.snapshot()
+        assert first.slots[0] == 3i32 && first.slots[1] == 1i32
+        assert first.slots[2] == -1i32 && first.slots[3] == -1i32
+        assert bridge.request(empty.revision, .Reset).is_some()
+        assert bridge.request(first.revision, .Reorder { from: 4u64, to: 0u64 }).is_some()
+        assert bridge.request(first.revision, .Reorder { from: 0u64, to: 4u64 }).is_some()
+        assert bridge.request(first.revision, .Reorder { from: 0u64, to: 1u64 }).is_none()
+        assert bridge.request(first.revision, .Reset).is_some() && bridge.request(bridge.snapshot().revision, .Reset).is_some()
+        assert bridge.snapshot().pending && h.gamepads.slots()[0] == 3i32
+        h.flush_gamepad_slots(bridge)
+        let swapped = bridge.snapshot()
+        assert !swapped.pending && swapped.error.is_empty()
+        assert swapped.slots[0] == 1i32 && swapped.slots[1] == 3i32
+        assert bridge.request(first.revision, .Reset).is_some()
+        assert bridge.request(swapped.revision, .Reset).is_none()
+        h.flush_gamepad_slots(bridge)
+        assert bridge.snapshot().slots[0] == -1i32 && bridge.snapshot().slots[1] == -1i32
+        assert h.gamepads.pads.route_rumble(1u64, 1u8, 1u8).is_none()
+        assert h.input_errors == 0u64
+        bridge.set_session_active(false)
+    }
+    let st = log.into_inner()
+    assert st.reports.len() == 4u64 && st.removed.len() == 2u64
+    let (a, buttons_a) = st.reports[2]
+    let (b, buttons_b) = st.reports[3]
+    assert a == 1u64 && buttons_a == planck.gamepad.BUTTON_B
+    assert b == 2u64 && buttons_b == planck.gamepad.BUTTON_A
+}
+
+test "host slots discard queued work and stale snapshots across identical reconnects" {
+    let bridge = HostGamepadSlots.new()
+    defer bridge.close()
+    let old = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    let next = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    let denied = HostSessionEvents.new(false, "", GamepadHostSettings { allow: false }, "")
+    let log = std.sync.Mutex.new(SlotBusLog {})
+    provide { SlotTestBus(log) } {
+        bridge.set_session_active(old.gamepads.settings.allow)
+        slot_report(mut old, 2u8, 0u32)
+        old.flush_gamepad_slots(bridge)
+        let stale = bridge.snapshot()
+        assert bridge.request(stale.revision, .Reset).is_none()
+        bridge.set_session_active(false)
+        assert !bridge.snapshot().active && !bridge.snapshot().pending
+        assert bridge.snapshot().error.contains("Session ended")
+        assert (try old.gamepads.pads.close()).is_ok()
+        bridge.set_session_active(denied.gamepads.settings.allow)
+        assert !bridge.snapshot().active
+        bridge.set_session_active(next.gamepads.settings.allow)
+        slot_report(mut next, 2u8, 0u32)
+        next.flush_gamepad_slots(bridge)
+        assert bridge.snapshot().slots[0] == 2i32 && bridge.request(stale.revision, .Reset).is_some()
+        assert bridge.request(bridge.snapshot().revision, .Reorder { from: 0u64, to: 3u64 }).is_none()
+        next.flush_gamepad_slots(bridge)
+        assert bridge.snapshot().slots[3] == 2i32
+        log.with { mut st => st.reject = true }
+        assert bridge.request(bridge.snapshot().revision, .Reset).is_none()
+        next.queue_gamepad(planck.wire.Input { kind: .Gamepad, pad: 2u8, seq: 2u32 })
+        next.flush_gamepad_slots(bridge)
+        let failed = bridge.snapshot()
+        assert failed.error.contains("disconnected") && !failed.pending && failed.slots[3] == -1i32
+        assert failed.error.contains("Reset slots failed")
+        assert next.input_errors == 2u64
+        assert bridge.request(failed.revision, .Reset).is_none()
+        next.flush_gamepad_slots(bridge)
+        assert bridge.snapshot().error.is_empty() && next.input_errors == 2u64
+        bridge.set_session_active(false)
+    }
+    let st = log.into_inner()
+    assert st.removed.len() == 2u64
+}
+
+test "host slots reject in-flight changes and report failed resubmission with actual routing" {
+    let bridge = HostGamepadSlots.new()
+    defer bridge.close()
+    let h = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    let log = std.sync.Mutex.new(SlotBusLog {})
+    provide { SlotTestBus(log) } {
+        bridge.set_session_active(true)
+        slot_report(mut h, 0u8, planck.gamepad.BUTTON_A)
+        h.flush_gamepad_slots(bridge)
+        let swap = HostSlotCommand.Reorder { from: 0u64, to: 1u64 }
+        assert bridge.request(bridge.snapshot().revision, swap).is_none()
+        slot_report(mut h, 1u8, planck.gamepad.BUTTON_B)
+        h.flush_gamepad_slots(bridge)
+        let changed = bridge.snapshot()
+        assert changed.error.contains("changed") && !changed.pending
+        assert changed.slots[0] == 0i32 && changed.slots[1] == 1i32
+        assert bridge.request(changed.revision, swap).is_none()
+        log.with { mut st => st.reject = true }
+        h.flush_gamepad_slots(bridge)
+        let failed = bridge.snapshot()
+        assert failed.error.contains("disconnected") && !failed.pending
+        assert failed.slots[0] == 1i32 && failed.slots[1] == 0i32
+        assert h.gamepads.pads.route_rumble(1u64, 3u8, 4u8) == .Some((1u8, 3u8, 4u8))
+        assert h.input_errors == 1u64
+        log.with { mut st => st.reject = false }
+        assert (try h.gamepads.pads.close()).is_ok()
+        bridge.set_session_active(false)
+    }
+    let st = log.into_inner()
+    assert st.removed.len() == 2u64 && st.reports.len() == 4u64
+}

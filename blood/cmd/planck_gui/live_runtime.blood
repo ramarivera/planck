@@ -181,11 +181,20 @@ fn run_live_window(
     let cancel = std.tasks.CancelSource.new()
     defer discoveries.release()
     defer std.tasks.CancelSource.close(move cancel)
+    let encoder_jobs = std.sync.Channel.new<EncoderJob>(1u64)
+    let encoder_replies = std.sync.Channel.new<EncoderReply>(1u64)
+    defer encoder_jobs.release()
+    defer encoder_replies.release()
+    let encoder_gen = std.sync.Atomic.new(0u64)
     let hardware = HardwareCache {}
     let hardware_jobs = std.sync.Channel.new<u8>(1u64)
     let hardware_results = std.sync.Channel.new<HardwareSnapshot>(1u64)
     defer hardware_jobs.release()
     defer hardware_results.release()
+    let slots = planck.session.HostGamepadSlots.new()
+    defer slots.close()
+    let slot_state = slots.worker_state()
+    defer std.sync.Shared.release_mutex(move slot_state)
     let hosts = std.sync.Channel.unbounded<HostJob>()
     let calibrations = std.sync.Channel.unbounded<CalibrationJob>()
     let events = std.sync.Channel.unbounded<WorkerEvent>()
@@ -201,6 +210,7 @@ fn run_live_window(
     app.backend.discovery.request()
     files.with_worker() { clipboard.with_worker() { scope {
         let discovering = fork { discovery_worker(discoveries, events, cancel) }
+        let measuring = fork { encoder_worker(encoder_jobs, encoder_replies, encoder_gen) }
         let enumerating_hardware = fork {
             provide { std.sys.Env.Fixed(env.clone()) } {
                 hardware_worker(hardware_jobs, hardware_results, cancel)
@@ -217,7 +227,9 @@ fn run_live_window(
         let was_viewing_pads = false
         let hosting = fork {
             provide { std.sys.Env.Fixed(env.clone()) } {
-                host_worker(hosts, hgen, kgen, events)
+                let worker_slots = planck.session.HostGamepadSlots.from_worker(slot_state)
+                defer worker_slots.close()
+                host_worker(hosts, hgen, kgen, events, worker_slots)
             }
         }
         let calibrating = fork {
@@ -260,6 +272,9 @@ fn run_live_window(
                 apply_event(mut app, move event)
                 scene.invalidate()
             }
+            if tick_encoder(mut app.ui, active.is_some() || app.backend.video_dial.is_some(),
+                planck.transport_core.mono_ns(), encoder_jobs, encoder_replies, encoder_gen) { scene.invalidate() }
+            if sync_host_slots(mut app, slots) { scene.invalidate() }
             let viewing = viewing_gamepads(app)
             if viewing && !was_viewing_pads {
                 let _ = probes.try_send(true)
@@ -345,6 +360,7 @@ fn run_live_window(
                     trace.reconcile(mut app, requested_trace, input.pending.len())
                     scene.invalidate()
                 }
+                if app.ui.slot_edit.is_some() && sync_host_slots(mut app, slots) { scene.invalidate() }
                 if kgen.load(.Acquire) != app.backend.kick_revision {
                     kgen.store(app.backend.kick_revision, .Release)
                 }
@@ -389,6 +405,9 @@ fn run_live_window(
         cgen.store(std.u64.MAX, .Release)
         cancel.cancel()
         discoveries.close()
+        encoder_gen.store(std.u64.MAX, .Release)
+        encoder_jobs.close()
+        encoder_replies.close()
         hardware_jobs.close()
         probes.close()
         let _ = probing.join_ok()
@@ -399,6 +418,7 @@ fn run_live_window(
         let _ = calibrating.join_ok()
         let _ = enumerating.join_ok()
         let _ = discovering.join_ok()
+        let _ = measuring.join_ok()
         let _ = enumerating_hardware.join_ok()
         hardware_results.close()
         audio_replies.close()

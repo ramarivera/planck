@@ -1,0 +1,140 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv fn timing_gpu(name: str, luid: u64) -> planck.ui_app.EncoderInfo {
+    planck.ui_app.EncoderInfo {
+        id: name.clone(), name: name.clone(), api: planck.defaults.API_VAAPI, luid, hw_codecs: ["hevc"],
+    }
+}
+
+priv fn timing_app() -> LiveApp {
+    let a = LiveApp.from_backend(LiveBackend {})
+    a.ui.encoders = [timing_gpu("A", 10u64), timing_gpu("B", 20u64)]
+    a.ui.host_settings.adapter = "B"
+    a
+}
+
+priv fn measure_click(mut a: LiveApp) {
+    let _ = live_on(mut a, .MeasureHostEncoder, ui.Cmds.new<planck.ui_app.Msg>())
+}
+
+priv fn timing_reply(rev: u64) -> EncoderReply {
+    EncoderReply {
+        job: EncoderJob { revision: rev, adapter: "B", luid: 20u64 },
+        result: .Ok(planck.session.Latency { p50: 2.75, samples: 120u64 }),
+    }
+}
+
+test "encoder timing sends one selected device and keeps its p50 across reordered probes" {
+    let a = timing_app()
+    let jobs = std.sync.Channel.new<EncoderJob>(1u64)
+    let replies = std.sync.Channel.new<EncoderReply>(1u64)
+    defer jobs.release()
+    defer replies.release()
+    let generation = std.sync.Atomic.new(0u64)
+    measure_click(mut a)
+    measure_click(mut a)
+    assert a.ui.encoder_timing.busy && a.backend.pending is .None
+    assert !tick_encoder(mut a.ui, false, 1u64, jobs, replies, generation)
+    assert jobs.try_recv() is .Ok(job) && job.luid == 20u64 && job.adapter == "B" && job.revision == 1u64
+    measure_click(mut a)
+    assert !tick_encoder(mut a.ui, false, 2u64, jobs, replies, generation)
+    assert jobs.try_recv().is_err()
+    assert replies.try_send(timing_reply(1u64)).is_ok()
+    assert tick_encoder(mut a.ui, false, 3u64, jobs, replies, generation)
+    assert !a.ui.encoder_timing.busy && a.ui.encoder_timing.error.is_empty()
+    assert a.ui.encoders[0].measured_ms == 0.0 && a.ui.encoders[1].measured_ms == 2.75
+    assert refresh_encoders(mut a.ui, [timing_gpu("B", 20u64), timing_gpu("A", 10u64)])
+    assert a.ui.encoders[0].measured_ms == 2.75 && a.ui.encoders[1].measured_ms == 0.0
+    assert !refresh_encoders(mut a.ui, [timing_gpu("B", 20u64), timing_gpu("A", 10u64)])
+    assert refresh_encoders(mut a.ui, [timing_gpu("B", 21u64)])
+    assert a.ui.encoders[0].measured_ms == 0.0
+}
+
+test "encoder timing ignores replies after reselection, disappearance or a failed hardware probe" {
+    let a = timing_app()
+    measure_click(mut a)
+    let _ = live_on(mut a, .SelectHostEncoder("A"), ui.Cmds.new<planck.ui_app.Msg>())
+    let _ = live_on(mut a, .SelectHostEncoder("B"), ui.Cmds.new<planck.ui_app.Msg>())
+    measure_click(mut a)
+    assert !apply_encoder_reply(mut a.ui, timing_reply(1u64))
+    assert a.ui.encoder_timing.busy
+    let rev = a.ui.encoder_timing.revision
+    assert refresh_encoders(mut a.ui, [timing_gpu("A", 10u64)])
+    assert !apply_encoder_reply(mut a.ui, timing_reply(rev))
+    measure_click(mut a)
+    assert !a.ui.encoder_timing.busy
+    assert refresh_encoders(mut a.ui, [timing_gpu("B", 20u64)])
+    measure_click(mut a)
+    let active = a.ui.encoder_timing.revision
+    let cache = HardwareCache {}
+    assert cache.apply(mut a.ui, HardwareSnapshot { encoders_probed: true }, 5u64)
+    assert !apply_encoder_reply(mut a.ui, timing_reply(active))
+    assert a.ui.encoder_timing.stale && !a.ui.encoder_timing.busy && a.ui.encoders[0].measured_ms == 0.0
+    measure_click(mut a)
+    assert !a.ui.encoder_timing.busy
+    assert refresh_encoders(mut a.ui, [timing_gpu("B", 20u64)])
+    measure_click(mut a)
+    assert a.ui.encoder_timing.busy
+}
+
+test "encoder timing rejects missing or ambiguous selections and leaves live streams alone" {
+    let a = timing_app()
+    a.ui.host_settings.adapter = ""
+    measure_click(mut a)
+    assert !a.ui.encoder_timing.busy
+    a.ui.host_settings.adapter = "B"
+    a.ui.telemetry.connected = true
+    measure_click(mut a)
+    assert !a.ui.encoder_timing.busy && a.ui.telemetry.connected && !a.backend.disconnect_video
+    a.ui.telemetry.connected = false
+    a.ui.hosting.running = true
+    measure_click(mut a)
+    assert !a.ui.encoder_timing.busy && a.ui.hosting.running && a.backend.host_revision == 0u64
+    a.ui.hosting.running = false
+    a.ui.encoders.push(timing_gpu("B", 30u64))
+    measure_click(mut a)
+    assert !a.ui.encoder_timing.busy && a.backend.pending is .None
+}
+
+test "encoder timing reports errors and cancels on timeout, stream start and a closed queue" {
+    let a = timing_app()
+    let jobs = std.sync.Channel.new<EncoderJob>(1u64)
+    let replies = std.sync.Channel.new<EncoderReply>(1u64)
+    defer jobs.release()
+    defer replies.release()
+    let generation = std.sync.Atomic.new(0u64)
+    measure_click(mut a)
+    let failure = timing_reply(a.ui.encoder_timing.revision)
+    failure.result = .Err(planck.session.err(.Encode, "Driver failed"))
+    assert apply_encoder_reply(mut a.ui, move failure)
+    assert !a.ui.encoder_timing.busy && a.ui.encoder_timing.error == "Driver failed"
+    measure_click(mut a)
+    assert !tick_encoder(mut a.ui, false, 0u64, jobs, replies, generation)
+    assert jobs.try_recv().is_ok()
+    let rev = generation.load(.Acquire)
+    assert tick_encoder(mut a.ui, false, 10_000_000_000u64, jobs, replies, generation)
+    assert generation.load(.Acquire) != rev && !a.ui.encoder_timing.busy
+    assert !apply_encoder_reply(mut a.ui, timing_reply(rev))
+    measure_click(mut a)
+    assert tick_encoder(mut a.ui, true, 11_000_000_000u64, jobs, replies, generation)
+    assert !a.ui.encoder_timing.busy && jobs.try_recv().is_err()
+    jobs.close()
+    measure_click(mut a)
+    assert tick_encoder(mut a.ui, false, 12_000_000_000u64, jobs, replies, generation)
+    assert !a.ui.encoder_timing.busy && !a.ui.encoder_timing.error.is_empty()
+}
+
+test "encoder timing refuses incomplete samples and an adapter replaced under the same name" {
+    let a = timing_app()
+    measure_click(mut a)
+    let partial = timing_reply(a.ui.encoder_timing.revision)
+    partial.result = .Ok(planck.session.Latency { p50: 1.5, samples: 119u64 })
+    assert apply_encoder_reply(mut a.ui, move partial)
+    assert a.ui.encoders[1].measured_ms == 0.0 && !a.ui.encoder_timing.error.is_empty()
+    measure_click(mut a)
+    let old = timing_reply(a.ui.encoder_timing.revision)
+    assert refresh_encoders(mut a.ui, [timing_gpu("B", 25u64)])
+    assert !apply_encoder_reply(mut a.ui, move old)
+    assert !a.ui.encoder_timing.busy && a.ui.encoders[0].measured_ms == 0.0
+}
