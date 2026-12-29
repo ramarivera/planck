@@ -122,3 +122,21 @@ capture or `-audio-device` to select an endpoint. On the client, `-no-audio`
 disables negotiation and `-silent-audio` decodes without opening an output.
 Application exclusions require a macOS process tap. If a requested exclusion
 cannot be applied, video continues without desktop audio.
+
+### Microphone passthrough
+
+Each stream starts muted. In Audio settings, choose the client input and
+turn on **Send microphone to host** while connected. The stream menu has
+the same control. Muting, changing inputs or disconnecting closes capture.
+Calibration never opens a microphone.
+
+On the host, `-mic-device off` refuses microphone audio. Use `auto` for a
+known virtual device or give its ID or part of its name. Linux can create
+Planck Virtual Audio on demand. On Windows and macOS, install a supported
+virtual audio device first. The host reports the input name to select in
+the recording app. Muted Windows endpoints stay muted.
+
+For a headless client, `-mic-tone` sends a synthetic 440 Hz tone without
+opening a microphone. The JSON summary includes `mic_packets`, plus
+`mic_device` or `mic_hint` when available. The microphone uses a separate
+channel from desktop audio, so `-no-audio` leaves passthrough available.
