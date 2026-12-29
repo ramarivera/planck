@@ -82,6 +82,16 @@ test "hostname reads /etc/machine-info in MemFs and trims .local" {
     }
 }
 
+// Run only against the test's own temporary directory. Windows controls
+// access through inherited ACLs and maps writable files to mode 0644.
+priv fn windows_acl_test(dir: str, script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(std.sys.Command {
+        program: "powershell.exe", cwd: dir.clone(),
+        args: ["-NoProfile", "-NonInteractive", "-Command", script.clone()],
+        stdout: .Capture, stderr: .Capture, timeout_ns: 15_000_000_000u64,
+    })?
+}
+
 test "host config round-trip, atomic write, and permissions in real TempDir" {
     provide { std.sys.Host } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("planck-cfg-")?
@@ -106,14 +116,43 @@ test "host config round-trip, atomic write, and permissions in real TempDir" {
         first.audio_exclude_apps = new_app_list(["  Discord ", "discord", "", "Spotify"])
         assert first.audio_exclude_apps.names() == ["Discord", "Spotify"]
 
+        if std.os.target() is .Windows {
+            // Give the new fixture a private parent even on shared TEMP drives.
+            windows_acl_test(td.path(), r#"
+$ErrorActionPreference = 'Stop'
+$dir = New-Item -ItemType Directory -Name 'planck'
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = Get-Acl -LiteralPath $dir.FullName
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+    $me, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+Set-Acl -LiteralPath $dir.FullName -AclObject $acl
+"#)?
+        }
         save_host_config(d, first)?
 
-        // Only host.json should exist in dir (no leftover atomic temp files) with mode 0600.
+        // The atomic rename must leave only the private host configuration.
         let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(d)?
         assert entries.len() == 1
         assert entries[0].name == HOST_CONFIG_FILE
-        let st: std.sys.Stat = std.sys.Fs.stat(std.path.join(d, HOST_CONFIG_FILE))?
-        assert (st.mode & 0x1FFu16) == 384u16
+        if std.os.target() is .Windows {
+            windows_acl_test(d, r#"
+$ErrorActionPreference = 'Stop'
+$acl = Get-Acl -LiteralPath 'host.json'
+$token = [Security.Principal.WindowsIdentity]::GetCurrent()
+if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $token.Owner) { exit 1 }
+$canReadWrite = $false
+foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+    if ($rule.AccessControlType -ne 'Allow') { continue }
+    if ($rule.IdentityReference -ne $token.User) { exit 2 }
+    if (($rule.FileSystemRights -band 3) -eq 3) { $canReadWrite = $true }
+}
+if (!$canReadWrite) { exit 3 }
+"#)?
+        } else {
+            let st: std.sys.Stat = std.sys.Fs.stat(std.path.join(d, HOST_CONFIG_FILE))?
+            assert (st.mode & 0x1FFu16) == 384u16
+        }
 
         let again: HostConfig = load_host_config(d)?
         assert again == first
