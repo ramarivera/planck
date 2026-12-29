@@ -29,6 +29,18 @@ distributions of the Microsoft-derived files keep the MS-PL text and their
 notices, and that binary distributions be under a license that complies with
 MS-PL.
 
+The Linux and macOS programs of the Blood port contain these libraries. Their
+bundles carry the licence texts in `licenses/` (`Contents/Resources/licenses`
+in Planck.app), next to those of Blood, MyGo and the fonts:
+
+| Library | Origin | License |
+|---|---|---|
+| OpenSSL 4.1.1 | [openssl/openssl](https://github.com/openssl/openssl) | Apache-2.0 |
+| ngtcp2 1.26.0 | [ngtcp2/ngtcp2](https://github.com/ngtcp2/ngtcp2) | MIT |
+| Opus 1.6.1 | [xiph/opus](https://github.com/xiph/opus) | BSD-3-Clause |
+| wgpu-native 29.0.1.1 and its Rust crates (Linux) | [gfx-rs/wgpu-native](https://github.com/gfx-rs/wgpu-native) | MIT or Apache-2.0; `packaging/licenses/wgpu-native-29.0.1.1.txt` lists each crate |
+| relative-pointer and pointer-constraints protocols (Linux) | [wayland-protocols](https://gitlab.freedesktop.org/wayland/wayland-protocols) | MIT |
+
 ## Opus 1.5.2
 
 Blood builds on Windows link [libopus](https://github.com/xiph/opus/tree/v1.5.2) statically. Distribute this notice with those binaries.
