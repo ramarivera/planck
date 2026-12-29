@@ -171,15 +171,18 @@ int32_t planck_gui_cursor(uint64_t host, int32_t mode, uint64_t revision,
     return 1;
 }
 
+extern void *blood_mac_nswindow(uint64_t host);
+
 // AppKit has no ClipCursor. Like the Go viewer, keep the cursor associated
 // and correct escapes in screen points. Polling also catches motion outside
 // the key window where a local NSEvent monitor receives no mouse movement.
 int32_t planck_gui_confine(uint64_t host, int32_t enable, double vw, double vh,
                            double x, double y, double w, double h) {
-    (void)host;
-    NSWindow *window = NSApp.keyWindow;
+    if (!enable || !NSApp.active) return 0;
+    NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
+    if (!window || window != NSApp.keyWindow) return 0;
     NSView *view = window.contentView;
-    if (!enable || !NSApp.active || !view || !window.visible || window.miniaturized ||
+    if (!view || !window.visible || window.miniaturized ||
         window.inLiveResize || !(vw > 0 && vh > 0 && w > 0 && h > 0)) return 0;
     NSRect content = [window convertRectToScreen:[view convertRect:view.bounds toView:nil]];
     NSScreen *primary = NSScreen.screens.firstObject;
