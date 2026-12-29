@@ -1,0 +1,105 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+enum FileEvent {
+    Offer(planck.wire.FileOffer),
+    Chunk { bytes: Vec<u8>, fin: bool },
+    Failed,
+}
+
+// Each job owns fresh channels. A canceled reader can never feed a new peer.
+linear struct FileJob {
+    paths: Vec<str>,
+    id: u64,
+    permit: std.sync.Channel<u32>,
+    output: std.sync.Sink<FileEvent>,
+}
+
+fn FileJob.close(move job: FileJob) {
+    let FileJob { permit, output, .. } = move job
+    permit.release()
+    output.release()
+}
+
+priv fn FileJob.read_file(job: FileJob, index: u32, src: SelectedSource)
+    needs { SourceNative } fails { SessionError } {
+    let raw = std.bytes.of_str(src.path)
+    let fd = SourceNative.reopen(raw.view_of(), src.dev, src.ino, src.size)
+    if fd < 0 { fail err(.FileTransfer, FILE_INVALID_MSG) }
+    defer SourceNative.close_fd(fd)
+    let hash = std.crypto.Sha256.new()
+    let left = src.size
+    let out = std.bytes.Bytes.with_capacity(65_536 + 53)
+    planck.wire.append_file_stream_header(mut out, planck.wire.FileHeader {
+        transfer_id: job.id, file_index: index, declared_size: left,
+    })
+    let buf = [0u8; 65536]
+    loop {
+        if job.permit.is_closed() { return }
+        if left > 0 {
+            let n = SourceNative.read_fd(fd, mut buf[0..std.num.min(left, 65_536u64)])
+            if n <= 0 { fail err(.FileTransfer, FILE_INVALID_MSG) }
+            hash.update(buf[0..n.to_u64()])
+            out.push_bytes(buf[0..n.to_u64()])
+            left -= n.to_u64()
+        }
+        if left == 0 {
+            if SourceNative.read_fd(fd, mut buf[0..1]) != 0 { fail err(.FileTransfer, FILE_INVALID_MSG) }
+            out.push_bytes(hash.finish())
+        }
+        let bytes = std.bytes.Bytes.into_vec(std.mem.take(mut out))
+        if job.output.send(.Chunk { bytes: move bytes, fin: left == 0 }).is_err() || left == 0 { return }
+        out = std.bytes.Bytes.with_capacity(std.num.min(left, 65_536u64) + 32)
+    }
+}
+
+priv fn FileJob.run(job: FileJob) needs { SourceNative } fails { SessionError } {
+    let batch = collect_files(job.paths.view_of(), job.permit)?
+    if job.output.send(.Offer(batch.offer(job.id)?)).is_err() { return }
+    for i in 0..batch.sources.len() {
+        let index = job.permit.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if job.permit.is_closed() || index.to_u64() != i { return }
+        job.read_file(index, batch.sources[i])?
+    }
+}
+
+/// Run once around the live loop. Retain one producer across reconnects.
+pub linear struct FileWorker {
+    priv requests: std.sync.Channel<FileJob>,
+    priv keep: std.sync.Sink<FileJob>,
+}
+
+pub fn FileWorker.new() -> FileWorker {
+    let requests = std.sync.Channel.new<FileJob>(1)
+    let keep = requests.sink()
+    FileWorker { requests: move requests, keep: move keep }
+}
+
+pub fn FileWorker.close(move worker: FileWorker) {
+    let FileWorker { requests, keep } = move worker
+    keep.release()
+    requests.close_drain { move job => job.close() }
+}
+
+priv fn serve_files(requests: std.sync.Receiver<FileJob>) needs { SourceNative } {
+    loop {
+        let job = requests.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if (try job.run()).is_err() { let _ = job.output.send(.Failed) }
+        job.close()
+    }
+}
+
+@inline
+pub fn FileWorker.with_worker<R>(worker: FileWorker, stream: () -> R) -> R needs {
+    std.tasks.Tasks, SourceNative,
+} {
+    let rx = worker.requests.with_receiver { r => r.share() }
+    defer rx.release()
+    scope {
+        let task = fork { serve_files(rx) }
+        let result = stream()
+        worker.requests.close()
+        task.cancel()
+        move result
+    }
+}

@@ -47,9 +47,16 @@ int32_t planck_linkinfo_route_iface(
         return -1;
     }
 
+    /* Zero is reserved for a failed Linux dial. Only that case can
+     * use /proc/net/route. A lookup error must preserve the caller's link. */
+#ifdef __linux__
+    const int32_t dial_failure = 0;
+#else
+    const int32_t dial_failure = -1;
+#endif
     int fd = open_udp_socket(family);
     if (fd < 0) {
-        return -1;
+        return dial_failure;
     }
 
     struct sockaddr_storage dst;
@@ -73,7 +80,7 @@ int32_t planck_linkinfo_route_iface(
         int saved = errno;
         close(fd);
         errno = saved;
-        return -1;
+        return dial_failure;
     }
 
     struct sockaddr_storage local;

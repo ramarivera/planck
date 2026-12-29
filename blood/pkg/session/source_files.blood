@@ -1,0 +1,109 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// No-follow directory iteration and open-by-identity are unavailable in std.sys.Fs.
+pub shareable extern service SourceNative {
+    priv fn windows() -> i32 = "planck_src_windows"
+    priv fn scan(path: [u8], mut dev: u64, mut ino: u64, mut size: u64, mut listing: u64) -> i32 = "planck_src_scan"
+    priv fn next_name(handle: u64, mut buf: [u8]) -> i32 = "planck_src_next"
+    priv fn release(handle: u64) = "planck_src_free"
+    priv fn reopen(path: [u8], dev: u64, ino: u64, size: u64) -> i64 = "planck_src_open"
+    priv fn read_fd(fd: i64, mut buf: [u8]) -> i32 = "planck_src_read"
+    priv fn close_fd(fd: i64) = "planck_src_close"
+}
+
+struct SelectedSource {
+    path: str,
+    relative: str,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    root: u64,
+}
+
+struct FileSelection {
+    sources: Vec<SelectedSource> = [],
+    total: u64 = 0,
+}
+
+fn FileSelection.add(mut batch: FileSelection, move src: SelectedSource) fails { SessionError } {
+    if batch.sources.len() >= planck.wire.MAX_FILES || src.size > planck.wire.MAX_FILE_BYTES
+        || src.size > planck.wire.MAX_BATCH_BYTES - batch.total {
+        fail err(.FileTransfer, FILE_INVALID_MSG)
+    }
+    batch.total += src.size
+    batch.sources.push(move src)
+}
+
+priv fn walk_source(
+    mut batch: FileSelection, root: u64, path: str, rel: str, sep: str, permit: std.sync.Channel<u32>,
+) needs { SourceNative } fails { SessionError } {
+    if permit.is_closed() { fail err(.Closed, "Transfer canceled") }
+    // Go's strings.ToLower also maps the Kelvin sign to ASCII k.
+    if !valid_file_path(rel) || !valid_file_path(rel.replace("K", "k")) {
+        fail err(.FileTransfer, FILE_INVALID_MSG)
+    }
+    let raw = std.bytes.of_str(path)
+    let dev = 0u64
+    let ino = 0u64
+    let size = 0u64
+    let listing = 0u64
+    let kind = SourceNative.scan(raw.view_of(), mut dev, mut ino, mut size, mut listing)
+    if kind < 0 { fail err(.FileTransfer, FILE_INVALID_MSG) }
+    if kind == 0 {
+        batch.add(SelectedSource { path: path.clone(), relative: rel.clone(), dev, ino, size, root })?
+        return
+    }
+    defer SourceNative.release(listing)
+    let buf = [0u8; 255]
+    loop {
+        let n = SourceNative.next_name(listing, mut buf)
+        if n == 0 { break }
+        if n < 0 { fail err(.FileTransfer, FILE_INVALID_MSG) }
+        let name = std.bytes.to_str(buf[0..n.to_u64()]) ?? ""
+        if name.is_empty() { fail err(.FileTransfer, FILE_INVALID_MSG) }
+        walk_source(mut batch, root, "$path$sep$name", "$rel/$name", sep, permit)?
+    }
+}
+
+// Match WalkDir's byte order per path component, keeping duplicate roots.
+// Sorting only the accepted files bounds storage even for many empty folders.
+priv fn compare_sources(a: SelectedSource, b: SelectedSource) -> Ordering {
+    if a.root != b.root { return a.root.cmp(b.root) }
+    for i in 0..std.num.min(a.relative.len(), b.relative.len()) {
+        let x = a.relative.byte(i)
+        let y = b.relative.byte(i)
+        if x == y { continue }
+        if x == '/' { return .Less }
+        if y == '/' { return .Greater }
+        return x.cmp(y)
+    }
+    a.relative.len().cmp(b.relative.len())
+}
+
+fn collect_files(paths: [str], permit: std.sync.Channel<u32>) -> FileSelection
+    needs { SourceNative } fails { SessionError } {
+    let batch = FileSelection {}
+    let sep = if SourceNative.windows() != 0 { "\\" } else { "/" }
+    for i in 0..paths.len() {
+        let path: view str = paths[i]
+        let start = path.len()
+        while start > 0 && path.byte(start - 1) != sep.byte(0) { start -= 1 }
+        walk_source(mut batch, i, path, path[start..path.len()], sep, permit)?
+    }
+    if batch.sources.is_empty() { fail err(.FileTransfer, FILE_INVALID_MSG) }
+    batch.sources.sort_by { a, b => compare_sources(a, b) }
+    move batch
+}
+
+fn FileSelection.offer(batch: FileSelection, id: u64) -> planck.wire.FileOffer fails { SessionError } {
+    let offer = planck.wire.FileOffer { transfer_id: id, total_bytes: batch.total }
+    for src in batch.sources {
+        offer.files.push(planck.wire.FileOfferEntry { path: src.relative.clone(), size: src.size })
+    }
+    let out = std.bytes.Bytes.new()
+    planck.wire.append_message(mut out, .FileOffer(offer.clone())) catch {
+        _ => fail err(.FileTransfer, FILE_INVALID_MSG)
+    }
+    move offer
+}
