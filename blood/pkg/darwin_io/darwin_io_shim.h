@@ -255,7 +255,8 @@ void planck_darwin_audio_sink_close(void *ctx);
 
 int32_t planck_darwin_input_is_trusted(uint32_t *trusted_out);
 
-int32_t planck_darwin_input_main_display_bounds(
+int32_t planck_darwin_input_display_bounds(
+    uint32_t display_id,
     double *x_out,
     double *y_out,
     double *w_out,
