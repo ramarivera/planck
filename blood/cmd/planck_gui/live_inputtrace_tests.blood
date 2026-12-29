@@ -1,0 +1,102 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv fn close_trace_dir(move dir: std.r#test.TempDir) needs { std.sys.Fs } {
+    let _ = try std.r#test.TempDir.close(move dir)
+}
+
+test "stream trace starts off and only includes allowed metadata for new sends" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("planck-stream-trace-")?
+        defer close_trace_dir(move dir)
+        let app = LiveApp.from_backend(LiveBackend { config_dir: dir.path().clone() })
+        let trace = StreamTrace { recorder: planck.inputtrace.Tracer.new(.Client) }
+        defer StreamTrace.close(move trace)
+        let ev = planck.input.Event { kind: .MouseMoveAbs, mouse_abs: planck.input.MouseMoveAbs {
+            x: 12345u16, y: 54321u16,
+        } }
+        let allocs = std.perf.heap_allocs()
+        trace.sent(0u64, ev)
+        assert !trace.refresh(mut app)
+        assert std.perf.heap_allocs() == allocs
+        assert !trace.recorder.on() && trace.recorded == 0u64
+        assert planck.inputtrace.trace_files(planck.inputtrace.dir(dir.path()), .Client).is_empty()
+
+        // Failed opt-in save leaves the recorder off.
+        trace.reconcile(mut app, true, 1u64)
+        assert !app.ui.input_trace.enabled && !app.ui.client_settings.input_trace
+        app.backend.client.input_trace = true
+        trace.reconcile(mut app, true, 1u64)
+        assert trace.recorder.on() && app.ui.input_trace.enabled && app.ui.client_settings.input_trace
+        let path = app.ui.input_trace.path.clone()
+        assert path == trace.recorder.path() && path.starts_with(planck.inputtrace.dir(dir.path()))
+        trace.sent(0u64, ev)
+        trace.sent(1u64, planck.input.Event { kind: .Key, key: planck.input.KeyEvent {
+            usage: 43210u16, modifiers: 17u8, pressed: true,
+        } })
+        trace.sent(2u64, planck.input.Event { kind: .Gamepad })
+        assert trace.recorded == 0u64
+        trace.sent(3u64, ev)
+        trace.sent(4u64, planck.input.Event { kind: .MouseMoveRel, mouse_rel: planck.input.MouseMoveRel {
+            dx: 4i16, dy: -3i16,
+        } })
+        trace.sent(5u64, planck.input.Event { kind: .MouseWheel, wheel: planck.input.MouseWheel { dy: 120i16 } })
+        trace.sent(6u64, planck.input.Event { kind: .MouseButton, button: planck.input.MouseButton {
+            button: .Right, pressed: true,
+        } })
+        assert trace.recorded == 4u64
+        app.ui.screen = .Settings
+        trace.last_flush_ns = std.sys.Clock.now().to_i64() - 1_000_000_000i64
+        assert trace.refresh(mut app)
+        assert app.ui.input_trace.events_recorded == 4u64
+        assert planck.inputtrace.parse_jsonl(std.sys.Fs.read_text(path)?)?.len() == 5u64
+
+        // Stop immediately even when the persisted preference is still true.
+        trace.reconcile(mut app, false, 0u64)
+        assert !trace.recorder.on() && !app.ui.input_trace.enabled && !app.ui.client_settings.input_trace
+        assert app.ui.input_trace.path.is_empty() && app.ui.input_trace.events_recorded == 0u64
+        trace.sent(0u64, ev)
+        let text = std.sys.Fs.read_text(path)?
+        assert planck.inputtrace.parse_jsonl(text)?.len() == 6u64
+        assert text.contains("\"kind\":\"trace_stop\"")
+        assert text.contains("\"kind\":\"mouse_abs\"}") && text.contains("\"t_ns\":")
+        assert text.contains("\"kind\":\"mouse_rel\"") && text.contains("\"dy\":-3") && text.contains("\"dx\":4")
+        assert text.contains("\"kind\":\"mouse_wheel\"}") && text.contains("\"kind\":\"mouse_button\"}")
+        assert !text.contains("\"usage\"") && !text.contains("\"modifiers\"") && !text.contains("\"pressed\"")
+        assert !text.contains("\"key\"") && !text.contains("\"text\"") && !text.contains("\"gamepad\"")
+        assert !text.contains("\"x\":") && !text.contains("\"y\":")
+    }
+}
+
+test "stream trace drains on exit and excludes dropped events from the count" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("planck-stream-exit-")?
+        defer close_trace_dir(move dir)
+        let app = LiveApp.from_backend(LiveBackend { config_dir: dir.path().clone() })
+        let trace = StreamTrace { recorder: planck.inputtrace.Tracer.with_config(.Client, 1048576u64, 5u64, 2u64) }
+        trace.configure(mut app, true, 0u64)
+        let path = app.ui.input_trace.path.clone()
+        let ev = planck.input.Event { kind: .MouseMoveRel }
+        trace.sent(0u64, ev)
+        trace.sent(1u64, ev)
+        assert trace.recorded == 1u64 && trace.recorder.dropped() == 1u64
+        StreamTrace.close(move trace)
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("\"kind\":\"mouse_rel\"") && text.contains("\"kind\":\"trace_stop\"")
+        assert text.contains("\"kind\":\"trace_dropped\"")
+
+        let other = StreamTrace { recorder: planck.inputtrace.Tracer.new(.Client) }
+        defer StreamTrace.close(move other)
+        app.backend.config_dir = path.clone()
+        other.configure(mut app, true, 0u64)
+        assert !other.recorder.on() && !app.ui.input_trace.enabled && !app.ui.client_settings.input_trace
+        assert app.ui.input_trace.path.is_empty() && app.ui.toast.is_error
+        app.backend.config_dir = dir.path().clone()
+        other.configure(mut app, true, 0u64)
+        assert other.recorder.on() && other.recorder.path() != path && other.recorded == 0u64
+        other.recorder.set_inject_flush_err(true)
+        other.last_flush_ns = std.sys.Clock.now().to_i64() - 1_000_000_000i64
+        assert other.refresh(mut app)
+        assert !other.recorder.on() && app.ui.toast.message.contains("Couldn't finish input trace")
+    }
+}
