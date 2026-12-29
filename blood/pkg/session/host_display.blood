@@ -1,0 +1,259 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// Builds `HostVideoParams` from the negotiated wire config, resolved profile
+/// (honoring client-selected `capture_display` and negotiated `hdr10`), and
+/// host defaults as fallback when no profile is present.
+pub fn resolve_video_params(
+    cfg: HostConfig,
+    wire_cfg: planck.wire.SessionConfig,
+    resolved_profile: Option<planck.defaults.ResolvedProfile>,
+    force_synth: bool,
+) -> HostVideoParams {
+    let negotiated_codec = codec_from_wire(wire_cfg.codec)
+    let negotiated_chroma: planck.encode.Chroma = if resolved_profile is .Some(prof) {
+        stream_chroma(prof)
+    } else {
+        cfg.chroma
+    }
+    let negotiated_hdr10 = if resolved_profile is .Some(prof) {
+        prof.hdr10
+    } else {
+        false
+    }
+    let capture_display = if resolved_profile is .Some(prof) && !prof.capture_display.is_empty() {
+        prof.capture_display.clone()
+    } else {
+        cfg.display.clone()
+    }
+    let src_mode: VideoSourceMode = if force_synth || cfg.synth {
+        .Synth
+    } else {
+        .LiveDisplay { display_id: move capture_display }
+    }
+    HostVideoParams {
+        codec: negotiated_codec,
+        chroma: negotiated_chroma,
+        hdr10: negotiated_hdr10,
+        width: if wire_cfg.width > 0u16 { wire_cfg.width.to_u32() } else { cfg.width },
+        height: if wire_cfg.height > 0u16 { wire_cfg.height.to_u32() } else { cfg.height },
+        fps: if wire_cfg.fps > 0u16 { wire_cfg.fps.to_u32() } else { cfg.fps },
+        bitrate_kbps: if wire_cfg.bitrate_kbps > 0u32 { wire_cfg.bitrate_kbps } else { cfg.bitrate_kbps },
+        slices: if wire_cfg.slices > 0u8 { wire_cfg.slices.to_u32() } else { cfg.slices },
+        adapter_match: cfg.adapter.clone(),
+        encoder_luid: if resolved_profile is .Some(prof) { prof.encode_adapter.luid } else { 0u64 },
+        source: move src_mode,
+    }
+}
+
+priv fn display_target(
+    caps: planck.defaults.HostCapabilities, live: HostVideoParams, id: str,
+) -> planck.defaults.HostDisplay fails { SessionError } {
+    let current = match live.source {
+        .LiveDisplay { display_id: did } => did.clone(),
+        .Synth => fail err(.Unsupported, "synthetic capture cannot switch displays"),
+    }
+    if planck.defaults.is_auto(id) || id == "synthetic" || id == "portal" || current == "portal" {
+        fail err(.Unsupported, "an explicit physical output is required")
+    }
+    if id == current { fail err(.Unsupported, "display already active") }
+    if (!caps.pinned_display.is_empty() && caps.pinned_display != id)
+        || (!planck.defaults.is_auto(caps.forced.display) && caps.forced.display != id)
+        || caps.forced.virtual_display == planck.defaults.TOGGLE_ON {
+        fail err(.Unsupported, "host display policy prevents switching")
+    }
+    let target: Option<planck.defaults.HostDisplay> = .None
+    for d in caps.displays {
+        if d.id != id { continue }
+        if target.is_some() || d.width < 2 || d.height < 2 || d.width > 65535 || d.height > 65535
+            || d.width % 2 != 0 || d.height % 2 != 0 {
+            fail err(.Unsupported, "ambiguous output or invalid capture dimensions")
+        }
+        if caps.os == "windows" && live.encoder_luid != 0u64 && d.adapter != live.encoder_luid {
+            fail err(.Unsupported, "output is on another encoder GPU")
+        }
+        if live.hdr10 && !d.hdr { fail err(.Unsupported, "output cannot maintain HDR") }
+        target = .Some(d.clone())
+    }
+    let .Some(d) = move target else { fail err(.Unsupported, "output was not advertised") }
+    d
+}
+
+priv fn check_display_profile(
+    d: planck.defaults.HostDisplay, live: HostVideoParams, p: planck.defaults.ResolvedProfile,
+) fails { SessionError } {
+    if p.virtual_display || p.capture_display != d.id || p.width != d.width || p.height != d.height
+        || p.fps < 1 || p.fps > 65535 || p.encode_adapter.luid != live.encoder_luid
+        || p.codec != codec_to_defaults(live.codec) || stream_chroma(p) != live.chroma || p.hdr10 != live.hdr10 {
+        fail err(.Unsupported, "output cannot maintain the negotiated capture format")
+    }
+    for decision in p.decisions {
+        if decision.knob == "codec" && decision.source is .Fallback {
+            fail err(.Unsupported, "negotiated codec unavailable at output size")
+        }
+    }
+}
+
+priv fn stream_host(
+    cfg: HostConfig, caps: planck.defaults.HostCapabilities, current: planck.defaults.ResolvedProfile,
+) -> planck.defaults.HostCapabilities {
+    let host = caps.clone()
+    host.forced = planck.defaults.merge(host.forced, cfg.policy).normalize()
+    // Keep the handshake's peer-specific link ceiling, including unknown
+    // speed. The process-wide host capabilities predate the route lookup.
+    host.link = planck.defaults.Link { wired: current.wired, speed_mbps: current.link_mbps }
+    host
+}
+
+priv fn stream_offer(
+    sess: planck.transport.Session, current: planck.defaults.ResolvedProfile,
+    client_display: Option<planck.defaults.ClientDisplay>,
+) -> ClientCapsEnvelope fails { SessionError } {
+    let at = 0u64
+    let env = std.Json.from_json_at<ClientCapsEnvelope>(sess.peer_caps.view_of(), mut at, 0u64) catch {
+        _ => fail err(.Unsupported, "client capabilities unavailable")
+    }
+    if env.v != CLIENT_CAPS_VERSION || !(env.calibrate is .None)
+        || std.json.skip_ws(sess.peer_caps.view_of(), at) != sess.peer_caps.len() {
+        fail err(.Unsupported, "client capabilities do not allow switching")
+    }
+    env.route.kind = current.route
+    if client_display is .Some(display) { env.client.display = display }
+    env.route.lan_datagram = sess.max_datagram > planck.wire.MAX_DATAGRAM
+    env
+}
+
+priv fn display_profile(
+    cfg: HostConfig, caps: planck.defaults.HostCapabilities, id: str,
+    live: HostVideoParams, sess: planck.transport.Session,
+    current: planck.defaults.ResolvedProfile, client_display: Option<planck.defaults.ClientDisplay>,
+) -> planck.defaults.ResolvedProfile needs { std.sys.Env } fails { SessionError } {
+    if sess.local_features & planck.wire.FEATURE_SWITCH_DISPLAY == 0u32
+        || !sess.negotiated_feature(planck.wire.FEATURE_STREAM_SWITCH) {
+        fail err(.Unsupported, "stream switching was not negotiated")
+    }
+    let d = display_target(caps, live, id)?
+    if (!cfg.display.is_empty() && cfg.display != id)
+        || (!planck.defaults.is_auto(cfg.policy.display) && cfg.policy.display != id)
+        || cfg.policy.virtual_display == planck.defaults.TOGGLE_ON {
+        fail err(.Unsupported, "host pins another output")
+    }
+    let host = stream_host(cfg, caps, current)
+    if host.os == "linux" && planck.capture_linux.backend() != planck.capture_linux.BACKEND_X11 {
+        fail err(.Unsupported, "capture backend cannot select an output")
+    }
+    let env = stream_offer(sess, current, client_display)?
+    env.overrides.display = id.clone()
+    env.overrides.codec = codec_to_defaults(live.codec).as_str()
+    let p = planck.defaults.resolve(host, env.client, env.route, env.overrides)
+    check_display_profile(d, live, p)?
+    for decision in p.decisions {
+        if decision.source is .Fallback
+            && ((decision.knob == "resolution" && !planck.defaults.is_auto(host.forced.resolution))
+                || (decision.knob == "fps" && !planck.defaults.is_auto(host.forced.fps))) {
+            fail err(.Unsupported, "output conflicts with host size or frame rate policy")
+        }
+    }
+    p
+}
+
+priv fn display_reply(active: Option<planck.defaults.ResolvedProfile>, why: str) -> planck.wire.Message {
+    let p = active.clone() ?? planck.defaults.ResolvedProfile {}
+    p.warnings.push("Display unchanged: $why")
+    let json = std.bytes.of_str(std.json.encode(p))
+    if json.len() > planck.wire.MAX_CAPS_JSON {
+        json = std.bytes.of_str(std.json.encode(active.clone() ?? planck.defaults.ResolvedProfile {}))
+    }
+    .Profile(planck.wire.Profile { json: move json })
+}
+
+priv fn decline_display(
+    mut sess: planck.transport.Session, active: Option<planck.defaults.ResolvedProfile>, why: str,
+) -> bool needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SessionError } {
+    sess.send_control(display_reply(active, why)) catch { e => fail err_from_transport(e) }
+    false
+}
+
+priv fn switch_host_display(
+    cfg: HostConfig, caps: planck.defaults.HostCapabilities, id: str,
+    client_display: Option<planck.defaults.ClientDisplay>,
+    mut active: Option<planck.defaults.ResolvedProfile>, mut video: HostVideoPipeline,
+    mut sess: planck.transport.Session,
+) -> bool needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
+    planck.quic_mtls.Native, planck.gpu.Native, planck.darwin_io.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} fails { SessionError } {
+    if video.params.source is .LiveDisplay { display_id: current } && id == current { return false }
+    let .Some(current) = active else { return false }
+    let p = display_profile(cfg, caps, id, video.params, sess, current, client_display) catch {
+        e => return decline_display(mut sess, active, e.detail)?
+    }
+    let wire = planck.transport.session_config_from_profile(p, sess.config)
+    let json = std.bytes.of_str(std.json.encode(p))
+    if wire.codec != sess.config.codec || json.len() > planck.wire.MAX_CAPS_JSON {
+        return decline_display(mut sess, active, "incompatible stream profile")?
+    }
+    let params = resolve_video_params(cfg, wire, .Some(p.clone()), false)
+    video.finish_frame(mut sess)?
+    let next = HostVideoPipeline.open(params, "") catch {
+        _ => return decline_display(mut sess, active, "could not open output and encoder")?
+    }
+    if next.params != params {
+        next.close()
+        return decline_display(mut sess, active, "capture opened with different settings")?
+    }
+
+    // set_stream mutates the epoch before writing. A write failure is terminal.
+    let parity = planck.transport.ParityProfile.from_defaults(p.fec)
+    let _ = sess.set_stream(wire, json, p.max_bitrate_kbps, parity, .None) catch {
+        e => {
+            next.close()
+            fail err_from_transport(e)
+        }
+    }
+    replace_video(mut video, move next)
+    active = .Some(move p)
+    true
+}
+
+priv fn replace_video(
+    mut video: HostVideoPipeline, move next: HostVideoPipeline,
+) needs {
+    std.sys.Fs, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} {
+    next.frame_id = video.frame_id
+    next.frames_encoded = video.frames_encoded
+    next.keyframes = video.keyframes
+    next.dropped = video.dropped
+    next.rate = std.mem.replace(mut video.rate, RateTracker.new())
+    next.encode_ms = std.mem.replace(mut video.encode_ms, LatencyWindow.new(LATENCY_WINDOW))
+    next.tracer = std.mem.replace(mut video.tracer, HostTracer.from_path(""))
+    let previous = std.mem.replace(mut video, move next)
+    previous.close()
+}
+
+fn HostSessionEvents.change_stream(
+    mut events: HostSessionEvents, cfg: HostConfig, caps: planck.defaults.HostCapabilities,
+    mut display: SessionDisplay, mut active: Option<planck.defaults.ResolvedProfile>,
+    mut video: HostVideoPipeline, mut sess: planck.transport.Session,
+) -> bool needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
+    planck.quic_mtls.Native, planck.gpu.Native, planck.vdd.Native, planck.darwin_io.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} fails { SessionError } {
+    // At most one new epoch per pump. A queued resize cannot replace the
+    // first keyframe of a display switch before it reaches the sender.
+    if events.pending_display.take() is .Some(id) {
+        let switched = switch_host_display(cfg, caps, id, events.client_display, mut active, mut video, mut sess)?
+        if switched { display.close()? }
+        return switched
+    }
+    if events.pending_resize.take() is .Some(rz) {
+        return answer_resize(cfg, caps, rz, events.client_display, mut display, mut active, mut video, mut sess)?
+    }
+    false
+}
