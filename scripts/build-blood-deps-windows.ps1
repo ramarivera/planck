@@ -53,7 +53,8 @@ function Invoke-Logged([string]$what, [string]$dir, [string]$command) {
     Write-Host "==> $what"
     $log = Join-Path $work 'build.log'
     # Through cmd: Windows PowerShell makes an error of a native program's stderr.
-    cmd.exe /d /c "cd /d `"$dir`" && $command > `"$log`" 2>&1"
+    # The brackets send all of a && chain to the log, not only its last part.
+    cmd.exe /d /c "(cd /d `"$dir`" && $command) > `"$log`" 2>&1"
     if ($LASTEXITCODE -ne 0) {
         Get-Content $log -Tail 40 | Write-Host
         throw "$what failed (exit $LASTEXITCODE)"
