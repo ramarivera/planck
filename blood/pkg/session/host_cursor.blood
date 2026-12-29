@@ -84,16 +84,72 @@ struct CursorSample {
 /// the complete frame has entered the reliable stream.
 struct CursorExchange {
     stop: bool = false,
+    revision: u64 = 0u64,
+    area: Option<planck.capture_linux.CursorRect> = .None,
+    windows_display: Option<str> = .None,
     motion: CursorMotion = CursorMotion {},
     pending: Option<CursorSample> = .None,
     delivered: bool = false,
 }
 
+/// Call on the stream thread after changing input_display. None pauses
+/// sampling until the next physical output rectangle is available.
+fn HostSessionEvents.retarget_cursor(
+    mut e: HostSessionEvents, cursor: std.sync.Shared<std.sync.Mutex<CursorExchange>>,
+    area: Option<planck.capture_linux.CursorRect>,
+) needs { planck.capture_win.Native } {
+    let win = planck.capture_win.is_windows()
+    let display: Option<str> = if win { e.input_display.clone() } else { .None }
+    let bounds: Option<planck.capture_linux.CursorRect> = if win && display.is_none() { .None } else { area }
+    std.sync.Shared.with_mutex(cursor) { mut c =>
+        e.set_cursor_target(mut c, move display, bounds)
+    }
+}
+
+fn HostSessionEvents.set_cursor_target(
+    mut e: HostSessionEvents, mut c: CursorExchange, move display: Option<str>,
+    area: Option<planck.capture_linux.CursorRect>,
+) {
+    if e.relative_requested { c.stop = true }
+    if c.stop { return }
+    c.revision = c.revision.wrapping_add(1u64)
+    c.windows_display = move display
+    c.area = area
+    c.pending = .None
+    // Keep an acknowledgement for a batch already queued. Dropped
+    // pending batches have delivered == false by construction.
+    e.cursor_report = CursorReport.new()
+    e.warp_capture = WarpCapture.new()
+    e.cursor_motion = CursorMotion {}
+    c.motion = e.cursor_motion
+}
+
+struct CursorPollTarget {
+    revision: u64 = 0u64,
+    display: Option<str> = .None,
+    layout: WindowsCursorLayout = WindowsCursorLayout {},
+}
+
+// Only the single reader takes the name, once per revision.
+fn CursorPollTarget.update(mut t: CursorPollTarget, mut c: CursorExchange) -> bool {
+    if t.revision == c.revision { return false }
+    t.revision = c.revision
+    t.display = c.windows_display.take()
+    t.layout = WindowsCursorLayout {}
+    true
+}
+
+fn CursorExchange.publish(mut c: CursorExchange, revision: u64, move sample: CursorSample) -> bool {
+    if c.stop || c.revision != revision || c.area.is_none() || c.pending.is_some() { return false }
+    c.delivered = false
+    c.pending = .Some(move sample)
+    true
+}
+
 fn run_cursor_worker(
     cursor: std.sync.Shared<std.sync.Mutex<CursorExchange>>, shapes: bool,
-    windows_display: Option<str>,
 ) needs { std.sys.Clock, planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native, planck.transport_core.Native } {
-    let layout = WindowsCursorLayout {}
+    let target = CursorPollTarget {}
     let sender = CursorSender { shapes }
     let previous: Option<planck.wire.CursorShape> = .None
     let handle = 0u64
@@ -101,26 +157,34 @@ fn run_cursor_worker(
     loop {
         if !first { std.sys.Clock.sleep(std.time.nanos(CURSOR_POLL_NS)) }
         first = false
-        let (stop, busy, delivered, motion) = std.sync.Shared.with_mutex(cursor) { mut c =>
-            (c.stop, c.pending.is_some(), c.delivered, c.motion)
+        let (stop, busy, delivered, motion, changed) = std.sync.Shared.with_mutex(cursor) { mut c =>
+            let busy = c.pending.is_some() || c.area.is_none()
+            let changed = !busy && target.update(mut c)
+            (c.stop, busy, c.delivered, c.motion, changed)
         }
         if stop { break }
         if busy { continue }
         if previous.take() is .Some(msg) && delivered { sender.cursor_shape_sent(handle, msg) }
-        let state = if windows_display is .Some(name) {
+        if changed {
+            // Recheck even a reused HCURSOR for the new DPI. Keep the
+            // session shape cache and the existing read rate limit.
+            sender.handle = 0u64
+            sender.tracker = planck.capture_linux.CursorTracker.new()
+        }
+        let state = if target.display is .Some(name) {
             let win = planck.capture_win.read_cursor() catch {
                 e => { if e.kind is .UnsupportedPlatform { break }; continue }
             }
-            layout.refresh(name, win.desktop)
+            target.layout.refresh(name, win.desktop)
             windows_cursor_state(win)
         } else {
             sender.tracker.read_x11() catch {
                 e => { if e.kind is .Unsupported { break }; continue }
             }
         }
-        let sample = CursorSample { state, motion, area: layout.area }
+        let sample = CursorSample { state, motion, area: target.layout.area }
         if sender.shape_due(state.handle, planck.transport_core.mono_ns()) {
-            let shape = if windows_display.is_some() {
+            let shape = if target.display.is_some() {
                 windows_cursor_shape(state)
             } else {
                 (try sender.tracker.read_shape(state)).ok()
@@ -134,9 +198,12 @@ fn run_cursor_worker(
                 }
             }
         }
-        std.sync.Shared.with_mutex(cursor) { mut c =>
-            c.delivered = false
-            c.pending = .Some(move sample)
+        let accepted = std.sync.Shared.with_mutex(cursor) { mut c =>
+            c.publish(target.revision, move sample)
+        }
+        if !accepted {
+            previous = .None
+            first = true
         }
     }
 }
@@ -145,10 +212,11 @@ fn run_cursor_worker(
 /// matching position by one poll. A busy stream commits neither message.
 @inline
 fn HostSessionEvents.flush_cursor(
-    mut e: HostSessionEvents, mut c: CursorExchange, area: planck.capture_linux.CursorRect,
+    mut e: HostSessionEvents, mut c: CursorExchange,
     queue: planck.transport.HostControlBatch -> Result<bool, planck.transport.Error>,
 ) fails { planck.transport.Error } {
     if e.relative_requested { c.stop = true; return }
+    let .Some(area) = c.area else { return }
     c.motion = e.cursor_motion
     let .Some(sample) = c.pending.take() else { return }
     let report = e.cursor_transition(sample.state, sample.area ?? area, sample.motion)

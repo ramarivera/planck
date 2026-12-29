@@ -1,0 +1,126 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+// The session owner populates both fields after creating and binding its VDD.
+// A profile alone cannot authorize a mode change on a physical output.
+struct SessionDisplay {
+    driver: Option<planck.vdd.Driver> = .None,
+    output: Option<planck.vdd.VirtualDisplay> = .None,
+}
+
+fn SessionDisplay.close(mut display: SessionDisplay) needs { planck.vdd.Native } fails { SessionError } {
+    display.output = .None
+    if display.driver.take() is .Some(driver) {
+        driver.close() catch { e => fail err(.Capture, e.detail.clone()) }
+    }
+}
+
+priv fn resize_fits(caps: [planck.defaults.CodecCap], p: planck.defaults.ResolvedProfile) -> bool {
+    for c in caps {
+        if c.codec == p.codec && (!p.chroma444 || c.chroma444) && (p.bit_depth <= 8 || c.ten_bit)
+            && (c.max_width == 0 || p.width <= c.max_width) && (c.max_height == 0 || p.height <= c.max_height) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resize_target(
+    host: planck.defaults.HostCapabilities, peer: ClientCapsEnvelope,
+    current: planck.defaults.ResolvedProfile, video: HostVideoParams, r: planck.wire.Resize,
+    switches: bool,
+) -> Option<planck.defaults.ResolvedProfile> {
+    if !current.virtual_display || host.os != "windows" || !host.vdd.available
+        || video.source is .Synth || !host.pinned_display.is_empty()
+        || peer.v != CLIENT_CAPS_VERSION || !(peer.calibrate is .None)
+        || r.width == 0u16 || r.height == 0u16 || current.codec != codec_to_defaults(video.codec)
+        || !planck.defaults.is_auto(host.forced.resolution)
+        || !planck.defaults.is_auto(peer.overrides.resolution) {
+        return .None
+    }
+
+    let client = peer.client.clone()
+    client.display.view_width_px = r.width.to_i64()
+    client.display.view_height_px = r.height.to_i64()
+    let resolved = planck.defaults.resolve(host, client, peer.route, peer.overrides)
+    if !resolved.virtual_display || (resolved.width == video.width.to_i64() && resolved.height == video.height.to_i64()) {
+        return .None
+    }
+    // A legacy decoder follows a size-only Profile and keeps its format.
+    let p = if switches { resolved.clone() } else { current.clone() }
+    if !switches {
+        if current.codec is .PyroWave { return .None }
+        p.width = resolved.width
+        p.height = resolved.height
+        for i in 0..p.decisions.len() {
+            if p.decisions[i].knob != "resolution" { continue }
+            for d in resolved.decisions {
+                if d.knob == "resolution" { p.decisions[i] = d.clone() }
+            }
+        }
+    }
+    // The existing virtual output can change size in place. A different
+    // adapter or refresh needs a different display, outside this operation.
+    if p.encode_adapter.luid != video.encoder_luid || p.fps != video.fps.to_i64()
+        || p.width < 2 || p.height < 2 || p.width > 65535 || p.height > 65535
+        || p.width % 2 != 0 || p.height % 2 != 0 || !resize_fits(client.decoders, p) {
+        return .None
+    }
+    for enc in host.encoders {
+        if enc.api == p.encoder_api && enc.adapter.luid == p.encode_adapter.luid
+            && (enc.max_pixel_rate == 0 || p.width * p.height * p.fps <= enc.max_pixel_rate)
+            && resize_fits(enc.codecs, p) {
+            return .Some(move p)
+        }
+    }
+    .None
+}
+
+priv fn answer_resize(
+    cfg: HostConfig, caps: planck.defaults.HostCapabilities, r: planck.wire.Resize,
+    client_display: Option<planck.defaults.ClientDisplay>, mut display: SessionDisplay,
+    mut active: Option<planck.defaults.ResolvedProfile>, mut video: HostVideoPipeline,
+    mut sess: planck.transport.Session,
+) -> bool needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
+    planck.quic_mtls.Native, planck.gpu.Native, planck.vdd.Native, planck.darwin_io.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} fails { SessionError } {
+    // Resize is advertised by the host. Go clients offer StreamSwitch, not Resize.
+    let .Some(current) = active else { return false }
+    if !current.virtual_display || sess.local_features & planck.wire.FEATURE_RESIZE == 0u32
+        || display.driver.is_none() || display.output.is_none() || video.live_source.is_none() || !planck.capture_win.is_windows() {
+        return false
+    }
+    let .Ok(peer) = (try stream_offer(sess, current, client_display)) else { return false }
+    let host = stream_host(cfg, caps, current)
+    let switches = sess.negotiated_feature(planck.wire.FEATURE_STREAM_SWITCH)
+    let .Some(p) = resize_target(host, peer, current, video.params, r, switches) else { return false }
+    let json = std.bytes.of_str(std.json.encode(p))
+    if json.len() > planck.wire.MAX_CAPS_JSON { return false }
+    let wire = planck.transport.session_config_from_profile(p, sess.config)
+    let params = resolve_video_params(cfg, wire, .Some(p.clone()), false)
+    video.finish_frame(mut sess)?
+    match display.resize_video(mut video, params)? {
+        .Unchanged => return false
+        // Rollback can assign a different GDI name. Refresh input and cursor
+        // geometry without publishing a new profile or advancing the epoch.
+        .Restored => return true
+        .Resized => {}
+    }
+    if switches {
+        let parity = planck.transport.ParityProfile.from_defaults(p.fec)
+        let _ = sess.set_stream(wire, json, p.max_bitrate_kbps, parity, .None) catch {
+            e => fail err_from_transport(e)
+        }
+    } else {
+        sess.send_control(.Profile(planck.wire.Profile { json: json.clone() })) catch {
+            e => fail err_from_transport(e)
+        }
+        sess.config = wire
+        sess.profile_json = move json
+    }
+    active = .Some(move p)
+    true
+}

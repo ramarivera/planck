@@ -93,51 +93,6 @@ priv fn Host.apply_pairing_outcome(
     let _ = pair_warn
 }
 
-/// Builds `HostVideoParams` from the negotiated wire config, resolved profile
-/// (honoring client-selected `capture_display` and negotiated `hdr10`), and
-/// host defaults as fallback when no profile is present.
-pub fn resolve_video_params(
-    cfg: HostConfig,
-    wire_cfg: planck.wire.SessionConfig,
-    resolved_profile: Option<planck.defaults.ResolvedProfile>,
-    force_synth: bool,
-) -> HostVideoParams {
-    let negotiated_codec = codec_from_wire(wire_cfg.codec)
-    let negotiated_chroma: planck.encode.Chroma = if resolved_profile is .Some(prof) {
-        stream_chroma(prof)
-    } else {
-        cfg.chroma
-    }
-    let negotiated_hdr10 = if resolved_profile is .Some(prof) {
-        prof.hdr10
-    } else {
-        false
-    }
-    let capture_display = if resolved_profile is .Some(prof) && !prof.capture_display.is_empty() {
-        prof.capture_display.clone()
-    } else {
-        cfg.display.clone()
-    }
-    let src_mode: VideoSourceMode = if force_synth || cfg.synth {
-        .Synth
-    } else {
-        .LiveDisplay { display_id: move capture_display }
-    }
-    HostVideoParams {
-        codec: negotiated_codec,
-        chroma: negotiated_chroma,
-        hdr10: negotiated_hdr10,
-        width: if wire_cfg.width > 0u16 { wire_cfg.width.to_u32() } else { cfg.width },
-        height: if wire_cfg.height > 0u16 { wire_cfg.height.to_u32() } else { cfg.height },
-        fps: if wire_cfg.fps > 0u16 { wire_cfg.fps.to_u32() } else { cfg.fps },
-        bitrate_kbps: if wire_cfg.bitrate_kbps > 0u32 { wire_cfg.bitrate_kbps } else { cfg.bitrate_kbps },
-        slices: if wire_cfg.slices > 0u8 { wire_cfg.slices.to_u32() } else { cfg.slices },
-        adapter_match: cfg.adapter.clone(),
-        encoder_luid: if resolved_profile is .Some(prof) { prof.encode_adapter.luid } else { 0u64 },
-        source: move src_mode,
-    }
-}
-
 priv fn Host.build_video_params(
     h: Host,
     sess: planck.transport.Session,
@@ -222,9 +177,9 @@ priv fn Host.run_accepted_session(
     move sess: planck.transport.Session,
     move video: HostVideoPipeline,
     mode: CalibrationMode,
-    resolved_profile: Option<planck.defaults.ResolvedProfile>,
+    resolved_profile: Option<planck.defaults.ResolvedProfile>, mut display: SessionDisplay,
 ) -> HostStats needs {
-    std.tasks.Tasks,
+    std.tasks.Tasks, planck.gpu.Native, planck.vdd.Native,
     planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     planck.darwin_io.Native, planck.win_io.Native,
     std.sys.Env,
@@ -260,9 +215,10 @@ priv fn Host.run_accepted_session(
         video.cursor_area
     } else { .None }
     let shapes = sess.negotiated_feature(planck.wire.FEATURE_CURSOR_SHAPE)
-    let cursor_display: Option<str> = if planck.capture_win.is_windows() { events.input_display.clone() } else { .None }
+    let cursor_enabled = area.is_some()
     let cursor = std.sync.Shared.new_mutex(CursorExchange {})
     defer std.sync.Shared.release_mutex(move cursor)
+    if cursor_enabled { events.retarget_cursor(cursor, area) }
     events.order.enabled = sess.negotiated_feature(planck.wire.FEATURE_INPUT_SYNC)
     events.forward_input = desktop_input_allowed(h.cfg, mode)
     let input: DesktopInput = if events.forward_input { .Waiting(input_environment()) } else { .Closed }
@@ -275,21 +231,21 @@ priv fn Host.run_accepted_session(
         } else { .None }
         let result = scope {
             let tracker = fork {
-                if area.is_some() { run_cursor_worker(cursor, shapes, cursor_display) }
+                if cursor_enabled { run_cursor_worker(cursor, shapes) }
             }
             let result = match move worker {
                 .Some(tx) => {
                     let start = tx.transfer()
                     let result = scope {
                         let sender = fork { planck.transport.run_video_sender(start) }
-                        let streamed = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, cursor, area)
+                        let streamed = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, mut display, cursor, cursor_enabled)
                         let _ = sender.join_ok()
                         move streamed
                     }
                     for left in move start.into_vec() { left.close() }
                     move result
                 }
-                .None => try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, cursor, area)
+                .None => try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, mut display, cursor, cursor_enabled)
             }
             std.sync.Shared.with_mutex(cursor) { mut c => c.stop = true }
             tracker.join_ok()
@@ -314,9 +270,9 @@ priv fn Host.stream_video(
     mut events: HostSessionEvents, mut input: DesktopInput,
     mode: CalibrationMode,
     resolved_profile: Option<planck.defaults.ResolvedProfile>,
-    cursor: std.sync.Shared<std.sync.Mutex<CursorExchange>>, area: Option<planck.capture_linux.CursorRect>,
+    mut display: SessionDisplay, cursor: std.sync.Shared<std.sync.Mutex<CursorExchange>>, cursor_enabled: bool,
 ) -> HostStats needs {
-    planck.audio.Native, std.sys.Fs, std.sys.Random,
+    planck.audio.Native, std.sys.Fs, std.sys.Random, std.sys.Env, planck.gpu.Native, planck.vdd.Native,
     std.sys.Net,
     std.sys.Clock,
     std.sys.Poll,
@@ -338,6 +294,7 @@ priv fn Host.stream_video(
     sess.use_file_reader()
     let file = StagedFile {}
     defer file.close()
+    let active_profile = resolved_profile.clone()
     let pads = HostPadDevices.new()
     defer pads.close(mut events)
     let advertise_mic = mode is .None && sess.negotiated_feature(planck.wire.FEATURE_PEER_STATE)
@@ -391,6 +348,18 @@ priv fn Host.stream_video(
         input.flush(mut events, .Received)
         events.receive_file(mut sess, mut file, planck.transport_core.mono_ns())
         let flush_res = try flush_host_events(mut events, mut video, mut sess, h.clipboard)
+        if flush_res.is_ok() && mode is .None && (events.pending_display.is_some() || events.pending_resize.is_some()) {
+            match try events.change_stream(h.cfg, h.capabilities, mut display, mut active_profile, mut video, mut sess) {
+                .Ok(true) => {
+                    if video.params.source is .LiveDisplay { display_id: id } {
+                        events.retarget_input(mut input, id)
+                        if cursor_enabled { events.retarget_cursor(cursor, video.cursor_area) }
+                    }
+                }
+                .Ok(false) => ()
+                .Err(e) => flush_res = .Err(e.clone())
+            }
+        }
         if flush_res is .Err(fe) {
             if !(fe.kind is .Closed) {
                 close_reason = fe.detail.clone()
@@ -400,9 +369,9 @@ priv fn Host.stream_video(
         }
 
         let step_now = planck.transport_core.mono_ns()
-        if area is .Some(rect) {
+        if cursor_enabled {
             let queued = std.sync.Shared.with_mutex(cursor) { mut c =>
-                try events.flush_cursor(mut c, rect) { batch => try sess.try_queue_control(batch) }
+                try events.flush_cursor(mut c) { batch => try sess.try_queue_control(batch) }
             }
             if queued is .Err(e) {
                 stream_error = .Some(err_from_transport(e))
@@ -493,7 +462,7 @@ priv fn Host.stream_video(
         input_events: events.input_events,
         input_applied: events.input_applied,
         report: events.last_report,
-        profile: resolved_profile.clone(),
+        profile: active_profile,
         sessions: h.sessions_served,
         last_error: events.goodbye_reason.clone(),
     }
@@ -523,7 +492,7 @@ pub fn Host.accept_and_serve_synth_cancellable(
     std.sys.Random,
     planck.quic_mtls.Native,
     planck.transport_core.Native,
-    planck.gpu.Native,
+    planck.gpu.Native, planck.vdd.Native,
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
     planck.encode_amf.Native,
@@ -561,8 +530,9 @@ pub fn Host.accept_and_serve_synth_cancellable(
             fail move e
         }
     }
+    let display = SessionDisplay {}
     provide { KickFlag.Never } {
-        h.run_accepted_session(move sess, move video, hooks.calibrate_mode, hooks.resolved_profile)?
+        h.run_accepted_session(move sess, move video, hooks.calibrate_mode, hooks.resolved_profile, mut display)?
     }
 }
 
@@ -585,7 +555,7 @@ pub fn Host.accept_and_serve_synth(
     std.sys.Random,
     planck.quic_mtls.Native,
     planck.transport_core.Native,
-    planck.gpu.Native,
+    planck.gpu.Native, planck.vdd.Native,
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
     planck.encode_amf.Native,
@@ -617,7 +587,7 @@ pub fn Host.accept_and_serve_one_observed(
     std.sys.Random,
     planck.quic_mtls.Native,
     planck.transport_core.Native,
-    planck.gpu.Native,
+    planck.gpu.Native, planck.vdd.Native,
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
     planck.capture_linux.Native,
@@ -687,7 +657,8 @@ pub fn Host.accept_and_serve_one_observed(
             fail move e
         }
     }
-    let res = try h.run_accepted_session(move sess, move video, hooks.calibrate_mode, hooks.resolved_profile)
+    let display = SessionDisplay {}
+    let res = try h.run_accepted_session(move sess, move video, hooks.calibrate_mode, hooks.resolved_profile, mut display)
     let restore = try muted.restore()
     let ended_by_host = StopFlag.is_stopped() || KickFlag.is_kicked()
     SessionObserver.on_session_end(client_name, client_fp, ended_by_host)
@@ -716,7 +687,7 @@ pub fn Host.accept_and_serve_one_cancellable(
     std.sys.Random,
     planck.quic_mtls.Native,
     planck.transport_core.Native,
-    planck.gpu.Native,
+    planck.gpu.Native, planck.vdd.Native,
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
     planck.encode_amf.Native,
@@ -748,7 +719,7 @@ pub fn Host.accept_and_serve_one(
     std.sys.Random,
     planck.quic_mtls.Native,
     planck.transport_core.Native,
-    planck.gpu.Native,
+    planck.gpu.Native, planck.vdd.Native,
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
     planck.encode_amf.Native,
