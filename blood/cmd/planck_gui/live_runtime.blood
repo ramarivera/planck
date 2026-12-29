@@ -22,6 +22,7 @@ struct CalibrationJob {
 }
 
 enum WorkerEvent {
+    PadStatus(planck.gamepad.PadDriverStatus)
     Hosting { revision: u64, state: planck.ui_app.HostingState }
     Progress { revision: u64, phase: planck.calibrate.Phase, step: str, percent: i64 }
     Finished { revision: u64, result: Result<planck.calibrate.CalibrationResult, planck.calibrate.CalibrateError> }
@@ -64,6 +65,12 @@ fn schedule_calibration(mut app: LiveApp, jobs: std.sync.Channel<CalibrationJob>
 
 fn apply_event(mut app: LiveApp, move ev: WorkerEvent) needs { std.sys.Fs } {
     match move ev {
+        .PadStatus(status) => {
+            app.ui.virtual_pad = planck.ui_app.VirtualPadStatus {
+                available: status.installed, driver: status.driver_name.clone(),
+                detail: planck.session.host_virtual_pad_detail(status),
+            }
+        }
         .Hosting { revision, state } => {
             if revision != app.backend.host_revision { return }
             if !state.error.is_empty() {
@@ -157,6 +164,8 @@ fn run_live_window(
     defer clipboard.close()
     let files = planck.session.FileWorker.new()
     defer files.close()
+    let probes = std.sync.Channel.new<bool>(1u64)
+    defer probes.release()
     let audio_jobs = std.sync.Channel.new<AudioJob>(1u64)
     let audio_replies = std.sync.Channel.new<AudioReply>(1u64)
     defer audio_jobs.release()
@@ -175,6 +184,15 @@ fn run_live_window(
     let _ = live_on(mut app, .RefreshHosts, ui.Cmds.new<planck.ui_app.Msg>())
     app.run_pending()
     files.with_worker() { clipboard.with_worker() { scope {
+        let probing = fork {
+            while (try probes.recv()) is .Ok(_) {
+                let _ = events.try_send(.PadStatus(planck.session.host_virtual_pad_status()))
+            }
+        }
+        let preview: Option<planck.session.ClientPads> = .None
+        defer close_preview(move preview)
+        let preview_cfg = planck.session.GamepadClientSettings {}
+        let was_viewing_pads = false
         let hosting = fork {
             provide { std.sys.Env.Fixed(env.clone()) } {
                 host_worker(hosts, hgen, kgen, events)
@@ -210,7 +228,15 @@ fn run_live_window(
                 apply_event(mut app, move event)
                 scene.invalidate()
             }
+            let viewing = viewing_gamepads(app)
+            if viewing && !was_viewing_pads {
+                let _ = probes.try_send(true)
+                app.ui.virtual_pad = planck.ui_app.VirtualPadStatus { available: false, driver: "Local driver", detail: "Checking…" }
+                scene.invalidate()
+            }
+            was_viewing_pads = viewing
             if app.backend.disconnect_video || app.backend.video_dial.is_some() {
+                close_preview(preview.take())
                 drops.detach(window)
                 input.pause()
                 if remote_applied { restore_cursor(window); remote_applied = false }
@@ -223,6 +249,9 @@ fn run_live_window(
             }
             if app.ui.drop_active { input.pause() }
             if active.is_none() {
+                if (viewing_gamepads(app) || preview.is_some()) && preview_gamepads(mut app, mut preview, mut preview_cfg) {
+                    scene.invalidate()
+                }
                 drops.detach(window)
                 input.pause()
                 input.pending.clear()
@@ -318,6 +347,8 @@ fn run_live_window(
         sh.release_image(app.ui.bridge.video.image)
         hgen.store(std.u64.MAX, .Release)
         cgen.store(std.u64.MAX, .Release)
+        probes.close()
+        let _ = probing.join_ok()
         hosts.close()
         calibrations.close()
         audio_jobs.close()
