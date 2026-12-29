@@ -1,0 +1,191 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv const ROUTE_FP: str = "aBcDaBcDaBcDaBcDaBcDaBcDaBcDaBcDaBcDaBcDaBcDaBcDaBcDaBcDaBcDaBcD"
+priv const OFFERED_FP: str = "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"
+
+priv fn route_config() -> planck.config.ClientConfig {
+    let c = planck.config.default_client_config()
+    c.pinned_hosts.insert("desk", planck.config.PinnedHost {
+        host_id: "desk", name: "Old", cert_fingerprint: ROUTE_FP,
+        last_addr: "desk.local:41001", last_tailscale_addr: "100.64.1.1:41001",
+    })
+    c
+}
+
+priv fn route_reply() -> planck.discovery.Announcement {
+    planck.discovery.Announcement {
+        addr: std.sys.SocketAddr.localhost(41000u16),
+        beacon: planck.discovery.Beacon {
+            host_id: "desk", name: "New", cert_fingerprint: OFFERED_FP, control_port: 48001u16,
+        },
+    }
+}
+
+test "pure: discovery combines both sources and repeated scans are clean" {
+    let base = route_config()
+    let lan = route_reply()
+    let tail = route_reply()
+    tail.addr = std.sys.SocketAddr.parse("100.99.88.77:41000")?
+    tail.beacon.control_port = 48002u16
+    let replies: Vec<planck.discovery.Announcement> = [lan.clone(), tail.clone(), lan.clone()]
+    let changes = plan_pin_routes(base, replies)
+    assert changes.len() == 1
+    let current = base.clone()
+    assert apply_pin_routes(mut current, changes)
+    let p = current.check_pin("desk", OFFERED_FP)?
+    assert p.name == "New" && p.cert_fingerprint == ROUTE_FP
+    assert p.last_lan_addr == "127.0.0.1:48001"
+    assert p.last_tailscale_addr == "100.99.88.77:48002"
+    assert p.last_addr == "desk.local:41001"
+    assert plan_pin_routes(current, replies).len() == 0
+    assert !apply_pin_routes(mut current, changes)
+}
+
+test "pure: discovery cannot follow a fingerprint to another id or restore a removed pin" {
+    let base = route_config()
+    let a = route_reply()
+    let changes = plan_pin_routes(base, [a.clone()])
+    a.beacon.host_id = "other"
+    assert plan_pin_routes(base, [a.clone()]).len() == 0
+    a.beacon.host_id = "desk"
+    a.beacon.cert_fingerprint = "different"
+    assert plan_pin_routes(base, [a.clone()]).len() == 0
+    let current = base.clone()
+    let p = base.check_pin("desk", OFFERED_FP)?
+    p.cert_fingerprint = ""
+    current.pinned_hosts.insert("desk", p.clone())
+    a.beacon.cert_fingerprint = ""
+    assert plan_pin_routes(current, [a]).len() == 0
+    p.cert_fingerprint = "different"
+    current.pinned_hosts.insert("desk", move p)
+    assert !apply_pin_routes(mut current, changes)
+    let _ = current.pinned_hosts.remove("desk")
+    assert !apply_pin_routes(mut current, changes)
+    assert current.pinned_hosts.len() == 0
+}
+
+test "pure: merge preserves concurrent edits and an unseen route" {
+    let base = route_config()
+    let changes = plan_pin_routes(base, [route_reply()])
+    let current = base.clone()
+    current.host_aliases.insert("desk", "Office")
+    let p = current.check_pin("desk", OFFERED_FP)?
+    p.name = "Edited"
+    p.last_addr = "edited.local:42000"
+    current.pinned_hosts.insert("desk", p.clone())
+    assert apply_pin_routes(mut current, changes)
+    p.last_lan_addr = "127.0.0.1:48001"
+    assert current.check_pin("desk", OFFERED_FP)? == p
+    assert current.host_aliases.lookup("desk") == .Some("Office")
+}
+
+test "pure: route planning handles IPv6 tailnet sources and missing control ports" {
+    let base = route_config()
+    let a = route_reply()
+    a.addr = std.sys.SocketAddr.parse("[fd7a:115c:a1e0::9]:41000")?
+    a.beacon.control_port = 0u16
+    let changes = plan_pin_routes(base, [a.clone()])
+    let current = base.clone()
+    assert apply_pin_routes(mut current, changes)
+    let p = current.check_pin("desk", OFFERED_FP)?
+    assert p.last_tailscale_addr == "[fd7a:115c:a1e0::9]:${planck.config.DEFAULT_CONTROL_PORT}"
+    assert p.last_lan_addr.is_empty()
+    a.addr = std.sys.SocketAddr.unspecified(41000u16)
+    assert plan_pin_routes(base, [a]).len() == 0
+}
+
+test "pure: changed pairing and conflicting route edits survive discovery" {
+    let base = route_config()
+    let changes = plan_pin_routes(base, [route_reply()])
+    let current = base.clone()
+    let p = current.check_pin("desk", OFFERED_FP)?
+    p.paired_at = "2026-12-28T15:00:00Z"
+    current.pinned_hosts.insert("desk", p.clone())
+    assert !apply_pin_routes(mut current, changes)
+    p.paired_at = planck.config.ZERO_TIMESTAMP
+    p.last_lan_addr = "192.168.1.33:42001"
+    current.pinned_hosts.insert("desk", p.clone())
+    assert apply_pin_routes(mut current, changes)
+    p.name = "New"
+    assert current.check_pin("desk", OFFERED_FP)? == p
+}
+
+test "pure: routes reject endpoint conflicts at scan and save time, including mapped addresses" {
+    let c = route_config()
+    let a = route_reply()
+    a.addr = std.sys.SocketAddr.parse("[::ffff:127.0.0.1]:41000")?
+    let changes = plan_pin_routes(c, [a.clone()])
+    assert changes.len() == 1
+    let key = "addr:127.0.0.1:48001"
+    c.pinned_hosts.insert(key.clone(), planck.config.PinnedHost {
+        host_id: key.clone(), cert_fingerprint: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    })
+    let original = c.clone()
+    assert plan_pin_routes(c, [a]).len() == 0
+    assert !apply_pin_routes(mut c, changes)
+    assert c == original
+}
+
+test "pure: only the accepted revision persists new routes and keeps other client edits" {
+    provide { std.sys.MemFs() } {
+        let b = LiveBackend { config_dir: "viewer", client: route_config() }
+        let s = planck.ui_app.AppState {}
+        let fresh = b.client.clone()
+        fresh.host_aliases.insert("desk", "Office")
+        fresh.device_name = "Retained device"
+        planck.config.save_client_config(b.config_dir, fresh)?
+        let changes = plan_pin_routes(b.client, [route_reply()])
+        b.discovery.running = .Some(0u64)
+        b.discovery.request()
+        b.finish_discovery(mut s, DiscoveryResult { revision: 0u64, routes: changes.clone() })
+        assert planck.config.load_client_config(b.config_dir)? == fresh
+        assert b.discovery.requested
+        b.discovery.running = .Some(1u64)
+        b.finish_discovery(mut s, DiscoveryResult {
+            revision: 1u64, replies: [route_reply()], routes: move changes,
+        })
+        let saved = planck.config.load_client_config(b.config_dir)?
+        assert saved.device_name == fresh.device_name && saved.host_aliases == fresh.host_aliases
+        let p = saved.check_pin("desk", OFFERED_FP)?
+        assert p.last_lan_addr == "127.0.0.1:48001" && p.name == "New"
+        assert b.client.pinned_hosts == saved.pinned_hosts && s.hosts[0].name == "Office"
+    }
+}
+
+test "pure: failed route and forget writes never publish unsaved pins or drop cached replies" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let b = LiveBackend { config_dir: "viewer", client: route_config() }
+        let s = planck.ui_app.AppState {}
+        planck.config.save_client_config(b.config_dir, b.client)?
+        let before = planck.config.load_client_config(b.config_dir)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        b.discovery.running = .Some(0u64)
+        let changes = plan_pin_routes(b.client, [route_reply()])
+        b.finish_discovery(mut s, DiscoveryResult {
+            revision: 0u64, replies: [route_reply()], routes: move changes,
+        })
+        assert s.toast.is_error && s.toast.message.contains("Remember host routes")
+        assert b.client.pinned_hosts == before.pinned_hosts && b.replies.len() == 1
+        b.forget_saved_host("desk")
+        assert !b.error.is_empty() && !b.discovery.requested
+        assert b.client.pinned_hosts == before.pinned_hosts && b.replies.len() == 1
+        assert planck.config.load_client_config(b.config_dir)? == before
+    }
+}
+
+test "pure: offline cards use the latest port on the last network and keep explicit targets" {
+    let c = route_config()
+    let p = c.check_pin("desk", OFFERED_FP)?
+    p.last_lan_addr = "127.0.0.1:48001"
+    for last in ["127.0.0.1:41001", "100.64.1.1:41002", "desk.local:41001"] {
+        p.last_addr = last.clone()
+        c.pinned_hosts.insert("desk", p.clone())
+        let cards = merge_hosts(c, [], planck.tailscale.Status {})
+        let expected = if last.starts_with("127.") { p.last_lan_addr.clone() }
+            else if last.starts_with("100.") { p.last_tailscale_addr.clone() }
+            else { last.clone() }
+        assert cards[0].address == expected
+        assert saved_address("addr:$last", p) == last
+    }
+}

@@ -1,0 +1,87 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+fn dial_fingerprint(dial: VideoDial) -> str {
+    if dial.cfg.host_policy is .Pinned { fingerprint } {
+        return planck.quic_mtls.fingerprint_hex(fingerprint)
+    }
+    ""
+}
+
+struct ForgetHost {
+    priv id: str,
+    priv fingerprint: str,
+    priv paired_at: str,
+    priv active: Vec<str> = [],
+    priv keys: Vec<str> = [],
+}
+
+priv fn ForgetHost.matches(f: ForgetHost, fingerprint: str) -> bool {
+    !f.fingerprint.is_empty() && std.text.eq_fold(f.fingerprint, fingerprint)
+}
+
+// A discovery-only card cannot authorize deleting any pin. Keep the actual
+// dial identity too, since Refresh can replace or drop a connected address.
+fn forget_target(b: LiveBackend, id: str) -> Option<ForgetHost> {
+    let .Some(pin) = b.client.pinned_hosts.get_view(id) else { return .None }
+    if id.is_empty() || pin.host_id != id { return .None }
+    let f = ForgetHost {
+        id: id.clone(), fingerprint: pin.cert_fingerprint.clone(), paired_at: pin.paired_at.clone(),
+    }
+    if !b.video_host_id.is_empty() {
+        f.protect(b.client, b.video_host_id, b.video_fingerprint)
+    }
+    if b.video_dial is .Some(dial) {
+        f.protect(b.client, dial.host_id, dial_fingerprint(dial))
+    }
+    .Some(move f)
+}
+
+priv fn ForgetHost.protect(mut f: ForgetHost, cfg: planck.config.ClientConfig, id: str, fp: str) {
+    f.active.push(id.clone())
+    if f.matches(fp) || (cfg.pinned_hosts.get_view(id) is .Some(p) && f.matches(p.cert_fingerprint)) {
+        f.active.push(f.id.clone())
+    }
+}
+
+fn ForgetHost.remove(mut f: ForgetHost, mut cfg: planck.config.ClientConfig) -> Option<str> {
+    let changed = "Saved host changed. Refresh hosts and try again."
+    let .Ok(pin) = (try cfg.check_pin(f.id, f.fingerprint)) else { return .Some(changed) }
+    if pin.host_id != f.id || pin.paired_at != f.paired_at { return .Some(changed) }
+
+    for key in cfg.pinned_hosts.keys_view() {
+        let .Some(p) = cfg.pinned_hosts.get_view(key) else { continue }
+        if key != f.id && !f.matches(p.cert_fingerprint) { continue }
+        if p.host_id != key { return .Some(changed) }
+        if f.active.contains(key) { return .Some("Disconnect from the host before removing it") }
+        f.keys.push(key.clone())
+    }
+    for key in f.keys {
+        let _ = cfg.pinned_hosts.remove(key)
+        let _ = cfg.host_aliases.remove(key)
+        let _ = cfg.host_overrides.remove(key)
+    }
+    .None
+}
+
+fn ForgetHost.remaining_replies(
+    f: ForgetHost, replies: Vec<planck.discovery.Announcement>,
+) -> Vec<planck.discovery.Announcement> {
+    let kept: Vec<planck.discovery.Announcement> = []
+    for reply in replies {
+        if f.keys.contains(reply.beacon.host_id) || f.matches(reply.beacon.cert_fingerprint) { continue }
+        kept.push(reply.clone())
+    }
+    kept
+}
+
+fn LiveBackend.forget_saved_host(mut b: LiveBackend, id: str) needs { std.sys.Fs } {
+    let .Some(target) = forget_target(b, id) else {
+        b.error = "Host is no longer paired. Refresh hosts and try again."
+        return
+    }
+    let err = b.edit_client() { mut cfg => target.remove(mut cfg) }
+    if err.is_some() { return }
+    b.replies = target.remaining_replies(b.replies)
+    b.discovery.request()
+}
