@@ -1,0 +1,257 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Runs `SupervisorMachine` against the service control manager and real
+/// workers (`internal/winsvc/{supervisor,service_windows,launch_windows}.go`).
+/// The service runs in session 0, where nothing can be captured, so the host
+/// itself is a worker in the console session, also as LocalSystem.
+namespace planck.win
+
+/// No timer is due.
+priv const WAIT_FOREVER: u32 = 0xffffffffu32
+
+/// Why `WorkerHost.wait` returned.
+@derive(Copy, Eq, Show)
+pub enum ServiceWake {
+    Timeout,
+    Stop,
+    SessionChanged,
+    WorkerExited,
+}
+
+/// What the supervisor needs of the machine it runs on. Workers are handles
+/// that `close` releases.
+pub shareable service WorkerHost {
+    fn now_ms() -> u64;
+    fn console_session() -> Option<u32>;
+    fn start(session: u32) -> u64 fails { Error };
+    fn wait(worker: Option<u64>, timeout_ms: u32) -> ServiceWake fails { Error };
+    fn exit_code(worker: u64) -> u32;
+    fn stop(worker: u64, grace_ms: u64);
+    fn close(worker: u64);
+    fn log(line: str);
+}
+
+/// Go's `windows.ComposeCommandLine` for one argument: quoted so that
+/// `CommandLineToArgvW` and the CRT read it back unchanged.
+pub fn quote_arg(arg: str) -> str {
+    let b: [u8] = arg
+    let plain = !b.is_empty()
+    for ch in b {
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == 11u8 || ch == '"' { plain = false }
+    }
+    if plain { return arg.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 2u64)
+    out.push_byte('"')
+    let slashes = 0u64
+    for ch in b {
+        if ch == '\\' {
+            slashes += 1u64
+            continue
+        }
+        // Backslashes are literal except before a quote.
+        let n = if ch == '"' { slashes * 2u64 + 1u64 } else { slashes }
+        for _ in 0u64..n { out.push_byte('\\') }
+        slashes = 0u64
+        out.push_byte(ch)
+    }
+    for _ in 0u64..(slashes * 2u64) { out.push_byte('\\') }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+pub fn compose_command_line(args: [str]) -> str {
+    let quoted: Vec<str> = []
+    for a in args { quoted.push(quote_arg(a)) }
+    std.text.join(quoted, " ")
+}
+
+priv struct SupervisorRun {
+    machine: SupervisorMachine,
+    session: u32,
+    started_ms: u64,
+    /// The empty console was already logged.
+    waiting: bool,
+    why: str,
+}
+
+priv fn after(ms: u64) -> str {
+    if ms % 1000u64 == 0u64 { "${ms / 1000u64}s" } else { "${ms}ms" }
+}
+
+priv fn SupervisorRun.perform(mut r: SupervisorRun, actions: [SupervisorAction]) needs { WorkerHost } {
+    for a in actions {
+        match a {
+            .StartWorker { session } => {
+                r.waiting = false
+                match try WorkerHost.start(session) {
+                    .Ok(id) => {
+                        r.session = session
+                        r.started_ms = WorkerHost.now_ms()
+                        r.machine.on_start_succeeded(id, session, r.started_ms)
+                        WorkerHost.log("planck-host service: host started in session $session")
+                    }
+                    .Err(e) => {
+                        for next in r.machine.on_start_failed(WorkerHost.now_ms()) {
+                            if next is .ScheduleRetry { delay_ms } {
+                                WorkerHost.log("planck-host service: start the host in session $session: ${e.detail}; retrying in ${after(delay_ms)}")
+                            }
+                        }
+                    }
+                }
+            }
+            .StopWorker { worker_id, grace_ms } => {
+                WorkerHost.log("planck-host service: stopping the host in session ${r.session}: ${r.why}")
+                WorkerHost.stop(worker_id, grace_ms)
+            }
+            .CloseWorker { worker_id } => WorkerHost.close(worker_id)
+            .ScheduleRetry { .. } => {
+                if !r.waiting && r.machine.active_worker_id().is_none() && r.why.is_empty() {
+                    r.waiting = true
+                    WorkerHost.log("planck-host service: no session at the console; waiting")
+                }
+            }
+        }
+    }
+}
+
+/// Keeps one worker in the console session until the service is asked to
+/// stop. Every worker it started is stopped and closed when it returns.
+pub fn supervise(cfg: SupervisorConfig) needs { WorkerHost } fails { Error } {
+    let r = SupervisorRun { machine: SupervisorMachine.new(cfg), session: NO_CONSOLE_SESSION, started_ms: 0u64, waiting: false, why: "" }
+    let first = r.machine.start(WorkerHost.now_ms(), WorkerHost.console_session())
+    r.perform(first)
+    loop () {
+        let timeout = match r.machine.retry_at() {
+            .None => WAIT_FOREVER
+            .Some(due) => {
+                let now = WorkerHost.now_ms()
+                if due > now { std.num.min(due - now, 60_000u64).to_u32() } else { 0u32 }
+            }
+        }
+        let wake = match try WorkerHost.wait(r.machine.active_worker_id(), timeout) {
+            .Ok(w) => w
+            .Err(e) => {
+                r.why = "waiting for it failed"
+                let last = r.machine.shutdown()
+                r.perform(last)
+                fail e
+            }
+        }
+        let now = WorkerHost.now_ms()
+        match wake {
+            .Stop => {
+                r.why = "the service is stopping"
+                let last = r.machine.shutdown()
+                r.perform(last)
+                return
+            }
+            .SessionChanged => {
+                r.why = "the console changed session"
+                let next = r.machine.on_event(.SessionChanged, now, WorkerHost.console_session())
+                // What follows a stop is a start or a wait for the console.
+                for a in next {
+                    if a is .ScheduleRetry { .. } { r.why = "" }
+                    r.perform([a])
+                }
+                r.why = ""
+            }
+            .WorkerExited => {
+                let .Some(id) = r.machine.active_worker_id() else { continue }
+                let code = WorkerHost.exit_code(id)
+                let ran = (now - std.num.min(r.started_ms, now) + 500u64) / 1000u64
+                for a in r.machine.on_worker_exited(id, now) {
+                    if a is .ScheduleRetry { delay_ms } {
+                        WorkerHost.log("planck-host service: the host in session ${r.session} exited with code $code after ${ran}s; restarting in ${after(delay_ms)}")
+                    } else {
+                        r.perform([a])
+                    }
+                }
+            }
+            .Timeout => {
+                let next = r.machine.on_tick(now, WorkerHost.console_session())
+                r.perform(next)
+            }
+        }
+        continue()
+    }
+}
+
+/// Connects to the service control manager as service `name` and supervises
+/// until it stops the service. Fails without starting anything in a process
+/// the service control manager did not start.
+pub fn run_service(name: str, cfg: SupervisorConfig) needs { SvcNative, WorkerHost } fails { Error } {
+    let we = 0u32
+    let rc = SvcNative.begin(name, mut we)
+    if rc != 0i32 { fail shim_error(rc, we, "connect to the service control manager") }
+    let result = try supervise(cfg)
+    // A failure exit makes the service control manager apply the recovery actions.
+    SvcNative.end(if result is .Err(_) { 1u32 } else { 0u32 })
+    if result is .Err(e) { fail e }
+}
+
+priv fn worker_step(step: i32) -> str {
+    match step {
+        1i32 => "OpenProcessToken"
+        2i32 => "DuplicateTokenEx"
+        3i32 => "SetTokenInformation(TokenSessionId)"
+        4i32 => "create the job object"
+        5i32 => "CreateEvent"
+        6i32 => "worker environment"
+        7i32 => "CreateProcessAsUser"
+        8i32 => "AssignProcessToJobObject"
+        9i32 => "ResumeThread"
+        _ => "start the worker"
+    }
+}
+
+/// Appends `line` to the service's log, stamped as Go's `log.LstdFlags` does.
+priv fn append_log(path: str, line: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0i64
+    let stamp = std.time.format_civil(std.time.at_offset(now, offset), "%Y/%m/%d %H:%M:%S")
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$stamp $line\n")?
+}
+
+/// Workers are `exe` with `args`, started as LocalSystem on the console
+/// session's interactive desktop, each in a job that dies with its handle.
+pub layer WorkerHost.Console(exe: str, args: Vec<str>, log_path: str): WorkerHost needs {
+    SvcNative, Native, std.sys.Fs, std.sys.Clock,
+} {
+    fn now_ms() -> u64 { std.sys.Clock.now() / 1_000_000u64 }
+    fn console_session() -> Option<u32> {
+        match try active_console_session() {
+            .Ok(s) => s
+            .Err(_) => .None
+        }
+    }
+    fn start(session: u32) -> u64 fails { Error } {
+        let argv: Vec<str> = [exe.clone()]
+        for a in args { argv.push(a.clone()) }
+        let worker = 0u64
+        let step = 0i32
+        let we = 0u32
+        let rc = SvcNative.worker_start(session, exe, compose_command_line(argv), mut worker, mut step, mut we)
+        if rc != 0i32 { fail shim_error(rc, we, worker_step(step)) }
+        worker
+    }
+    fn wait(worker: Option<u64>, timeout_ms: u32) -> ServiceWake fails { Error } {
+        let we = 0u32
+        match SvcNative.wait(worker ?? 0u64, timeout_ms, mut we) {
+            0i32 => .Timeout
+            1i32 => .Stop
+            2i32 => .SessionChanged
+            3i32 => .WorkerExited
+            rc => fail shim_error(rc, we, "wait for the worker")
+        }
+    }
+    fn exit_code(worker: u64) -> u32 { SvcNative.worker_exit_code(worker) }
+    fn stop(worker: u64, grace_ms: u64) { SvcNative.worker_stop(worker, grace_ms.to_u32()) }
+    fn close(worker: u64) { SvcNative.worker_close(worker) }
+    fn log(line: str) {
+        // A log that cannot be written must not stop the host.
+        let _written = try append_log(log_path, line)
+    }
+}

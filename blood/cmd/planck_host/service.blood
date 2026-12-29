@@ -1,0 +1,155 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// `planck-host service` and `planck-host migrate-config`, and the log file
+/// the service's worker writes. Port of Go `cmd/planck-host/{service,
+/// service_windows,logfile}.go`.
+namespace planck.host_cli
+
+shareable extern service LogNative {
+    priv fn log_to(path: [u8]) -> i32 = "planck_host_log_to"
+}
+
+/// The log starts over past this size; the old one is kept as path.1.
+const LOG_MAX_BYTES: u64 = 16_777_216u64
+
+@derive(Eq, Show)
+struct ServiceOptions {
+    config_dir: str,
+    /// Everything after `--`, for the worker's `planck-host run`.
+    host_args: Vec<str>,
+}
+
+@derive(Eq, Show)
+struct MigrateOptions {
+    from: str,
+    to: str,
+}
+
+/// The value of a `-name value` or `-name=value` flag at `idx`, moved past it.
+priv fn flag_value(args: [str], mut idx: u64, inline: Option<str>, name: str) -> str fails { CliError } {
+    idx += 1u64
+    if inline is .Some(v) { return v.clone() }
+    if idx >= args.len() { fail CliError { message: "flag needs an argument: -$name" } }
+    idx += 1u64
+    args[idx - 1u64].clone()
+}
+
+/// Parses `service [-config DIR] [-- host flags]`, without the command's name.
+fn parse_service_args(args: [str], program_data: str) -> ServiceOptions fails { CliError } {
+    let o = ServiceOptions {
+        config_dir: planck.win.win_join(planck.win.win_join(program_data, "Planck"), "host"),
+        host_args: [],
+    }
+    let idx = 0u64
+    while idx < args.len() && args[idx] != "--" {
+        if !args[idx].starts_with("-") { break }
+        let (name, inline) = split_flag_token(args[idx])
+        if name != "config" { fail CliError { message: "flag provided but not defined: -$name" } }
+        o.config_dir = flag_value(args, mut idx, inline, name)?
+    }
+    if idx < args.len() && args[idx] == "--" { idx += 1u64 }
+    for i in idx..args.len() { o.host_args.push(args[i].clone()) }
+    o
+}
+
+/// Parses `migrate-config -to DIR [-from DIR]`, without the command's name.
+fn parse_migrate_args(args: [str]) -> MigrateOptions fails { CliError } {
+    let o = MigrateOptions { from: "", to: "" }
+    let idx = 0u64
+    while idx < args.len() {
+        if !args[idx].starts_with("-") { fail CliError { message: "unexpected argument \"${args[idx]}\"" } }
+        let (name, inline) = split_flag_token(args[idx])
+        if name == "from" {
+            o.from = flag_value(args, mut idx, inline, name)?
+        } else if name == "to" {
+            o.to = flag_value(args, mut idx, inline, name)?
+        } else {
+            fail CliError { message: "flag provided but not defined: -$name" }
+        }
+    }
+    if o.to.is_empty() { fail CliError { message: "-to is required" } }
+    o
+}
+
+/// Copies the user's host identity and pairings into the service's config
+/// folder, keeping what is already there.
+fn migrate_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, planck.win.Native } {
+    let o = parse_migrate_args(args) catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("planck-host migrate-config: $message")
+            return 2u8
+        }
+    }
+    if o.from.is_empty() {
+        o.from = resolve_config_dir("") catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("planck-host migrate-config: $message")
+                return 1u8
+            }
+        }
+    }
+    let m = planck.win.migrate_config(o.from, o.to) catch {
+        e => {
+            std.sys.Stdio.eprintln("planck-host migrate-config: ${e.detail}")
+            return 1u8
+        }
+    }
+    if !m.copied.is_empty() { write_stdout_line("copied: ${std.text.join(m.copied, ", ")}") }
+    if !m.kept.is_empty() { write_stdout_line("kept (already there): ${std.text.join(m.kept, ", ")}") }
+    if !m.missing.is_empty() { write_stdout_line("not in ${o.from}: ${std.text.join(m.missing, ", ")}") }
+    0u8
+}
+
+/// Runs as the PlanckHost service. The host itself runs as a worker in the
+/// console session, with the flags after `--`.
+fn service_main(args: [str]) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, planck.win.Native, planck.win.SvcNative,
+} {
+    if !planck.win.is_windows() {
+        std.sys.Stdio.eprintln("planck-host service: Windows only")
+        return 2u8
+    }
+    let o = parse_service_args(args, std.sys.Env.var("ProgramData") ?? "") catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("planck-host service: $message")
+            return 2u8
+        }
+    }
+    if !(planck.win.is_service() ?? false) {
+        std.sys.Stdio.eprintln("planck-host service: run by the service control manager only (sc.exe start ${planck.win.SERVICE_NAME})")
+        return 2u8
+    }
+    let logs = planck.win.win_join(o.config_dir, "logs")
+    // Without the folder the service runs on, unlogged.
+    let _made = try std.sys.Fs.make_dir_all(logs)
+    let run: Vec<str> = ["run", "-config", o.config_dir.clone(), "-log-file", planck.win.win_join(logs, "planck-host.log")]
+    for a in o.host_args { run.push(a.clone()) }
+    let exe = planck.win.own_path() catch {
+        e => {
+            std.sys.Stdio.eprintln("planck-host service: ${e.detail}")
+            return 1u8
+        }
+    }
+    let result = provide { planck.win.WorkerHost.Console(exe, run, planck.win.win_join(logs, "service.log")) } {
+        try planck.win.run_service(planck.win.SERVICE_NAME, planck.win.SupervisorConfig.default())
+    }
+    if result is .Err(_) { 1u8 } else { 0u8 }
+}
+
+/// Makes room for a log at `path`: its folder exists, and one past
+/// `max_bytes` has moved to path.1.
+fn prepare_log_file(path: str, max_bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(dir) && !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && st.len > max_bytes {
+        // Going on in the old log beats not starting.
+        let _moved = try std.sys.Fs.rename(path, "$path.1")
+    }
+}
+
+/// Sends stdout and stderr to `path`, appending.
+fn redirect_output(path: str) needs { std.sys.Fs, LogNative } fails { CliError } {
+    prepare_log_file(path, LOG_MAX_BYTES) catch {
+        std.sys.IoError { kind, path: p } => fail CliError { message: "open $p: $kind" }
+    }
+    if LogNative.log_to(path) != 0i32 { fail CliError { message: "cannot write the log file $path" } }
+}

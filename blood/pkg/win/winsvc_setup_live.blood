@@ -1,0 +1,143 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+namespace planck.win
+
+priv const TEXT_CAP: u64 = 65536u64
+
+priv fn check(rc: i32, we: u32, op: str) fails { Error } {
+    if rc != 0i32 { fail shim_error(rc, we, op) }
+}
+
+priv fn text_of(buf: std.bytes.Bytes, len: std.ffi.CSize) -> str {
+    std.text.from_utf8_lossy(buf.view_range(0u64, std.num.min(len.to_u64(), buf.len())))
+}
+
+/// The Program Files (`which` 0) or system (1) directory, or this program (2).
+priv fn windows_folder(which: i32) -> str needs { SvcNative } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(TEXT_CAP)
+    let len = std.ffi.CSize.from_u64(0u64)
+    let we = 0u32
+    check(SvcNative.folder(which, mut buf.slice_mut(0u64, TEXT_CAP), mut len, mut we), we, "known folder")?
+    text_of(buf, len)
+}
+
+pub fn program_files() -> str needs { SvcNative } fails { Error } {
+    windows_folder(0i32)?
+}
+
+/// The running program's full path.
+pub fn own_path() -> str needs { SvcNative } fails { Error } {
+    windows_folder(2i32)?
+}
+
+priv fn split_command(cmdline: str) -> Vec<str> needs { SvcNative } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(TEXT_CAP * 2u64)
+    let len = std.ffi.CSize.from_u64(0u64)
+    let we = 0u32
+    check(SvcNative.split_command(cmdline, mut buf.slice_mut(0u64, TEXT_CAP * 2u64), mut len, mut we), we, "split the command line")?
+    let argv: Vec<str> = []
+    let start = 0u64
+    for i in 0u64..len.to_u64() {
+        if buf.view_of()[i] == 0u8 {
+            argv.push(std.text.from_utf8_lossy(buf.view_range(start, i)))
+            start = i + 1u64
+        }
+    }
+    argv
+}
+
+priv fn registry(op: i32, key: str, data: str) -> Option<str> needs { SvcNative } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(1024u64)
+    let len = std.ffi.CSize.from_u64(0u64)
+    let we = 0u32
+    let rc = SvcNative.registry(op, key, SETUP_STATE_VALUE, data, mut buf.slice_mut(0u64, 1024u64), mut len, mut we)
+    if rc == -3i32 { return .None }
+    check(rc, we, "registry $key")?
+    .Some(text_of(buf, len))
+}
+
+pub layer SetupSys.Live: SetupSys needs { SvcNative, Native, std.sys.Fs, std.sys.Clock } {
+    fn service_config(name: str) -> Option<ServiceConfig> fails { Error } {
+        let path = std.bytes.Bytes.zeroed(TEXT_CAP * 2u64)
+        let account = std.bytes.Bytes.zeroed(1024u64)
+        let path_len = std.ffi.CSize.from_u64(0u64)
+        let account_len = std.ffi.CSize.from_u64(0u64)
+        let found = 0i32
+        let we = 0u32
+        let rc = SvcNative.config(
+            name, mut found,
+            mut path.slice_mut(0u64, TEXT_CAP * 2u64), mut path_len,
+            mut account.slice_mut(0u64, 1024u64), mut account_len, mut we,
+        )
+        check(rc, we, "read the service $name")?
+        if found == 0i32 { return .None }
+        .Some(ServiceConfig { argv: split_command(text_of(path, path_len))?, account: text_of(account, account_len) })
+    }
+    fn service_state(name: str) -> u32 fails { Error } {
+        let state = 0u32
+        let we = 0u32
+        check(SvcNative.status(name, mut state, mut we), we, "query the service $name")?
+        state
+    }
+    fn create_service(name: str, display: str, cmdline: str) fails { Error } {
+        let we = 0u32
+        check(SvcNative.create(name, display, cmdline, mut we), we, "create the service $name")?
+    }
+    fn set_recovery(name: str) fails { Error } {
+        let we = 0u32
+        check(SvcNative.set_recovery(name, mut we), we, "set the recovery of $name")?
+    }
+    fn start_service(name: str) fails { Error } {
+        let we = 0u32
+        check(SvcNative.start(name, mut we), we, "start the service $name")?
+    }
+    fn request_stop(name: str) fails { Error } {
+        let we = 0u32
+        check(SvcNative.request_stop(name, mut we), we, "stop the service $name")?
+    }
+    fn delete_service(name: str) fails { Error } {
+        let we = 0u32
+        check(SvcNative.delete(name, mut we), we, "delete the service $name")?
+    }
+    fn saved_state(key: str) -> Option<str> fails { Error } { registry(0i32, key, "")? }
+    fn save_state(key: str, state: str) fails { Error } { let _ = registry(1i32, key, state)? }
+    fn forget_state(key: str) fails { Error } { let _ = registry(2i32, key, "")? }
+    fn profile(sid: str) -> str fails { Error } {
+        let buf = std.bytes.Bytes.zeroed(TEXT_CAP)
+        let len = std.ffi.CSize.from_u64(0u64)
+        let we = 0u32
+        check(SvcNative.import_profile(sid, mut buf.slice_mut(0u64, TEXT_CAP), mut len, mut we), we, "find the user profile")?
+        let roaming = text_of(buf, len)
+        if roaming.is_empty() { "" } else { win_join(roaming, "planck") }
+    }
+    fn prepare_config(from: str, parent: str, child: str) -> str fails { Error } {
+        prepare_config_in(from, parent, child)?
+    }
+    fn has_console_session() -> bool { (try active_console_session()) is .Ok(.Some(_)) }
+    fn schtasks(args: [str]) -> TaskOutput fails { Error } {
+        let exe = win_join(windows_folder(1i32)?, "schtasks.exe")
+        let argv: Vec<str> = [exe.clone()]
+        for a in args { argv.push(a.clone()) }
+        let buf = std.bytes.Bytes.zeroed(TEXT_CAP * 4u64)
+        let len = std.ffi.CSize.from_u64(0u64)
+        let code = 0u32
+        let we = 0u32
+        let rc = SvcNative.run_quiet(exe, compose_command_line(argv), mut buf.slice_mut(0u64, TEXT_CAP * 4u64), mut len, mut code, mut we)
+        check(rc, we, "run schtasks")?
+        TaskOutput { ok: code == 0u32, out: buf.view_range(0u64, len.to_u64()).to_vec() }
+    }
+    fn end_image(path: str) fails { Error } {
+        let we = 0u32
+        check(SvcNative.end_image(path, mut we), we, "stop $path")?
+    }
+    fn file_exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
+    fn remove_file(path: str) fails { Error } {
+        if (try std.sys.Fs.remove(path)) is .Err(e) && !(e.kind is .NotFound) {
+            fail Error { kind: .Io, code: 0u32, detail: "remove $path: ${e.kind}" }
+        }
+    }
+    fn pause_ms(ms: u64) {
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    }
+}
