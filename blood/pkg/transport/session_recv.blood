@@ -197,21 +197,38 @@ priv fn Session.handle_decrypted_datagram<H: SessionHandler>(
 
 // Successful evictions wait for a completion. A lost frame forces feedback
 // even when this packet only contributes part of a frame.
-priv fn add_video_final(mut fb: planck.wire.Feedback, st: planck.fec.FrameStats) {
-    fb.final_ok = (!fb.has_final || fb.final_ok) && st.complete
-    fb.has_final = true
-    fb.final_frame_id = st.frame_id
-    fb.final_recv = std.num.min(fb.final_recv.to_u64() + st.recv_shards, 0xFFFFu64).to_u16()
-    fb.final_sent = std.num.min(fb.final_sent.to_u64() + st.sent_shards, 0xFFFFu64).to_u16()
+struct PendingFinal {
+    has_final: bool = false,
+    lost: bool = false,
+    frame_id: u32 = 0u32,
+    recv: u64 = 0u64,
+    sent: u64 = 0u64,
 }
 
-priv fn take_video_feedback(mut pending: planck.wire.Feedback, out: ShardOutcome, now_ns: u64) -> Option<planck.wire.Feedback> {
-    if !out.frame_complete && (!pending.has_final || pending.final_ok) {
-        return .None
+priv fn add_video_final(mut p: PendingFinal, st: planck.fec.FrameStats) {
+    p.lost = p.lost || !st.complete
+    p.has_final = true
+    p.frame_id = st.frame_id
+    p.recv += std.num.min(st.recv_shards, st.sent_shards)
+    p.sent += st.sent_shards
+}
+
+priv fn take_video_feedback(mut p: PendingFinal, out: ShardOutcome, now_ns: u64) -> Option<planck.wire.Feedback> {
+    if !out.frame_complete && !p.lost { return .None }
+    // Partition both totals together. Only the last packet acknowledges
+    // completion or signals a lost frame, so neither event is repeated.
+    let packets = if p.sent > 0u64 { 1u64 + (p.sent - 1u64) / 65_535u64 } else { 1u64 }
+    let fb = planck.wire.Feedback {
+        frame_id: p.frame_id, has_final: p.has_final, final_frame_id: p.frame_id,
+        final_ok: p.has_final && (packets > 1u64 || !p.lost),
+        final_recv: (p.recv / packets).to_u16(), final_sent: (p.sent / packets).to_u16(),
     }
-    let fb = pending
-    pending = planck.wire.Feedback {}
-    fb.frame_id = fb.final_frame_id
+    if packets > 1u64 {
+        p.recv -= fb.final_recv.to_u64()
+        p.sent -= fb.final_sent.to_u64()
+        return .Some(fb)
+    }
+    p = PendingFinal {}
     if out.frame_complete {
         fb.frame_id = out.info.frame_id
         fb.arrival_ts = now_ns.to_i64()
@@ -327,11 +344,12 @@ priv fn Session.handle_video_datagram<H: SessionHandler>(
             handler.on_video_frame(meta, s.reassembler.frame_buf.view_of())
         }
     }
-    if take_video_feedback(mut s.pending_final, out, now_ns) is .Some(fb) {
+    while take_video_feedback(mut s.pending_final, out, now_ns) is .Some(fb) {
         match try s.send_feedback(fb) {
             .Ok(()) => (),
             .Err(_) => (),
         }
+        if !s.pending_final.has_final { break }
     }
 
     if lost_count > 0u64 && !intra {
