@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
+#include <commctrl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,6 +86,9 @@ typedef struct player_api {
     pfn_d3d11_create d3d11_create;
     pfn_dcomp_create dcomp_create;
     pfn_get_dpi_wnd get_dpi_wnd;
+    BOOL (WINAPI *subclass)(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR);
+    BOOL (WINAPI *unsubclass)(HWND, SUBCLASSPROC, UINT_PTR);
+    LRESULT (WINAPI *forward)(HWND, UINT, WPARAM, LPARAM);
 } player_api;
 
 static player_api g_papi;
@@ -97,6 +101,12 @@ static BOOL CALLBACK papi_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     HMODULE d3d = LoadLibraryW(L"d3d11.dll");
     HMODULE dcomp = LoadLibraryW(L"dcomp.dll");
     HMODULE u32 = LoadLibraryW(L"user32.dll");
+    HMODULE controls = LoadLibraryW(L"comctl32.dll");
+    if (controls) {
+        g_papi.subclass = (void *)GetProcAddress(controls, "SetWindowSubclass");
+        g_papi.unsubclass = (void *)GetProcAddress(controls, "RemoveWindowSubclass");
+        g_papi.forward = (void *)GetProcAddress(controls, "DefSubclassProc");
+    }
     if (d3d) {
         g_papi.d3d11_create = (pfn_d3d11_create)(void *)GetProcAddress(d3d, "D3D11CreateDevice");
     }
@@ -147,6 +157,9 @@ typedef struct win_player_ctx {
     uint32_t swap_flags;
     uint32_t composite;
     BOOL follows_window;
+    BOOL hooked, busy, pending, dirty, closing;
+    ID3D11Texture2D *picture;
+    UINT visible_width, visible_height;
     player_processor video;
     p_fb_map feedback;
 } win_player_ctx;
@@ -358,85 +371,7 @@ static BOOL owns_window(HWND hwnd) {
         && pid == GetCurrentProcessId();
 }
 
-void *planck_winio_player_open_video(uint64_t hwnd, uint64_t device,
-                                    planck_winio_player_info_t *info) {
-    HWND window = (HWND)(uintptr_t)hwnd;
-    if (!device || !owns_window(window)) return NULL;
-    return open_player(hwnd, 1, info, NULL, NULL, NULL, 0, (ID3D11Device *)(uintptr_t)device);
-}
-
-static int32_t p_present_slice(
-    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
-    uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
-    int tracked, uint64_t frame_id,
-    uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
-    if (hr_out) {
-        *hr_out = 0;
-    }
-    if (!ctx || texture_ptr == 0 || width == 0 || height == 0) {
-        return PLANCK_WIN_ERR_INVALID;
-    }
-    win_player_ctx *p = (win_player_ctx *)ctx;
-    if (p->follows_window) {
-        RECT rect;
-        if (!owns_window(p->hwnd) || !GetClientRect(p->hwnd, &rect)) {
-            return PLANCK_WIN_ERR_INVALID;
-        }
-        LONG w = rect.right - rect.left;
-        LONG h = rect.bottom - rect.top;
-        if (w > 0 && h > 0 && ((uint32_t)w != p->width || (uint32_t)h != p->height)) {
-            int32_t rc = planck_winio_player_resize(ctx, (uint32_t)w, (uint32_t)h, hr_out, err_ptr, err_len);
-            if (rc != PLANCK_WIN_OK) return rc;
-        }
-    }
-    com_obj *back = NULL;
-    typedef uint32_t (WINAPI *pfn_gb)(com_obj *, uint32_t, const d_guid *, void **);
-    uint32_t hr = ((pfn_gb)p->swapchain->vtbl[VT_SC_GET_BUFFER])(p->swapchain, 0u, &IID_ID3D11TEX2D, (void **)&back);
-    if (hr_is_err(hr) || !back) {
-        p_set_hr(hr_out, err_ptr, err_len, "GetBuffer(0)", hr);
-        return PLANCK_WIN_ERR_HRESULT;
-    }
-    hr = (uint32_t)player_blit(&p->video, (ID3D11Device *)p->device,
-        (ID3D11DeviceContext *)p->context, (ID3D11Texture2D *)(uintptr_t)texture_ptr,
-        subresource_slice, width, height, (ID3D11Texture2D *)back);
-    c_rel(&back);
-    if (hr_is_err(hr)) {
-        p_set_hr(hr_out, err_ptr, err_len, "D3D11 frame blit", hr);
-        if (hr == (uint32_t)E_INVALIDARG) return PLANCK_WIN_ERR_INVALID;
-        if (hr == (uint32_t)DXGI_ERROR_UNSUPPORTED) return PLANCK_WIN_ERR_FORMAT;
-        return PLANCK_WIN_ERR_HRESULT;
-    }
-
-    typedef uint32_t (WINAPI *pfn_pres)(com_obj *, uint32_t, uint32_t);
-    p_fb_before before = p_feedback_begin(p, tracked);
-    hr = ((pfn_pres)p->swapchain->vtbl[VT_SC_PRESENT])(p->swapchain, sync_interval, present_flags);
-    p_feedback_end(p, before, hr, frame_id);
-    if (hr_is_err(hr)) {
-        p_set_hr(hr_out, err_ptr, err_len, "IDXGISwapChain::Present", hr);
-        return PLANCK_WIN_ERR_HRESULT;
-    }
-    return PLANCK_WIN_OK;
-}
-
-int32_t planck_winio_player_present_slice(
-    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
-    uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
-    uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
-    return p_present_slice(ctx, texture_ptr, subresource_slice, width, height,
-                           sync_interval, present_flags, 0, 0,
-                           hr_out, err_ptr, err_len);
-}
-
-int32_t planck_winio_player_present_tracked(
-    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
-    uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
-    uint64_t frame_id, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
-    return p_present_slice(ctx, texture_ptr, subresource_slice, width, height,
-                           sync_interval, present_flags, 1, frame_id,
-                           hr_out, err_ptr, err_len);
-}
-
-int32_t planck_winio_player_resize(
+static int32_t resize_buffers(
     void *ctx, uint32_t width, uint32_t height,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
     if (hr_out) {
@@ -464,6 +399,215 @@ int32_t planck_winio_player_resize(
     return PLANCK_WIN_OK;
 }
 
+/* A decoder may immediately reuse its array slice after submit returns. Keep
+ * mip zero on the same GPU, including any padding outside the visible crop.
+ * Only copy a validated slice after a successful Present. */
+static HRESULT save_picture(win_player_ctx *p, ID3D11Texture2D *src, UINT slice,
+                            UINT width, UINT height) {
+    D3D11_TEXTURE2D_DESC d, cached;
+    ID3D11Texture2D_GetDesc(src, &d);
+    UINT index = slice * d.MipLevels;
+    if (p->picture) ID3D11Texture2D_GetDesc(p->picture, &cached);
+    if (!p->picture || cached.Width != d.Width || cached.Height != d.Height ||
+        cached.Format != d.Format) {
+        ID3D11Texture2D *next = NULL;
+        d.MipLevels = d.ArraySize = 1;
+        d.BindFlags = d.MiscFlags = d.CPUAccessFlags = 0;
+        HRESULT hr = ID3D11Device_CreateTexture2D((ID3D11Device *)p->device, &d, NULL, &next);
+        if (FAILED(hr)) return hr;
+        if (p->picture) ID3D11Texture2D_Release(p->picture);
+        p->picture = next;
+    }
+    ID3D11DeviceContext_CopySubresourceRegion((ID3D11DeviceContext *)p->context,
+        (ID3D11Resource *)p->picture, 0, 0, 0, 0, (ID3D11Resource *)src, index, NULL);
+    p->visible_width = width;
+    p->visible_height = height;
+    return S_OK;
+}
+
+static int32_t draw_slice(
+    win_player_ctx *p, uint64_t texture_ptr, uint32_t subresource_slice,
+    uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
+    BOOL remember, int tracked, uint64_t frame_id,
+    uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
+    com_obj *back = NULL;
+    typedef uint32_t (WINAPI *pfn_gb)(com_obj *, uint32_t, const d_guid *, void **);
+    uint32_t hr = ((pfn_gb)p->swapchain->vtbl[VT_SC_GET_BUFFER])(p->swapchain, 0u, &IID_ID3D11TEX2D, (void **)&back);
+    if (hr_is_err(hr) || !back) {
+        p_set_hr(hr_out, err_ptr, err_len, "GetBuffer(0)", hr);
+        return PLANCK_WIN_ERR_HRESULT;
+    }
+    hr = (uint32_t)player_blit(&p->video, (ID3D11Device *)p->device,
+        (ID3D11DeviceContext *)p->context, (ID3D11Texture2D *)(uintptr_t)texture_ptr,
+        subresource_slice, width, height, (ID3D11Texture2D *)back);
+    c_rel(&back);
+    if (hr_is_err(hr)) {
+        p_set_hr(hr_out, err_ptr, err_len, "D3D11 frame blit", hr);
+        if (hr == (uint32_t)E_INVALIDARG) return PLANCK_WIN_ERR_INVALID;
+        if (hr == (uint32_t)DXGI_ERROR_UNSUPPORTED) return PLANCK_WIN_ERR_FORMAT;
+        return PLANCK_WIN_ERR_HRESULT;
+    }
+
+    typedef uint32_t (WINAPI *pfn_pres)(com_obj *, uint32_t, uint32_t);
+    p_fb_before before = p_feedback_begin(p, tracked);
+    hr = ((pfn_pres)p->swapchain->vtbl[VT_SC_PRESENT])(p->swapchain, sync_interval, present_flags);
+    p_feedback_end(p, before, hr, frame_id);
+    if (hr_is_err(hr)) {
+        p_set_hr(hr_out, err_ptr, err_len, "IDXGISwapChain::Present", hr);
+        return PLANCK_WIN_ERR_HRESULT;
+    }
+    if (remember && !(present_flags & DXGI_PRESENT_TEST)) {
+        HRESULT saved = save_picture(p, (ID3D11Texture2D *)(uintptr_t)texture_ptr,
+                                     subresource_slice, width, height);
+        if (FAILED(saved)) {
+            p_set_hr(hr_out, err_ptr, err_len, "CreateTexture2D(picture)", (uint32_t)saved);
+            return PLANCK_WIN_ERR_HRESULT;
+        }
+    }
+    return PLANCK_WIN_OK;
+}
+
+/* A minimized window can still report its old client rectangle. Leave its
+ * buffers alone and repaint on restore, even if the dimensions match. */
+static int32_t fit_window(win_player_ctx *p, UINT w, UINT h, BOOL redraw,
+                          uint32_t *hr, uint8_t *err, size_t len) {
+    RECT r;
+    if (!GetClientRect(p->hwnd, &r)) return PLANCK_WIN_ERR_INVALID;
+    if (IsIconic(p->hwnd) || r.right <= r.left || r.bottom <= r.top) {
+        p->dirty = TRUE;
+        return PLANCK_WIN_OK;
+    }
+    if (!w || !h) {
+        w = (UINT)(r.right - r.left);
+        h = (UINT)(r.bottom - r.top);
+    }
+    if (w != p->width || h != p->height) {
+        p->dirty = TRUE;
+        int32_t rc = resize_buffers(p, w, h, hr, err, len);
+        if (rc != PLANCK_WIN_OK) return rc;
+    }
+    if (!redraw) {
+        p->dirty = FALSE;
+    } else if (p->dirty && p->picture) {
+        /* Repainting isn't a new stream submission. Invalidate associations
+         * via the untracked path, preserving the last observed QPC. */
+        p->dirty = FALSE;
+        int32_t rc = draw_slice(p, (uintptr_t)p->picture, 0, p->visible_width,
+                                p->visible_height, 0, 0, FALSE, 0, 0, hr, err, len);
+        if (rc != PLANCK_WIN_OK) p->dirty = TRUE;
+        return rc;
+    }
+    return PLANCK_WIN_OK;
+}
+
+/* DXGI can dispatch window messages while it holds a back buffer. Defer
+ * nested resizes until after the submission, then read the latest size. */
+static void finish_video(win_player_ctx *p) {
+    while (p->pending && !p->closing && p->hwnd) {
+        p->pending = FALSE;
+        if (fit_window(p, 0, 0, TRUE, NULL, NULL, 0) != PLANCK_WIN_OK) break;
+    }
+    p->busy = FALSE;
+    if (p->closing) planck_winio_player_close(p);
+}
+
+int32_t planck_winio_player_resize(
+    void *ctx, uint32_t width, uint32_t height,
+    uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
+    win_player_ctx *p = ctx;
+    if (!p || !p->follows_window)
+        return resize_buffers(ctx, width, height, hr_out, err_ptr, err_len);
+    if (hr_out) *hr_out = 0;
+    if (!owns_window(p->hwnd) || p->busy) return PLANCK_WIN_ERR_INVALID;
+    p->busy = TRUE;
+    int32_t rc = fit_window(p, width, height, TRUE, hr_out, err_ptr, err_len);
+    finish_video(p);
+    return rc;
+}
+
+static LRESULT CALLBACK video_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                          UINT_PTR id, DWORD_PTR data) {
+    win_player_ctx *p = (win_player_ctx *)data;
+    if (msg == WM_NCDESTROY) {
+        g_papi.unsubclass(hwnd, video_window_proc, id);
+        p->hooked = FALSE;
+        p->hwnd = NULL;
+    } else if (msg == WM_SIZE && wp == SIZE_MINIMIZED) {
+        p->dirty = TRUE;
+    } else if (msg == WM_SIZE || msg == WM_EXITSIZEMOVE) {
+        if (p->busy) p->pending = TRUE;
+        else if (p->picture) planck_winio_player_resize(p, 0, 0, NULL, NULL, 0);
+    }
+    /* The UI may close the player during forwarding. */
+    return g_papi.forward(hwnd, msg, wp, lp);
+}
+
+static BOOL follow_window(win_player_ctx *p) {
+    if (!g_papi.subclass || !g_papi.unsubclass || !g_papi.forward) return FALSE;
+    p->hooked = g_papi.subclass(p->hwnd, video_window_proc, (UINT_PTR)p, (DWORD_PTR)p);
+    return p->hooked;
+}
+
+void *planck_winio_player_open_video(uint64_t hwnd, uint64_t device,
+                                    planck_winio_player_info_t *info) {
+    HWND window = (HWND)(uintptr_t)hwnd;
+    if (!device || !owns_window(window)) return NULL;
+    win_player_ctx *p = open_player(hwnd, 1, info, NULL, NULL, NULL, 0,
+                                    (ID3D11Device *)(uintptr_t)device);
+    if (p && !follow_window(p)) {
+        planck_winio_player_close(p);
+        if (info) memset(info, 0, sizeof(*info));
+        return NULL;
+    }
+    return p;
+}
+
+static int32_t p_present_slice(
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
+    int tracked, uint64_t frame_id,
+    uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
+    if (hr_out) {
+        *hr_out = 0;
+    }
+    if (!ctx || texture_ptr == 0 || width == 0 || height == 0) {
+        return PLANCK_WIN_ERR_INVALID;
+    }
+    win_player_ctx *p = (win_player_ctx *)ctx;
+    if (!p->follows_window)
+        return draw_slice(p, texture_ptr, subresource_slice, width, height, sync_interval,
+                          present_flags, FALSE, tracked, frame_id, hr_out, err_ptr, err_len);
+    if (p->busy || !owns_window(p->hwnd)) return PLANCK_WIN_ERR_INVALID;
+    p->busy = TRUE;
+    int32_t rc = fit_window(p, 0, 0, FALSE, hr_out, err_ptr, err_len);
+    if (rc == PLANCK_WIN_OK) {
+        rc = draw_slice(p, texture_ptr, subresource_slice, width, height, sync_interval,
+                        present_flags, TRUE, tracked && !p->dirty, frame_id,
+                        hr_out, err_ptr, err_len);
+        if (rc != PLANCK_WIN_OK) p->dirty = TRUE;
+    }
+    finish_video(p);
+    return rc;
+}
+
+int32_t planck_winio_player_present_slice(
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
+    uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
+    return p_present_slice(ctx, texture_ptr, subresource_slice, width, height,
+                           sync_interval, present_flags, 0, 0,
+                           hr_out, err_ptr, err_len);
+}
+
+int32_t planck_winio_player_present_tracked(
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
+    uint64_t frame_id, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
+    return p_present_slice(ctx, texture_ptr, subresource_slice, width, height,
+                           sync_interval, present_flags, 1, frame_id,
+                           hr_out, err_ptr, err_len);
+}
+
 int32_t planck_winio_player_window_dpi(uint64_t hwnd_u64, uint32_t *dpi_out) {
     ensure_papi();
     UINT dpi = 96u;
@@ -484,6 +628,15 @@ void planck_winio_player_close(void *ctx) {
         return;
     }
     win_player_ctx *p = (win_player_ctx *)ctx;
+    if (p->hooked) {
+        g_papi.unsubclass(p->hwnd, video_window_proc, (UINT_PTR)p);
+        p->hooked = FALSE;
+    }
+    if (p->busy) {
+        p->closing = TRUE;
+        return;
+    }
+    if (p->picture) ID3D11Texture2D_Release(p->picture);
     player_reset_processor(&p->video);
     if (p->dcomp_target && p->dcomp_dev) {
         typedef uint32_t (WINAPI *pfn_sr)(com_obj *, com_obj *);
