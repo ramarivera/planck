@@ -1,0 +1,109 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+test "file selection rejects empty and unclean paths" {
+    provide { SourceNative } {
+        let permit = std.sync.Channel.new<u32>(1)
+        defer permit.release()
+        for p in ["/", "relative", "/a/../b", "/a//b", "/x/", "/CON", "/.plancK-part-x"] {
+            assert (try collect_files([p.clone()], permit)).is_err()
+        }
+    }
+}
+
+test "file worker starts and stops without a client" {
+    provide { SourceNative, std.tasks.PoolTasks } {
+        let worker = FileWorker.new()
+        defer worker.close()
+        assert worker.with_worker() { true }
+    }
+}
+
+test "file selection keeps exact Unicode paths root order and duplicate selections" {
+    provide { std.sys.Host, SourceNative } {
+        let dir = std.r#test.TempDir.with_prefix("planck-send")?
+        defer dir.close_quiet()
+        let folder = std.path.join(dir.path(), "données")
+        let nested = std.path.join(folder, "a")
+        let single = std.path.join(dir.path(), " hi.txt")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.write_text(single, "abc")?
+        std.sys.write_text(std.path.join(folder, "a.txt"), "")?
+        std.sys.write_text(std.path.join(nested, "東京"), "xyz")?
+        let permit = std.sync.Channel.new<u32>(1)
+        defer permit.release()
+        let batch = collect_files([single.clone(), folder.clone(), single.clone()], permit)?
+        let offer = batch.offer(42)?
+        assert offer.total_bytes == 9 && offer.files.len() == 4
+        assert offer.files[0].path == " hi.txt"
+        assert offer.files[1].path == "données/a/東京"
+        assert offer.files[2].path == "données/a.txt" && offer.files[2].size == 0
+        assert offer.files[3].path == " hi.txt"
+        let first = batch.sources[0]
+        std.sys.Fs.rename(single, std.path.join(dir.path(), "old"))?
+        std.sys.write_text(single, "new")?
+        let raw = std.bytes.of_str(single)
+        let fd = SourceNative.reopen(raw.view_of(), first.dev, first.ino, first.size)
+        if fd >= 0 { SourceNative.close_fd(fd) }
+        assert fd < 0
+        permit.close()
+        assert (try collect_files([folder.clone()], permit)).is_err()
+    }
+}
+
+priv fn sample_source(size: u64) -> SelectedSource {
+    SelectedSource { root: 0, path: "/a", relative: "a", dev: 1, ino: 2, size }
+}
+
+test "file selection enforces size count and encoded offer limits" {
+    let b = FileSelection {}
+    assert (try b.add(sample_source(planck.wire.MAX_FILE_BYTES + 1))).is_err()
+    b.add(sample_source(planck.wire.MAX_FILE_BYTES))?
+    b.add(sample_source(planck.wire.MAX_FILE_BYTES))?
+    assert b.total == planck.wire.MAX_BATCH_BYTES
+    assert (try b.add(sample_source(1))).is_err()
+    let path = "abcdefghij"
+    for _ in 0..4 { path = "$path$path" }
+    for _ in 2..planck.wire.MAX_FILES {
+        let src = sample_source(0)
+        src.relative = path.clone()
+        b.add(move src)?
+    }
+    assert (try b.add(sample_source(0))).is_err()
+    assert (try b.offer(1)).is_err()
+}
+
+test "file worker waits for permission and streams a bounded frame with a verified digest" {
+    provide { std.sys.Host, SourceNative, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("planck-stream")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "sample")
+        let data = std.bytes.Bytes.with_capacity(400_000)
+        for i in 0u64..400_000u64 { data.push_byte((i % 251).to_u8()) }
+        std.sys.Fs.write(path, data.view_of().to_vec())?
+        let worker = FileWorker.new()
+        defer worker.close()
+        let source = FileSource { requests: .Some(worker.keep.share()) }
+        defer source.close()
+        let sender = FileSender {}
+        let frame = std.bytes.Bytes.new()
+        worker.with_worker() {
+            assert source.start(mut sender, [path.clone()]).is_empty()
+            let .Some(pipe) = source.pipe.take() else { assert false; return }
+            defer pipe.close()
+            let event = try pipe.output.recv()
+            assert event is .Ok(.Offer(_))
+            assert pipe.output.try_recv() is .Err(.Empty)
+            assert pipe.permit.try_send(0).is_ok()
+            loop {
+                let .Ok(.Chunk { bytes, fin }) = (try pipe.output.recv()) else { assert false; break }
+                assert bytes.len() <= 65_536 + 53
+                frame.push_bytes(bytes.view_of())
+                if fin { break }
+            }
+        }
+        let decoded = planck.transport.decode_file_stream(frame.view_of())?
+        assert decoded.header.transfer_id == sender.status.id && decoded.header.file_index == 0
+        assert decoded.data.view_of().eq(data.view_of())
+    }
+}

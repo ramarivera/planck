@@ -1,0 +1,284 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+priv const SEND_FAILED: str = "File transfer failed"
+priv const SEND_CANCELED: str = "Transfer canceled"
+
+@derive(Copy)
+enum SendPhase {
+    Idle,
+    Collecting,
+    Offering,
+    Waiting,
+    Ready,
+    Sending,
+    Canceling,
+}
+
+// Consume every control transition in order, even when multiple messages
+// arrive in one poll. The callback never performs I/O.
+struct FileSender {
+    phase: SendPhase = .Idle,
+    status: FileStatus = FileStatus {},
+    offer: planck.wire.FileOffer = planck.wire.FileOffer {},
+    index: u64 = 0,
+    expected: u64 = 0,
+    queued: bool = false,
+    sent: bool = false,
+    activity: bool = false,
+    last_ns: u64 = 0,
+}
+
+fn FileSender.finish(mut s: FileSender, reason: str) {
+    let offered = s.phase is .Waiting || s.phase is .Ready || s.phase is .Sending
+    s.status.error = reason.clone()
+    s.status.done = true
+    s.offer = planck.wire.FileOffer {}
+    s.phase = if offered && !reason.is_empty() { .Canceling } else { .Idle }
+}
+
+fn FileSender.advance(mut s: FileSender) {
+    if !s.sent || s.status.completed == s.index { return }
+    if s.status.completed == s.status.count {
+        s.finish("")
+    } else {
+        s.index += 1
+        s.phase = .Ready
+    }
+}
+
+fn FileSender.reply(mut s: FileSender, msg: planck.wire.Message) {
+    let id = match msg {
+        .FileDecision(d) => d.transfer_id
+        .FileProgress(p) => p.transfer_id
+        .FileCancel(c) => c.transfer_id
+        _ => return
+    }
+    if id == 0 || id != s.status.id || s.status.done { return }
+    if s.phase is .Waiting && msg is .FileDecision(d) {
+        if d.accepted {
+            s.status.accepted = true
+            s.phase = .Ready
+            s.activity = true
+        } else {
+            s.finish(if d.reason == FILES_DISABLED_MSG { FILES_DISABLED_MSG } else { "Host declined the transfer" })
+            s.phase = .Idle
+        }
+        return
+    }
+    if msg is .FileCancel(_) {
+        s.finish("Host canceled the transfer")
+        return
+    }
+    let .FileProgress(p) = msg else { s.finish(SEND_FAILED); return }
+    let completed = p.files_completed.to_u64()
+    let next = s.index + 1
+    if !(s.phase is .Sending) || !p.error.is_empty()
+        || p.bytes_received < s.status.received || p.bytes_received > s.expected
+        || completed < s.status.completed || completed > next
+        || (completed == next && (!s.queued || p.bytes_received != s.expected))
+        || p.done != (completed == s.status.count) {
+        s.finish(SEND_FAILED)
+        return
+    }
+    if p.bytes_received > s.status.received || completed > s.status.completed { s.activity = true }
+    s.status.received = p.bytes_received
+    s.status.completed = completed
+    s.advance()
+}
+
+fn FileSender.tick(mut s: FileSender, now: u64) {
+    if s.activity || s.last_ns == 0 {
+        s.last_ns = now
+        s.activity = false
+    } else if now >= s.last_ns && now - s.last_ns >= FILE_TIMEOUT_NS {
+        s.finish("File transfer timed out")
+    }
+}
+
+linear struct FilePipe {
+    permit: std.sync.Sink<u32>,
+    output: std.sync.Channel<FileEvent>,
+    bytes: Vec<u8> = [],
+    offset: u64 = 0,
+    fin: bool = false,
+}
+
+fn FilePipe.close(move pipe: FilePipe) {
+    let FilePipe { permit, output, .. } = move pipe
+    permit.close()
+    permit.release()
+    output.release()
+}
+
+linear struct FileSource {
+    next_id: u64 = 1,
+    requests: Option<std.sync.Sink<FileJob>> = .None,
+    pipe: Option<FilePipe> = .None,
+}
+
+// Start each connection at a fresh ID so retries don't reuse staging names.
+fn FileSource.new(connected_ns: u64) -> FileSource needs { std.sys.Random } {
+    let seed = match try std.sys.Random.bytes(8) {
+        .Ok(bytes) => std.bytes.load_u64_be(bytes.view_of(), 0)
+        .Err(_) => connected_ns
+    }
+    FileSource { next_id: seed | 1u64 }
+}
+
+fn FileSource.stop(mut source: FileSource) {
+    if source.pipe.take() is .Some(pipe) { pipe.close() }
+}
+
+fn FileSource.close(move source: FileSource) {
+    let FileSource { requests, pipe, .. } = move source
+    close_requests(move requests)
+    close_pipe(move pipe)
+}
+
+fn FileSource.start(mut source: FileSource, mut s: FileSender, paths: [str]) -> str {
+    if !(s.phase is .Idle) || source.pipe.is_some() { return "A transfer is already in progress" }
+    if paths.len() == 0 || paths.len() > planck.wire.MAX_FILES { return FILE_INVALID_MSG }
+    let .Some(sink) = source.requests.take() else { return "File sender unavailable" }
+    let id = source.next_id
+    source.next_id = id.wrapping_add(2u64)
+    let permit = std.sync.Channel.new<u32>(1)
+    let output = std.sync.Channel.new<FileEvent>(4)
+    let tx = permit.sink()
+    let job = FileJob { paths: paths.to_vec(), id, permit: move permit, output: output.sink() }
+    let result = sink.try_send(move job)
+    close_requests(std.mem.replace(mut source.requests, .Some(move sink)))
+    let pipe = FilePipe { permit: move tx, output: move output }
+    match move result {
+        .Err(.Full { item }) => { item.close(); pipe.close(); return "File sender busy" }
+        .Err(.Closed { item }) => { item.close(); pipe.close(); return "File sender unavailable" }
+        .Ok(_) => {}
+    }
+    close_pipe(std.mem.replace(mut source.pipe, .Some(move pipe)))
+    s = FileSender { status: FileStatus { id }, phase: .Collecting }
+    ""
+}
+
+priv fn close_requests(move old: Option<std.sync.Sink<FileJob>>) {
+    match move old { .Some(sink) => sink.release(), .None => {} }
+}
+
+priv fn close_pipe(move old: Option<FilePipe>) {
+    match move old { .Some(p) => p.close(), .None => {} }
+}
+
+priv fn FilePipe.collect(pipe: FilePipe, mut s: FileSender) {
+    match move pipe.output.try_recv() {
+        .Ok(.Offer(offer)) => {
+            s.status.total = offer.total_bytes
+            s.status.count = offer.files.len()
+            s.status.name = offer.files[0].path.clone()
+            s.offer = move offer
+            s.phase = .Offering
+            s.activity = true
+        }
+        .Err(.Empty) => {}
+        _ => s.finish(FILE_INVALID_MSG)
+    }
+}
+
+priv fn FilePipe.send_chunk(mut pipe: FilePipe, mut s: FileSender, mut sess: planck.transport.Session)
+    needs { planck.quic_mtls.Native } fails { planck.transport.Error } {
+    if s.sent { return }
+    if s.queued {
+        s.sent = sess.file_sent()?
+        s.advance()
+        return
+    }
+    if pipe.bytes.is_empty() {
+        match move pipe.output.try_recv() {
+            .Ok(.Chunk { bytes, fin }) => {
+                pipe.bytes = move bytes
+                pipe.fin = fin
+                pipe.offset = 0
+            }
+            .Err(.Empty) => return
+            _ => { s.finish(FILE_INVALID_MSG); return }
+        }
+    }
+    let n = sess.queue_file_chunk(pipe.bytes.view_of()[pipe.offset..pipe.bytes.len()], pipe.fin)?
+    pipe.offset += n
+    if n > 0 { s.activity = true }
+    if pipe.offset == pipe.bytes.len() {
+        pipe.bytes = []
+        s.queued = pipe.fin
+    }
+}
+
+priv fn FilePipe.step(mut pipe: FilePipe, mut s: FileSender, mut sess: planck.transport.Session)
+    needs { planck.quic_mtls.Native } fails { planck.transport.Error } {
+    if s.phase is .Collecting { pipe.collect(mut s) }
+    if s.phase is .Offering {
+        if sess.queue_file_control(.FileOffer(s.offer.clone()))? {
+            s.phase = .Waiting
+            s.activity = true
+        }
+        return
+    }
+    if s.phase is .Ready {
+        if pipe.permit.try_send(s.index.to_u32()).is_err() { s.finish(SEND_FAILED); return }
+        s.expected = s.status.received + s.offer.files[s.index].size
+        s.status.name = s.offer.files[s.index].path.clone()
+        s.queued = false
+        s.sent = false
+        s.phase = .Sending
+        s.activity = true
+    }
+    if s.phase is .Sending { pipe.send_chunk(mut s, mut sess)? }
+}
+
+fn FileSource.pump(
+    mut source: FileSource, mut s: FileSender, mut sess: planck.transport.Session, now: u64,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    if source.pipe.take() is .Some(pipe) {
+        if !s.status.done {
+            s.tick(now)
+            if !s.status.done && (try pipe.step(mut s, mut sess)).is_err() { s.finish(SEND_FAILED) }
+        }
+        if s.status.done {
+            pipe.close()
+        } else {
+            close_pipe(std.mem.replace(mut source.pipe, .Some(move pipe)))
+        }
+    }
+    if s.phase is .Canceling {
+        sess.cancel_file()
+        let msg = planck.wire.FileCancel { transfer_id: s.status.id }
+        if !((try sess.queue_file_control(.FileCancel(move msg))) is .Ok(false)) { s.phase = .Idle }
+    }
+}
+
+pub fn Client.attach_files(mut c: Client, worker: FileWorker) {
+    close_requests(std.mem.replace(mut c.files.requests, .Some(worker.keep.share())))
+}
+
+pub fn Client.file_refusal(c: Client) -> str {
+    let reason = file_refusal(c.session.peer_features, !c.session.is_closed() && !c.events.peer_closed)
+    if !reason.is_empty() { return reason }
+    if c.cfg.disable_files || !c.session.negotiated_feature(planck.wire.FEATURE_FILE_TRANSFER) {
+        return "File transfers are disabled on this client"
+    }
+    if c.files.requests.is_none() { return "File sender unavailable" }
+    if !(c.events.sender.phase is .Idle) { return "A transfer is already in progress" }
+    ""
+}
+
+pub fn Client.send_files(mut c: Client, paths: [str]) -> str {
+    let reason = c.file_refusal()
+    if !reason.is_empty() { return reason }
+    c.files.start(mut c.events.sender, paths)
+}
+
+pub fn Client.file_status(c: Client) -> FileStatus { c.events.sender.status.clone() }
+
+pub fn Client.cancel_files(mut c: Client) {
+    if c.events.sender.status.id != 0 && !c.events.sender.status.done {
+        c.events.sender.finish(SEND_CANCELED)
+        c.files.stop()
+    }
+}
