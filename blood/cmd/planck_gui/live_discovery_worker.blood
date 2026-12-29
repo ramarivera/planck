@@ -1,0 +1,120 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+// The window owns this queue. A superseded job keeps its slot until we
+// drain the reply. A burst of Refresh clicks needs only one follow-up.
+struct DiscoveryQueue {
+    revision: u64 = 0u64,
+    running: Option<u64> = .None,
+    requested: bool = false,
+}
+
+fn DiscoveryQueue.invalidate(mut q: DiscoveryQueue) {
+    q.revision += 1u64
+    q.requested = false
+}
+
+fn DiscoveryQueue.request(mut q: DiscoveryQueue) {
+    q.revision += 1u64
+    q.requested = true
+}
+
+struct DiscoveryJob {
+    revision: u64,
+    cfg: planck.config.ClientConfig,
+}
+
+struct DiscoveryResult {
+    revision: u64,
+    status: Option<planck.tailscale.Status> = .None,
+    replies: Vec<planck.discovery.Announcement> = [],
+    error: str = "",
+}
+
+// Reload at request time only. A scan must never restore old preferences,
+// pins or calibration data when it finishes.
+fn LiveBackend.request_discovery(mut b: LiveBackend, mut s: planck.ui_app.AppState) needs { std.sys.Fs } {
+    let cfg = planck.config.load_client_config(b.config_dir) catch {
+        e => { b.discovery.invalidate(); b.error = e.format_message(); return }
+    }
+    let cards_changed = cfg.pinned_hosts != b.client.pinned_hosts || cfg.host_aliases != b.client.host_aliases
+    b.client = move cfg
+    s.client_settings = client_settings(b.client)
+    s.input_trace.enabled = b.client.input_trace
+    sync_calibrations(mut s, b.client)
+    if cards_changed { b.rebuild_hosts(mut s) }
+    b.discovery.request()
+}
+
+fn LiveBackend.schedule_discovery(mut b: LiveBackend, jobs: std.sync.Channel<DiscoveryJob>) {
+    if b.discovery.running.is_some() || !b.discovery.requested { return }
+    let job = DiscoveryJob { revision: b.discovery.revision, cfg: b.client.clone() }
+    if jobs.try_send(move job).is_err() { return }
+    b.discovery.requested = false
+    b.discovery.running = .Some(b.discovery.revision)
+}
+
+fn LiveBackend.finish_discovery(
+    mut b: LiveBackend, mut s: planck.ui_app.AppState, move result: DiscoveryResult,
+) {
+    if b.discovery.running != .Some(result.revision) { return }
+    b.discovery.running = .None
+    if b.discovery.revision != result.revision { return }
+    if !result.error.is_empty() {
+        s.toast = planck.ui_app.ToastState {
+            visible: true, is_error: true, message: result.error.clone(),
+        }
+        return
+    }
+    if result.status.take() is .Some(st) {
+        b.tailnet = if st.backend_state.is_empty() { planck.ui_app.TailnetStatus {} } else { tailnet_status(st) }
+        b.status = move st
+        s.tailnet = b.tailnet.clone()
+    } else if result.replies.is_empty() && b.tailnet.connected {
+        // A failed status request left the peer targets unscanned. It
+        // cannot establish that the previously discovered hosts went away.
+        return
+    }
+    b.replies = move result.replies
+    b.rebuild_hosts(mut s)
+}
+
+fn scan_discovery(job: DiscoveryJob, cancel: std.tasks.CancelSource) -> DiscoveryResult needs {
+    std.sys.Clock, std.sys.Net, std.sys.Unix, planck.tailscale.LocalApiNative, std.sys.Poll, std.sys.Random,
+    planck.discovery.DiscSys,
+} {
+    let result = DiscoveryResult { revision: job.revision }
+    // A missing daemon is normal. On transient LocalAPI failures retain the
+    // last peer list for Quick Connect, but don't send probes to stale peers.
+    let response = try planck.tailscale.Client.new().with_timeout_ms(250u64).status()
+    result.status = match move response {
+        .Ok(status) => .Some(status.clone())
+        .Err(.NotRunning { .. }) => .Some(planck.tailscale.Status {})
+        .Err(_) => .None
+    }
+    if cancel.is_cancelled() { return move result }
+    let prefs = job.cfg.desktop ?? planck.config.DesktopPreferences {}
+    let bcasts = if prefs.lan_discovery {
+        planck.discovery.broadcast_addrs(planck.config.DEFAULT_DISCOVERY_PORT)
+    } else { [] }
+    let targets = discovery_targets(job.cfg, result.status ?? planck.tailscale.Status {}, bcasts)
+    let scan = try planck.discovery.probe_all(targets.view_of(), 250_000_000u64, cancel) { a =>
+        result.replies.push(a.clone())
+    }
+    if scan is .Err(e) { result.error = "Discovery: $e" }
+    move result
+}
+
+fn discovery_worker(
+    jobs: std.sync.Channel<DiscoveryJob>, events: std.sync.Channel<WorkerEvent>, cancel: std.tasks.CancelSource,
+) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Unix, planck.tailscale.LocalApiNative,
+    std.sys.Poll, std.sys.Random, planck.discovery.DiscSys,
+} {
+    loop {
+        let .Ok(job) = (try jobs.recv()) else { break }
+        if cancel.is_cancelled() { break }
+        let result = scan_discovery(job, cancel)
+        if events.try_send(.Discovered(move result)).is_err() { break }
+    }
+}

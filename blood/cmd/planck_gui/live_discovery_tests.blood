@@ -1,0 +1,134 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv const DISCOVERY_FP: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn discovery_backend() -> LiveBackend {
+    let cfg = planck.config.default_client_config()
+    cfg.pinned_hosts.insert("studio", planck.config.PinnedHost {
+        host_id: "studio", name: "Studio", cert_fingerprint: DISCOVERY_FP,
+        last_addr: "127.0.0.1:41001",
+    })
+    let b = LiveBackend { client: move cfg }
+    b.hosts = b.current_hosts()
+    b
+}
+
+priv fn discovery_reply() -> planck.discovery.Announcement {
+    planck.discovery.Announcement {
+        addr: std.sys.SocketAddr.localhost(41000u16),
+        beacon: planck.discovery.Beacon {
+            host_id: "studio", name: "Studio", cert_fingerprint: DISCOVERY_FP, control_port: 48001u16,
+        },
+    }
+}
+
+test "native: discovery keeps the snapshot and coalesces refreshes into one latest job" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("planck-discovery-")?
+        defer { let _ = try dir.close() }
+        let b = discovery_backend()
+        b.config_dir = dir.path().clone()
+        planck.config.save_client_config(b.config_dir, b.client)?
+        b.replies = [discovery_reply()]
+        b.hosts = b.current_hosts()
+        let s = planck.ui_app.AppState { hosts: b.hosts.clone() }
+        let jobs = std.sync.Channel.new<DiscoveryJob>(1u64)
+        defer jobs.release()
+        defer jobs.close()
+
+        b.request_discovery(mut s)
+        assert b.discovery.requested && b.discovery.running.is_none()
+        assert s.hosts[0].online && s.hosts[0].address == "127.0.0.1:48001"
+        b.schedule_discovery(jobs)
+        assert b.discovery.running.is_some() && !b.discovery.requested
+        assert jobs.try_recv().is_ok()
+        b.request_discovery(mut s)
+        b.request_discovery(mut s)
+        b.schedule_discovery(jobs)
+        assert jobs.try_recv().is_err()
+        assert b.discovery.running.is_some() && b.discovery.requested
+
+        b.finish_discovery(mut s, DiscoveryResult { revision: 1u64 })
+        assert s.hosts[0].online && b.replies.len() == 1
+        assert b.discovery.running.is_none() && b.discovery.requested
+        b.client.host_aliases.insert("studio", "Latest")
+        b.schedule_discovery(jobs)
+        b.schedule_discovery(jobs)
+        let .Ok(job) = jobs.try_recv() else { fail CliError { message: "missing follow-up scan" } }
+        assert job.cfg.host_aliases.lookup("studio") == .Some("Latest")
+        assert jobs.try_recv().is_err()
+        b.finish_discovery(mut s, DiscoveryResult { revision: job.revision })
+        assert b.discovery.running.is_none() && !b.discovery.requested
+        assert !s.hosts[0].online && s.hosts[0].name == "Latest"
+    }
+}
+
+test "pure: discovery completion uses current settings, aliases and connected host" {
+    let b = discovery_backend()
+    let s = planck.ui_app.AppState { hosts: b.hosts.clone() }
+    b.discovery.running = .Some(0u64)
+    b.client.host_aliases.insert("studio", "Renamed")
+    b.client.input_trace = true
+    s.input_trace.enabled = true
+    s.client_settings.volume_pct = 37
+    b.video_host_id = "studio"
+    b.finish_discovery(mut s, DiscoveryResult {
+        revision: 0u64, replies: [discovery_reply()], status: .Some(planck.tailscale.Status { backend_state: "Running" }),
+    })
+    assert b.client.input_trace && s.input_trace.enabled && s.client_settings.volume_pct == 37
+    assert s.tailnet.connected && b.tailnet.connected
+    assert s.hosts.len() == 1 && s.hosts[0].name == "Renamed"
+    assert s.hosts[0].connected && b.hosts[0].connected
+    assert s.hosts[0].address == "127.0.0.1:48001"
+    b.discovery.running = .Some(0u64)
+    b.finish_discovery(mut s, DiscoveryResult { revision: 0u64, status: .Some(planck.tailscale.Status {}) })
+    assert s.hosts[0].connected && s.hosts[0].online && b.hosts[0].connected
+    assert !s.tailnet.connected && !b.tailnet.connected
+}
+
+test "pure: failed discovery preserves the previous observations and allows another scan" {
+    let b = discovery_backend()
+    b.replies = [discovery_reply()]
+    b.hosts = b.current_hosts()
+    let s = planck.ui_app.AppState { hosts: b.hosts.clone() }
+    b.discovery.running = .Some(0u64)
+    b.finish_discovery(mut s, DiscoveryResult { revision: 0u64, error: "Discovery: probe failed" })
+    assert b.discovery.running.is_none() && b.replies.len() == 1
+    assert b.hosts[0].online && s.hosts[0].address == "127.0.0.1:48001"
+    assert s.toast.visible && s.toast.is_error && s.toast.message == "Discovery: probe failed"
+    b.discovery.running = .Some(0u64)
+    b.finish_discovery(mut s, DiscoveryResult { revision: 0u64, status: .Some(planck.tailscale.Status {}) })
+    assert b.discovery.running.is_none() && b.replies.is_empty() && !s.hosts[0].online
+}
+
+test "pure: a late scan cannot demote a paired host or consume the next revision" {
+    let b = discovery_backend()
+    b.discovery.running = .Some(0u64)
+    b.discovery.invalidate()
+    b.hosts[0].online = true
+    let s = planck.ui_app.AppState { hosts: b.hosts.clone() }
+    b.finish_discovery(mut s, DiscoveryResult { revision: 0u64, error: "obsolete" })
+    assert !s.toast.visible && s.hosts[0].online && s.hosts[0].paired
+    assert b.discovery.running.is_none() && !b.discovery.requested
+    b.discovery.running = .Some(1u64)
+    b.finish_discovery(mut s, DiscoveryResult { revision: 0u64, replies: [discovery_reply()] })
+    assert b.discovery.running == .Some(1u64)
+    assert b.replies.is_empty() && s.hosts[0].address == "127.0.0.1:41001"
+}
+
+test "pure: transient LocalAPI failure keeps Quick Connect peers and the last good card" {
+    let b = discovery_backend()
+    let s = planck.ui_app.AppState {}
+    b.discovery.running = .Some(0u64)
+    b.finish_discovery(mut s, DiscoveryResult {
+        revision: 0u64, replies: [discovery_reply()],
+        status: .Some(planck.tailscale.Status {
+            backend_state: "Running", peers: [planck.tailscale.Node { host_name: "studio" }],
+        }),
+    })
+    b.discovery.running = .Some(0u64)
+    b.finish_discovery(mut s, DiscoveryResult { revision: 0u64 })
+    assert s.tailnet.connected && b.status.peers[0].host_name == "studio"
+    assert s.hosts[0].online && s.hosts[0].address == "127.0.0.1:48001"
+}
