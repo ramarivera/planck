@@ -9,6 +9,7 @@
 
 static struct {
     HWND window;
+    volatile HKL layout; // the GUI thread's, as its shortcuts go by it
     HANDLE thread, ready;
     DWORD id;
     BOOL installed;
@@ -27,6 +28,18 @@ static uint8_t hook_usage(DWORD vk, DWORD scan, bool extended) {
     return usage ? usage : sys.usage[512 + (vk | e0)];
 }
 
+// As the toolkit reads a shortcut's key.
+static uint8_t layout_usage(UINT vk, HKL layout) {
+    bool plain = (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9');
+    return usage_of_char(plain ? vk : MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, layout) & 0xffff);
+}
+
+// The usage of what the queued key types, or 0.
+int32_t planck_gui_key_layout(uint64_t host, uint32_t code) {
+    (void)host;
+    return layout_usage((code >> 16) & 0xff, GetKeyboardLayout(0));
+}
+
 // Whether the key is kept from the system. Planck's own injected keys and every
 // key while another window is in front pass untouched.
 static bool hook_takes(const KBDLLHOOKSTRUCT *k) {
@@ -36,7 +49,7 @@ static bool hook_takes(const KBDLLHOOKSTRUCT *k) {
         (GetAsyncKeyState(VK_MENU) & 0x8000 ? SYS_ALT : 0) | (GetAsyncKeyState(VK_SHIFT) & 0x8000 ? SYS_SHIFT : 0);
     bool alt_gr = (GetAsyncKeyState(VK_LCONTROL) & 0x8000) && (GetAsyncKeyState(VK_RMENU) & 0x8000);
     return sys_edge(hook_usage(k->vkCode, k->scanCode, (k->flags & LLKHF_EXTENDED) != 0),
-                    !(k->flags & LLKHF_UP), chord, alt_gr);
+                    layout_usage(k->vkCode, hook.layout), !(k->flags & LLKHF_UP), chord, alt_gr);
 }
 
 static LRESULT CALLBACK hook_proc(int code, WPARAM wp, LPARAM lp) {
@@ -99,6 +112,7 @@ int32_t planck_gui_system_keys(uint64_t host, int32_t on) {
     if (hook.thread && (!window || window != hook.window)) hook_stop();
     if (!on) return SYS_OFF;
     if (!window) return SYS_FAILED;
+    hook.layout = GetKeyboardLayout(0);
     if (hook.thread) return sys_alive() ? SYS_AGAIN : SYS_ON;
     return hook_start(window) ? SYS_ON : SYS_FAILED;
 }

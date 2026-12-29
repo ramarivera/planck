@@ -159,6 +159,28 @@ static void test_x11(pid_t crashed) {
     sync_x(wm);
 }
 
+static void test_layout(void) {
+    struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    const struct { const char *layout; uint32_t semicolon, q, bracket; } wants[] = {
+        { "us", 0x33, 0x14, 0x2f }, { "fr", 0x10, 0x04, 0 }, { "ru", 0, 0, 0 },
+    };
+    for (int i = 0; i < 3; i++) {
+        struct xkb_rule_names names = { .rules = "evdev", .model = "pc105", .layout = wants[i].layout };
+        shell.xkb_map = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+        shell.xkb_st = xkb_state_new(shell.xkb_map);
+        assert(shell.xkb_st);
+        assert(planck_gui_key_layout(host, 39) == (int32_t)wants[i].semicolon);
+        assert(planck_gui_key_layout(host, 16) == (int32_t)wants[i].q);
+        assert(planck_gui_key_layout(host, 26) == (int32_t)wants[i].bracket);
+        assert(planck_gui_key_layout(host, 15) == 0 && planck_gui_key_layout(host, 70000) == 0);
+        xkb_state_unref(shell.xkb_st);
+        xkb_keymap_unref(shell.xkb_map);
+        shell.xkb_st = NULL;
+        shell.xkb_map = NULL;
+    }
+    xkb_context_unref(ctx);
+}
+
 static struct wl_display *server;
 static atomic_int inhibitors;
 
@@ -280,6 +302,8 @@ int main(void) {
     open_shell(display);
     test_x11(crashed);
     puts("Xvfb system keys passed: Alt+Tab, off, focus loss, focus under a grab, crash, hang and back, keyboard taken");
+    test_layout();
+    puts("Layouts passed: US, French, Russian");
     xcb_connection_t *ours = shell.xcb;
     test_wayland(true);
     test_wayland(false);

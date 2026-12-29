@@ -17,6 +17,9 @@
 #       a keychain profile from `xcrun notarytool store-credentials`
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# scripts/release-blood-macos.sh points these at the Blood build.
+bundle=${PLANCK_BUNDLE_SCRIPT:-scripts/bundle-macos.sh}
+dist=${PLANCK_RELEASE_DIR:-dist}
 
 arch=$(uname -m)
 [[ "$arch" == x86_64 ]] && arch=amd64
@@ -41,9 +44,9 @@ elif [[ $notarize -eq 1 && -z "${APPLE_API_KEY_PATH:-}" && -z "${PLANCK_NOTARY_P
   exit 1
 fi
 
-export PLANCK_DIST_DIR=dist
-scripts/bundle-macos.sh --arch "$arch"
-app="dist/macos-$arch/Planck.app"
+export PLANCK_DIST_DIR=$dist
+"$bundle" --arch "$arch"
+app="$dist/macos-$arch/Planck.app"
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -121,6 +124,6 @@ fi
 
 name=$(basename "$dmg")
 (cd "$work" && shasum -a 256 "$name" > "$name.sha256")
-mv "$dmg" "$dmg.sha256" dist/
+mv "$dmg" "$dmg.sha256" "$dist/"
 echo "==> release files:"
-/bin/ls -lh "dist/$name" "dist/$name.sha256"
+/bin/ls -lh "$dist/$name" "$dist/$name.sha256"

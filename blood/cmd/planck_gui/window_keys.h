@@ -10,6 +10,8 @@
 #define EDGE_BUTTON 0x40000000u
 // The low bits are a HID usage the system-key hook took, not a native key.
 #define EDGE_SYSTEM 0x20000000u
+// With EDGE_SYSTEM, the low bits number a hosting shortcut instead.
+#define EDGE_HOTKEY 0x10000000u
 
 // The system-key hook adds edges from a thread of its own.
 #ifndef EDGE_LOCK
