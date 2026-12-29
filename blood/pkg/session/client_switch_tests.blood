@@ -1,0 +1,143 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+namespace planck.session
+
+test "stream switch control fences queued and late video and requires a complete key at wrap" {
+    let h = ClientSessionEvents.new()
+    let m = planck.transport.VideoFrameMeta {
+        info: planck.wire.VideoInfo { keyframe: true, capture_ts: 12i64, encode_ts: 15i64 },
+        arrival_ts: 23i64,
+    }
+    planck.transport.SessionHandler.on_video_frame(mut h, m, b"old")
+    m.info.epoch = 255u8
+    planck.transport.SessionHandler.on_video_frame(mut h, m, b"early")
+    assert h.pending_frames.len() == 1u64
+    planck.transport.SessionHandler.on_stream_switch(mut h, planck.wire.Stream { epoch: 255u8 })
+    assert h.pending_frames.is_empty() && h.free_bufs.len() == 4u64
+    planck.transport.SessionHandler.on_video_frame(mut h, m, b"intermediate")
+    planck.transport.SessionHandler.on_stream_switch(mut h, planck.wire.Stream { epoch: 0u8 })
+    planck.transport.SessionHandler.on_video_frame(mut h, m, b"late")
+    m.info.epoch = 0u8
+    m.partial = true
+    planck.transport.SessionHandler.on_video_frame(mut h, m, b"partial")
+    m.partial = false
+    planck.transport.SessionHandler.on_video_frame(mut h, m, b"")
+    m.info.keyframe = false
+    planck.transport.SessionHandler.on_video_frame(mut h, m, b"delta")
+    assert h.waiting_key && h.pending_frames.is_empty() && h.free_bufs.len() == 4u64
+    m.info.keyframe = true
+    planck.transport.SessionHandler.on_video_frame(mut h, m, b"sync")
+    assert !h.waiting_key && h.pending_frames.len() == 1u64
+    assert h.pending_frames[0u64].meta == m && h.dropped_before_key == 3u64
+}
+
+test "stream switch keeps session state and rejects bad profiles atomically" {
+    provide {
+        std.sys.Host, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_vt.Native,
+        planck.decode_d3d11.Native, planck.win.Native,
+    } {
+        let v = ClientVideoDecoder.open_null(.Hevc, .Nv12, 1920u32, 1080u32, 60u32)
+        defer v.close()
+        v.frames_decoded = 17u64
+        v.submitted_bytes = 900u64
+        v.sink_errors = 3u64
+        v.desktop = true
+        v.picture_ready = true
+        v.has_pending_inv = true
+        v.recovery.have_last = true
+        let p = planck.defaults.ResolvedProfile {
+            codec: .HEVC, bit_depth: 8i64, width: 1280i64, height: 720i64, fps: 60i64,
+        }
+        let s = planck.wire.Stream { epoch: 1u8, profile: std.bytes.of_str(std.json.encode(p)) }
+        let current = planck.wire.SessionConfig { audio_sample_rate: 48000u32, audio_channels: 2u8 }
+        assert (try v.switch_stream(s, current, "")) is .Ok(_)
+        assert v.width == 1280u32 && v.height == 720u32
+        assert v.desktop && !v.picture_ready && v.frames_decoded == 17u64
+        assert !v.has_pending_inv && !v.recovery.have_last
+        assert v.submitted_bytes == 900u64 && v.sink_errors == 3u64
+        v.picture_ready = true
+        s.profile = std.bytes.of_str("${std.json.encode(p)}{}")
+        assert (try v.switch_stream(s, current, "")) is .Err(SessionError { kind: .InvalidArgument, .. })
+        p.width = 65536i64
+        s.profile = std.bytes.of_str(std.json.encode(p))
+        assert (try v.switch_stream(s, current, "")) is .Err(SessionError { kind: .InvalidArgument, .. })
+        p.width = 640i64
+        p.codec = .PyroWave
+        s.profile = std.bytes.of_str(std.json.encode(p))
+        assert (try v.switch_stream(s, current, "")) is .Err(SessionError { kind: .Unsupported, .. })
+        assert v.width == 1280u32 && v.codec is .Hevc
+        assert !v.picture_ready
+        p.codec = .H264
+        p.max_bitrate_kbps = 12000i64
+        p.bitrate_kbps = 4000i64
+        p.sub_frame = true
+        p.fps = 30i64
+        s.profile = std.bytes.of_str(std.json.encode(p))
+        let (_, cfg) = v.switch_stream(s, current, "")?
+        assert cfg.codec is .H264 && v.codec is .H264 && v.fps == 30u32
+        assert cfg.bitrate_kbps == 12000u32 && cfg.slices == 1u8 && !cfg.sub_frame
+        assert cfg.audio_sample_rate == 48000u32 && cfg.audio_channels == 2u8
+        assert v.decoder is .None
+    }
+}
+
+test "stream switch retains FEC totals but only requests recovery for current loss" {
+    provide {
+        std.sys.Host, planck.decode_vaapi.Native, planck.decode_vt.Native,
+        planck.decode_d3d11.Native, planck.win.Native,
+    } {
+        let v = ClientVideoDecoder.open_null(.Hevc, .Nv12, 640u32, 384u32, 60u32)
+        defer v.close()
+        let h = ClientSessionEvents.new()
+        let loss = planck.fec.FrameStats { sent_shards: 4u64, recv_shards: 3u64, slices_recovered: 1u64 }
+        planck.transport.SessionHandler.on_frame_stats(mut h, loss)
+        planck.transport.SessionHandler.on_stream_switch(mut h, planck.wire.Stream { epoch: 1u8 })
+        h.apply_frame_stats(mut v)
+        assert v.frames_lost == 1u64 && v.slices_recovered == 1u64 && !v.need_pli
+        planck.transport.SessionHandler.on_frame_stats(mut h, loss)
+        h.apply_frame_stats(mut v)
+        assert v.frames_lost == 2u64 && v.slices_recovered == 2u64 && v.need_pli
+        assert h.loss_permille() == 250u16 && h.loss_permille() == 0u16
+    }
+}
+
+test "stream switch VA-API preserves no-picture submissions and trace across codec changes" {
+    provide {
+        std.sys.Host, planck.gpu.Native, planck.transport_core.Native,
+        planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+    } {
+        if planck.decode_vt.is_darwin() || planck.decode_d3d11.is_windows() { return }
+        let caps = planck.decode_vaapi.probe(planck.gpu.Adapter.empty()) catch {
+            planck.decode_vaapi.Error { kind: .Unsupported, .. } => return
+            e => fail move e
+        }
+        if !caps.supports_hevc_main || !caps.supports_h264 { return }
+        let dir = std.r#test.TempDir.with_prefix("planck-switch-")?
+        defer { let _ = try dir.close() }
+        let trace = std.path.join(dir.path(), "switch.csv")
+        let v = ClientVideoDecoder.open(.Hevc, .Nv12, 640u32, 384u32, 60u32, "", trace)?
+        defer v.close()
+        let m = planck.transport.VideoFrameMeta { info: planck.wire.VideoInfo { frame_id: 1u32 } }
+        // Access unit delimiters contain no picture.
+        v.decode_frame(m, b"\x00\x00\x01\x46\x01\x10", 0i64, false, 0i64, 0i64)
+        let p = planck.defaults.ResolvedProfile {
+            codec: .H264, bit_depth: 8i64, width: 704i64, height: 384i64, fps: 30i64,
+        }
+        let s = planck.wire.Stream { epoch: 1u8, profile: std.bytes.of_str(std.json.encode(p)) }
+        let _ = v.switch_stream(s, planck.wire.SessionConfig {}, "")?
+        assert v.decoder is .Vaapi(d) && d.codec() is .H264
+        m.info.epoch = 1u8
+        m.info.frame_id = 2u32
+        v.decode_frame(m, b"\x00\x00\x01\x09\xf0", 0i64, false, 0i64, 0i64)
+        assert v.frames_received == 2u64 && v.submitted_bytes == 11u64
+        assert v.frames_decoded == 0u64 && v.sink_errors == 0u64
+        assert v.tracer.rows.len() == 2u64 && v.tracer.rows[0u64].frame == 1u32
+        assert v.tracer.rows[1u64].frame == 2u32 && !v.tracer.rows[1u64].err
+
+        p.codec = .AV1
+        s.profile = std.bytes.of_str(std.json.encode(p))
+        assert (try v.switch_stream(s, planck.wire.SessionConfig {}, "")) is .Err(SessionError { kind: .Unsupported, .. })
+        assert v.decoder is .Vaapi(old) && old.codec() is .H264
+        assert v.codec is .H264 && v.tracer.rows.len() == 2u64
+    }
+}
