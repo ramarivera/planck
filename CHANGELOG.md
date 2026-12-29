@@ -4,6 +4,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 
 ## [Unreleased]
 
+- Blood port: Linux tarball (x86_64) and macOS disk image (Apple silicon) with installers, under the same names and paths as the Go build.
 - Windows: install for all users with the optional Planck Host service enabled by default for UAC and elevated apps. Choose the EXE for per-user setup, the MSI for managed deployment, or the portable zip.
 
 ## [0.2.1]
