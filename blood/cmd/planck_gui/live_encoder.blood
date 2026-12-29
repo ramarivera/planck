@@ -1,0 +1,117 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv struct EncoderJob {
+    revision: u64,
+    adapter: str,
+    luid: u64,
+}
+
+priv struct EncoderReply {
+    job: EncoderJob,
+    result: Result<planck.session.Latency, planck.session.SessionError>,
+}
+
+priv const MEASURE_FRAMES: u64 = 120u64
+
+// A failed hardware probe retains the last known list for host settings, but
+// it can't vouch for a timing. A replacement with the same name also loses it.
+priv fn refresh_encoders(
+    mut s: planck.ui_app.AppState, move next: Vec<planck.ui_app.EncoderInfo>,
+) -> bool {
+    if next.is_empty() {
+        if s.encoder_timing.stale || s.encoders.is_empty() { return false }
+        s.encoder_timing.stale = true
+        s.encoder_timing.cancel("")
+        for e in mut s.encoders { e.measured_ms = 0.0 }
+        return true
+    }
+    let changed = s.encoder_timing.stale
+    s.encoder_timing.stale = false
+    let selected_retained = false
+    for i in 0u64..next.len() {
+        for old in s.encoders {
+            if old.id == next[i].id && old.luid == next[i].luid && old.api == next[i].api &&
+                old.hw_codecs == next[i].hw_codecs {
+                if old.id == s.host_settings.adapter { selected_retained = true }
+                if old.measured_ms > 0.0 { next[i].measured_ms = old.measured_ms }
+                break
+            }
+        }
+    }
+    if next == s.encoders { return changed }
+    s.encoders = move next
+    if !selected_retained || planck.ui_app.selected_encoder(s).is_none() {
+        s.encoder_timing.cancel("")
+    }
+    true
+}
+
+priv fn encoder_worker(
+    jobs: std.sync.Channel<EncoderJob>, replies: std.sync.Channel<EncoderReply>, generation: std.sync.Atomic<u64>,
+) needs {
+    std.sys.Clock, std.sys.Fs, planck.gpu.Native, planck.darwin_io.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} {
+    while (try jobs.recv()) is .Ok(job) {
+        if job.revision != generation.load(.Acquire) { continue }
+        let result = provide { RevisionStop(generation, job.revision) } {
+            try planck.session.measure_encoder(job.adapter, job.luid, MEASURE_FRAMES)
+        }
+        if replies.send(EncoderReply { job: move job, result: move result }).is_err() { break }
+    }
+}
+
+priv fn apply_encoder_reply(mut s: planck.ui_app.AppState, move reply: EncoderReply) -> bool {
+    if !s.encoder_timing.busy || reply.job.revision != s.encoder_timing.revision { return false }
+    s.encoder_timing.busy = false
+    s.encoder_timing.error = "Selected GPU changed"
+    let .Some(i) = planck.ui_app.selected_encoder(s) else { return true }
+    if s.encoders[i].id != reply.job.adapter || s.encoders[i].luid != reply.job.luid { return true }
+    match move reply.result {
+        .Err(e) => s.encoder_timing.error = if e.detail.is_empty() { "Encoder measurement failed" } else { e.detail.clone() }
+        .Ok(l) => {
+            if l.samples == MEASURE_FRAMES && l.p50 > 0.0 && std.f64.is_finite(l.p50) {
+                s.encoders[i].measured_ms = l.p50
+                s.encoder_timing.error = ""
+            } else {
+                s.encoder_timing.error = "Incomplete encoder measurement"
+            }
+        }
+    }
+    true
+}
+
+// Only the window writes UI state. Cancellation and shutdown invalidate
+// work between driver calls, without touching either live session's stop flag.
+priv fn tick_encoder(
+    mut s: planck.ui_app.AppState, streaming: bool, now: u64,
+    jobs: std.sync.Channel<EncoderJob>, replies: std.sync.Channel<EncoderReply>, generation: std.sync.Atomic<u64>,
+) -> bool {
+    let changed = false
+    if s.encoder_timing.busy {
+        let problem = planck.ui_app.encoder_problem(s)
+        if streaming || !problem.is_empty() {
+            s.encoder_timing.cancel("")
+            changed = true
+        } else if generation.load(.Acquire) == s.encoder_timing.revision && now >= s.encoder_timing.deadline_ns {
+            s.encoder_timing.cancel("Encoder measurement timed out")
+            changed = true
+        }
+    }
+    let rev = s.encoder_timing.revision
+    if generation.load(.Acquire) != rev {
+        generation.store(rev, .Release)
+        if s.encoder_timing.busy && planck.ui_app.selected_encoder(s) is .Some(i) {
+            let job = EncoderJob { revision: rev, adapter: s.encoders[i].id.clone(), luid: s.encoders[i].luid }
+            s.encoder_timing.deadline_ns = now + planck.session.ENCODER_MEASURE_TIMEOUT_NS
+            if jobs.try_send(move job).is_err() {
+                s.encoder_timing.cancel("Encoder busy. Try again.")
+                changed = true
+            }
+        }
+    }
+    if replies.try_recv() is .Ok(reply) { return apply_encoder_reply(mut s, move reply) || changed }
+    changed
+}
