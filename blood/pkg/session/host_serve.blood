@@ -249,6 +249,13 @@ priv fn Host.run_accepted_session(
 
     if video.params.source is .LiveDisplay { display_id: id } { events.input_display = .Some(id.clone()) }
     events.cursor_supported = sess.negotiated_feature(planck.wire.FEATURE_CURSOR_STATE)
+    let area: Option<planck.capture_linux.CursorRect> = if cursor_allowed(video.params.source, mode, h.cfg.allow_all, events.cursor_supported) {
+        video.cursor_area
+    } else { .None }
+    let shapes = sess.negotiated_feature(planck.wire.FEATURE_CURSOR_SHAPE)
+    let cursor_display: Option<str> = if planck.capture_win.is_windows() { events.input_display.clone() } else { .None }
+    let cursor = std.sync.Shared.new_mutex(CursorExchange {})
+    defer std.sync.Shared.release_mutex(move cursor)
     events.order.enabled = sess.negotiated_feature(planck.wire.FEATURE_INPUT_SYNC)
     events.forward_input = desktop_input_allowed(h.cfg, mode)
     let input: DesktopInput = if events.forward_input { .Waiting(input_environment()) } else { .Closed }
@@ -259,19 +266,27 @@ priv fn Host.run_accepted_session(
         let worker: Option<planck.transport.VideoWorker> = if video.params.source is .LiveDisplay { .. } && mode is .None {
             sess.video_worker()
         } else { .None }
-        let result = match move worker {
-            .Some(tx) => {
-                let start = tx.transfer()
-                let result = scope {
-                    let sender = fork { planck.transport.run_video_sender(start) }
-                    let streamed = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile)
-                    let _ = sender.join_ok()
-                    move streamed
-                }
-                for left in move start.into_vec() { left.close() }
-                move result
+        let result = scope {
+            let tracker = fork {
+                if area.is_some() { run_cursor_worker(cursor, shapes, cursor_display) }
             }
-            .None => try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile)
+            let result = match move worker {
+                .Some(tx) => {
+                    let start = tx.transfer()
+                    let result = scope {
+                        let sender = fork { planck.transport.run_video_sender(start) }
+                        let streamed = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, cursor, area)
+                        let _ = sender.join_ok()
+                        move streamed
+                    }
+                    for left in move start.into_vec() { left.close() }
+                    move result
+                }
+                .None => try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, cursor, area)
+            }
+            std.sync.Shared.with_mutex(cursor) { mut c => c.stop = true }
+            tracker.join_ok()
+            move result
         }
         input.flush(mut events, .ReleaseHeld)
         input.close(mut events)
@@ -292,6 +307,7 @@ priv fn Host.stream_video(
     mut events: HostSessionEvents, mut input: DesktopInput,
     mode: CalibrationMode,
     resolved_profile: Option<planck.defaults.ResolvedProfile>,
+    cursor: std.sync.Shared<std.sync.Mutex<CursorExchange>>, area: Option<planck.capture_linux.CursorRect>,
 ) -> HostStats needs {
     planck.audio.Native, std.sys.Fs, std.sys.Random,
     std.sys.Net,
@@ -373,6 +389,15 @@ priv fn Host.stream_video(
         }
 
         let step_now = planck.transport_core.mono_ns()
+        if area is .Some(rect) {
+            let queued = std.sync.Shared.with_mutex(cursor) { mut c =>
+                try events.flush_cursor(mut c, rect) { batch => try sess.try_queue_control(batch) }
+            }
+            if queued is .Err(e) {
+                stream_error = .Some(err_from_transport(e))
+                break
+            }
+        }
         if idle.expired(step_now, events.input_events, h.cfg.idle_timeout_minutes) {
             close_reason = "Idle disconnect timeout"
             events.goodbye_reason = close_reason.clone()

@@ -16,8 +16,14 @@ enum {
     PLANCK_DXGI_ERR_TIMEOUT = -2,
     PLANCK_DXGI_ERR_ACCESS_LOST = -3,
     PLANCK_DXGI_ERR_OS = -4,
+    PLANCK_DXGI_ERR_CURSOR_DESKTOP = -5,
     PLANCK_DXGI_ERR_UNSUPPORTED = -100,
 };
+
+// System cursor state and owned bitmap copies. Positive bitmap result is required capacity.
+int32_t planck_dxgi_cursor_read(int32_t *state, size_t count, uint64_t *handle);
+int32_t planck_dxgi_cursor_bitmap(uint64_t handle, int32_t x, int32_t y,
+                                  int32_t *meta, size_t count, uint8_t *buf, size_t cap);
 
 // Platform probe.
 int32_t planck_dxgi_is_windows(void);

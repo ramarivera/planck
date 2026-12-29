@@ -1,0 +1,107 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+test "cursor requires authenticated negotiated live video" {
+    let live = VideoSourceMode.LiveDisplay { display_id: "secondary" }
+    assert cursor_allowed(live, .None, false, true)
+    assert !cursor_allowed(.Synth, .None, false, true)
+    assert !cursor_allowed(live, .Video, false, true)
+    assert !cursor_allowed(live, .Network, false, true)
+    assert !cursor_allowed(live, .None, true, true)
+    assert !cursor_allowed(live, .None, false, false)
+    let c = CursorSender {}
+    assert !c.shape_due(1u64, 0u64)
+    c.shapes = true
+    assert !c.shape_due(0u64, 0u64)
+    assert c.shape_due(1u64, 0u64)
+    assert !c.shape_due(2u64, CURSOR_POLL_NS)
+    assert c.shape_due(2u64, 100_000_000u64)
+}
+
+test "cursor retries first report, debounces hide and clamps release on offset monitor" {
+    let e = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    let area = planck.capture_linux.CursorRect { x: -800i32, y: 120i32, w: 800i32, h: 600i32 }
+    let s = planck.capture_linux.CursorState { visible: true, x: -800i32, y: 719i32 }
+    assert e.cursor_transition(s, area, e.cursor_motion).is_some()
+    let .Some(first) = e.cursor_transition(s, area, e.cursor_motion) else { assert false; return }
+    assert first.visible && first.has_pos && first.x == 0u16 && first.y == 65535u16
+    e.cursor_report.sent(first)
+    s.x = -1i32
+    let .Some(moved) = e.cursor_transition(s, area, e.cursor_motion) else { assert false; return }
+    assert moved.x == 65535u16
+    e.cursor_report.sent(moved)
+    assert e.cursor_transition(s, area, e.cursor_motion).is_none()
+    s.visible = false
+    assert e.cursor_transition(s, area, e.cursor_motion).is_none()
+    s.visible = true
+    assert e.cursor_transition(s, area, e.cursor_motion).is_none()
+    s.captured = true
+    let .Some(held) = e.cursor_transition(s, area, e.cursor_motion) else { assert false; return }
+    assert held.captured
+    e.cursor_report.sent(held)
+    s.captured = false
+    s.x = 40i32
+    s.y = 0i32
+    let .Some(free) = e.cursor_transition(s, area, e.cursor_motion) else { assert false; return }
+    assert !free.captured && free.has_pos && free.x == 65535u16 && free.y == 0u16
+}
+
+test "only applied absolute moves feed cursor warp detection" {
+    let e = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    e.cursor_supported = true
+    let area = planck.capture_linux.CursorRect { w: 101i32, h: 101i32 }
+    let s = planck.capture_linux.CursorState { x: 50i32, y: 50i32 }
+    let .Some(first) = e.cursor_transition(s, area, e.cursor_motion) else { assert false; return }
+    e.cursor_report.sent(first)
+    let ev = planck.input.Event { kind: .MouseMoveAbs }
+    note_injection(mut e, ev, false, .Received)
+    assert e.cursor_motion.moves == 0u32
+    for i in 1u32..4u32 {
+        ev.mouse_abs.x = (i * 5000u32).to_u16()
+        note_injection(mut e, ev, true, .Received)
+        let msg = e.cursor_transition(s, area, e.cursor_motion)
+        if i < 3u32 { assert msg.is_none() } else { assert msg is .Some(m) && m.captured }
+    }
+}
+
+test "cursor cache commits only delivered images and references returning content" {
+    let e = CursorSender {}
+    let sh = planck.capture_linux.CursorShape {
+        w: 1i32, h: 1i32, hot_x: 0i32, hot_y: 0i32, dpi: 96i32, rgba: [1u8, 2u8, 3u8, 255u8],
+    }
+    let id = sh.hash()
+    assert e.prepare_cursor_shape(1u64, sh.clone()).is_some()
+    assert !e.cache.has(id) && e.handle == 0u64
+    let .Some(a) = e.prepare_cursor_shape(1u64, sh.clone()) else { assert false; return }
+    assert !a.is_ref() && a.id == id
+    e.cursor_shape_sent(1u64, a)
+    assert e.prepare_cursor_shape(2u64, sh.clone()).is_none()
+    assert e.handle == 2u64
+    let other = sh.clone()
+    other.dpi = 144i32
+    let .Some(b) = e.prepare_cursor_shape(3u64, move other) else { assert false; return }
+    e.cursor_shape_sent(3u64, b)
+    let .Some(ref_msg) = e.prepare_cursor_shape(4u64, sh.clone()) else { assert false; return }
+    assert ref_msg.is_ref() && ref_msg.id == id
+    sh.rgba.clear()
+    assert e.prepare_cursor_shape(5u64, move sh).is_none()
+}
+
+test "cursor queue retries busy state and never overrides portal capture" {
+    let events = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    events.cursor_supported = true
+    let area = planck.capture_linux.CursorRect { w: 800, h: 600 }
+    let c = CursorExchange {}
+    let state = planck.capture_linux.CursorState { visible: true, x: 799, y: 599 }
+    c.pending = .Some(CursorSample { state, motion: CursorMotion {} })
+    events.flush_cursor(mut c, area) { batch => assert !batch.is_empty(); .Ok(false) }?
+    assert !c.delivered && !events.cursor_report.started
+    c.pending = .Some(CursorSample { state, motion: CursorMotion {} })
+    events.flush_cursor(mut c, area) { batch => .Ok(!batch.is_empty()) }?
+    assert c.delivered && events.cursor_report.last.x == 65535u16
+    assert !portal_accept(mut events, planck.input.Event { kind: .MouseMoveAbs })
+    state.x = 0
+    c.pending = .Some(CursorSample { state, motion: CursorMotion {} })
+    events.flush_cursor(mut c, area) { _ => assert false; .Ok(false) }?
+    assert c.stop && events.cursor_report.last.x == 65535u16
+}

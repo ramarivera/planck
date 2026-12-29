@@ -1,0 +1,21 @@
+/* Copyright 2026 Planck Contributors. Licensed under Apache-2.0. */
+#include <stdint.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+/* Blood 0.0.22's opaque host ID resolves through the window backend. */
+extern void *ui_win_hwnd_for_host(uint64_t host);
+#endif
+
+uint64_t planck_gui_video_hwnd(uint64_t host) {
+#ifdef _WIN32
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
+    if (!hwnd || !(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)) return 0;
+    return (uint64_t)(uintptr_t)hwnd;
+#else
+    (void)host;
+    return 0;
+#endif
+}

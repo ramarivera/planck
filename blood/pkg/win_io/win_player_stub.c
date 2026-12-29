@@ -4,6 +4,14 @@
 #include "win_io_shim.h"
 #include <string.h>
 
+void *planck_winio_player_open_video(
+    uint64_t hwnd, uint64_t device, planck_winio_player_info_t *info_out) {
+    (void)hwnd;
+    (void)device;
+    (void)info_out;
+    return NULL;
+}
+
 static void win_pl_surf_unsup(uint8_t *err_ptr, size_t err_len, const char *op) {
     if (!err_ptr || err_len == 0) {
         return;

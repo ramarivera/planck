@@ -1,6 +1,7 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <string.h>
 
 int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy) {
     static id monitor;
@@ -79,4 +80,92 @@ int32_t planck_gui_keys_enable(int32_t enable) {
     if (key_owner != next || !next) edge_count = 0;
     key_owner = next;
     return !enable || next != nil;
+}
+
+// The Blood host handle is opaque. As in planck_gui_pointer, use the key window.
+static CGFloat cursor_scale(NSWindow *window) {
+    CGFloat scale = window.backingScaleFactor;
+    return scale > 0 ? scale : 1;
+}
+
+uint32_t planck_gui_cursor_dpi(uint64_t host) {
+    (void)host;
+    return (uint32_t)(96 * cursor_scale(NSApp.keyWindow) + 0.5);
+}
+
+// GUI thread only. ARC owns the current shape until replacement or reset.
+static NSCursor *stream_cursor;
+static int32_t stream_mode;
+static uint64_t stream_revision;
+
+static void reset_stream_cursor(void) {
+    if (stream_cursor && NSCursor.currentCursor == stream_cursor)
+        [NSCursor.arrowCursor set];
+    stream_cursor = nil;
+    stream_mode = 0;
+    stream_revision = 0;
+}
+
+static NSCursor *make_stream_cursor(uint32_t width, uint32_t height,
+                                    uint32_t hot_x, uint32_t hot_y,
+                                    const uint8_t *bgra, CGFloat scale) {
+    // AppKit owns the planes. Preserve row order and premultiplied alpha.
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL pixelsWide:width pixelsHigh:height
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace
+        bitmapFormat:NSBitmapFormatAlphaFirst | NSBitmapFormatThirtyTwoBitLittleEndian
+        bytesPerRow:4 * width bitsPerPixel:32];
+    if (!rep.bitmapData) return nil;
+    memcpy(rep.bitmapData, bgra, 4 * width * height);
+
+    NSSize size = NSMakeSize(width / scale, height / scale);
+    rep.size = size;
+    NSImage *image = [[NSImage alloc] initWithSize:size];
+    if (!image) return nil;
+    [image addRepresentation:rep];
+    NSPoint hot = NSMakePoint(hot_x / scale, hot_y / scale);
+    return [[NSCursor alloc] initWithImage:image hotSpot:hot];
+}
+
+int32_t planck_gui_cursor(uint64_t host, int32_t mode, uint64_t revision,
+                          uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y,
+                          const uint8_t *bgra, uint64_t count) {
+    (void)host;
+    if (mode == 0) {
+        reset_stream_cursor();
+        return 1;
+    }
+
+    NSWindow *window = NSApp.keyWindow;
+    NSView *view = window.contentView;
+    if (!NSApp.active || !view || (mode != 1 && mode != 2) ||
+        (mode == 2 && (!bgra || !width || width > 512 || !height || height > 512 ||
+                       count != 4 * width * height || hot_x >= width || hot_y >= height))) {
+        reset_stream_cursor();
+        return 0;
+    }
+    NSPoint p = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+    if (![view mouse:p inRect:view.visibleRect]) {
+        reset_stream_cursor();
+        return 0;
+    }
+
+    if (mode != stream_mode || revision != stream_revision) {
+        // A transparent cursor leaves raw capture's hide/unhide balance untouched.
+        static const uint8_t clear[4] = {0};
+        NSCursor *next = mode == 1
+            ? make_stream_cursor(1, 1, 0, 0, clear, 1)
+            : make_stream_cursor(width, height, hot_x, hot_y, bgra, cursor_scale(window));
+        if (!next) {
+            reset_stream_cursor();
+            return 0;
+        }
+        stream_cursor = next;
+        stream_mode = mode;
+        stream_revision = revision;
+    }
+    // AppKit can replace our cursor during event dispatch on the same revision.
+    if (NSCursor.currentCursor != stream_cursor) [stream_cursor set];
+    return 1;
 }

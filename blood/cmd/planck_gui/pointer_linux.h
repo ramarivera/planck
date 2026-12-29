@@ -1,6 +1,7 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 // Included in the pinned UI shell translation unit, on the GUI thread only.
 #include <xcb/xinput.h>
+#include "cursor_linux.h"
 #include "relative-pointer.h"
 #include "pointer-constraints.h"
 
@@ -82,9 +83,12 @@ static bool lock_x11(LinuxShell *s) {
         xcb_input_xi_query_version(s->xcb, 2, 1), NULL);
     if (!v) return false;
     free(v);
+    xcb_cursor_t blank = invisible_x11_cursor(s);
+    if (!blank) return false;
     xcb_grab_pointer_reply_t *reply = xcb_grab_pointer_reply(s->xcb,
         xcb_grab_pointer(s->xcb, 0, s->xwin, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE,
-                         XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, s->xwin, XCB_NONE, XCB_CURRENT_TIME), NULL);
+                         XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, s->xwin, blank, XCB_CURRENT_TIME), NULL);
+    xcb_free_cursor(s->xcb, blank);
     bool ok = reply && reply->status == XCB_GRAB_STATUS_SUCCESS;
     free(reply);
     if (!ok) return false;
@@ -108,7 +112,10 @@ static void release_native_pointer(void) {
         xcb_ungrab_pointer(grab.owner->xcb, XCB_CURRENT_TIME);
         xcb_flush(grab.owner->xcb);
     }
-    if (grab.lock) zwp_locked_pointer_v1_destroy(grab.lock);
+    if (grab.lock) {
+        zwp_locked_pointer_v1_destroy(grab.lock);
+        planck_wc_reset(grab.owner);
+    }
     if (grab.relative) zwp_relative_pointer_v1_destroy(grab.relative);
     if (grab.constraints) zwp_pointer_constraints_v1_destroy(grab.constraints);
     if (grab.manager) zwp_relative_pointer_manager_v1_destroy(grab.manager);
@@ -128,6 +135,9 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
             return 0;
         }
     }
+    // Wayland pointer constraints suppress motion but leave the cursor image
+    // up to the client. A new enter serial also needs a fresh hide request.
+    if (grab.lock) planck_wayland_cursor(s, 1, 0, 0, 0, 0, 0, NULL, 0);
     *dx = grab.x; *dy = grab.y;
     grab.x = grab.y = 0;
     return 1;

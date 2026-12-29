@@ -315,6 +315,14 @@ fps and Go 59.9 to 60.2, so this set shows matching link selection and not
 matching throughput. On a LAN, both versions still pace an unknown speed as
 1 Gbps.
 
+With the overlapping sender and route lookup together at `2e4ae26`, a
+12-second Arch to Zeph run again reported unknown link speed and
+`wired: false`. At 1080p60 HEVC NV12, one slice and a 20 Mbps target,
+the client decoded 723 pictures at 60.25 fps. It reported no partial,
+lost or dropped frames and no sink errors. Capture through decode took
+13.56 ms at p50 and 18.52 ms at p95 over the last 600 pictures. This
+single run checks the negotiated route. It doesn't establish parity.
+
 ### Earlier statistics run with mismatched sender pacing
 
 The [paired run](blood-port-baseline.md#repeat-the-paired-run) used Go

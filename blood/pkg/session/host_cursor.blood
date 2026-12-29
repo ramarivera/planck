@@ -1,0 +1,159 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+priv fn cursor_allowed(source: VideoSourceMode, mode: CalibrationMode, allow_all: bool, negotiated: bool) -> bool {
+    negotiated && !allow_all && mode is .None && !(source is .Synth)
+}
+
+struct CursorSender {
+    tracker: planck.capture_linux.CursorTracker = planck.capture_linux.CursorTracker.new(),
+    cache: ShapeCache = ShapeCache.new(),
+    shapes: bool = false,
+    next_shape_ns: u64 = 0u64,
+    handle: u64 = 0u64,
+    shape_id: Option<u64> = .None,
+}
+
+@derive(Copy)
+struct CursorMotion {
+    moves: u32 = 0u32,
+    target: planck.input.MouseMoveAbs = planck.input.MouseMoveAbs {},
+}
+
+// At most ten shape reads and ten MAX_CONTROL_LEN frames per second,
+// including retries. State transitions keep the ordinary poll cadence.
+fn CursorSender.shape_due(mut c: CursorSender, handle: u64, now: u64) -> bool {
+    if !c.shapes || handle == 0u64 || handle == c.handle || now < c.next_shape_ns { return false }
+    c.next_shape_ns = now + 100_000_000u64
+    true
+}
+
+fn CursorSender.prepare_cursor_shape(
+    mut e: CursorSender, handle: u64, move sh: planck.capture_linux.CursorShape,
+) -> Option<planck.wire.CursorShape> {
+    if sh.w <= 0i32 || sh.h <= 0i32 || sh.w > planck.capture_linux.CURSOR_MAX_SIDE
+        || sh.h > planck.capture_linux.CURSOR_MAX_SIDE || sh.hot_x < 0i32 || sh.hot_x >= sh.w
+        || sh.hot_y < 0i32 || sh.hot_y >= sh.h || sh.rgba.len() != sh.w.to_u64() * sh.h.to_u64() * 4u64 {
+        return .None
+    }
+    let id = sh.hash()
+    if e.shape_id is .Some(last) && last == id {
+        e.handle = handle
+        return .None
+    }
+    // Invalid or oversize images are retryable. Never mark them cached.
+    (try e.cache.prepare_message(move sh, id)).ok()
+}
+
+fn CursorSender.cursor_shape_sent(mut e: CursorSender, handle: u64, msg: planck.wire.CursorShape) {
+    let _ = e.cache.resolve(msg)
+    e.handle = handle
+    e.shape_id = .Some(msg.id)
+}
+
+fn HostSessionEvents.cursor_transition(
+    mut e: HostSessionEvents, s: planck.capture_linux.CursorState, area: planck.capture_linux.CursorRect, motion: CursorMotion,
+) -> Option<planck.wire.CursorState> {
+    let m = cursor_message(s, area)
+    let target = motion.target
+    let warped = e.warp_capture.observe(m, motion.moves, target.x, target.y)
+    m.captured = m.captured || warped
+    // Go reports transitions. Also follow a free visible pointer moving on
+    // the host, without relaying the game's hidden or captured warp anchor.
+    let last = e.cursor_report.last
+    let moved = m.visible && !m.captured && (m.has_pos != last.has_pos || m.x != last.x || m.y != last.y)
+    if !e.cursor_report.due(m) && !moved { return .None }
+    if e.cursor_report.started && e.cursor_report.last.captured && !m.captured && !m.has_pos {
+        if clamp_onto(s, area) is .Some((x, y)) {
+            m.x = x
+            m.y = y
+            m.has_pos = true
+        }
+    }
+    .Some(m)
+}
+
+struct CursorSample {
+    state: planck.capture_linux.CursorState,
+    motion: CursorMotion,
+    area: Option<planck.capture_linux.CursorRect> = .None,
+    batch: planck.transport.HostControlBatch = planck.transport.HostControlBatch.new(),
+}
+
+/// One outstanding sample. The consumer acknowledges a shape only after
+/// the complete frame has entered the reliable stream.
+struct CursorExchange {
+    stop: bool = false,
+    motion: CursorMotion = CursorMotion {},
+    pending: Option<CursorSample> = .None,
+    delivered: bool = false,
+}
+
+fn run_cursor_worker(
+    cursor: std.sync.Shared<std.sync.Mutex<CursorExchange>>, shapes: bool,
+    windows_display: Option<str>,
+) needs { std.sys.Clock, planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native, planck.transport_core.Native } {
+    let layout = WindowsCursorLayout {}
+    let sender = CursorSender { shapes }
+    let previous: Option<planck.wire.CursorShape> = .None
+    let handle = 0u64
+    let first = true
+    loop {
+        if !first { std.sys.Clock.sleep(std.time.nanos(CURSOR_POLL_NS)) }
+        first = false
+        let (stop, busy, delivered, motion) = std.sync.Shared.with_mutex(cursor) { mut c =>
+            (c.stop, c.pending.is_some(), c.delivered, c.motion)
+        }
+        if stop { break }
+        if busy { continue }
+        if previous.take() is .Some(msg) && delivered { sender.cursor_shape_sent(handle, msg) }
+        let state = if windows_display is .Some(name) {
+            let win = planck.capture_win.read_cursor() catch {
+                e => { if e.kind is .UnsupportedPlatform { break }; continue }
+            }
+            layout.refresh(name, win.desktop)
+            windows_cursor_state(win)
+        } else {
+            sender.tracker.read_x11() catch {
+                e => { if e.kind is .Unsupported { break }; continue }
+            }
+        }
+        let sample = CursorSample { state, motion, area: layout.area }
+        if sender.shape_due(state.handle, planck.transport_core.mono_ns()) {
+            let shape = if windows_display.is_some() {
+                windows_cursor_shape(state)
+            } else {
+                (try sender.tracker.read_shape(state)).ok()
+            }
+            if shape is .Some(sh) {
+                if sender.prepare_cursor_shape(state.handle, move sh) is .Some(msg) {
+                    if (try sample.batch.append(.CursorShape(msg.clone()))).is_ok() {
+                        previous = .Some(move msg)
+                        handle = state.handle
+                    }
+                }
+            }
+        }
+        std.sync.Shared.with_mutex(cursor) { mut c =>
+            c.delivered = false
+            c.pending = .Some(move sample)
+        }
+    }
+}
+
+/// Queue the shape and state together so a new image never defers the
+/// matching position by one poll. A busy stream commits neither message.
+@inline
+fn HostSessionEvents.flush_cursor(
+    mut e: HostSessionEvents, mut c: CursorExchange, area: planck.capture_linux.CursorRect,
+    queue: planck.transport.HostControlBatch -> Result<bool, planck.transport.Error>,
+) fails { planck.transport.Error } {
+    if e.relative_requested { c.stop = true; return }
+    c.motion = e.cursor_motion
+    let .Some(sample) = c.pending.take() else { return }
+    let report = e.cursor_transition(sample.state, sample.area ?? area, sample.motion)
+    if report is .Some(msg) { sample.batch.append(.CursorState(msg))? }
+    if sample.batch.is_empty() || !queue(sample.batch)? { return }
+    c.delivered = true
+    if report is .Some(msg) { e.cursor_report.sent(msg) }
+}

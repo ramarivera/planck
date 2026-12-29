@@ -1,0 +1,66 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+fn ClientVideoDecoder.count_frame_stats(mut v: ClientVideoDecoder, stats: planck.fec.FrameStats) {
+    if !stats.complete { v.frames_lost += 1u64 }
+    v.slices_recovered += stats.slices_recovered
+}
+
+/// Count a finalized frame and request recovery if the loss is still relevant.
+pub fn ClientVideoDecoder.on_frame_stats(mut v: ClientVideoDecoder, stats: planck.fec.FrameStats) {
+    v.count_frame_stats(stats)
+    if stats.complete || v.codec is .PyroWave { return }
+    if v.key_only {
+        if v.recovery.have_last && !newer_frame_id(stats.frame_id, v.recovery.last) { return }
+        v.recovery.last = stats.frame_id
+        v.recovery.have_last = true
+    }
+    v.lost_reference()
+}
+
+fn ClientVideoDecoder.lost_reference(mut v: ClientVideoDecoder) {
+    if v.codec is .PyroWave { return }
+    if v.key_only {
+        v.recovery.waiting = true
+        v.loss_pli = true
+    } else {
+        v.need_pli = true
+    }
+}
+
+fn ClientVideoDecoder.admit_video(
+    mut v: ClientVideoDecoder, meta: planck.transport.VideoFrameMeta, has_data: bool, now_ns: i64,
+) -> FrameAdmission {
+    if v.codec is .PyroWave { return FrameAdmission { decode: true } }
+    let info = meta.info
+    if !v.key_only { return v.recovery.admit(info, now_ns) }
+
+    // Without negotiated reference invalidation neither a Recovery flag
+    // nor the invalidation timeout can restore a broken prediction chain.
+    let last = v.recovery.last
+    if v.recovery.have_last && !newer_frame_id(info.frame_id, last) { return FrameAdmission {} }
+    // Go wraps through zero. Blood skips zero on automatic frame IDs.
+    let next = last.wrapping_add(1u32)
+    let contiguous = info.frame_id == next || (next == 0u32 && info.frame_id == 1u32)
+    let need_key = !v.recovery.have_last || v.recovery.waiting || !contiguous
+    v.recovery.last = info.frame_id
+    v.recovery.have_last = true
+    if meta.partial || !has_data || (need_key && !info.keyframe) {
+        v.lost_reference()
+        return FrameAdmission {}
+    }
+    v.recovery.waiting = false
+    v.loss_pli = false
+    FrameAdmission { decode: true }
+}
+
+// Sending the request consumes the budget, not the wait for a usable key.
+// Manual requests survive a key arriving in the same receive batch.
+fn ClientVideoDecoder.take_pli(mut v: ClientVideoDecoder, now_ns: u64, waiting_key: bool) -> bool {
+    if !waiting_key && !v.need_pli && !v.loss_pli { return false }
+    if v.last_pli_ns != 0u64 && now_ns - v.last_pli_ns < CLIENT_PLI_MIN_INTERVAL_NS { return false }
+    v.need_pli = false
+    v.loss_pli = false
+    v.last_pli_ns = now_ns
+    true
+}
