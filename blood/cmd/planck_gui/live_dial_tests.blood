@@ -181,3 +181,93 @@ test "pairing runs on the worker, keeps a refused PIN's panel and streams once p
         assert app.backend.video_dial is .Some(dial) && dial.host_id == "new" && dial.cfg.pin.is_empty()
     }
 }
+
+test "a late lookup or pairing never lands on the request that replaced it" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, NativeVideoWindow, planck.quic_mtls.Native,
+        planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+        planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native,
+        planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native,
+        planck.linkinfo.RouteSys, planck.win_io.Native, planck.tailscale.LocalApiNative, planck.discovery.DiscSys, planck.encode_vt.Native,
+        planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live, planck.session.SourceNative,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("planck-dial-late-")?
+        defer { let _ = try dir.close() }
+        let app = dead_host(41001u16)
+        app.backend.config_dir = dir.path().clone()
+        planck.config.save_client_config(dir.path(), app.backend.client)?
+        for id in ["attic", "cellar"] {
+            app.backend.hosts.push(planck.ui_app.HostInfo {
+                id: id.clone(), name: id.clone(), address: "127.0.0.1:41005", fingerprint: DIAL_FP, online: true,
+            })
+        }
+        let win = ui.Window.headless(ui.tokens.Theme.Dark)
+        defer win.close()
+        let clipboard = planck.session.ClipboardPump.new(planck.clipboard.ClipboardConfig {})
+        defer clipboard.close()
+        let files = planck.session.FileWorker.new()
+        defer files.close()
+        let vp = ui.Size { w: 1280.0, h: 800.0 }
+        let jobs = std.sync.Channel.new<DialJob>(0u64)
+        let dialer = Dialer.new(jobs)
+        let out = dialer.replies.sink()
+        defer jobs.close_drain { move job => job.close() }
+        defer dialer.close()
+        defer out.release()
+        let slot: Option<planck.session.Client> = .None
+        defer close_video(move slot)
+
+        // The first host's pairing finishes after the second one's panel opened.
+        press(mut app, .StartPair("attic"))
+        press(mut app, .PairToggleFingerprintMatch)
+        press(mut app, .PairPinChanged("123456"))
+        press(mut app, .PairSubmitPin)
+        let _ = tick_dial(mut win, mut app, mut dialer, mut slot, clipboard, files, vp)
+        let first = dialer.revision
+        press(mut app, .StartPair("cellar"))
+        answer(out, DialReply { revision: first, result: .Paired(.Ok(planck.session.ClientStats {
+            identity: DIAL_FP, addr: "127.0.0.1:41005", path: "lan-direct",
+        })) })
+        let _ = tick_dial(mut win, mut app, mut dialer, mut slot, clipboard, files, vp)
+        let saved = planck.config.load_client_config(dir.path())?
+        assert !saved.pinned_hosts.contains("cellar") && !saved.pinned_hosts.contains("attic")
+        assert app.ui.pair.host_id == "cellar" && app.ui.pair.status is .WaitingPin
+        press(mut app, .PairCancel)
+
+        // A lookup answers after the user went back to the host that streams.
+        app.backend.dial_task = .Some(.Resolve { address: "slow.local", id: "" })
+        let _ = tick_dial(mut win, mut app, mut dialer, mut slot, clipboard, files, vp)
+        let lookup = dialer.revision
+        app.backend.video_host_id = "studio"
+        app.ui.telemetry = planck.ui_app.Telemetry { connected: true, host_id: "studio" }
+        press(mut app, .ConnectHost("studio"))
+        answer(out, DialReply { revision: lookup, result: .Resolved(.Error("too late")) })
+        let _ = tick_dial(mut win, mut app, mut dialer, mut slot, clipboard, files, vp)
+        assert app.ui.connect_error.is_empty() && app.ui.screen is .Stream && app.backend.video_dial.is_none()
+
+        // A stream being dialed is not a lookup, and opening a panel leaves it alone.
+        app.backend.dialing = .Some(VideoDial {
+            host_id: "studio", address: std.sys.SocketAddr.localhost(41001u16), cfg: planck.session.ClientConfig {},
+        })
+        let stream = dialer.revision
+        press(mut app, .StartPair("attic"))
+        let _ = tick_dial(mut win, mut app, mut dialer, mut slot, clipboard, files, vp)
+        assert app.backend.dialing.is_some() && dialer.revision == stream
+
+        // A host forgotten during its lookup is not dialed with the old pin.
+        app.backend.dialing = .None
+        app.backend.video_host_id = ""
+        let cfg = dial_options(app.backend, std.sys.SocketAddr.localhost(41001u16), "studio", DIAL_FP)?
+        let _ = app.backend.client.pinned_hosts.remove("studio")
+        app.backend.finish_resolve(mut app.ui, .Stream(VideoDial {
+            host_id: "studio", address: std.sys.SocketAddr.localhost(41001u16), cfg: move cfg,
+        }))
+        assert app.backend.video_dial.is_none() && app.ui.connect_error.contains("pairing changed")
+
+        // The first identity is made once, before any worker needs it.
+        planck.session.ensure_client_identity(dir.path(), "Desk")?
+        let cert = std.sys.Fs.read_text(std.path.join(dir.path(), "client-cert.pem"))?
+        planck.session.ensure_client_identity(dir.path(), "Other")?
+        assert std.sys.Fs.read_text(std.path.join(dir.path(), "client-cert.pem"))? == cert && !cert.is_empty()
+    }
+}
