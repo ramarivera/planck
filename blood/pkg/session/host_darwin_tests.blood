@@ -1,0 +1,107 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+test "macOS display pin, client selection and native mode survive negotiation" {
+    let caps = planck.defaults.HostCapabilities {
+        os: "darwin",
+        displays: [
+            planck.defaults.HostDisplay { id: "7", primary: false },
+            planck.defaults.HostDisplay { id: "19", primary: true },
+        ],
+    }
+    check_darwin_display(caps, "", "19")?
+    check_darwin_display(caps, "7", "7")?
+    assert (try check_darwin_display(caps, "42", "19")) is .Err(_)
+    assert (try check_darwin_display(caps, "auto", "7")) is .Err(_)
+    caps.pinned_display = "7"
+    check_darwin_display(caps, "19", "7")?
+    assert (try check_darwin_display(caps, "19", "19")) is .Err(_)
+    assert (try parse_darwin_display_id("0")) is .Err(_)
+    assert (try parse_darwin_display_id("4294967296")) is .Err(_)
+    let adapter = planck.gpu.Adapter.empty()
+    adapter.name = "Apple GPU"
+    adapter.vendor = planck.gpu.Vendor.apple()
+    let ds = [planck.capture.Display {
+        id: "7", name: "display 7", adapter: move adapter, x: 0i32, y: 0i32,
+        width: 2560u32, height: 1440u32, refresh: 119.88, hdr: false, primary: false,
+    }]
+    let params = HostVideoParams { width: 0u32, fps: 0u32, chroma: .P010 }
+    provide { planck.darwin_io.Native } {
+        let cfg = darwin_live_config(ds[0..1], "7", params)?
+        assert cfg.display_id == 7u32 && cfg.width == 2560u32 && cfg.height == 1440u32 && cfg.fps == 120u32
+        assert cfg.pixel_format == planck.capture_darwin.PIXEL_X420 && !cfg.hdr
+        assert (try darwin_live_config(ds[0..1], "8", params)) is .Err(_)
+        params.adapter_match = "NVIDIA"
+        assert (try darwin_live_config(ds[0..1], "7", params)) is .Err(_)
+    }
+}
+
+test "macOS denied discovery surfaces the host permission error and advertises no display" {
+    provide { planck.capture_darwin.Native, planck.darwin_io.Native } {
+        if planck.capture_darwin.is_darwin() && !planck.capture_darwin.allowed() {
+            let .Err(e) = try darwin_host_displays(false, 0u32, 0u32, 0u32) else { assert false; return }
+            assert e.kind is .Capture && e.detail.contains("Screen Recording")
+            assert probe_darwin_displays(false, 0u32, 0u32, 0u32).is_empty()
+            assert probe_darwin_displays(true, 0u32, 0u32, 0u32).len() == 1u64
+        }
+    }
+}
+
+test "macOS live pixel buffer round trip through hardware H264, HEVC and Main10" {
+    provide {
+        planck.encode_vt.Native, planck.decode_vt.Native,
+        planck.encode_vaapi.Native, planck.encode_amf.Native, planck.win.Native,
+    } {
+        if !planck.encode_vt.is_darwin() { return }
+        for mode in 0u64..3u64 {
+            let ten = mode == 2u64
+            let codec: planck.encode.Codec = if mode == 0u64 { .H264 } else { .Hevc }
+            let fmt: planck.capture.Format = if ten { .P010 } else { .Nv12 }
+            let pixel = if ten { planck.capture_darwin.PIXEL_X420 } else { planck.capture_darwin.PIXEL_420V }
+            let encoder = open_vt_encoder(codec, ten, fmt, 640u32, 360u32, 60u32, 4000u32, false, false)?
+            defer close_host_encoder(move encoder)
+            let decode_cfg = if mode == 0u64 {
+                planck.decode_vt.Config.h264(640u32, 360u32, 60u32)
+            } else {
+                planck.decode_vt.Config.hevc(640u32, 360u32, 60u32, false)
+            }
+            let dec = planck.decode_vt.Decoder.open(decode_cfg)?
+            defer dec.close()
+            let pb = planck.encode_vt.PixelBuffer.create(640u32, 360u32, pixel)?
+            defer pb.close()
+            let out = std.bytes.Bytes.new()
+            let wrong_size = planck.encode_vt.PixelBuffer.create(320u32, 180u32, pixel)?
+            let result = try host_encoder_encode_pixel_buffer(mut encoder, wrong_size.raw(), true, mut out)
+            wrong_size.close()
+            assert result is .Err(SessionError { kind: .InvalidArgument, .. })
+            let stride = if ten { 1280u32 } else { 640u32 }
+            let uv = Vec.filled(stride.to_u64() * 180u64, 0u8)
+            let y = Vec.filled(stride.to_u64() * 360u64, 0u8)
+            assert (try pb.fill_packed(y.view_of(), stride, uv.view_of(), 1u32)) is .Err(_)
+            let step = if ten { 2u64 } else { 1u64 }
+            for i in 0u64..(640u64 * 180u64) {
+                uv[i * step + step - 1u64] = 128u8
+            }
+            for n in 0u64..3u64 {
+                let level = if n == 1u64 { 180u8 } else { 64u8 }
+                for i in 0u64..(640u64 * 360u64) {
+                    y[i * step + step - 1u64] = level
+                }
+                pb.fill_packed(y.view_of(), stride, uv.view_of(), stride)?
+                let force = n != 1u64
+                let meta = host_encoder_encode_pixel_buffer(mut encoder, pb.raw(), force, mut out)?
+                assert meta.bytes_written == out.len() && !out.is_empty()
+                assert !force || meta.keyframe
+                let frame = dec.decode(out.view_of(), n.to_i64())?
+                defer dec.release_frame(frame)
+                assert frame.width == 640u32 && frame.height == 360u32 && frame.pts == n.to_i64()
+                assert frame.format == fmt && frame.io_surface != 0u64
+                let luma = std.bytes.Bytes.zeroed(2048u64 * 360u64)
+                let (_, _, row, actual) = planck.decode_vt.copy_pixel_buffer_luma(frame.pixel_buffer_ref, mut luma)?
+                assert actual == pixel
+                let center = luma.view_of()[180u64 * row.to_u64() + 321u64 * step - 1u64]
+                assert center >= level - 4u8 && center <= level + 4u8
+            }
+        }
+    }
+}
