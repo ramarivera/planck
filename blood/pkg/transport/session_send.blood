@@ -62,35 +62,49 @@ priv fn session_send_datagram_ready(
     remote: std.sys.SocketAddr,
     plain: [u8],
 ) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
-    let need = plain.len() + planck.transport_core.AEAD_OVERHEAD
-    if need <= 96u64 {
-        let sealed = std.sync.Shared.with_mutex(s.sealer) { mut k => try k.seal_into(plain, mut s.small_wire) }
-        let n = match move sealed { .Ok(n) => n, .Err(e) => fail map_aead_err(move e) }
-        s.bytes_sent += n
-        if s.impairer.is_active() {
-            let now = planck.transport_core.mono_ns()
-            match s.impairer.decide(now) {
-                .None => ()
-                .Some(due) => {
-                    if due <= now && s.impairer.pending() == 0u64 {
-                        let _ = s.media_sock.send_to(remote, s.small_wire[0..n]) catch { e => fail map_udp_err(move e) }
-                        s.packets_sent += 1u64
-                    } else {
-                        s.impairer.enqueue(due, s.small_wire[0..n])
-                    }
-                }
+    if s.impairer.is_active() { return session_send_impaired(mut s, remote, plain)? }
+    // As in Go it goes out under the sealer's lock. A thread that stopped between the two
+    // would let video overtake this datagram, until the receiver takes it for a replay.
+    let small = plain.len() + planck.transport_core.AEAD_OVERHEAD <= 96u64
+    let sent: Result<u64, Error> = std.sync.Shared.with_mutex(s.sealer) { mut k =>
+        try {
+            if small {
+                let n = k.seal_into(plain, mut s.small_wire) catch { e => fail map_aead_err(move e) }
+                let _ = s.media_sock.send_to(remote, s.small_wire[0..n]) catch { e => fail map_udp_err(move e) }
+                s.packets_sent += 1u64
+                .Ok(n)
+            } else {
+                let n = s.send_train.seal_append(mut k, plain)?
+                s.packets_sent += s.send_train.flush(s.media_sock, remote)?
+                .Ok(n)
             }
-            session_flush_delayed(mut s, now)?
-        } else {
+        } catch { e => .Err(move e) }
+    }
+    match move sent { .Ok(n) => s.bytes_sent += n, .Err(e) => fail move e }
+}
+
+/// The same through the made-up network of the tests, which no other thread sends on.
+priv fn session_send_impaired(
+    mut s: Session, remote: std.sys.SocketAddr, plain: [u8],
+) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
+    if plain.len() + planck.transport_core.AEAD_OVERHEAD > 96u64 {
+        let sealed = std.sync.Shared.with_mutex(s.sealer) { mut k => try s.send_train.seal_append(mut k, plain) }
+        s.bytes_sent += sealed?
+        return session_flush_train(mut s)?
+    }
+    let sealed = std.sync.Shared.with_mutex(s.sealer) { mut k => try k.seal_into(plain, mut s.small_wire) }
+    let n = match move sealed { .Ok(n) => n, .Err(e) => fail map_aead_err(move e) }
+    s.bytes_sent += n
+    let now = planck.transport_core.mono_ns()
+    if s.impairer.decide(now) is .Some(due) {
+        if due <= now && s.impairer.pending() == 0u64 {
             let _ = s.media_sock.send_to(remote, s.small_wire[0..n]) catch { e => fail map_udp_err(move e) }
             s.packets_sent += 1u64
+        } else {
+            s.impairer.enqueue(due, s.small_wire[0..n])
         }
-    } else {
-        let sealed = std.sync.Shared.with_mutex(s.sealer) { mut k => try s.send_train.seal_append(mut k, plain) }
-        let n = sealed?
-        s.bytes_sent += n
-        session_flush_train(mut s)?
     }
+    session_flush_delayed(mut s, now)?
 }
 
 @derive(Copy, Eq, Show)
