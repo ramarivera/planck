@@ -19,16 +19,16 @@ test "the trace runs for as long as the host with the flag, and never without it
         let t = HostTrace.new()
         t.apply(dir.path())
         let f = TraceFeed {}
-        assert !t.sync(mut f, 0u64) && !f.on() && t.note.is_empty()
+        assert !t.sync(mut f) && !f.on() && t.note.is_empty()
         t.forced = true
         t.apply(dir.path())
         assert t.note.starts_with("input trace in ${planck.inputtrace.dir(dir.path())}")
         // A session joins, records, leaves, and the next one goes on in the same file.
-        assert t.sync(mut f, 0u64) && f.on() && !t.sync(mut f, 0u64)
-        f.lines.push(TraceLine { kind: "host_input", fields: "{\"seq\":1}" })
-        assert !t.sync(mut f, 0u64) && f.lines.is_empty()
+        assert t.sync(mut f) && f.on() && !t.sync(mut f)
+        f.add("host_input", "{\"seq\":1}")
+        assert !t.sync(mut f) && f.lines.is_empty()
         let next = TraceFeed {}
-        assert t.sync(mut next, 0u64)
+        assert t.sync(mut next)
         t.close()
         let files = planck.inputtrace.trace_files(planck.inputtrace.dir(dir.path()), .Host)
         assert files.len() == 1u64
@@ -40,7 +40,7 @@ test "the trace runs for as long as the host with the flag, and never without it
 }
 
 test "mouse inputs carry their sequence, the calls made and an unexplained jump" {
-    provide { planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native } {
+    provide { std.sys.Host, planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native } {
         let f = TraceFeed { epoch: 1u32 }
         let press = planck.input.Event {
             kind: .MouseButton, button: planck.input.MouseButton { button: .X1, pressed: true },
@@ -62,7 +62,7 @@ test "mouse inputs carry their sequence, the calls made and an unexplained jump"
 }
 
 test "keys and the host's own releases are never traced" {
-    provide { planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native } {
+    provide { std.sys.Host, planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native } {
         let f = TraceFeed { epoch: 1u32, seqs: [(0u64, 9u32)] }
         let abs = planck.input.Event { kind: .MouseMoveAbs }
         assert f.begin(0u64, planck.input.Event { kind: .Key }).is_none()
@@ -74,7 +74,7 @@ test "keys and the host's own releases are never traced" {
 }
 
 test "polls are written when something changed, and jumps only without an injection" {
-    provide { planck.capture_win.Native } {
+    provide { std.sys.Host, planck.capture_win.Native } {
         let f = TraceFeed { epoch: 1u32 }
         let s = planck.capture_linux.CursorState { visible: true, x: 10, y: 10 }
         let sent = planck.wire.CursorState { visible: true }
@@ -104,4 +104,194 @@ test "polls are written when something changed, and jumps only without an inject
         assert last[0].contains("\"action\":\"hold_hide\"")
         assert last[1] == "cursor_jump {\"source\":\"poll\",\"from\":{\"x\":90,\"y\":10},\"to\":{\"x\":40,\"y\":10},\"dx\":-50,\"dy\":0}"
     }
+}
+
+fn asked_feed(on: bool) -> TraceFeed { TraceFeed { ask: .Some(on) } }
+
+test "a client's request reaches the file through its writer and keeps the last records" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("planck-ask-trace-")?
+        defer { let _ = try dir.close() }
+        let e = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+        planck.transport.SessionHandler.on_control(mut e, .InputTrace(planck.wire.InputTrace { on: true }))
+        assert e.trace.ask == .Some(true)
+
+        // Nowhere to write: never a folder of the host's own choosing.
+        let nowhere = HostTrace.new()
+        assert !nowhere.sync(mut e.trace)
+        nowhere.tend("", 0u64)
+        assert !nowhere.tracer.on() && !nowhere.asked
+        nowhere.close()
+
+        let t = HostTrace.new()
+        defer t.close()
+        let f = asked_feed(true)
+        // The stream's side opens nothing.
+        assert !t.sync(mut f) && !t.tracer.on()
+        t.tend(dir.path(), 0u64)
+        assert t.tracer.on() && t.sync(mut f) && f.on()
+        // What was recorded in the same tick as the stop still counts.
+        f.add("host_input", "{\"seq\":41}")
+        f.ask = .Some(false)
+        assert !t.sync(mut f) && f.lines.is_empty()
+        t.tend(dir.path(), 0u64)
+        assert !t.tracer.on() && !t.sync(mut f) && !f.on()
+
+        // Asking for a trace that runs anyway describes the stream again.
+        t.forced = true
+        t.apply(dir.path())
+        assert t.sync(mut f) && !t.sync(mut f)
+        f.ask = .Some(true)
+        assert t.sync(mut f) && !t.sync(mut f)
+
+        let files = planck.inputtrace.trace_files(planck.inputtrace.dir(dir.path()), .Host)
+        assert files.len() == 2u64
+        let text = std.sys.Fs.read_text(std.path.join(planck.inputtrace.dir(dir.path()), files[0].name))?
+        assert text.contains("\"kind\":\"trace_control\",\"forced\":false,\"client_asked\":true")
+        assert text.contains("\"seq\":41") && text.contains("trace_stop")
+    }
+}
+
+fn hold_trace(
+    trace: std.sync.Shared<std.sync.Mutex<HostTrace>>, held: std.sync.Atomic<bool>, done: std.sync.Atomic<bool>,
+) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex(trace) { mut t =>
+        t.note = "writing"
+        held.store(true, .Release)
+        for _ in 0u64..10_000u64 {
+            if done.load(.Acquire) { break }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+    }
+}
+
+test "a stuck trace file neither holds up the stream nor grows without end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionObserver.None } {
+        let trace = std.sync.Shared.new_mutex(HostTrace.new())
+        defer std.sync.Shared.release_mutex_with(move trace) { move t => t.close() }
+        let e = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+        e.trace.epoch = 1u32
+        for _ in 0u64..planck.inputtrace.QUEUE_LEN + 5u64 { e.trace.add("host_input", "{}") }
+        assert e.trace.lines.len() == planck.inputtrace.QUEUE_LEN && e.trace.dropped == 5u64
+        let held = std.sync.Atomic.new(false)
+        let done = std.sync.Atomic.new(false)
+        let waited = scope {
+            // The writer sits in a slow write.
+            let writer = fork { hold_trace(trace, held, done) }
+            while !held.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1i64)) }
+            let start = std.sys.Clock.now()
+            for _ in 0u64..100u64 { let _ = e.hand_over_trace(trace) }
+            let waited = std.sys.Clock.now() - start
+            done.store(true, .Release)
+            writer.join_ok()
+            waited
+        }
+        assert waited < 500_000_000u64 && e.trace.lines.len() == planck.inputtrace.QUEUE_LEN
+    }
+}
+
+priv fn line_with(text: str, needle: str) -> str {
+    for l in text.lines() { if l.contains(needle) { return l.clone() } }
+    ""
+}
+
+test "records keep the time they happened while the file holds the hand-over back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionObserver.None } {
+        let dir = std.r#test.TempDir.with_prefix("planck-late-trace-")?
+        defer { let _ = try dir.close() }
+        let trace = std.sync.Shared.new_mutex(HostTrace.new())
+        defer std.sync.Shared.release_mutex_with(move trace) { move t => t.close() }
+        std.sync.Shared.with_mutex(trace) { mut t =>
+            t.forced = true
+            t.apply(dir.path())
+        }
+        let e = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+        assert e.try_hand_over(trace) is .Some((true, _))
+        let held = std.sync.Atomic.new(false)
+        let done = std.sync.Atomic.new(false)
+        let wall = std.sys.Clock.wall()
+        let from = std.sys.Clock.now().to_i64()
+        let busy = scope {
+            let writer = fork { hold_trace(trace, held, done) }
+            while !held.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1i64)) }
+            e.trace.add("host_input", "{\"seq\":1}")
+            let first = e.try_hand_over(trace).is_none()
+            std.sys.Clock.sleep(std.time.millis(120i64))
+            e.trace.add("host_input", "{\"seq\":2}")
+            std.sys.Clock.sleep(std.time.millis(120i64))
+            let second = e.try_hand_over(trace).is_none()
+            done.store(true, .Release)
+            writer.join_ok()
+            first && second
+        }
+        assert busy
+        let handed = std.sys.Clock.now().to_i64()
+        assert e.try_hand_over(trace).is_some() && e.trace.lines.is_empty()
+        std.sync.Shared.with_mutex(trace) { mut t =>
+            t.forced = false
+            t.apply(dir.path())
+        }
+        let logs = planck.inputtrace.dir(dir.path())
+        let text = std.sys.Fs.read_text(std.path.join(logs, planck.inputtrace.trace_files(logs, .Host)[0].name))?
+        let one = std.json.Cursor.new(line_with(text, "\"seq\":1"))
+        let two = std.json.Cursor.new(line_with(text, "\"seq\":2"))
+        let t1 = one.field("t_ns")?.as_i64()?
+        let t2 = two.field("t_ns")?.as_i64()?
+        assert t1 >= from && t2 - t1 >= 119_000_000i64 && handed - t2 >= 119_000_000i64
+        let w1 = std.time.parse_rfc3339(one.field("ts")?.as_str()?)?
+        let w2 = std.time.parse_rfc3339(two.field("ts")?.as_str()?)?
+        assert w1.ns >= wall.ns && w2.ns - w1.ns >= 100_000_000i64
+    }
+}
+
+test "a request ends with the stream that made it and the writer outlives both" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PeerWhois.Nobody } {
+        let dir = std.r#test.TempDir.with_prefix("planck-trace-life-")?
+        defer { let _ = try dir.close() }
+        let trust = signin_trust()
+        defer std.sync.Shared.release_mutex(move trust)
+        let worker = worker_for(trust)
+        worker.config_dir = dir.path().clone()
+        let itrace = std.sync.Shared.share(worker.itrace)
+        let live = std.sync.Shared.share(worker.live)
+        let ok = worker.with_worker() {
+            let first = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+            first.trace.stream = 1u64
+            first.trace.ask = .Some(true)
+            live.with { n => n.store(1u64, .Release) }
+            assert hands_over(mut first, itrace)
+            let started = settled(itrace, true)
+            // The next stream is there before the writer looks again, and asks for nothing.
+            live.with { n => n.store(2u64, .Release) }
+            let stopped = settled(itrace, false)
+            let second = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+            second.trace.stream = 2u64
+            second.trace.ask = .Some(true)
+            assert hands_over(mut second, itrace)
+            started && stopped && settled(itrace, true)
+        }
+        // Stopping the host waits for the writer, a stream's end never does.
+        std.sync.Shared.release_mutex_with(move itrace) { move t => t.close() }
+        std.sync.Shared.release_atomic(move live)
+        worker.close()
+        assert ok
+    }
+}
+
+/// As a stream does on each tick: when the writer has the trace, try again.
+fn hands_over(mut e: HostSessionEvents, trace: std.sync.Shared<std.sync.Mutex<HostTrace>>) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..2000u64 {
+        if e.try_hand_over(trace).is_some() { return true }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    false
+}
+
+/// Waits until the writer turned the trace on or off.
+fn settled(trace: std.sync.Shared<std.sync.Mutex<HostTrace>>, on: bool) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..200u64 {
+        if std.sync.Shared.with_mutex(trace, { mut t => t.tracer.on() }) == on { return true }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
 }

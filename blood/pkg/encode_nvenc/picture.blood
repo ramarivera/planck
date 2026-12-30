@@ -1,0 +1,247 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// One picture through an open NVENC session. `submit_*` hands it over and
+/// returns at once. `advance` then looks at the bitstream, so that a caller with
+/// sub-frame output can send the first slices while the last ones are still
+/// encoding. `encode_*_into` does both for callers that want the whole picture.
+namespace planck.encode_nvenc
+
+priv const POLL_BUSY: u64 = 0u64
+priv const POLL_FINISHED: u64 = 2u64
+/// A driver that takes this long for one picture is stuck. Waiting for a whole
+/// picture gives up after the same time.
+priv const MAX_PICTURE_NS: u64 = 2_000_000_000u64
+
+/// Schedules the next encoded picture to be an IDR keyframe.
+pub fn Encoder.force_idr(mut e: Encoder) { e.force_idr_next = true }
+
+/// Submits a host-memory picture of DRM format `fourcc`.
+fn Encoder.submit_planes(
+    mut e: Encoder,
+    fourcc: u32,
+    plane0: [u8],
+    pitch0: u32,
+    plane1: [u8],
+    pitch1: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+) needs { Native } fails { Error } {
+    e.ensure_open()?
+    let key = e.begin(force_key)
+    let rc = Native.submit_host(
+        e.handle, fourcc, plane0, pitch0, plane1, pitch1, width, height, key, mut e.err,
+    )
+    e.submitted(rc)?
+}
+
+/// Submits a linear DMA-BUF.
+pub fn Encoder.submit_dmabuf(
+    mut e: Encoder, dmabuf: planck.capture.DmaBuf, force_key: bool,
+) needs { Native } fails { Error } {
+    e.ensure_open()?
+    let key = e.begin(force_key)
+    let rc = Native.submit_dmabuf(
+        e.handle, dmabuf.fourcc, dmabuf.modifier, dmabuf.width, dmabuf.height, dmabuf.planes,
+        dmabuf.fds, dmabuf.offsets, dmabuf.pitches, dmabuf.serial, key, mut e.err,
+    )
+    e.submitted(rc)?
+}
+
+/// Submits a texture of the D3D11 device the encoder was opened on. It is
+/// registered on first use and must live until the encoder closes.
+pub fn Encoder.submit_d3d11(
+    mut e: Encoder, frame: planck.capture.Frame, force_key: bool,
+) needs { Native } fails { Error } {
+    e.ensure_open()?
+    if frame.surface == 0u64 {
+        fail Error { kind: .InvalidConfig, detail: "nvenc: null D3D11 texture" }
+    }
+    let format = buffer_format(frame.format)?
+    let key = e.begin(force_key)
+    let rc = Native.submit_d3d11(e.handle, frame.surface, format, frame.width, frame.height, key, mut e.err)
+    e.submitted(rc)?
+}
+
+priv fn Encoder.begin(mut e: Encoder, force_key: bool) -> u32 {
+    e.forced = force_key || e.force_idr_next
+    e.force_idr_next = false
+    e.ends.clear()
+    if e.forced { 1u32 } else { 0u32 }
+}
+
+priv fn Encoder.submitted(mut e: Encoder, rc: i32) fails { Error } {
+    e.pending = rc == 0i32
+    if rc != 0i32 { fail error_from_shim(rc, e.err) }
+}
+
+/// Moves the submitted picture on and appends what is new of it to `out`,
+/// which must be empty after a submit and left alone until this returns `true`:
+/// the picture is whole. Without sub-frame output one call waits for that.
+/// Either way a picture that takes over two seconds is given up with an error.
+/// With it a call never waits longer than 25 us, and the slices finished so
+/// far are at `slice_ends`.
+pub fn Encoder.advance(
+    mut e: Encoder, mut out: std.bytes.Bytes,
+) -> bool needs { Native } fails { Error } {
+    e.ensure_open()?
+    if !e.pending { fail Error { kind: .InvalidConfig, detail: "nvenc: no picture was submitted" } }
+    let handle = e.handle
+    e.advance_by(mut out) { mut meta, mut why => Native.poll(handle, mut meta, mut why) }?
+}
+
+// `look` stands for the driver, so that a test can be a stuck one.
+fn Encoder.advance_by(
+    mut e: Encoder, mut out: std.bytes.Bytes, look: (mut [u64], mut [u8]) -> i32,
+) -> bool needs { Native } fails { Error } {
+    let rc = look(mut e.meta, mut e.err)
+    if rc != 0i32 {
+        e.pending = false
+        fail error_from_shim(rc, e.err)
+    }
+    let stuck = e.meta[7u64] > MAX_PICTURE_NS
+    if e.meta[0u64] == POLL_BUSY {
+        if stuck { e.give_up()? }
+        return false
+    }
+    let finished = e.meta[0u64] == POLL_FINISHED
+    let n = e.meta[4u64]
+    let done = finished
+    if e.cfg.sub_frame {
+        if n > e.ends.len() {
+            e.read_tail(mut out)?
+            let _ = append_slice_ends(mut e.ends, out.view_of(), n, e.cfg.codec, e.offsets.view_of(), finished)
+        }
+        done = (finished || n >= std.num.max(e.cfg.slices, 1u32).to_u64()) && e.ends.len() == n
+        if finished && !done {
+            e.finish_picture()
+            fail Error {
+                kind: .Nvenc,
+                detail: "nvenc: found ${e.ends.len()} of $n slice boundaries in a finished picture",
+            }
+        }
+    }
+    if done {
+        e.read_tail(mut out)?
+        e.finish_picture()
+        return true
+    }
+    if stuck { e.give_up()? }
+    Native.release(e.handle, 0u32)
+    false
+}
+
+priv fn Encoder.give_up(mut e: Encoder) needs { Native } fails { Error } {
+    e.finish_picture()
+    fail Error { kind: .Nvenc, detail: "nvenc: frame not done in 2 s" }
+}
+
+priv fn Encoder.finish_picture(mut e: Encoder) needs { Native } {
+    Native.release(e.handle, 1u32)
+    e.pending = false
+}
+
+// Appends the part of the locked bitstream that `out` lacks.
+priv fn Encoder.read_tail(mut e: Encoder, mut out: std.bytes.Bytes) needs { Native } fails { Error } {
+    let have = out.len()
+    let size = e.meta[1u64]
+    if size < have {
+        e.finish_picture()
+        fail Error { kind: .Nvenc, detail: "nvenc: the bitstream shrank from $have to $size bytes" }
+    }
+    out.resize(size, 0u8)
+    let rc = Native.read(e.handle, have, mut out.slice_mut(have, size), mut e.offsets.view_of_mut())
+    if rc != 0i32 {
+        e.finish_picture()
+        fail Error { kind: .Nvenc, detail: "nvenc: failed to copy the bitstream" }
+    }
+}
+
+/// Byte ends in the output of the slices finished so far (sub-frame output only).
+pub fn Encoder.slice_ends(e: Encoder) -> [u64] { e.ends.view_of() }
+
+/// Whether the picture submitted last is a keyframe. A forced one is known to
+/// be before the hardware reports it.
+pub fn Encoder.keyframe(e: Encoder) -> bool { e.forced || e.meta[2u64] != 0u64 }
+
+/// Submission order of the last picture, which `invalidate_refs` takes.
+pub fn Encoder.pts(e: Encoder) -> i64 { e.meta[3u64].to_i64() }
+
+/// How long after submission the first slice of the last picture was readable.
+pub fn Encoder.first_slice_ns(e: Encoder) -> u64 { e.meta[5u64] }
+
+/// Bitstream locks the last picture took.
+pub fn Encoder.polls(e: Encoder) -> u64 { e.meta[6u64] }
+
+priv fn Encoder.finish_into(
+    mut e: Encoder, mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    out.clear()
+    while !e.advance(mut out)? {}
+    PacketMeta {
+        bytes_written: out.len(),
+        keyframe: e.meta[2u64] != 0u64,
+        slice_ends: e.ends.clone(),
+        pts: e.pts(),
+        first_slice_ns: e.first_slice_ns(),
+    }
+}
+
+pub fn Encoder.encode_d3d11_into(
+    mut e: Encoder, frame: planck.capture.Frame, force_key: bool, mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.submit_d3d11(frame, force_key)?
+    e.finish_into(mut out)?
+}
+
+pub fn Encoder.encode_bgra_into(
+    mut e: Encoder,
+    bgra: [u8],
+    stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    let empty: [u8; 0] = []
+    e.submit_planes(planck.capture.FOURCC_XRGB8888, bgra, stride, empty, 0u32, width, height, force_key)?
+    e.finish_into(mut out)?
+}
+
+pub fn Encoder.encode_nv12_into(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.submit_planes(planck.capture.FOURCC_NV12, y_plane, y_stride, uv_plane, uv_stride, width, height, force_key)?
+    e.finish_into(mut out)?
+}
+
+pub fn Encoder.encode_p010_into(
+    mut e: Encoder,
+    y_plane: [u8],
+    uv_plane: [u8],
+    y_stride: u32,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    force_key: bool,
+    mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.submit_planes(planck.capture.FOURCC_P010, y_plane, y_stride, uv_plane, uv_stride, width, height, force_key)?
+    e.finish_into(mut out)?
+}
+
+pub fn Encoder.encode_dmabuf_into(
+    mut e: Encoder, dmabuf: planck.capture.DmaBuf, force_key: bool, mut out: std.bytes.Bytes,
+) -> PacketMeta needs { Native } fails { Error } {
+    e.submit_dmabuf(dmabuf, force_key)?
+    e.finish_into(mut out)?
+}
