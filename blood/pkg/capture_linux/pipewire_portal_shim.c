@@ -246,9 +246,7 @@ static int wait_portal_response(
 ) {
     uint64_t deadline = mono_ns() + (uint64_t)timeout_ms * 1000000ULL;
     for (;;) {
-        while (dbus_connection_dispatch(conn) == DBUS_DISPATCH_DATA_REMAINS) {
-            /* drain */
-        }
+        /* Never dispatch here: without a filter that throws the answer away. */
         DBusMessage *m = dbus_connection_pop_message(conn);
         if (m) {
             if (dbus_message_is_signal(m, REQUEST_IFACE, "Response")) {
@@ -652,6 +650,27 @@ uint8_t *planck_portal_screencast_start(
     return (uint8_t *)sess;
 }
 
+/* Whether the desktop closed the share, waiting up to wait_ms for word of it. */
+int32_t planck_portal_screencast_ended(uint8_t *raw, uint32_t wait_ms) {
+    planck_portal_session *sess = (planck_portal_session *)raw;
+    if (!sess) return 0;
+    uint64_t deadline = mono_ns() + (uint64_t)wait_ms * 1000000ULL;
+    for (;;) {
+        uint64_t now = mono_ns();
+        int left = now < deadline ? (int)((deadline - now) / 1000000ULL) : 0;
+        if (!dbus_connection_read_write(sess->conn, left)) return 0;
+        DBusMessage *m;
+        int ended = 0;
+        while ((m = dbus_connection_pop_message(sess->conn)) != NULL) {
+            const char *path = dbus_message_get_path(m);
+            ended |= dbus_message_is_signal(m, SESSION_IFACE, "Closed") && path && strcmp(path, sess->session_path) == 0;
+            dbus_message_unref(m);
+        }
+        if (ended) return 1;
+        if (left == 0) return 0;
+    }
+}
+
 void planck_portal_screencast_close(uint8_t *raw) {
     if (!raw) return;
     planck_portal_session *sess = (planck_portal_session *)raw;
@@ -774,12 +793,14 @@ static void pw_on_state_changed(
     enum pw_stream_state state,
     const char *error
 ) {
-    (void)old;
     planck_pw_stream *s = (planck_pw_stream *)userdata;
-    if (state == PW_STREAM_STATE_ERROR) {
+    /* A server that goes away only disconnects the stream. */
+    int gone = state == PW_STREAM_STATE_UNCONNECTED && old != PW_STREAM_STATE_UNCONNECTED;
+    if (state == PW_STREAM_STATE_ERROR || gone) {
         pthread_mutex_lock(&s->mu);
-        snprintf(s->err_msg, sizeof(s->err_msg), "pipewire: stream error: %s", error ? error : "unknown");
+        snprintf(s->err_msg, sizeof(s->err_msg), "pipewire: stream error: %s", error ? error : gone ? "disconnected" : "unknown");
         s->ready = -1;
+        s->done = 1;
         pthread_cond_broadcast(&s->cv);
         pthread_mutex_unlock(&s->mu);
     }
