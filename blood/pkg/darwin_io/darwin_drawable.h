@@ -38,26 +38,33 @@ static int64_t drawable_wait_ns = 2000000;
     pthread_mutex_destroy(&_lock);
 }
 
-// The drawable that came, or nil. Asks for one unless that is under way, and then waits only briefly.
+// Asks for the next one, unless that is under way. The lock is held.
+- (void)ask:(CAMetalLayer *)layer {
+    if (_asking) return;
+    _asking = YES;
+    _layer = layer;
+    _size = layer.drawableSize;
+    _format = layer.pixelFormat;
+    dispatch_async(_queue, ^{
+        @autoreleasepool {
+            id<CAMetalDrawable> came = [layer nextDrawable];
+            pthread_mutex_lock(&self->_lock);
+            self->_ready = came;
+            self->_asking = NO;
+            pthread_cond_broadcast(&self->_answered);
+            pthread_mutex_unlock(&self->_lock);
+        }
+    });
+}
+
+// The drawable that came, or nil after a brief wait. Once a picture is on its way in one, `ahead`
+// has the next one ready before it is needed: waking the other thread takes a third of a millisecond.
 - (id<CAMetalDrawable>)next:(CAMetalLayer *)layer {
     pthread_mutex_lock(&_lock);
     // One of another size or format is no use.
     if (_layer != layer || !CGSizeEqualToSize(_size, layer.drawableSize) || _format != layer.pixelFormat) _ready = nil;
     if (!_ready && !_asking) {
-        _asking = YES;
-        _layer = layer;
-        _size = layer.drawableSize;
-        _format = layer.pixelFormat;
-        dispatch_async(_queue, ^{
-            @autoreleasepool {
-                id<CAMetalDrawable> came = [layer nextDrawable];
-                pthread_mutex_lock(&self->_lock);
-                self->_ready = came;
-                self->_asking = NO;
-                pthread_cond_broadcast(&self->_answered);
-                pthread_mutex_unlock(&self->_lock);
-            }
-        });
+        [self ask:layer];
         struct timespec limit = { drawable_wait_ns / 1000000000, drawable_wait_ns % 1000000000 };
         while (_asking && pthread_cond_timedwait_relative_np(&_answered, &_lock, &limit) == 0) {}
     }
@@ -65,5 +72,11 @@ static int64_t drawable_wait_ns = 2000000;
     _ready = nil;
     pthread_mutex_unlock(&_lock);
     return got;
+}
+
+- (void)ahead:(CAMetalLayer *)layer {
+    pthread_mutex_lock(&_lock);
+    if (!_ready) [self ask:layer];
+    pthread_mutex_unlock(&_lock);
 }
 @end
