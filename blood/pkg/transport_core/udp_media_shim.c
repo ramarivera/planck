@@ -68,6 +68,12 @@ static int pu_to_sock(uint64_t fd, pu_socket_t *out) {
 
 #define PU_UDP_BATCH_MAX   64u
 
+#ifdef _WIN32
+/* udp_windows_shim.c */
+int32_t planck_udp_send_train(
+    uint64_t fd, const void *to, int32_t to_len, const uint8_t *buf, const uint32_t *lens, size_t count);
+#endif
+
 int32_t planck_udp_dup_sender(uint64_t fd, uint64_t *out) {
 #if defined(__linux__)
     pu_socket_t s;
@@ -329,8 +335,18 @@ int32_t planck_udp_send_batch(
 #elif defined(_WIN32)
     size_t off = 0;
     size_t sent = 0;
+    int trains = 1;
     for (size_t i = 0; i < count; i++) {
         if (lens[i] > (uint32_t)INT_MAX) return PU_ERR_INVALID_ARG;
+        int32_t train = trains ? planck_udp_send_train(fd, msg_name, slen, buf + off, lens + i, count - i) : 0;
+        if (train == -1) break;
+        if (train < 0) trains = 0;
+        if (train > 0) {
+            for (int32_t k = 0; k < train; k++) off += lens[i + (size_t)k];
+            i += (size_t)train - 1u;
+            sent += (size_t)train;
+            continue;
+        }
         int n = msg_name
             ? sendto(s, (const char *)(buf + off), (int)lens[i], 0, (const struct sockaddr *)msg_name, slen)
             : send(s, (const char *)(buf + off), (int)lens[i], 0);
