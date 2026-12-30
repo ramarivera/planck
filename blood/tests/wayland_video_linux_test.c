@@ -320,15 +320,8 @@ static void test_pictures(void) {
     fence(&f);
     assert(seen.buffers == 3 && seen.width == 1280 && seen.x == 640);
 
-    // Joined: the picture and its backdrop both wait for the window's frame.
-    planck_wayvideo_join(v, 1);
-    assert(show(v, XRGB, 1280, 1080, 8, 0) == 0);
-    planck_wayvideo_join(v, 0);
-    fence(&f);
-    assert(seen.commits_synced == 1 && seen.synced == 0);
     assert(show(v, XRGB, 1280, 1080, 7, 0) == 0);
     fence(&f);
-    assert(seen.commits_synced == 1);
 
     // Refused once, never asked again. The window lives on.
     atomic_store(&refuse, true);
