@@ -37,7 +37,7 @@ try {
     Expand-Archive $zip.FullName $work
     $bin = Join-Path $work $zip.BaseName
     $version = $zip.BaseName -replace '^planck-(.+)-windows-x64$', '$1'
-    foreach ($f in 'planck-client.exe', 'planck-host.exe', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.md') { Check (Test-Path "$bin\$f") "has $f" }
+    foreach ($f in 'planck-client.exe', 'planck-host.exe', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.md', 'fonts\PlanckIcons.otf') { Check (Test-Path "$bin\$f") "has $f" }
     foreach ($f in 'OpenSSL-*', 'ngtcp2-*', 'Opus-*', 'Blood.txt', 'Blood-third-party-notices.md', 'Blood-Unicode.txt', 'MyGo.txt', 'Archivo-font.txt', 'Martian-Mono-font.txt') {
         if (-not (Test-Path "$bin\licenses\$f")) { throw "FAILED: has licenses\$f" }
     }
@@ -57,7 +57,7 @@ try {
     Check ($full['planck-client'] -eq $full['planck-host']) 'both programs come from one build'
     $code = Run "$bin\planck-client.exe" '-headless-smoke' 60 "$work\smoke.json"
     $smoke = (Get-Content "$work\smoke.json" -Raw).Trim()
-    Check ($code -eq 0 -and $smoke.StartsWith('{"ok":true,')) "headless window: $smoke"
+    Check ($code -eq 0 -and $smoke.StartsWith('{"ok":true,') -and $smoke.Contains('"typefaces":true')) "headless window: $smoke"
 
     $port = Get-Random -Minimum 42000 -Maximum 49000
     $pin = '{0:d6}' -f (Get-Random -Maximum 1000000)
