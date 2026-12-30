@@ -18,7 +18,7 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 ### What doesn't work yet
 
 - **PyroWave from Linux and macOS hosts.** Only Windows hosts stream it.
-- **The viewer decodes no PyroWave**, doesn't use NVIDIA's decoder on Linux, shows HDR10 only on macOS, and on Linux copies every picture through main memory.
+- **The viewer** shows HDR10 only on macOS, and on X11 copies every picture through main memory.
 - **One window for streams.** "Open all host displays" shows one display and offers the rest in the stream menu, where Go opens a window for each.
 - **Auto-tune measures full screen without "Direct to display".** Only a normal stream takes that path on macOS, so the result holds for the slower one.
 - **Some host settings restart hosting** and drop the client, where Go applies them to the running stream.
@@ -80,7 +80,7 @@ Blood's own cryptography and TLS are unaudited. The gaps in Blood 0.0.22 itself,
 | `pkg/encode/nvenc`, `pkg/encode/amf`, `pkg/encode/vpl`, `pkg/encode/vt` | `blood/pkg/encode_nvenc`, `blood/pkg/encode_amf`, `blood/pkg/encode_vpl`, `blood/pkg/encode_vt` | `std.ffi` | NVENC (Linux CUDA + Windows D3D11, split & sub-frame slices), AMD AMF, Intel oneVPL, Apple VideoToolbox | `libnvidia-encode`/`nvEncodeAPI64.dll`, `amfrt64.dll`, `libvpl`, `VideoToolbox.framework` |
 | `pkg/decode`, `pkg/decode/linuxdec`, `pkg/decode/internal/hostbuf` | `blood/pkg/decode` | `std` | Decoder interface, pool/finisher contract, Linux VA-API/NVDEC selector | None |
 | `pkg/decode/vaapi`, `pkg/decode/nvdec`, `pkg/decode/vt`, `pkg/decode/d3d11` | `blood/pkg/decode_vaapi`, `blood/pkg/decode_nvdec`, `blood/pkg/decode_vt`, `blood/pkg/decode_d3d11` | `std.ffi` | VA-API HEVC/H.264 decode, NVDEC on Linux (tested on a fake driver, not yet on an NVIDIA GPU), Apple VideoToolbox decode, Windows D3D11/Media Foundation decode | `libva`, `libnvcuvid`, `VideoToolbox.framework`, `mfplat.dll` + `d3d11.dll` |
-| `pkg/pyrowave`, `pkg/pyrowave/ref` | `blood/pkg/pyrowave`, `blood/pkg/pyrowave_d3d11` (Windows host encoder) | `std.simd` | Wavelet 4:4:4 intra codec: chunk packetizer, bitstream, CPU ref + GPU DWT shaders (Vulkan/Metal/D3D11). The viewer does not decode it yet | Vulkan compute (Linux), Metal compute (macOS via `darwin_io`), D3D11 compute (Windows) |
+| `pkg/pyrowave`, `pkg/pyrowave/ref` | `blood/pkg/pyrowave`, `blood/pkg/pyrowave_d3d11` (Windows, both ways) | `std.simd` | Wavelet 4:4:4 intra codec: chunk packetizer, bitstream, CPU ref + GPU DWT shaders (Vulkan/Metal/D3D11) | Vulkan compute (Linux), Metal compute (macOS via `darwin_io`), D3D11 compute (Windows) |
 | `pkg/audio` | `blood/pkg/audio` | `std.ffi` | 48 kHz stereo PCM pipeline, Opus encode/decode, adaptive jitter buffer, virtual mic routing | `libopus`; Linux PipeWire/PulseAudio; macOS CoreAudio Process Tap/HAL (`darwin_io`); Windows WASAPI (`win_io`) |
 | `pkg/input`, `pkg/inputtrace`, `pkg/gamepad`, `internal/linux/{evdev,uinput,portal}` | `blood/pkg/input`, `blood/pkg/inputtrace`, `blood/pkg/gamepad` | `std.json`, `std.sys.Fs` | HID scancodes, held-key tracking, input trace JSONL recorder/reader, gamepad calibration & rumble | Linux `evdev`/`uinput`/XTest/Portal; macOS `CGEvent`/IOHIDManager (`darwin_io`); Windows `SendInput`/XInput/ViGEm (`win_io`) |
 | `pkg/clipboard` | `blood/pkg/clipboard` | `std.sys.Fs`, `std.sys.Process` | Bidirectional text/image clipboard sync & loop suppression | Linux Wayland/X11 clipboard (`wl-clipboard`/XCB); macOS `NSPasteboard` (`darwin_io`); Windows Win32 clipboard (`win_io`) |
