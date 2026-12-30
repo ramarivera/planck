@@ -161,13 +161,13 @@ test "the picture thread opens the display made for the client and never the des
             let batch: view std.sync.Shared<std.sync.Mutex<SliceBatch>> = pictures.feed.slices
             let job = scope {
                 let painter = fork { run_pictures(jobs, done, batch, .None) }
-                pictures.start(PictureJob { video: move video, open })
+                pictures.start(PictureJob { video: move video, work: if open is .Some(how) { .Open(how) } else { .Take } })
                 let job = pictures.take()
                 pictures.jobs.close()
                 painter.join_ok()
                 move job
             }
-            let PictureJob { video: back, open: left, result } = move job
+            let PictureJob { video: back, work: left, result, .. } = move job
             pictures.close()
             let why = if result is .Err(e) { e.detail.clone() } else { back.loss.why.clone() }
             let shut = back.encoder is .Closed && back.live_source.is_none() && back.loss.lost
@@ -175,7 +175,7 @@ test "the picture thread opens the display made for the client and never the des
             back.close()
             std.sys.Stdio.eprintln("[vdd] $why")
             // The desktop's own error would mean that it was tried.
-            assert left.is_none() && shut && !why.is_empty() && !why.contains("live capture open") && !why.contains("ScreenCaptureKit") && !why.contains("open_display")
+            assert left is .Take && shut && !why.is_empty() && !why.contains("live capture open") && !why.contains("ScreenCaptureKit") && !why.contains("open_display")
             assert result.is_err() == must && waits != must
         }
         // It stays the session's until that ends, after the pipeline.
@@ -183,4 +183,84 @@ test "the picture thread opens the display made for the client and never the des
         display.close()?
         assert display.output.is_none()
     } }
+}
+
+/// One piece of work on the picture thread, and what the pipeline and the display are after it.
+priv fn on_picture_thread(
+    move video: HostVideoPipeline, move display: SessionDisplay, move work: PictureWork,
+) -> PictureJob needs {
+    std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, planck.transport_core.Native,
+    planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native, planck.win.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+} {
+    let pictures = PictureThread.new(.None)
+    let jobs: view std.sync.Channel<PictureJob> = pictures.jobs
+    let done: view std.sync.Channel<PictureJob> = pictures.done
+    let batch: view std.sync.Shared<std.sync.Mutex<SliceBatch>> = pictures.feed.slices
+    let job = scope {
+        let painter = fork { run_pictures(jobs, done, batch, .None) }
+        pictures.start(PictureJob { video: move video, work: move work, display: move display })
+        let job = pictures.take()
+        pictures.jobs.close()
+        painter.join_ok()
+        move job
+    }
+    pictures.close()
+    move job
+}
+
+test "a switch, a refusal and a missing driver leave the pipeline and the display as they should" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native,
+        planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native, planck.win.Native,
+        planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+    } { provide { NoDesktop } {
+        let live = HostVideoParams {
+            source: .LiveDisplay { display_id: "" }, encoder_luid: 42u64, fps: 60u32, width: 1280u32, height: 720u32,
+            bitrate_kbps: 12_000u32,
+        }
+        let made = made_up_display(live)?
+
+        // Without the driver there is no virtual display. The reason comes back, and nothing is left.
+        let spec = virtual_spec(live, [7u8; 32], 1.0, false)?
+        let want = WantedDisplay { spec, isolate: true, automatic: true }
+        if !planck.vdd.available() {
+            let PictureJob { video, outcome, display, .. } = on_picture_thread(HostVideoPipeline.unopened(live, ""), SessionDisplay {}, .Make(want))
+            let first = video.loss.first && !video.opened
+            video.close()
+            assert outcome is .Some(.Declined(why)) && !why.is_empty()
+            assert first && display.output.is_none() && display.driver.is_none() && display.isolation.is_none()
+        }
+
+        let small = HostVideoParams { width: 1280u32, height: 720u32, fps: 60u32, bitrate_kbps: 12_000u32 }
+        // No hardware encoder on this machine.
+        let .Ok(video) = (try HostVideoPipeline.open_synth(small, "")) else { return }
+        video.frame_id = 41u32
+        let before = video.params.clone()
+
+        // A display that can't open: the old one goes on, and the client's own display stays.
+        let gone = HostVideoParams { source: .LiveDisplay { display_id: "gone" }, adapter_match: "no such GPU", ..before.clone() }
+        let PictureJob { video: kept, outcome: refused, display: still, .. } =
+            on_picture_thread(move video, SessionDisplay { output: .Some(made.clone()) }, .Switch(gone))
+        let same = kept.params == before && !(kept.encoder is .Closed) && !kept.loss.lost
+        assert refused is .Some(.Declined(why)) && why == "could not open output and encoder"
+        assert same && still.output == .Some(made.clone())
+
+        // One that opens takes its place, with the numbers of its pictures going on.
+        let large = HostVideoParams { width: 1920u32, height: 1080u32, ..before.clone() }
+        let PictureJob { video: next, outcome: moved, display: after, .. } =
+            on_picture_thread(move kept, SessionDisplay { output: .Some(made) }, .Switch(large.clone()))
+        let there = next.params == large && next.opened && next.frame_id == 41u32
+        next.close()
+        assert moved is .Some(.Changed) && there
+        // The client left its own display for this one.
+        assert after.output.is_none()
+    } }
+}
+
+test "input for a virtual display that is not made yet finds no display, and not the primary one" {
+    let primary = planck.capture.Display { id: "A", name: "", adapter: planck.gpu.Adapter.empty(), x: 0i32, y: 0i32, width: 1920u32, height: 1080u32, refresh: 60.0, hdr: false, primary: true }
+    assert input_bounds([primary.clone()], NO_DISPLAY).is_none() && input_bounds([primary], "").is_some()
 }
