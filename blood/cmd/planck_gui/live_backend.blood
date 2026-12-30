@@ -1,6 +1,9 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.gui_cli
 
+/// Lets a dragged slider come to rest before the host rebuilds its stream.
+priv const REDIAL_SETTLE_NS: u64 = 300_000_000u64
+
 /// Native services live on this side of the pure UiBackend interface.
 pub struct LiveBackend {
     pub config_dir: str = "",
@@ -20,6 +23,18 @@ pub struct LiveBackend {
     pub error: str = "",
     pub pending: LiveAction = .None,
     discovery: DiscoveryQueue = DiscoveryQueue {},
+    /// The port hosts answer discovery on (-discovery-port).
+    pub discovery_port: u16 = planck.config.DEFAULT_DISCOVERY_PORT,
+    /// When each of `replies` was last heard, by `heard_key`, on the loop's clock.
+    heard: Map<str, u64> = Map.new(),
+    now_ns: u64 = 0u64,
+    next_scan_ns: u64 = 0u64,
+    next_expire_ns: u64 = 0u64,
+    /// The certificate of this machine's host, known before it runs.
+    own_fingerprint: str = "",
+    /// What this app's host announces, as the host itself said when it started.
+    /// Before the first start its ID in `host` is only a guess.
+    announced: Option<planck.discovery.Beacon> = .None,
     audio_queue: AudioQueue = AudioQueue {},
     pub copy_diagnostics: bool = false,
     pub os: str = "",
@@ -28,6 +43,8 @@ pub struct LiveBackend {
     /// What the dial worker is to do next, and the stream it is dialing.
     dial_task: Option<DialTask> = .None,
     dialing: Option<VideoDial> = .None,
+    /// When a stream whose video settings changed is dialed again, 0 for never.
+    redial_ns: u64 = 0u64,
     cancel_dial: bool = false,
     paired_now: bool = false,
     /// Go's handshake limit. Tests that dial a dead port shorten it.
@@ -37,12 +54,18 @@ pub struct LiveBackend {
     cursor: RemoteCursor = RemoteCursor {},
     files: ViewerFiles = ViewerFiles {},
     video_host_id: str = "",
+    /// How many moves to another route the saved addresses reflect.
+    video_switches: u64 = 0u64,
+    video_target: planck.session.RouteTarget = planck.session.RouteTarget {},
+    video_overrides: planck.defaults.UserOverrides = planck.defaults.UserOverrides {},
     video_fingerprint: str = "",
     disconnect_video: bool = false,
     next_stats_ns: u64 = 0u64,
     video_started_ns: u64 = 0u64,
     pacing: Pacing = .Smooth,
     selection: planck.session.DisplaySelection = planck.session.DisplaySelection {},
+    /// The viewer moved this stream to another display, which no setting holds.
+    display_picked: bool = false,
     resizer: ViewResizer = ViewResizer {},
     keyframe_pending: bool = false,
     attention_pending: bool = false,
@@ -71,7 +94,7 @@ pub fn LiveBackend.open(config_dir: str) -> LiveBackend needs {
         host: planck.config.load_host_config(dir)?,
         gamepad: planck.config.open_gamepad_config(dir)?,
     }
-    b.hosts = merge_hosts(b.client, [], planck.tailscale.Status {})
+    b.hosts = b.current_hosts()
     b.hosting.fixed_pin = !b.host.fixed_pin.is_empty()
     b.hosting.pin = b.configured_pin()
     b.read_clients()
@@ -311,7 +334,9 @@ impl planck.ui_app.UiBackend for LiveBackend {
         if b.video_started_ns == 0u64 || b.disconnect_video || b.video_dial.is_some() {
             return .Some("No active session")
         }
-        b.selection.request(display_id)
+        let refused = b.selection.request(display_id)
+        if refused.is_none() { b.display_picked = true }
+        refused
     }
     fn request_keyframe(mut b: Self) {
         if b.video_started_ns != 0u64 { b.keyframe_pending = true }
@@ -366,7 +391,17 @@ fn LiveBackend.dispatch(mut b: LiveBackend, mut s: planck.ui_app.AppState) needs
         }
         .SaveClient(settings) => {
             let prev = b.settings()
+            let streaming = b.streaming_host()
+            let before = b.client.overrides_for(streaming).normalize()
             let err = b.save_settings(prev, settings)
+            let after = b.client.overrides_for(streaming).normalize()
+            if after.display != before.display || after.virtual_display != before.virtual_display {
+                b.display_picked = false
+            }
+            // The handshake fixes the format, so new video settings need a new session.
+            if !streaming.is_empty() && after != before {
+                b.redial_ns = planck.transport_core.mono_ns() + REDIAL_SETTLE_NS
+            }
             if err.is_some() && prev.device_name != settings.device_name { s.device_name_draft = .None }
             s.client_settings = b.settings()
             if prev.lan_discovery != s.client_settings.lan_discovery { b.discovery.request() }
