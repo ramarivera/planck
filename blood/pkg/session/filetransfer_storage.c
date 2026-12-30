@@ -256,7 +256,6 @@ static int descend(Dir *d, const char *part) {
 }
 
 static int publish_unique(Dir d, Output file, const char *tmp, const char *path) {
-    if (!seal(file)) return 0;
     const char *ext = strrchr(path, '.');
     if (!ext || ext == path) ext = path + strlen(path);
     for (int i = 0; i < 10000; ++i) {
@@ -416,6 +415,13 @@ done:
 int32_t planck_file_append(void *ptr, const uint8_t *data, size_t n) {
     Staging *out = ptr;
     return append_output(out->file, data, n);
+}
+
+/* Before the name: the client is told that the file is saved, and a power cut must not leave an
+   empty one under it. Slow, so never on a thread that anything waits for. */
+int32_t planck_file_flush(void *ptr) {
+    Staging *out = ptr;
+    return seal(out->file);
 }
 
 int32_t planck_file_finish(void *ptr, int32_t commit) {
