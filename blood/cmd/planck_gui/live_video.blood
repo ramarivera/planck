@@ -99,35 +99,41 @@ fn update_hud(mut tel: planck.ui_app.Telemetry, move next: planck.ui_app.Telemet
     sample_history(mut tel.loss_history, tel.loss_pct)
 }
 
-/// Puts the client's newest picture in the window: its size, and whether the
+/// Puts the link's newest picture in the window: its size, and whether the
 /// window must be drawn for it. None without a new one.
 priv fn take_frame(
-    mut sh: ui.Window, mut app: LiveApp, mut client: planck.session.Client, mut pixels: std.bytes.Bytes,
+    mut sh: ui.Window, mut app: LiveApp, mut desk: StreamDesk,
 ) -> Option<((u32, u32), bool)> needs { ui.WindowHost } fails { planck.session.SessionError } {
-    let native = client.take_window_picture()
-    let redraw = redraws_window(app.ui.bridge.video, native)
-    let size = match native {
-        .Some(size) => {
-            sh.release_image(app.ui.bridge.video.image)
-            app.ui.bridge.video.image = ui.ImageId.none()
-            size
-        }
-        .None => {
-            let .Some(size) = client.take_picture(mut pixels)? else { return .None }
-            let image = sh.replace_image(app.ui.bridge.video.image, pixels.view_of(), size.0.to_u64(), size.1.to_u64())
-            if image.is_none() { fail planck.session.err(.Decode, "Window rejected the decoded picture") }
-            app.ui.bridge.video.image = image
-            size
-        }
+    let .Some(p) = desk.view.picture.take() else { return .None }
+    let size = (p.width, p.height)
+    let redraw = redraws_window(app.ui.bridge.video, if p.native { .Some(size) } else { .None })
+    if p.native {
+        sh.release_image(app.ui.bridge.video.image)
+        app.ui.bridge.video.image = ui.ImageId.none()
+    } else {
+        let image = sh.replace_image(app.ui.bridge.video.image, desk.pixels.view_of(), size.0.to_u64(), size.1.to_u64())
+        if image.is_none() { fail planck.session.err(.Decode, "Window rejected the decoded picture") }
+        app.ui.bridge.video.image = image
     }
-    app.ui.bridge.video.native = native.is_some()
+    app.ui.bridge.video.native = p.native
     app.ui.bridge.video.frame_width = size.0
     app.ui.bridge.video.frame_height = size.1
     .Some((size, redraw))
 }
 
+/// What the settings say about the stream.
+fn stream_wishes(app: LiveApp) -> StreamWishes {
+    let s = app.ui.client_settings
+    StreamWishes {
+        clipboard_send: app.backend.client.clipboard_send, clipboard_receive: app.backend.client.clipboard_receive,
+        input_trace: app.ui.input_trace.enabled, silent_audio: !s.audio_enabled,
+        audio_volume: if s.muted { 0.0 } else { s.volume_pct.to_f64() / 100.0 },
+        audio_device: s.output_device.clone(), mic_device: s.mic_device.clone(), watch_pads: viewing_gamepads(app) && s.gamepad.enabled,
+    }
+}
+
 fn show_picture(
-    mut sh: ui.Window, mut app: LiveApp, mut client: planck.session.Client, mut pixels: std.bytes.Bytes,
+    mut sh: ui.Window, mut app: LiveApp, mut link: StreamLink,
 ) -> bool needs {
     planck.gamepad.EvdevSys, std.sys.Fs, planck.gpu.Native,
     std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
@@ -136,46 +142,40 @@ fn show_picture(
 } fails { planck.session.SessionError } {
     if app.backend.pad_settings_changed {
         app.backend.pad_settings_changed = false
-        client.configure_gamepads(app.backend.client_pads())
+        link.desk.order(.ConfigurePads(app.backend.client_pads()))
     }
     if app.backend.keyframe_pending {
         app.backend.keyframe_pending = false
-        client.request_keyframe()
+        link.desk.order(.Keyframe)
     }
     if app.backend.attention_pending {
         app.backend.attention_pending = false
-        client.send_ctrl_alt_del()?
+        link.desk.order(.CtrlAltDel)
     }
-    client.set_clipboard(app.backend.client.clipboard_send, app.backend.client.clipboard_receive)
-    apply_mic_toggle(mut app, mut client)
-    let settings = app.ui.client_settings
-    client.cfg.input_trace = app.ui.input_trace.enabled
-    client.cfg.silent_audio = !settings.audio_enabled
-    client.cfg.audio_volume = if settings.muted { 0.0 } else { settings.volume_pct.to_f64() / 100.0 }
-    if client.cfg.audio_device != settings.output_device { client.cfg.audio_device = settings.output_device.clone() }
-    if !client.pump_once(0u64)? { fail planck.session.err(.Closed, "Host disconnected") }
-    if client.route_switches() != app.backend.video_switches {
-        app.backend.video_switches = client.route_switches()
-        app.backend.remember_route(client.remote_addr)
+    apply_mic_toggle(mut app, mut link.desk)
+    link.desk.wishes = stream_wishes(app)
+    link.turn()
+    if link.desk.view.ended is .Some(e) { fail e.clone() }
+    follow_mic(mut app, mut link.desk)
+    if link.desk.view.switches != app.backend.video_switches {
+        app.backend.video_switches = link.desk.view.switches
+        if link.desk.view.addr is .Some(addr) { app.backend.remember_route(addr) }
     }
-    let reconnecting = client.reconnecting()
+    let reconnecting = link.desk.view.reconnecting
     if app.ui.telemetry.connected && app.ui.telemetry.reconnecting != reconnecting {
         app.ui.telemetry.reconnecting = reconnecting
         if reconnecting { app.ui.stream_menu_open = false }
         app.ui.bridge.overlay_rest = app.ui.compute_overlay_rest()
         return true
     }
-    let preview = sync_gamepads(mut app, mut client.pads, client.cfg.gamepad)
-    update_capture(mut app, client.cursor_state())
-    if client.take_cursor_shape() is .Some(shape) { app.backend.cursor.replace(move shape) }
+    let preview = follow_stream_pads(mut app, mut link.desk)
+    update_capture(mut app, link.desk.view.cursor)
+    if link.desk.view.shape.take() is .Some(shape) { app.backend.cursor.replace(move shape) }
     // A display switch or a new page can change the pacing without a picture.
-    set_pacing(sh, mut app, picture_pacing(if app.ui.shows_stream() { .Stream } else { app.ui.screen }, client.profile, app.ui.bridge.video.native))
-    let .Some((size, redraw)) = take_frame(mut sh, mut app, mut client, mut pixels)? else { return preview }
-    // Windowed percentiles sort samples. Limit that work to four HUD updates a second.
+    set_pacing(sh, mut app, picture_pacing(if app.ui.shows_stream() { .Stream } else { app.ui.screen }, link.desk.view.profile, app.ui.bridge.video.native))
+    let .Some((size, redraw)) = take_frame(mut sh, mut app, mut link.desk)? else { return preview }
+    let .Some(stats) = link.desk.view.figures.take() else { return redraw || preview }
     let now = planck.transport_core.mono_ns()
-    if app.ui.telemetry.connected && now < app.backend.next_stats_ns { return redraw || preview }
-    app.backend.next_stats_ns = now + 250_000_000u64
-    let stats = client.stats()
     if !app.ui.telemetry.connected {
         first_picture(mut sh, mut app)
     }
@@ -217,24 +217,24 @@ fn no_444_reason(encoder: str) -> str {
 }
 
 /// Waits for the stream or the window, where the window's own wait is too coarse.
-fn wait_for_video(mut slot: Option<planck.session.Client>, wait_ms: u64) -> bool needs {
+fn wait_for_video(mut slot: Option<StreamLink>, wait_ms: u64) -> bool needs {
     planck.gamepad.EvdevSys,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
     planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
 } {
-    let .Some(client) = slot.take() else { return false }
-    let waited = client.wait_in_window(wait_ms * 1_000_000u64)
-    close_video(std.mem.replace(mut slot, .Some(move client)))
+    let .Some(link) = slot.take() else { return false }
+    let waited = link.wait(wait_ms)
+    close_video(std.mem.replace(mut slot, .Some(move link)))
     waited
 }
 
-fn close_video(move slot: Option<planck.session.Client>) needs {
+fn close_video(move slot: Option<StreamLink>) needs {
     planck.gamepad.EvdevSys,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
     planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
 } {
     match move slot {
-        .Some(client) => client.close()
+        .Some(link) => link.close()
         .None => {}
     }
 }
@@ -277,7 +277,7 @@ priv fn prepare_video_change(mut sh: ui.Window, mut app: LiveApp) needs { ui.Win
 }
 
 fn tick_video(
-    mut sh: ui.Window, mut app: LiveApp, mut slot: Option<planck.session.Client>, mut pixels: std.bytes.Bytes,
+    mut sh: ui.Window, mut app: LiveApp, mut slot: Option<StreamLink>,
     mut target: DropTarget, viewport: ui.Size,
 ) -> bool needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, ui.WindowHost,
@@ -286,29 +286,29 @@ fn tick_video(
     planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
     planck.gamepad.EvdevSys, NativeVideoWindow,
 } {
-    let .Some(client) = slot.take() else { return false }
-    if audio_redial(app.ui.client_settings.audio_enabled, app.backend.video_host_id,
-        client.remote_addr, client.cfg, app.backend.video_target, app.backend.video_overrides) is .Some(dial) {
+    let .Some(link) = slot.take() else { return false }
+    if link.desk.view.addr is .Some(addr) && link.desk.view.cfg is .Some(cfg) && audio_redial(app.ui.client_settings.audio_enabled,
+        app.backend.video_host_id, addr, cfg, app.backend.video_target, app.backend.video_overrides) is .Some(dial) {
         app.backend.keep_display(mut dial)
         app.backend.video_dial = .Some(move dial)
-        close_video(std.mem.replace(mut slot, .Some(move client)))
+        close_video(std.mem.replace(mut slot, .Some(move link)))
         return true
     }
     let was_connected = app.ui.telemetry.connected
-    match try show_picture(mut sh, mut app, mut client, mut pixels) {
+    match try show_picture(mut sh, mut app, mut link) {
         .Ok(updated) => {
             // The new route takes the window's size as it dials.
-            let display_changed = !client.reconnecting() && apply_display_controls(mut app, mut client, sh, viewport)
-            let files_changed = target.poll(sh.host_handle(), mut app, mut client)
-            app.backend.picture_waits = client.picture_waits()
-            app.backend.picture_queued = client.picture_queued()
+            let display_changed = !link.desk.view.reconnecting && apply_display_controls(mut app, mut link.desk, sh, viewport)
+            let files_changed = target.poll(sh.host_handle(), mut app, mut link.desk)
+            app.backend.picture_waits = link.desk.view.picture_waits
+            app.backend.picture_queued = link.desk.view.picture_queued
             if files_changed || display_changed { app.ui.bridge.overlay_rest = app.ui.compute_overlay_rest() }
-            close_video(std.mem.replace(mut slot, .Some(move client)))
+            close_video(std.mem.replace(mut slot, .Some(move link)))
             let notice_changed = !was_connected && update_display_notice(mut app, was_connected)
             updated || display_changed || files_changed || notice_changed
         }
         .Err(e) => {
-            client.close()
+            link.close()
             stop_picture(mut sh, mut app, e.detail)
             true
         }

@@ -1,0 +1,308 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Between a window and the session it shows. The link alone touches the session. The window gives
+/// it orders and wishes and reads the view it leaves. Nothing else passes between the two, so that
+/// the session can run on a thread of its own (planck-b7l). Each window has a link of its own.
+namespace planck.gui_cli
+
+/// How often the figures are worked out. Windowed percentiles sort their samples.
+priv const FIGURES_EVERY_NS: u64 = 250_000_000u64
+priv const PADS_EVERY_NS: u64 = 33_000_000u64
+priv const FILES_EVERY_NS: u64 = 50_000_000u64
+
+/// What the window asks for once. The session carries orders out in the order they came.
+enum StreamOrder {
+    Input(planck.input.Event)
+    /// Tells the host of everything held now, before what is pressed next.
+    SyncInput
+    Keyframe
+    CtrlAltDel
+    /// `batch` is the window's name for this transfer.
+    SendFiles { batch: u64, paths: Vec<str> }
+    CancelFiles { batch: u64 }
+    ShareMicrophone(bool)
+    SwitchDisplay(str)
+    Resize(planck.defaults.ClientDisplay)
+    Pads(PadOrder)
+    ConfigurePads(planck.session.GamepadClientSettings)
+    /// Counts and figures begin anew.
+    ResetFigures
+}
+
+/// How the window wants the session to be. Only the newest counts.
+@derive(Eq)
+struct StreamWishes {
+    clipboard_send: bool = false,
+    clipboard_receive: bool = false,
+    input_trace: bool = false,
+    silent_audio: bool = false,
+    audio_volume: f64 = 1.0,
+    audio_device: str = "",
+    mic_device: str = "",
+    /// Settings shows the controllers.
+    watch_pads: bool = false,
+}
+
+/// A picture the window hasn't seen yet.
+@derive(Copy, Eq)
+struct StreamPicture {
+    width: u32,
+    height: u32,
+    /// On a surface of its own. Otherwise its pixels are in `StreamDesk.pixels`.
+    native: bool,
+}
+
+/// What became of a transfer.
+struct FilesView {
+    batch: u64 = 0u64,
+    /// Why it never started.
+    refused: str = "",
+    status: planck.session.FileStatus = planck.session.FileStatus {},
+}
+
+/// The session as the window sees it.
+struct StreamView {
+    /// Why there is no more to come.
+    ended: Option<planck.session.SessionError> = .None,
+    /// Where the host is and what it was asked for, on the route the stream has now and with the
+    /// settings that changed since.
+    addr: Option<std.sys.SocketAddr> = .None,
+    cfg: Option<planck.session.ClientConfig> = .None,
+    switches: u64 = 0u64,
+    reconnecting: bool = false,
+    profile: Option<planck.defaults.ResolvedProfile> = .None,
+    cursor: Option<planck.wire.CursorState> = .None,
+    /// The newest, until the window takes it.
+    shape: Option<planck.wire.CursorShape> = .None,
+    picture: Option<StreamPicture> = .None,
+    /// Worked out with a picture, at most four times a second, until the window takes them.
+    figures: Option<planck.session.ClientStats> = .None,
+    frames: u64 = 0u64,
+    /// A picture waits for the window's next frame, or for its refresh.
+    picture_waits: bool = false,
+    picture_queued: bool = false,
+    files: FilesView = FilesView {},
+    /// Why the host would take no files now.
+    file_refusal: str = "",
+    pads: Option<PadsView> = .None,
+    /// The host makes its display the window's size, and whether the last size found no room.
+    follows_window: bool = false,
+    size_refused: bool = false,
+    /// What became of the request for another display.
+    display: Option<planck.session.DisplayAnswer> = .None,
+    /// What went wrong without ending the stream, for the user to read.
+    notices: Vec<str> = [],
+    mic_refused: Option<str> = .None,
+}
+
+/// The window's end: what it has asked for, how it wants the session, and what it last saw of it.
+struct StreamDesk {
+    orders: Vec<StreamOrder> = [],
+    wishes: StreamWishes = StreamWishes {},
+    view: StreamView = StreamView {},
+    /// The newest copied picture, as RGBA.
+    pixels: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The orders for controllers so far. The view counts those it knows the outcome of.
+    pads_asked: u64 = 0u64,
+}
+
+/// Asks for something. It is done in the session's next turn, input at once.
+fn StreamDesk.order(mut d: StreamDesk, move o: StreamOrder) { d.orders.push(move o) }
+
+linear struct StreamLink {
+    priv client: planck.session.Client,
+    desk: StreamDesk,
+    /// The wishes the session last heard.
+    priv wished: Option<StreamWishes> = .None,
+    priv figures_ns: u64 = 0u64,
+    priv pads_ns: u64 = 0u64,
+    priv files_ns: u64 = 0u64,
+}
+
+fn StreamLink.new(move client: planck.session.Client) -> StreamLink {
+    let wishes = StreamWishes { mic_device: client.cfg.mic_device.clone() }
+    let link = StreamLink { client: move client, desk: StreamDesk { wishes: move wishes } }
+    link.look()
+    link
+}
+
+/// One turn of the session: does what was asked, takes in what came, and brings the view up to date.
+fn StreamLink.turn(mut l: StreamLink) needs {
+    planck.gamepad.EvdevSys, std.sys.Fs, planck.gpu.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    if l.desk.view.ended.is_some() { return }
+    if (try l.run()) is .Err(e) { l.desk.view.ended = .Some(move e) }
+}
+
+priv fn StreamLink.run(mut l: StreamLink) needs {
+    planck.gamepad.EvdevSys, std.sys.Fs, planck.gpu.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} fails { planck.session.SessionError } {
+    l.grant()
+    l.carry_out()?
+    if !l.client.pump_once(0u64)? { fail planck.session.err(.Closed, "Host disconnected") }
+    let now = planck.transport_core.mono_ns()
+    l.look()
+    if l.desk.wishes.watch_pads && now >= l.pads_ns {
+        l.pads_ns = now + PADS_EVERY_NS
+        l.desk.view.pads = .Some(look_at_pads(mut l.client.pads, l.desk.view.pads.take()))
+    }
+    if l.client.file_status().id != 0u64 && now >= l.files_ns {
+        l.files_ns = now + FILES_EVERY_NS
+        l.desk.view.files.status = l.client.file_status()
+    }
+    l.take_picture(now)?
+}
+
+/// The newest picture, and the figures that go with one.
+priv fn StreamLink.take_picture(mut l: StreamLink, now: u64) needs { planck.transport_core.Native } fails { planck.session.SessionError } {
+    let native = l.client.take_window_picture()
+    let size = match native {
+        .Some(size) => size
+        .None => {
+            let .Some(size) = l.client.take_picture(mut l.desk.pixels)? else { return }
+            size
+        }
+    }
+    l.desk.view.picture = .Some(StreamPicture { width: size.0, height: size.1, native: native.is_some() })
+    if now < l.figures_ns { return }
+    l.figures_ns = now + FIGURES_EVERY_NS
+    l.desk.view.figures = .Some(l.client.stats())
+}
+
+/// Brings the session in line with the newest wishes.
+priv fn StreamLink.grant(mut l: StreamLink) needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.decode_vt.Native,
+} {
+    if l.wished is .Some(last) && last == l.desk.wishes { return }
+    let w = l.desk.wishes.clone()
+    l.client.set_clipboard(w.clipboard_send, w.clipboard_receive)
+    l.client.cfg.input_trace = w.input_trace
+    l.client.cfg.silent_audio = w.silent_audio
+    l.client.cfg.audio_volume = w.audio_volume
+    l.client.cfg.audio_device = w.audio_device.clone()
+    if l.client.cfg.mic_device != w.mic_device {
+        // Another microphone needs the user's word again.
+        let _ = try l.client.set_mic_muted(true)
+        l.client.cfg.mic_device = w.mic_device.clone()
+    }
+    if !w.watch_pads {
+        if l.client.pads.learning_active() { l.client.pads.cancel_gamepad_binding() }
+        l.desk.view.pads = .None
+    }
+    l.desk.view.cfg = .Some(l.client.cfg.clone())
+    l.wished = .Some(move w)
+}
+
+/// Does what was asked so far. Input doesn't wait for the turn.
+fn StreamLink.carry_out(mut l: StreamLink) needs {
+    planck.gamepad.EvdevSys, planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.decode_vt.Native,
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs,
+} fails { planck.session.SessionError } {
+    for o in std.mem.take(mut l.desk.orders) {
+        match o {
+            .Input(ev) => l.client.send_input(ev)?
+            .SyncInput => l.client.sync_input()?
+            .Keyframe => l.client.request_keyframe()
+            .CtrlAltDel => l.client.send_ctrl_alt_del()?
+            .SendFiles { batch, paths } => {
+                let refused = l.client.send_files(paths.view_of())
+                l.desk.view.files = FilesView { batch, refused: move refused, status: l.client.file_status() }
+            }
+            .CancelFiles { batch } => {
+                if batch == l.desk.view.files.batch && l.client.file_status().id == l.desk.view.files.status.id { l.client.cancel_files() }
+            }
+            .ShareMicrophone(on) => {
+                l.desk.view.mic_refused = .None
+                l.client.set_mic_muted(!on) catch { e => l.desk.view.mic_refused = .Some(e.detail.clone()) }
+            }
+            .SwitchDisplay(id) => l.desk.view.display = .Some(l.client.switch_display(id))
+            .Resize(d) => {
+                l.desk.view.size_refused = false
+                match try l.client.resize_on(d) {
+                    .Ok(room) => l.desk.view.size_refused = !room
+                    .Err(e) => l.desk.view.notices.push(e.detail.clone())
+                }
+            }
+            .Pads(order) => {
+                let pads = obey_for_pads(mut l.client.pads, l.client.cfg.gamepad, order, l.desk.view.pads.take())
+                l.desk.view.pads = .Some(move pads)
+            }
+            .ConfigurePads(cfg) => {
+                l.client.configure_gamepads(cfg.clone())
+                l.desk.view.cfg = .Some(l.client.cfg.clone())
+            }
+            .ResetFigures => l.client.reset_stats()
+        }
+    }
+}
+
+/// What costs little to look at, each turn.
+priv fn StreamLink.look(mut l: StreamLink) {
+    l.desk.view.reconnecting = l.client.reconnecting()
+    if l.desk.view.addr.is_none() || l.desk.view.switches != l.client.route_switches() {
+        l.desk.view.switches = l.client.route_switches()
+        l.desk.view.addr = .Some(l.client.remote_addr)
+        l.desk.view.cfg = .Some(l.client.cfg.clone())
+    }
+    l.desk.view.cursor = l.client.cursor_state()
+    if l.client.take_cursor_shape() is .Some(shape) { l.desk.view.shape = .Some(move shape) }
+    if l.desk.view.profile != l.client.profile { l.desk.view.profile = l.client.profile.clone() }
+    if l.client.take_display_warning() is .Some(warning) { l.desk.view.notices.push(move warning) }
+    l.desk.view.follows_window = l.client.follows_window()
+    l.desk.view.file_refusal = l.client.file_refusal()
+    l.desk.view.frames = l.client.frames_received()
+    l.desk.view.picture_waits = l.client.picture_waits()
+    l.desk.view.picture_queued = l.client.picture_queued()
+}
+
+/// The figures as they are now, for a measurement that ends.
+fn StreamLink.figures(mut l: StreamLink) -> planck.session.ClientStats needs { planck.transport_core.Native } { l.client.stats() }
+
+/// Where the window's own wait is too coarse, waits for the stream or the window.
+fn StreamLink.wait(l: StreamLink, wait_ms: u64) -> bool needs { planck.transport_core.Native } {
+    l.client.wait_in_window(wait_ms * 1_000_000u64)
+}
+
+fn StreamLink.close(move l: StreamLink) needs {
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    let StreamLink { client, .. } = move l
+    client.close()
+}
+
+// --- The window's half of the picture -----------------------------------------
+// Views, layers and the frame a picture goes with belong to the window's thread.
+
+fn StreamLink.show_picture(mut l: StreamLink, joined: bool) needs {
+    planck.darwin_io.Native, planck.transport_core.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native,
+} { l.client.show_picture(joined) }
+
+fn StreamLink.release_picture(l: StreamLink) needs { planck.decode_vaapi.Native } { l.client.release_picture() }
+
+fn StreamLink.direct(l: StreamLink) -> bool { l.client.direct() }
+
+fn StreamLink.set_direct(mut l: StreamLink, on: bool) -> bool needs { planck.darwin_io.Native } { l.client.set_direct(on) }
+
+fn StreamLink.direct_size(l: StreamLink) -> (u32, u32) needs { planck.darwin_io.Native } { l.client.direct_size() }
+
+fn StreamLink.set_rest(
+    l: StreamLink, atlas: [u8], w: u32, h: u32, rects: [planck.player.OverlayRect],
+) needs { planck.darwin_io.Native } { l.client.set_rest(atlas, w, h, rects) }
+
+/// Leaves the picture with the caller, on screen, and closes the session.
+fn StreamLink.close_but_picture(move l: StreamLink) -> planck.session.WindowVideo needs {
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    let StreamLink { client, .. } = move l
+    let picture = client.take_window()
+    client.close()
+    move picture
+}

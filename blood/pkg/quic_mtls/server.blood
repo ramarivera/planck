@@ -60,6 +60,46 @@ pub linear struct Server {
     priv rx_batch_lens: Vec<u32>,
     priv rx_batch_addrs: Vec<RawAddr>,
     priv poll_events: Vec<std.sys.PollEvent>,
+    /// The socket stopped working and `reopen` has not brought back its port.
+    lost: bool,
+}
+
+linear struct ServerSocket {
+    sock: std.os.Fd,
+    poller: std.sys.Poller,
+    port: u16,
+}
+
+fn ServerSocket.bind(local: std.sys.SocketAddr) -> ServerSocket needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    let sock = std.sys.bind_udp(local) catch { e => fail bind_err(e, local.port()) }
+    errdefer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true) catch { e => fail io_err(e) }
+    tune_udp_socket(sock)
+    let port = std.sys.Net.local_port(sock) catch { e => fail io_err(e) }
+    let poller = std.sys.Poll.open() catch { e => fail io_err(e) }
+    errdefer close_poller_quiet(mut poller)
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { e => fail io_err(e) }
+    ServerSocket { sock: move sock, poller: move poller, port }
+}
+
+/// Opens the server's address again on a new socket, after the old one stopped working.
+/// Its keys and connections stay. It may be tried again when it fails.
+pub fn Server.reopen(mut s: Server) needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    // The old socket must be gone before its port can be had again, and `s` always has one.
+    // Nobody is on the one in between, so driving it fails.
+    s.lost = true
+    s.swap_socket(ServerSocket.bind(std.sys.SocketAddr.localhost(0u16))?)
+    s.swap_socket(ServerSocket.bind(s.local)?)
+    s.lost = false
+    // What the old one could not take goes out on this one.
+    for i in 0..s.peers.len() { s.peers[i].tx_dirty = true }
+}
+
+fn Server.swap_socket(mut s: Server, move next: ServerSocket) needs { std.sys.Net, std.sys.Poll } {
+    let ServerSocket { sock, poller, port: _ } = move next
+    let old_poller = std.mem.replace(mut s.poller, move poller)
+    close_poller_quiet(mut old_poller)
+    std.sys.Net.close_quiet(std.mem.replace(mut s.sock, move sock))
 }
 
 /// Binds an mTLS QUIC v1 server on `local` (pass port `0` for an ephemeral port).
@@ -68,17 +108,9 @@ pub fn Server.bind(
     config: ServerConfig,
 ) -> Server needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
     validate_server_config(config)?
-    let sock = std.sys.bind_udp(local) catch { e => fail io_err(e) }
-    errdefer std.sys.Net.close_quiet(move sock)
-
-    std.sys.Net.set_nonblocking(sock, true) catch { e => fail io_err(e) }
-    tune_udp_socket(sock)
-    let bound_port = std.sys.Net.local_port(sock) catch { e => fail io_err(e) }
-    let bound_addr = local.with_port(bound_port)
-
-    let poller = std.sys.Poll.open() catch { e => fail io_err(e) }
-    errdefer close_poller_quiet(mut poller)
-    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { e => fail io_err(e) }
+    let ServerSocket { sock, poller, port } = ServerSocket.bind(local)?
+    errdefer { std.sys.Net.close_quiet(move sock); close_poller_quiet(mut poller) }
+    let bound_addr = local.with_port(port)
 
     let is_native = std.sys.Net.native_fd(sock) is .Some(_)
     let fast_rx = is_native && config.transport.max_udp_payload_size <= RX_BATCH_STRIDE
@@ -124,6 +156,7 @@ pub fn Server.bind(
         rx_batch_lens: move rx_batch_lens,
         rx_batch_addrs: move rx_batch_addrs,
         poll_events: Vec.with_capacity(8),
+        lost: false,
     }
 }
 
@@ -367,7 +400,8 @@ fn Server.slot_for(s: Server, conn_id: u64) -> u64 fails { Error } {
     fail Error.InvalidState { detail: "unknown server connection id ($conn_id)" }
 }
 
-/// Flushes pending outgoing packets across all active server connections.
+/// Flushes pending outgoing packets across all active server connections. One that can't
+/// be sent to is closed.
 pub fn Server.flush_all(mut s: Server) needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
     let now = std.sys.Clock.now()
     let i: u64 = 0
@@ -386,10 +420,9 @@ pub fn Server.flush_all(mut s: Server) needs { Native, std.sys.Net, std.sys.Cloc
         s.drain_peer_events(i)
         match r {
             .Ok(()) => i += 1,
-            .Err(e) => {
-                if e is .IoError { .. } { fail e }
-                s.remove_slot(i, true)
-            }
+            // A failed send concerns this peer alone, whose network may be gone. As in quic-go
+            // it costs that connection. A socket that died fails to receive too.
+            .Err(_) => s.remove_slot(i, true),
         }
     }
 }
@@ -478,8 +511,6 @@ priv fn server_ingest_packet(
                 })
                 s.id_to_slot.insert(cid, slot)
                 s.reconcile_peer_cids(slot)
-                s.drain_peer_events(slot)
-                let _ = flush_slot_best_effort(mut s, slot, rx_now)
                 s.drain_peer_events(slot)
             }
         }
