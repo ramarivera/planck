@@ -9,6 +9,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: Windows hosts stream from NVIDIA GPUs with NVENC, in HEVC (also 10-bit and 4:4:4), AV1 (also 10-bit) and H.264. A picture's first slice leaves while the rest still encodes, and a lost frame no longer costs a keyframe.
 - Blood port: Windows hosts with an AMD GPU also stream H.264 and AV1, and Linux hosts can use NVENC (not yet tried on an NVIDIA GPU).
 - Blood port: a display that changes its resolution, sleeps or disappears no longer disconnects the client.
+- Blood port: a display plugged in while the host runs is offered to the next client, and one that was unplugged no longer is.
 - Blood port: a Windows host started with `-vdd on` streams the physical display when it can't make a virtual one, and says so. Privacy mode still refuses.
 - Blood port: Windows hosts with an Intel GPU stream HEVC through oneVPL (not yet tried on an Intel GPU).
 - Blood port: Windows hosts stream PyroWave from any Direct3D 11 GPU.
@@ -24,9 +25,11 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: the main window has a smallest size, Settings shows this computer's name, each GPU is one choice beside Automatic and can be measured again on Windows, and a screen reader hears which setting a choice belongs to.
 - Blood port: on Windows the stream's own window opens sooner after a click on Connect, because the app keeps one ready while it is idle.
 - Blood port: on Windows a stream keeps playing while its window or the main window is dragged to another size, and both windows keep drawing. Until now the picture froze until the mouse button was up. On Linux with X11, sound and input no longer wait for the window either.
+- Blood port: on macOS and Linux with Wayland a stream keeps playing while its window is moved, resized or held, too. On a Mac, entering and leaving full screen no longer stops the picture for up to 0.6 seconds.
 - Blood port: the app takes 10-bit HEVC and AV1 streams on Windows.
 - Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
 - Blood port: a host takes in mouse, keyboard and gamepad input at once, also while it waits for the display or encodes a picture. On Windows that wait was about 8 ms on a still desktop.
+- Blood port: a host opens the sound beside the stream, so a sound server that is slow or doesn't answer no longer delays the picture and the mouse.
 - Blood port: the mouse and keyboard work as soon as a stream starts, not only once the host's capture and encoder are open, which took up to a second.
 - Blood port: a host opens its control port again when it stops working, raises an AMD GPU's clocks on Linux while it streams (where the user may), says which port another app is using, and logs who connects and leaves.
 - Blood port: a host says why it can't move the mouse or type, which client it turned away and why, and when its picture stops during a stream.
@@ -41,6 +44,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: Settings lists the encoder GPUs with what each measured, tells displays apart by number, size and refresh rate, can follow the primary display again, and puts the device that paired last first.
 - Blood port: a host's own video settings say what Auto follows and which values are its own, and Settings names the codec that streams now and every route Auto-tune has tuned.
 - Blood port: the pairing panel takes the code in its six cells, says by which route it reaches the host and what a different fingerprint means, and a host shows its whole fingerprint to compare.
+- Blood port: where the system asks for less motion, the stream button and messages neither slide nor fade. Dropping files says where they go, or that a transfer is still running.
 
 ## [0.2.1]
 

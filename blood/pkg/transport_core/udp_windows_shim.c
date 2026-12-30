@@ -97,15 +97,6 @@ int32_t planck_udp_waiter_wait(uint64_t raw, uint64_t wait_ns) {
     return WaitForMultipleObjects(handles_of(w, any), any, FALSE, 100) == WAIT_OBJECT_0 ? seen_readable(w) : 0;
 }
 
-/* The same for the thread of a window, which also wakes for its messages. */
-int32_t planck_udp_waiter_wait_window(uint64_t raw, uint64_t wait_ns) {
-    waiter_t *w = (waiter_t *)(uintptr_t)raw;
-    HANDLE any[3];
-    if (!w || wait_ns == 0 || !start_timer(w, wait_ns)) return 0;
-    DWORD got = MsgWaitForMultipleObjectsEx(handles_of(w, any), any, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-    return got == WAIT_OBJECT_0 ? seen_readable(w) : 0;
-}
-
 /* 1 once Windows said it can't send several datagrams in one call. */
 static volatile LONG no_trains = 0;
 
@@ -164,10 +155,6 @@ int32_t planck_udp_trains_off(void) { return 0; }
 uint64_t planck_udp_waiter_open(uint64_t fd) { (void)fd; return 0; }
 void planck_udp_waiter_wake_by(uint64_t w, uint64_t wake) { (void)w; (void)wake; }
 int32_t planck_udp_waiter_wait(uint64_t w, uint64_t wait_ns) {
-    (void)w; (void)wait_ns;
-    return 0;
-}
-int32_t planck_udp_waiter_wait_window(uint64_t w, uint64_t wait_ns) {
     (void)w; (void)wait_ns;
     return 0;
 }
