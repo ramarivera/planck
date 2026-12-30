@@ -123,6 +123,11 @@ priv fn coded_chroma(codec: planck.encode.Codec, chroma: planck.encode.Chroma, f
     if ten { .P010 } else { .Nv12 }
 }
 
+priv fn start_kbps(p: HostVideoParams) -> u32 {
+    let asked = if p.bitrate_kbps > 0u32 { p.bitrate_kbps } else { 20_000u32 }
+    std.num.clamp(asked, MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
+}
+
 priv fn even_dim(v: u32, fallback: u32) -> u32 {
     let raw = if v >= 2u32 { v } else { fallback }
     raw - (raw % 2u32)
@@ -187,28 +192,21 @@ pub fn HostVideoPipeline.open_synth(
     let eff_w = even_dim(params.width, 1920u32)
     let eff_h = even_dim(params.height, 1080u32)
     let eff_fps = if params.fps > 0u32 { params.fps } else { 60u32 }
-    let eff_kbps = std.num.clamp(
-        if params.bitrate_kbps > 0u32 { params.bitrate_kbps } else { 20_000u32 },
-        MIN_BITRATE_KBPS,
-        MAX_BITRATE_KBPS,
-    )
-    let eff_slices = if is_darwin {
-        1u32
-    } else if params.slices > 0u32 {
-        params.slices
-    } else {
-        1u32
-    }
+    let eff_kbps = start_kbps(params)
+    let eff_slices = if is_darwin { 1u32 } else { std.num.max(params.slices, 1u32) }
     let src_fmt: planck.capture.Format = if ten_bit { .P010 } else { .Nv12 }
+    let cuda = cuda_adapter(params)
     let synth_ring: Vec<std.bytes.Bytes> = if is_windows {
         []
+    } else if cuda.is_some() {
+        build_bgra_ring(eff_w, eff_h)
     } else {
         build_synth_ring(eff_w, eff_h, ten_bit)
     }
 
     let win_adapter = if is_windows { select_win_adapter(params)? } else { planck.gpu.Adapter.empty() }
     let eff_params = HostVideoParams {
-        chroma: coded_chroma(params.codec, params.chroma, win_backend(win_adapter.vendor) is .Some(.Nvenc)),
+        chroma: coded_chroma(params.codec, params.chroma, cuda.is_some() || win_backend(win_adapter.vendor) is .Some(.Nvenc)),
         hdr10: false,
         width: eff_w,
         height: eff_h,
@@ -225,6 +223,8 @@ pub fn HostVideoPipeline.open_synth(
         open_vt_encoder(params.codec, ten_bit, src_fmt, eff_w, eff_h, eff_fps, eff_kbps, true, false)?
     } else if is_windows {
         .Windows(open_win_synth_encoder(win_adapter, eff_params)?)
+    } else if cuda is .Some(a) {
+        open_cuda_encoder(a, HostEncoderConfig.new(eff_params, .Bgra8, eff_w, eff_h, eff_kbps, false))?
     } else {
         open_vaapi_encoder(
             params.codec,
@@ -300,18 +300,8 @@ pub fn HostVideoPipeline.open(
     let eff_w = even_dim(params.width, 1920u32)
     let eff_h = even_dim(params.height, 1080u32)
     let eff_fps = if params.fps > 0u32 { params.fps } else { 60u32 }
-    let eff_kbps = std.num.clamp(
-        if params.bitrate_kbps > 0u32 { params.bitrate_kbps } else { 20_000u32 },
-        MIN_BITRATE_KBPS,
-        MAX_BITRATE_KBPS,
-    )
-    let eff_slices = if is_darwin {
-        1u32
-    } else if params.slices > 0u32 {
-        params.slices
-    } else {
-        1u32
-    }
+    let eff_kbps = start_kbps(params)
+    let eff_slices = if is_darwin { 1u32 } else { std.num.max(params.slices, 1u32) }
 
     let display_id = match params.source {
         .LiveDisplay { display_id: did } => did.clone(),
@@ -401,8 +391,9 @@ pub fn HostVideoPipeline.open(
         .Some(.Linux(move ds))
     }
 
+    let cuda = cuda_adapter(params)
     let eff_params = HostVideoParams {
-        chroma: coded_chroma(params.codec, params.chroma, win_backend(win_adapter.vendor) is .Some(.Nvenc)),
+        chroma: coded_chroma(params.codec, params.chroma, cuda.is_some() || win_backend(win_adapter.vendor) is .Some(.Nvenc)),
         hdr10: if is_windows { win_pq } else { params.hdr10 },
         width: eff_w,
         height: eff_h,
@@ -415,11 +406,13 @@ pub fn HostVideoPipeline.open(
     let enc_res: Result<HostVideoEncoder, SessionError> = if is_darwin {
         try open_vt_encoder(params.codec, ten_bit, src_fmt, eff_w, eff_h, eff_fps, eff_kbps, false, params.hdr10)
     } else if is_windows {
-        let cfg = WinEncoderConfig.new(eff_params, src_fmt, eff_w, eff_h, eff_kbps, win_pq)
+        let cfg = HostEncoderConfig.new(eff_params, src_fmt, eff_w, eff_h, eff_kbps, win_pq)
         match try open_win_encoder(win_d3d, win_adapter, cfg) {
             .Ok(w) => .Ok(.Windows(move w))
             .Err(e) => .Err(move e)
         }
+    } else if cuda is .Some(a) {
+        try open_cuda_encoder(a, HostEncoderConfig.new(eff_params, src_fmt, eff_w, eff_h, eff_kbps, false))
     } else {
         try open_vaapi_encoder(
             params.codec,
@@ -601,8 +594,8 @@ pub fn HostVideoPipeline.step_and_send(
                         present = if cf.frame.presented_ns > 0u64 { cf.frame.presented_ns.to_i64() } else { acquired }
                         acquired = planck.transport_core.mono_ns().to_i64()
                         enc_start = acquired
-                        let enc_res = try host_encoder_encode_linux(
-                            mut p.encoder, mut ds, cf.dmabuf, force_key, mut p.enc_buf,
+                        let enc_res = try p.encode_linux(
+                            mut ds, mut sess, cf.dmabuf, force_key, present, mut enc_end,
                         )
                         ds.release()
                         put_back_live_source(mut p.live_source, .Linux(move ds))
@@ -655,6 +648,8 @@ pub fn HostVideoPipeline.step_and_send(
         }
     } else if p.encoder is .Windows(_) {
         p.encode_texture(mut sess, .None, force_key, present, mut enc_end)?
+    } else if p.encoder is .Nvenc(_) {
+        p.encode_cuda(mut sess, .Generated, force_key, present, mut enc_end)?
     } else {
         let empty_buf: [u8; 0] = []
         let frame_view: [u8] = if p.synth_ring.is_empty() {

@@ -1,0 +1,135 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// AMF on real D3D11 devices. The test returns early where there is no AMD GPU.
+namespace planck.encode_amf
+
+priv struct Rig {
+    dev: planck.capture_win.Device,
+    frames: Vec<planck.capture.Frame>,
+}
+
+priv fn Rig.open(
+    source: planck.capture.Format, w: u32, h: u32,
+) -> Option<Rig> needs { planck.win.Native, planck.capture_win.Native } fails { planck.capture_win.Error, planck.win.Error } {
+    if !planck.capture_win.is_windows() { return .None }
+    for a in planck.capture_win.adapters()? {
+        if a.vendor != planck.gpu.Vendor.amd() { continue }
+        let rig = Rig { dev: planck.capture_win.open_device(a.luid)?, frames: [] }
+        let ten = source is .Rgb10A2
+        let bytes = w.to_u64() * h.to_u64() * 4u64
+        let buf = std.bytes.Bytes.zeroed(bytes)
+        for i in 0u64..8u64 {
+            if ten {
+                planck.synth.rgb10a2(mut buf.slice_mut(0u64, bytes), w.to_u64(), h.to_u64(), i * 8u64)
+            } else {
+                planck.synth.bgra(mut buf.slice_mut(0u64, bytes), w.to_u64(), h.to_u64(), i * 8u64)
+            }
+            let texture = planck.win.create_texture2d_init(rig.dev.d3d, planck.win.Texture2DDesc {
+                width: w, height: h,
+                format: if ten { planck.win.DXGI_FORMAT_R10G10B10A2_UNORM } else { planck.win.DXGI_FORMAT_B8G8R8A8_UNORM },
+                usage: planck.win.D3D11_USAGE_DEFAULT,
+                bind_flags: planck.win.D3D11_BIND_RENDER_TARGET | planck.win.D3D11_BIND_SHADER_RESOURCE,
+            }, buf.view_of(), w * 4u32)?
+            rig.frames.push(planck.capture.Frame {
+                surface: texture, adapter: rig.dev.info.luid, format: source, width: w, height: h,
+                hdr: false, presented_ns: 0u64, acquired_ns: 0u64, dirty: [],
+            })
+        }
+        return .Some(move rig)
+    }
+    .None
+}
+
+priv fn Rig.close(mut r: Rig) needs { planck.win.Native } {
+    for f in r.frames { let _ = try planck.win.com_release(f.surface) }
+    r.dev.close()
+}
+
+// The types of an Annex B picture's NAL units, or of an AV1 picture's OBUs.
+priv fn unit_types(data: [u8], codec: planck.encode.Codec) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if codec is .Av1 {
+        let at = 0u64
+        while at < data.len() {
+            let hdr = data[at]
+            out.push((hdr >> 3u8) & 0xfu8)
+            at += if (hdr & 4u8) != 0u8 { 2u64 } else { 1u64 }
+            if (hdr & 2u8) == 0u8 { break }
+            let size = 0u64
+            let shift = 0u64
+            while at < data.len() {
+                let b = data[at]
+                at += 1u64
+                size += (b & 0x7fu8).to_u64() << shift
+                shift += 7u64
+                if (b & 0x80u8) == 0u8 { break }
+            }
+            at += size
+        }
+        return out
+    }
+    for i in 0u64..data.len() - 3u64 {
+        if data[i] != 0u8 || data[i + 1u64] != 0u8 || data[i + 2u64] != 1u8 { continue }
+        let hdr = data[i + 3u64]
+        out.push(if codec is .Hevc { (hdr >> 1u8) & 0x3fu8 } else { hdr & 0x1fu8 })
+    }
+    out
+}
+
+test "AMF encodes every codec its probe offers, with a client able to join at each keyframe" {
+    provide { Native, planck.win.Native, planck.capture_win.Native } {
+        for (source, codec, chroma) in [
+            (planck.capture.Format.Bgra8, planck.encode.Codec.H264, planck.encode.Chroma.Nv12),
+            (planck.capture.Format.Bgra8, planck.encode.Codec.Hevc, planck.encode.Chroma.Nv12),
+            (planck.capture.Format.Rgb10A2, planck.encode.Codec.Hevc, planck.encode.Chroma.P010),
+            (planck.capture.Format.Bgra8, planck.encode.Codec.Av1, planck.encode.Chroma.Nv12),
+            (planck.capture.Format.Rgb10A2, planck.encode.Codec.Av1, planck.encode.Chroma.P010),
+        ] {
+            let opened = Rig.open(source, 1920u32, 1080u32)?
+            let .Some(rig) = opened else { return }
+            defer rig.close()
+            let offered = false
+            for c in probe(rig.dev.d3d)? { if c.codec == codec && c.err.is_empty() { offered = true } }
+            if !offered { continue }
+            let what = "${codec.label()} ${chroma.label()}"
+            // A Radeon 780M cannot get these detailed pictures under 21 Mbps in
+            // H.264, even when it opens at 3.
+            let (first, second) = if codec is .H264 { (60_000u32, 25_000u32) } else { (30_000u32, 8_000u32) }
+            let cfg = planck.encode.Config {
+                codec, chroma, source: .Some(source), width: 1920u32, height: 1080u32, fps: 120u32,
+                bitrate_kbps: first, slices: 4i32,
+            }
+            let e = Encoder.open(rig.dev.d3d, rig.dev.info, cfg) catch {
+                x => { std.test.assert_eq("open $what", x.detail, ""); return }
+            }
+            defer e.close()
+            let out = std.bytes.Bytes.with_capacity(2u64 * 1024u64 * 1024u64)
+            let bytes = [0u64, 0u64]
+            for i in 0u64..240u64 {
+                if i == 120u64 { e.set_bitrate(second)? }
+                let m = e.encode_into(rig.frames[i % 8u64], i == 100u64, mut out)?
+                std.test.assert_eq("$what keyframe at $i", m.keyframe, i == 0u64 || i == 100u64)
+                if m.keyframe {
+                    let types = unit_types(out.view_of(), codec)
+                    let headers: Vec<u8> = match codec {
+                        .H264 => [7u8, 8u8, 5u8]
+                        .Hevc => [32u8, 33u8, 34u8]
+                        _ => [1u8]
+                    }
+                    for t in headers { std.test.assert_eq("$what header $t at $i in $types", types.contains(t), true) }
+                } else if i >= 60u64 && i != 120u64 {
+                    // Leave the start and the change itself to settle.
+                    if i < 100u64 { bytes[0u64] += m.bytes_written }
+                    if i >= 160u64 { bytes[1u64] += m.bytes_written }
+                }
+            }
+            // Forty frames, then eighty, at 120 a second.
+            let high = bytes[0u64].to_f64() * 8.0 / 1000.0 * 3.0
+            let low = bytes[1u64].to_f64() * 8.0 / 1000.0 * 1.5
+            if high > first.to_f64() * 1.25 || low > second.to_f64() * 1.4 || low * 2.0 > high {
+                std.test.fail_msg("$what: $high kbps for $first, $low for $second")
+            }
+        }
+    }
+}

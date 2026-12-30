@@ -76,7 +76,7 @@ fn route_target(b: LiveBackend, id: str, addr: std.sys.SocketAddr) -> planck.ses
     if !answers_as.is_empty() {
         for raw in [pin.last_lan_addr.clone(), pin.last_tailscale_addr.clone()] {
             let .Ok(a) = (try std.sys.SocketAddr.parse(raw)) else { continue }
-            push_candidate(mut t, answers_as, std.sys.SocketAddr.from_ip(a.ip(), planck.config.DEFAULT_DISCOVERY_PORT))
+            push_candidate(mut t, answers_as, std.sys.SocketAddr.from_ip(a.ip(), b.discovery_port))
         }
     }
     t
@@ -181,10 +181,10 @@ fn needs_network(b: LiveBackend, raw: str, id: str) -> bool {
 /// The ID a host at a typed address gives to discovery, which its other
 /// routes answer with too. Another host may hold the discovery port there,
 /// so the certificate and the control port must both be the ones dialed.
-priv fn identify(addr: std.sys.SocketAddr, fp: str, cancel: std.tasks.CancelSource) -> Option<str> needs {
+priv fn identify(addr: std.sys.SocketAddr, port: u16, fp: str, cancel: std.tasks.CancelSource) -> Option<str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
 } {
-    let at = std.sys.SocketAddr.from_ip(addr.ip(), planck.config.DEFAULT_DISCOVERY_PORT)
+    let at = std.sys.SocketAddr.from_ip(addr.ip(), port)
     let .Ok((beacon, _)) = (try planck.discovery.probe(at, 500_000_000u64, cancel)) else { return .None }
     if beacon.host_id.is_empty() || beacon.control_port != addr.port()
         || !std.text.eq_fold(beacon.cert_fingerprint, fp) { return .None }
@@ -218,12 +218,17 @@ fn check_connection(b: LiveBackend, raw: str, id: str, cancel: std.tasks.CancelS
         }
         if key.is_empty() {
             let display_name = if probed_name.is_empty() { addr.text() } else { probed_name }
+            // A device of this machine's own Tailscale user may need no PIN.
+            let peer = planck.ui_app.HostInfo { address: addr.text() }
+            describe_peer(mut peer, b.status)
             return .OpenPair(planck.ui_app.PairState {
-                host_id: identify(addr, fp_hex, cancel) ?? fp_hex.clone(),
+                host_id: identify(addr, b.discovery_port, fp_hex, cancel) ?? fp_hex.clone(),
                 host_name: display_name,
                 address: addr.text(),
                 fingerprint: fp_hex,
-                status: .WaitingPin,
+                same_tailnet_user: peer.same_tailnet_user,
+                tailnet_user: peer.tailnet_user.clone(),
+                status: if peer.same_tailnet_user { .WaitingTrust } else { .WaitingPin },
                 fingerprint_matched: false,
             })
         }
@@ -289,8 +294,17 @@ fn pair_session(
         CliError { message } => return .Err(message)
     }
     cfg.pin = pin.clone()
+    cfg.trust_tailnet = trust
     // Tailnet identity never overrides an authentication refusal from the host.
-    let stats = verify_session(target, cfg, cancel) catch { e => return .Err(e.detail) }
+    let stats = verify_session(target, cfg, cancel) catch {
+        e => return .Err(if !(e.kind is .AuthDenied || e.kind is .PinRequired) {
+            e.detail.clone()
+        } else if trust {
+            "The host does not trust this device yet. Enter its PIN instead."
+        } else {
+            "The host did not accept that PIN. Check the PIN it shows now and try again."
+        })
+    }
     .Ok(move stats)
 }
 
