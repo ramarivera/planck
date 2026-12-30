@@ -20,6 +20,7 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 - **PyroWave from Linux and macOS hosts.** Only Windows hosts stream it.
 - **The viewer** shows HDR10 only on macOS, and on X11 copies every picture through main memory.
 - **One window for streams.** "Open all host displays" shows one display and offers the rest in the stream menu, where Go opens a window for each.
+- **Holding the stream's window.** On Windows and X11 each stream runs on a thread of its own, so it goes on while its window is moved, resized or held. On X11 the window still draws the picture, so whatever keeps the window busy keeps the picture, not the sound. On macOS and Wayland the stream shares the window's thread and stands still until the window is let go.
 - **Auto-tune measures full screen without "Direct to display".** Only a normal stream takes that path on macOS, so the result holds for the slower one.
 - **Some host settings restart hosting** and drop the client, where Go applies them to the running stream.
 - **Speed on Windows.** On a Radeon 780M the host is 0.1 to 0.3 ms slower than Go at the median, end to end, and 0.4 to 0.7 ms for the slowest 1% (#118). On Linux with VA-API it is as fast or faster: [measurements](../perf/blood-port-comparison.md).

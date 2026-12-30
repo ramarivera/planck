@@ -1,0 +1,155 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+// What a host's own settings follow, what it streams now, and which of its routes are tuned.
+// Port of autoTunePanel and calKeptRow in internal/ui/calibrate.go and of inherited in overrides.go.
+namespace planck.ui_app
+
+/// Keeps what Auto-tune found on one route of a host, newest first, in place of what it had there.
+pub fn keep_calibration(mut kept: Map<str, Vec<CalibrationSummary>>, move found: CalibrationSummary) {
+    let id = found.host_id.clone()
+    let all: Vec<CalibrationSummary> = [found.clone()]
+    if kept.lookup(id) is .Some(old) {
+        for c in old { if c.route != found.route { all.push(c.clone()) } }
+    }
+    all.sort_by { a, b => b.applied_at.cmp(a.applied_at) }
+    kept.insert(move id, move all)
+}
+
+/// Every tuned route of a host, newest first.
+pub fn tuned_routes(kept: Map<str, Vec<CalibrationSummary>>, host_id: str) -> Vec<CalibrationSummary> {
+    if kept.lookup(host_id) is .Some(all) { all.clone() } else { [] }
+}
+
+/// What the route the host is reached by was tuned to, or else the newest.
+fn AppState.tuning_of(s: AppState, h: HostInfo) -> Option<CalibrationSummary> {
+    let all = tuned_routes(s.calibration_kept, h.id)
+    for c in all { if route_path_kind(c.route) == h.path { return .Some(c.clone()) } }
+    if all.is_empty() { .None } else { .Some(all[0u64].clone()) }
+}
+
+fn route_path_kind(route: str) -> PathKind {
+    match route { "lan-direct" => .LAN, "tailscale-direct" => .TailscaleDirect, "tailscale-derp" => .TailscaleRelay, _ => .Unknown }
+}
+
+/// The settings Auto-tune picked, as a person writes them.
+pub fn tuned_picks(o: planck.defaults.UserOverrides) -> Vec<str> {
+    let out: Vec<str> = []
+    if !planck.defaults.is_auto(o.codec) { out.push(codec_label(o.codec)) }
+    if !planck.defaults.is_auto(o.chroma) { out.push(chroma_label(o.chroma)) }
+    if !planck.defaults.is_auto(o.bit_depth) { out.push("${o.bit_depth}-bit") }
+    if !planck.defaults.is_auto(o.sub_frame_slices) { out.push(if o.sub_frame_slices == "1" { "1 slice" } else { "${o.sub_frame_slices} slices" }) }
+    if !planck.defaults.is_auto(o.nvenc_2engine_split) { out.push("two-engine split ${o.nvenc_2engine_split}") }
+    if !planck.defaults.is_auto(o.vsync_mode) { out.push("VSync ${o.vsync_mode}") }
+    if o.bitrate_mbps > 0 { out.push("${o.bitrate_mbps} Mbps") }
+    out
+}
+
+/// What Auto means for a host that has no value of its own: all hosts' value, if that isn't Auto too.
+fn AppState.inherited(s: AppState, knob: Knob, choices: [(str, str)]) -> Option<str> {
+    if s.override_scope.is_default() || !planck.defaults.is_auto(knob_value(s.active_overrides(), knob)) { return .None }
+    let all = s.client_settings.defaults
+    let v = knob_value(all, knob)
+    if planck.defaults.is_auto(v) { return .None }
+    let shown = v.clone()
+    for c in choices { if c.0 == v { shown = c.1.clone() } }
+    if knob is .Resolution && v == "custom" { shown = "${all.custom_width}×${all.custom_height}" }
+    .Some("Auto follows all hosts: $shown")
+}
+
+fn AppState.inherited_bitrate(s: AppState) -> Option<str> {
+    let all = s.client_settings.defaults.bitrate_mbps
+    if s.override_scope.is_default() || s.active_overrides().bitrate_mbps > 0 || all <= 0 { return .None }
+    .Some("Auto follows all hosts: $all Mbps")
+}
+
+/// Whether the stream that runs is one these settings are for.
+fn AppState.scope_streams(s: AppState) -> bool {
+    if !s.telemetry.connected { return false }
+    match s.override_scope { .Default => true, .Host { host_id, .. } => host_id == s.telemetry.host_id }
+}
+
+/// The codec in use and what encodes it, once the host's profile says.
+fn codec_now(s: AppState) -> str {
+    let tel = s.telemetry
+    if !s.scope_streams() || tel.codec.is_empty() { return "" }
+    let gpu = short_gpu(tel.encoder_gpu)
+    let by = if gpu.is_empty() { tel.encoder_api.clone() } else if tel.encoder_api.is_empty() { move gpu } else { "$gpu ${tel.encoder_api}" }
+    if by.is_empty() { "${tel.host_name} streams ${codec_label(tel.codec)} now." } else { "${tel.host_name} streams ${codec_label(tel.codec)} now, on $by." }
+}
+
+/// Why the stream that runs has no 4:4:4, or nothing.
+fn chroma_reason(s: AppState) -> str {
+    if s.scope_streams() && !s.telemetry.no_444.is_empty() { "On ${s.telemetry.host_name}: ${s.telemetry.no_444}" } else { "" }
+}
+
+/// Whether the host whose settings show has a value of its own here.
+fn AppState.has_own_value(s: AppState, id: SettingId) -> bool {
+    if s.override_scope.is_default() { return false }
+    let o = s.active_overrides()
+    let knob: Knob = match id {
+        .Bitrate => return o.bitrate_mbps > 0
+        .VirtualDisplayGpu => return !o.virtual_display_gpu.is_empty()
+        .Codec => .Codec
+        .Chroma => .Chroma
+        .BitDepth => .BitDepth
+        .Resolution => .Resolution
+        .FrameRate => .Fps
+        .Vsync => .VsyncMode
+        .Hdr => .Hdr10
+        .Slices => .SubFrameSlices
+        .NvencSplit => .Nvenc2EngineSplit
+        .DirectDisplay => .MetalDirectDisplay
+        .VirtualDisplay => .VirtualDisplay
+        .RoutePreference => .RoutePolicy
+        _ => return false
+    }
+    !planck.defaults.is_auto(knob_value(o, knob))
+}
+
+/// Says on a panel's title that the host has values of its own in it.
+fn draw_own_tag(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme, ids: Vec<SettingId>) {
+    for id in ids {
+        if s.has_own_value(id) { status_chip(mut v, t, "own", "own value for ${s.override_scope.label()}", t.accent); return }
+    }
+}
+
+fn draw_auto_tune(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme, r: RowText) {
+    let quiet = v.style(ui.Style { font: font_ui(t.text_caption, ui.FACE_REGULAR), color: .Some(t.text_2) })
+    let .Host { host_id, host_name } = s.override_scope else {
+        row_title(mut v, t, "at_title", r)
+        v.text_box("at_pick", "Choose a host under “Apply settings to” to auto-tune it. What it finds is kept per host and route.", .Fill, .Hug, quiet)
+        return
+    }
+    let routes = tuned_routes(s.calibration_kept, host_id)
+    let online = false
+    for h in s.hosts { if h.id == host_id && (h.online || h.connected) { online = true } }
+    let blocked = if s.telemetry.connected || s.telemetry.connecting { "End the stream to auto-tune." }
+        else if !online { "$host_name is offline." } else { "" }
+    let help = if !blocked.is_empty() { move blocked } else if routes.is_empty() { "$host_name is not tuned. ${r.help}." } else { "${r.help}." }
+    let row = RowText { title: "${r.title} for $host_name", help, query: r.query.clone() }
+    setting_row(mut v, t, "at_row", row, |mut v| {
+        planck_button(mut v, t, "launch_cal", if routes.is_empty() { "Auto-tune" } else { "Re-tune" }, .Secondary,
+            !online || s.telemetry.connected || s.telemetry.connecting, .OpenCalibration { host_id: host_id.clone(), host_name: host_name.clone() })
+        if !routes.is_empty() { planck_button(mut v, t, "forget", "Reset", .Ghost, false, .ForgetCalibration(host_id.clone())) }
+    })
+    for i in 0u64..routes.len() { draw_tuned_route(mut v, s, t, i, routes[i]) }
+}
+
+priv fn draw_tuned_route(mut v: ui.View<Msg>, s: AppState, t: PlanckTheme, i: u64, c: CalibrationSummary) {
+    let path = route_path_kind(c.route)
+    info_well(mut v, t, "tuned_$i", |mut v| {
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: t.space_2 }, |mut v| {
+            route_badge(mut v, t, "route", path, c.rtt_ms)
+            v.text("at", "tuned ${ago(c.at_unix, s.now_unix)}", v.style(ui.Style { font: font_mono(t.text_caption), color: .Some(t.text_2) }))
+        })
+        let parts: Vec<str> = []
+        if c.glass_ms > 0.0 { parts.push("${format_ms(c.glass_ms)} to glass") }
+        if c.rtt_ms > 0.0 { parts.push("round trip ${format_ms(c.rtt_ms)}") }
+        if c.bandwidth_mbps > 0 { parts.push("${c.bandwidth_mbps} Mbps") }
+        if c.queue_bytes > 0 { parts.push("queue ${c.queue_bytes / 1024} KB, drains ${c.drain_mbps} Mbps") }
+        if !parts.is_empty() { v.text_box("found", std.text.join(parts, " · "), .Fill, .Hug, v.style(ui.Style { font: font_mono(t.text_caption), color: .Some(t.text) })) }
+        if !c.picks.is_empty() {
+            v.text_box("picks", "Picks ${std.text.join(c.picks, ", ")}", .Fill, .Hug, v.style(ui.Style { font: font_ui(t.text_caption, ui.FACE_REGULAR), color: .Some(t.text_2) }))
+        }
+        for n in 0u64..c.warnings.len() { warning_banner(mut v, t, "warning_$n", c.warnings[n]) }
+    })
+}
