@@ -17,7 +17,7 @@ static struct {
     struct zwp_relative_pointer_manager_v1 *manager;
     struct zwp_locked_pointer_v1 *lock;
     struct zwp_relative_pointer_v1 *relative;
-    bool active, lost;
+    bool active;
 } grab;
 
 static void pointer_global(void *data, struct wl_registry *registry, uint32_t name,
@@ -37,8 +37,8 @@ static void pointer_locked(void *data, struct zwp_locked_pointer_v1 *lock) {
 }
 static void pointer_unlocked(void *data, struct zwp_locked_pointer_v1 *lock) {
     (void)data; (void)lock;
+    // A persistent lock takes hold again on the next pointer enter.
     grab.active = false;
-    grab.lost = true;
 }
 static void pointer_delta(void *data, struct zwp_relative_pointer_v1 *p,
                           uint32_t hi, uint32_t lo, wl_fixed_t dx, wl_fixed_t dy,
@@ -90,11 +90,11 @@ static bool lock_wayland(LinuxShell *s) {
     if (!grab.manager) return false;
     grab.relative = zwp_relative_pointer_manager_v1_get_relative_pointer(grab.manager, s->wl_ptr);
     grab.lock = zwp_pointer_constraints_v1_lock_pointer(grab.constraints, s->wl_surf,
-        s->wl_ptr, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+        s->wl_ptr, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
     if (!grab.relative || !grab.lock) return false;
     zwp_relative_pointer_v1_add_listener(grab.relative, &motion, NULL);
     zwp_locked_pointer_v1_add_listener(grab.lock, &locked, NULL);
-    return wl_display_roundtrip(s->wl_dpy) >= 0 && grab.active;
+    return wl_display_roundtrip(s->wl_dpy) >= 0;
 }
 
 static bool select_motion(LinuxShell *s, uint32_t bits) {
@@ -136,15 +136,29 @@ static bool lock_x11(LinuxShell *s) {
         xcb_input_xi_query_version(s->xcb, 2, 1), NULL);
     if (!v) return false;
     free(v);
+    xcb_query_pointer_reply_t *at = xcb_query_pointer_reply(s->xcb, xcb_query_pointer(s->xcb, s->xwin), NULL);
+    xcb_get_geometry_reply_t *size = xcb_get_geometry_reply(s->xcb, xcb_get_geometry(s->xcb, s->xwin), NULL);
+    if (!at || !size) { free(at); free(size); return false; }
+    int16_t x = (int16_t)fmax(0, fmin(at->win_x, size->width - 1));
+    int16_t y = (int16_t)fmax(0, fmin(at->win_y, size->height - 1));
+    free(at);
+    free(size);
+    // One pixel keeps the cursor still while the raw motion goes on.
+    grab.bounds = xcb_generate_id(s->xcb);
+    bool made = cursor_request(s->xcb, xcb_create_window_checked(s->xcb, 0, grab.bounds, s->xwin,
+        x, y, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_ONLY, XCB_COPY_FROM_PARENT, 0, NULL));
+    if (!made) { grab.bounds = 0; return false; }
+    xcb_map_window(s->xcb, grab.bounds);
     xcb_cursor_t blank = invisible_x11_cursor(s);
     if (!blank) return false;
     xcb_grab_pointer_reply_t *reply = xcb_grab_pointer_reply(s->xcb,
         xcb_grab_pointer(s->xcb, 0, s->xwin, XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE,
-                         XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, s->xwin, blank, XCB_CURRENT_TIME), NULL);
+                         XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, grab.bounds, blank, XCB_CURRENT_TIME), NULL);
     xcb_free_cursor(s->xcb, blank);
     bool ok = reply && reply->status == XCB_GRAB_STATUS_SUCCESS;
     free(reply);
     if (!ok) return false;
+    grab.active = true;
     grab.opcode = ext->major_opcode;
     return select_motion(s, XCB_INPUT_XI_EVENT_MASK_RAW_MOTION);
 }
@@ -185,6 +199,8 @@ static void release_native_pointer(void) {
 int32_t planck_gui_confine(uint64_t host, int32_t enable, double vw, double vh,
                            double x, double y, double w, double h) {
     BORROW_SHELL(s, host);
+    // A relative hold is planck_gui_pointer's to end.
+    if (!enable && grab.owner && !grab.picture.width) return 0;
     if (!enable || !s || s->dead || !s->focused || !(vw > 0 && vh > 0 && w > 0 && h > 0))
         goto fail;
     // XCB uses physical pixels, Wayland uses surface coordinates.
@@ -209,10 +225,13 @@ fail:
 
 int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy) {
     BORROW_SHELL(s, host);
-    if (!s || !enable || !s->focused || grab.lost) {
+    if (!enable && grab.picture.width) return 0;
+    if (!s || !enable || s->dead || !s->focused) {
         release_native_pointer();
         return 0;
     }
+    if (grab.owner && (grab.owner != s || grab.picture.width || (grab.pointer && grab.pointer != s->wl_ptr)))
+        release_native_pointer();
     if (!grab.owner) {
         grab.owner = s;
         if (!(s->xcb ? lock_x11(s) : s->wl_dpy && lock_wayland(s))) {
@@ -222,9 +241,36 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
     }
     // Wayland pointer constraints suppress motion but leave the cursor image
     // up to the client. A new enter serial also needs a fresh hide request.
-    if (grab.lock) planck_wayland_cursor(s, 1, 0, 0, 0, 0, 0, NULL, 0);
+    if (grab.lock && grab.active) planck_wayland_cursor(s, 1, 0, 0, 0, 0, 0, NULL, 0);
     *dx = grab.x; *dy = grab.y;
     grab.x = grab.y = 0;
+    return grab.active ? 1 : 2;
+}
+
+int32_t planck_gui_pointer_place(uint64_t host, double vw, double vh, double x, double y) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !(x >= 0 && y >= 0 && x <= vw && y <= vh)) return 0;
+    if (s->wl_dpy) {
+        // Only a hint, which the compositor follows as the lock goes, if at all.
+        if (!grab.lock || grab.owner != s) return 0;
+        double scale = ui_scale_of(s);
+        zwp_locked_pointer_v1_set_cursor_position_hint(grab.lock,
+            wl_fixed_from_double(x * scale), wl_fixed_from_double(y * scale));
+        wl_surface_commit(s->wl_surf);
+        wl_display_flush(s->wl_dpy);
+        return 1;
+    }
+    if (!s->xcb || !s->xwin || !s->focused) return 0;
+    double scale = effective_scale(s);
+    // The picture's far edge is one past its last pixel.
+    int16_t px = (int16_t)fmin(fmax(0, ceil(vw * scale) - 1), floor(x * scale));
+    int16_t py = (int16_t)fmin(fmax(0, ceil(vh * scale) - 1), floor(y * scale));
+    if (grab.owner == s && grab.opcode) {
+        const uint32_t to[] = {(uint32_t)(int32_t)px, (uint32_t)(int32_t)py};
+        xcb_configure_window(s->xcb, grab.bounds, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, to);
+    }
+    xcb_warp_pointer(s->xcb, XCB_NONE, s->xwin, 0, 0, 0, 0, px, py);
+    xcb_flush(s->xcb);
     return 1;
 }
 

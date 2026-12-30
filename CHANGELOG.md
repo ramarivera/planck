@@ -13,6 +13,11 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: Windows hosts stream PyroWave from any Direct3D 11 GPU.
 - Blood port: Windows hosts and viewers no longer handle most pictures up to 14 ms late, and a host's stats line no longer holds up a picture every two seconds.
 - Blood port: Windows hosts stream every change of the display, as the Go build does, and no longer slow the desktop down by copying each picture.
+- Blood port: Enter works in Quick Connect, when renaming a host and in the PIN field, and every settings page opens at its top.
+- Blood port: a computer can stop answering LAN discovery while it hosts (Settings, Network), metrics can start compact or full, and shortcuts on a Mac show as ⌃⌥O.
+- Blood port: the Audio page says where a client's microphone plays on this computer, and the General page where the input trace is written.
+- Blood port: in full screen, a game that hides the cursor without capturing the mouse turns its camera without stopping at the screen's edge. Locking the mouse on a desktop keeps the cursor visible and on the picture. Coming back to the stream waits for a click before it locks the mouse again.
+- Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
 - Blood port: a host takes in mouse, keyboard and gamepad input at once, also while it waits for the display or encodes a picture. On Windows that wait was about 8 ms on a still desktop.
 - Blood port: a host opens its control port again when it stops working, raises an AMD GPU's clocks on Linux while it streams (where the user may), says which port another app is using, and logs who connects and leaves.
 - Blood port: the headless client's report has the same lines as the Go build's, and the round trip no longer starts out seconds too high.
