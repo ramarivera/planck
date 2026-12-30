@@ -13,12 +13,12 @@
 #include <wayland-server.h>
 
 enum { NV12 = 0x3231564e, XRGB = FOURCC_XRGB };
-static const uint64_t TILED = 0x0200000018601b04;
+static const uint64_t TILED = 0x0200000018601b04, UNSAID = 0x00ffffffffffffff; // DRM_FORMAT_MOD_INVALID
 
 static struct wl_display *server;
 static struct wl_client *peer;
 static atomic_bool stop, refuse;
-static bool colours_offered = true, dmabuf_offered = true, shm_yuv = true;
+static bool colours_offered = true, dmabuf_offered = true, shm_yuv = true, unsaid = false;
 
 // What the compositor saw. Read only between fences.
 static struct {
@@ -136,7 +136,7 @@ static const fn presentation_impl[] = {(fn)gone, (fn)ask_feedback};
 
 static void params_add(struct wl_client *c, struct wl_resource *r, int32_t fd, uint32_t i, uint32_t o, uint32_t p, uint32_t hi, uint32_t lo) {
     (void)c; (void)r; (void)o;
-    assert(fcntl(fd, F_GETFD) >= 0 && p == 2048 && ((uint64_t)hi << 32 | lo) == TILED);
+    assert(fcntl(fd, F_GETFD) >= 0 && p == 2048 && (((uint64_t)hi << 32 | lo) == TILED || ((uint64_t)hi << 32 | lo) == UNSAID));
     assert((int)i == seen.planes);
     seen.planes++;
     close(fd);
@@ -189,6 +189,7 @@ static void bind_global(struct wl_client *c, void *data, uint32_t version, uint3
     if (i == &wv_dmabuf) {
         wl_resource_post_event(r, 1, (uint32_t)NV12, (uint32_t)(TILED >> 32), (uint32_t)TILED);
         wl_resource_post_event(r, 1, (uint32_t)XRGB, (uint32_t)(TILED >> 32), (uint32_t)TILED);
+        if (unsaid) wl_resource_post_event(r, 1, (uint32_t)NV12, (uint32_t)(UNSAID >> 32), (uint32_t)UNSAID);
     }
     if (i == &wv_colours) {
         wl_resource_post_event(r, 1, (uint32_t)COEFFICIENTS_BT709, (uint32_t)RANGE_LIMITED);
@@ -345,6 +346,31 @@ static void test_pictures(void) {
     end(&f);
 }
 
+// A driver that does not name its layout is still a GPU's, not memory.
+static void test_unsaid(void) {
+    Fixture f;
+    uint8_t why[128] = {0};
+    start(&f);
+    uint64_t v = planck_wayvideo_open((uint64_t)(uintptr_t)&f.window, why, sizeof why);
+    assert(v && !planck_wayvideo_takes(v, NV12, UNSAID) && planck_wayvideo_takes(v, NV12, IN_MEMORY));
+    planck_wayvideo_close(v);
+    end(&f);
+    unsaid = true;
+    start(&f);
+    v = planck_wayvideo_open((uint64_t)(uintptr_t)&f.window, why, sizeof why);
+    assert(v && planck_wayvideo_takes(v, NV12, UNSAID));
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    const int32_t fds[4] = {fd, fd, -1, -1};
+    const uint32_t offsets[4] = {0, 2048 * 180}, pitches[4] = {2048, 2048};
+    assert(planck_wayvideo_present(v, NV12, UNSAID, 320, 180, 2, fds, 4, offsets, 4, pitches, 4, 5, 0) == 0);
+    fence(&f);
+    assert(seen.planes == 2 && seen.buffers == 1 && seen.memory.width == 0);
+    close(fd);
+    planck_wayvideo_close(v);
+    end(&f);
+    unsaid = false;
+}
+
 // A decoder that leaves its pictures in memory shares that memory.
 static void test_memory(void) {
     Fixture f;
@@ -403,6 +429,7 @@ static void test_fallbacks(void) {
 int main(void) {
     alarm(20);
     test_pictures();
+    test_unsaid();
     test_memory();
     test_fallbacks();
     puts("ok: wayland video");
