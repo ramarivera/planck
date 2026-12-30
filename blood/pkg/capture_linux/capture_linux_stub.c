@@ -174,6 +174,10 @@ uint8_t *planck_portal_answer(
 
 void planck_portal_drop(void) {}
 void planck_portal_ask_anew(void) {}
+uint8_t *planck_portal_outputs_open(void) { return NULL; }
+int32_t planck_portal_outputs_lost(uint8_t *o) { (void)o; return 0; }
+void planck_portal_outputs_alive(uint8_t *o) { (void)o; }
+void planck_portal_outputs_close(uint8_t *o) { (void)o; }
 int32_t planck_portal_screencast_ended(uint8_t *sess, uint32_t wait_ms) { (void)sess; (void)wait_ms; return 0; }
 
 int32_t planck_pw_available(uint8_t *ver_out, size_t ver_cap, size_t *ver_len_out) {
