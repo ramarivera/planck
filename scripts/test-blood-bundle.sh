@@ -36,7 +36,7 @@ echo "$smoke"
 port=$((42000 + RANDOM % 8000))
 pin=$(printf '%06d' $((RANDOM * 32768 % 1000000 + RANDOM % 30)))
 "$bin/planck-host" -synth -width 1280 -height 720 -fps 60 -codec "$codec" -listen "127.0.0.1:$port" \
-  -media-port $((port + 1)) -discovery-port 0 -no-audio -no-input -no-telemetry -pin "$pin" \
+  -media-port $((port + 1)) -discovery-port 0 -no-audio -no-input -no-telemetry -clipboard off -pin "$pin" \
   -config "$work/host" > "$work/host.log" 2>&1 &
 host=$!
 for _ in $(seq 1 100); do

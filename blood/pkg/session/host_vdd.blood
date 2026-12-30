@@ -8,8 +8,6 @@ struct WantedDisplay {
     spec: planck.vdd.DisplaySpec,
     /// Hide the other displays, for privacy mode.
     isolate: bool,
-    /// Nobody asked for a virtual display, so the primary one may take its place.
-    automatic: bool,
 }
 
 /// Names no display. Input for a virtual display that is not made yet goes nowhere, and not
@@ -118,29 +116,27 @@ priv fn SessionDisplay.create(
     }
 }
 
-// A missing virtual driver must never make privacy mode expose the desktop.
-// For automatic mode, only consider the advertised primary on the same GPU.
-fn fallback_output(
-    cfg: HostConfig, caps: planck.defaults.HostCapabilities, params: HostVideoParams, automatic: bool,
-) -> Option<str> {
-    if !automatic || cfg.privacy_mode || cfg.synth || params.source is .Synth || caps.os != "windows"
-        || !planck.defaults.is_auto(cfg.policy.virtual_display) || !planck.defaults.is_auto(caps.forced.virtual_display)
-        || !planck.defaults.is_auto(cfg.policy.display) || !planck.defaults.is_auto(caps.forced.display)
-        || params.encoder_luid == 0u64 || !cfg.display.is_empty() || !caps.pinned_display.is_empty() {
-        return .None
+/// The display that takes a virtual one's place when that can't be made, as in Go also when one was
+/// asked for: the one the host pins, or else the primary. Privacy mode shows no display instead.
+fn fallback_output(cfg: HostConfig, caps: planck.defaults.HostCapabilities, params: HostVideoParams) -> Option<planck.defaults.HostDisplay> {
+    if cfg.privacy_mode || cfg.synth || params.source is .Synth || caps.os != "windows" { return .None }
+    let ids: Vec<str> = [caps.pinned_display.clone(), cfg.display.clone(), caps.forced.display.clone(), cfg.policy.display.clone()]
+    let pinned = ""
+    for i in 0u64..ids.len() {
+        if pinned.is_empty() && !planck.defaults.is_auto(ids[i]) { pinned = ids[i].clone() }
     }
-    let id: Option<str> = .None
+    let found: Option<planck.defaults.HostDisplay> = .None
     for d in caps.displays {
-        if !d.primary { continue }
-        if id.is_some() || d.adapter != params.encoder_luid || d.id.is_empty() { return .None }
-        id = .Some(d.id.clone())
+        if d.id.is_empty() || !(if pinned.is_empty() { d.primary } else { d.id == pinned }) { continue }
+        if found.is_some() { return .None }
+        found = .Some(d.clone())
     }
-    move id
+    move found
 }
 
 fn SessionDisplay.open_video(
     mut display: SessionDisplay, cfg: HostConfig, caps: planck.defaults.HostCapabilities,
-    params: HostVideoParams, scale: f64, automatic: bool, trace: str, mut active: Option<planck.defaults.ResolvedProfile>,
+    params: HostVideoParams, scale: f64, trace: str, mut active: Option<planck.defaults.ResolvedProfile>,
     mut sess: planck.transport.Session,
 ) -> HostVideoPipeline needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll,
@@ -159,7 +155,7 @@ fn SessionDisplay.open_video(
     let spec = virtual_spec(params, sess.peer_fingerprint, scale, cfg.vdd_primary)?
     let _ = select_win_adapter(params)?
     // The picture thread makes it. That takes a while, and the session goes on meanwhile.
-    display.wanted = .Some(WantedDisplay { spec, isolate: cfg.privacy_mode, automatic })
+    display.wanted = .Some(WantedDisplay { spec, isolate: cfg.privacy_mode })
     HostVideoPipeline.unopened(params, trace)
 }
 
@@ -186,23 +182,37 @@ fn SessionDisplay.make(mut display: SessionDisplay, want: WantedDisplay) -> Chan
     .Changed
 }
 
-/// The plan for the primary display when there is no virtual one, where that is allowed.
+/// The plan for a physical display when there is no virtual one, where that is allowed.
 /// The client must stop offering sizes for a virtual display.
 fn SessionDisplay.fall_back(
-    display: SessionDisplay, want: WantedDisplay, why: str, cfg: HostConfig, caps: planck.defaults.HostCapabilities,
+    display: SessionDisplay, why: str, cfg: HostConfig, caps: planck.defaults.HostCapabilities,
     video: HostVideoPipeline, active: Option<planck.defaults.ResolvedProfile>, sess: planck.transport.Session,
-) -> StreamChange needs { std.sys.Env } fails { SessionError } {
-    let .Some(id) = fallback_output(cfg, caps, video.params, want.automatic) else { fail err(.Capture, why) }
+) -> StreamChange needs { std.sys.Env, SessionObserver } fails { SessionError } {
+    let .Some(output) = fallback_output(cfg, caps, video.params) else { fail err(.Capture, why) }
     let .Some(current) = active else { fail err(.Capture, why) }
-    let p = display_profile(cfg, caps, id, video.params, sess, current, .None)?
-    p.warnings.push("Virtual display unavailable. Streaming the primary output instead.")
+    let (cfg, caps) = without_virtual(cfg, caps)
+    // Nothing is open yet, so the display may sit on another GPU than the virtual one would have.
+    let live = HostVideoParams { encoder_luid: output.adapter, ..video.params.clone() }
+    let p = display_profile(cfg, caps, output.id, live, sess, current, .None) catch { e => fail err(.Capture, "$why. ${output.id} can't take its place: ${e.detail}") }
+    p.warnings.push("Virtual display unavailable. Streaming a physical one instead.")
     let json = std.bytes.of_str(std.json.encode(p))
     let wire = planck.transport.session_config_from_profile(p, sess.config)
     if json.len() > planck.wire.MAX_CAPS_JSON || wire.codec != sess.config.codec {
         fail err(.Capture, "incompatible physical display fallback")
     }
     let params = resolve_video_params(cfg, wire, .Some(p.clone()), false).framed_for(sess)
+    SessionObserver.on_problem("virtual display: $why; capturing the physical display")
     StreamChange { profile: move p, wire, json: move json, params, resize: false, epoch: true, must: true }
+}
+
+/// The same host with no virtual display to offer or to insist on.
+fn without_virtual(cfg: HostConfig, caps: planck.defaults.HostCapabilities) -> (HostConfig, planck.defaults.HostCapabilities) {
+    let c = cfg.clone()
+    c.policy.virtual_display = ""
+    let h = caps.clone()
+    h.forced.virtual_display = ""
+    h.vdd = planck.defaults.VDDCap {}
+    (move c, move h)
 }
 
 /// `params` for the display made for the client.
