@@ -11,5 +11,8 @@ $env:_LINK_ = "crypt32.lib advapi32.lib user32.lib $env:_LINK_"
 blood pkg fetch
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $targets = Get-ChildItem blood\pkg, blood\cmd -Directory | ForEach-Object { "blood/$($_.Parent.Name)/$($_.Name)" }
-blood test --release @targets
+# This one case compares four formats against the CPU decoder on every GPU.
+# A dual-GPU laptop can exceed the runner's 30 s default.
+$comparison = 'planck.pyrowave_d3d11.every GPU decodes what the reference decoder does, lost chunks included'
+blood test --release @targets "--timeout=${comparison}=120"
 exit $LASTEXITCODE

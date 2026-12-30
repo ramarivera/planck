@@ -58,7 +58,7 @@ The release files contain no drivers. These are separate, optional, and experime
 
 ## Build from source
 
-Put [Blood](https://github.com/anomalyco/blood) 0.0.22 on your PATH. The first build fetches the locked packages and builds the pinned native libraries. Use Git, GNU Make and the native tools for your platform. On Windows you can also run the PowerShell scripts directly.
+Put [Blood](https://github.com/anomalyco/blood) 0.0.22 on your PATH. The first build fetches the locked packages and builds the pinned native libraries. Use Git, the native tools below and GNU Make. Make is optional on Windows.
 
 | Platform | Tools | `make build` output under `dist/blood/` |
 |---|---|---|
@@ -71,7 +71,7 @@ make build
 make test
 ```
 
-`make test` runs the Blood tests on the current platform. On Windows without Make, run the following in PowerShell.
+With mise, use `mise run build` and `mise run test`. On Windows these tasks call PowerShell directly. To run them without mise or Make, use the following commands.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bundle-blood-windows.ps1
@@ -96,6 +96,8 @@ One command builds Planck from your checkout and installs it:
 make install              # macOS: /Applications/Planck.app, then launches it
 make install-no-launch    # same, without launching
 ```
+
+`mise run install` installs the Blood build without launching it.
 
 On Linux, `make install` uses `~/.local`. To install elsewhere, run `make install PREFIX=/path/to/planck`. Blood and Go use the same installed names, so installing one over the other replaces it.
 
