@@ -8,6 +8,13 @@
 #include <string.h>
 #include "window_keys.h"
 
+// The GUI thread sleeps until something comes. A hook on another thread wakes it.
+#ifdef SYS_WAKES
+static void sys_wake(void);
+#else
+static inline void sys_wake(void) {}
+#endif
+
 // A chord's modifiers, whichever side holds them.
 enum { SYS_CTRL = 1, SYS_ALT = 2, SYS_SHIFT = 4, SYS_META = 8 };
 
@@ -83,7 +90,7 @@ static inline bool sys_taken(uint8_t usage) {
 // go by that, the host by the key's place. chord is the Ctrl, Alt and Shift the
 // OS holds.
 static inline bool sys_edge(uint8_t usage, uint8_t layout, bool down, unsigned chord, bool alt_gr) {
-    bool take = false;
+    bool take = false, told = false;
     EDGE_LOCK();
     if (!sys.on || !usage) goto out;
     if (!sys.hung && edge_time_ns() - sys.alive_ns > SYS_HANG_NS) {
@@ -108,6 +115,7 @@ static inline bool sys_edge(uint8_t usage, uint8_t layout, bool down, unsigned c
             if (!((sys.hosting[i][usage] | sys.hosting[i][layout]) & (1u << chord))) continue;
             sys.kept[usage] = KEY_HOTKEY;
             push_edge(EDGE_SYSTEM | EDGE_HOTKEY | i, 0, 0);
+            told = true;
             take = true;
             goto out;
         }
@@ -123,9 +131,11 @@ static inline bool sys_edge(uint8_t usage, uint8_t layout, bool down, unsigned c
     }
     sys.held[usage] = down;
     push_edge(EDGE_SYSTEM | usage | (down ? 0u : EDGE_UP), 0, 0);
+    told = true;
     take = sys_taken(usage);
 out:
     EDGE_UNLOCK();
+    if (told) sys_wake();
     return take;
 }
 

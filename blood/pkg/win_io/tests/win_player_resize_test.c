@@ -1,6 +1,8 @@
 /* Copyright 2026 Planck Contributors. Licensed under Apache-2.0. */
-/* Windows SDK test. Link user32 and d3d11. Exercise the real HWND messages,
- * GPU copy and video processor with an offscreen swap-chain substitute. */
+/* Windows SDK test. Link user32 and d3d11. Exercise a real HWND, GPU copy and
+ * video processor with an offscreen swap-chain substitute. The player lives on
+ * a thread of its own, as a stream does, while the window's thread waits here
+ * and handles no message, as while the user holds the window. */
 #include <assert.h>
 #include "../win_player_shim.c"
 
@@ -54,8 +56,6 @@ static HRESULT WINAPI present(IDXGISwapChain *sc, UINT sync, UINT flags) {
     (void)sc;
     assert(!sync && !flags);
     ++presents;
-    /* A nested size notification must not recurse or present twice. */
-    SendMessageW(window, WM_SIZE, SIZE_RESTORED, 0);
     return S_OK;
 }
 
@@ -69,6 +69,47 @@ static ULONG WINAPI release_chain(IDXGISwapChain *sc) {
 static void set_size(int w, int h) {
     assert(SetWindowPos(window, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
     assert(!IsWindowVisible(window));
+}
+
+/* Runs one step on the player's thread, which must never need this one. */
+static HANDLE go, done;
+static void (*step)(void);
+static DWORD WINAPI player_thread(LPVOID unused) {
+    (void)unused;
+    while (WaitForSingleObject(go, INFINITE) == WAIT_OBJECT_0 && step) {
+        step();
+        SetEvent(done);
+    }
+    return 0;
+}
+static void on_player_thread(void (*what)(void)) {
+    step = what;
+    SetEvent(go);
+    assert(WaitForSingleObject(done, 10000) == WAIT_OBJECT_0);
+}
+
+static win_player_ctx *p;
+static ID3D11Texture2D *src;
+static uint32_t pixels[320 * 192];
+static int32_t rc;
+static void paint(uint32_t colour) {
+    for (size_t j = 0; j < 320 * 192; ++j) pixels[j] = colour;
+    ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)src, 1, NULL, pixels, 320 * 4, 0);
+}
+static void show_tracked(void) {
+    paint(0xffff0000);
+    rc = planck_winio_player_present_tracked(p, (uintptr_t)src, 1, 320, 180, 0, 0, 71, NULL, NULL, 0);
+    paint(0xff0000ff);
+}
+static void show(void) { rc = planck_winio_player_present_slice(p, (uintptr_t)src, 1, 320, 180, 0, 0, NULL, NULL, 0); }
+static void follow(void) { rc = planck_winio_player_resize(p, 0, 0, NULL, NULL, 0); }
+/* The real thing: a composition layer on another thread's window. */
+static void open_and_close(void) {
+    planck_winio_player_info_t info;
+    void *real = planck_winio_player_open_video((uintptr_t)window, (uintptr_t)device, &info);
+    assert(real && info.width == 320 && info.height == 180);
+    planck_winio_player_close(real);
+    assert(!planck_winio_player_open_video((uintptr_t)GetDesktopWindow(), (uintptr_t)device, &info));
 }
 
 /* Read only the test's own output. The player never maps a texture. */
@@ -108,46 +149,61 @@ int main(void) {
     methods.GetLastPresentCount = count;
     methods.Release = release_chain;
     IDXGISwapChain chain = {&methods};
-    win_player_ctx *p = calloc(1, sizeof(*p));
+    go = CreateEventW(NULL, FALSE, FALSE, NULL);
+    done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE thread = CreateThread(NULL, 0, player_thread, NULL, 0, NULL);
+    assert(go && done && thread);
+    on_player_thread(open_and_close);
+
+    p = calloc(1, sizeof(*p));
     p->hwnd = window;
     p->device = (com_obj *)device;
     p->context = (com_obj *)context;
     p->swapchain = (com_obj *)&chain;
     p->follows_window = TRUE;
-    assert(follow_window(p));
     read_client_wh(window, &p->width, &p->height);
     output = texture(p->width, p->height, 1);
-    ID3D11Texture2D *src = texture(320, 192, 2);
-    static uint32_t pixels[320 * 192];
-    for (size_t j = 0; j < 320 * 192; ++j) pixels[j] = 0xffff0000;
-    ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)src, 1, NULL, pixels, 320 * 4, 0);
+    src = texture(320, 192, 2);
     p->feedback.last_qpc = 123;
-    assert(!planck_winio_player_present_tracked(p, (uintptr_t)src, 1, 320, 180, 0, 0,
-                                                71, NULL, NULL, 0));
-    assert(presents == 1 && p->feedback.len == 1 && p->feedback.pending[0].id == 71);
-    for (size_t j = 0; j < 320 * 192; ++j) pixels[j] = 0xff0000ff;
-    ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)src, 1, NULL, pixels, 320 * 4, 0);
+    on_player_thread(show_tracked);
+    assert(!rc && presents == 1 && p->feedback.len == 1 && p->feedback.pending[0].id == 71);
+    /* Nothing changed, so nothing is drawn. */
+    on_player_thread(follow);
+    assert(!rc && presents == 1 && !resizes && p->feedback.len == 1);
+    /* The held picture takes the new size, not what the decoder drew over it since. */
     set_size(400, 400);
+    on_player_thread(follow);
     check_picture(400, 400, 200, 30, 2);
-    assert(presents == 2 && resizes == 1 && !p->feedback.len && p->feedback.last_qpc == 123);
-    SendMessageW(window, WM_EXITSIZEMOVE, 0, 0);
-    SendMessageW(window, WM_SIZE, SIZE_MINIMIZED, 0);
+    assert(!rc && presents == 2 && resizes == 1 && !p->feedback.len && p->feedback.last_qpc == 123);
+    on_player_thread(follow);
     assert(presents == 2 && resizes == 1);
-    SendMessageW(window, WM_SIZE, SIZE_RESTORED, 0);
-    assert(presents == 3 && resizes == 1 && !p->feedback.len);
+    /* Back from being minimized, at the same size. */
+    p->dirty = TRUE;
+    on_player_thread(follow);
+    assert(!rc && presents == 3 && resizes == 1 && !p->feedback.len);
     check_picture(400, 400, 200, 30, 2);
-    assert(!planck_winio_player_present_slice(p, (uintptr_t)src, 1, 320, 180, 0, 0, NULL, NULL, 0));
+    /* A new picture brings the new size along. */
+    set_size(300, 300);
+    on_player_thread(show);
+    assert(!rc && presents == 4 && resizes == 2);
+    check_picture(300, 300, 150, 30, 0);
     ID3D11Texture2D_Release(src);
     fail_resize = TRUE;
     set_size(640, 180);
-    assert(p->dirty && presents == 4 && p->width == 400 && p->height == 400);
+    on_player_thread(follow);
+    assert(rc && p->dirty && presents == 4 && p->width == 300 && p->height == 300);
     fail_resize = FALSE;
-    SendMessageW(window, WM_EXITSIZEMOVE, 0, 0);
+    on_player_thread(follow);
     check_picture(640, 180, 80, 90, 0);
-    assert(presents == 5 && resizes == 3 && !p->feedback.len);
+    assert(!rc && presents == 5 && resizes == 4 && !p->feedback.len);
     assert(DestroyWindow(window));
-    assert(!p->hooked && !p->hwnd);
+    on_player_thread(follow);
+    assert(rc == PLANCK_WIN_ERR_INVALID && presents == 5);
+    step = NULL;
+    SetEvent(go);
+    assert(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
     planck_winio_player_close(p);
     assert(!output);
+    puts("ok");
     return 0;
 }
