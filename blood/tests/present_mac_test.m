@@ -246,7 +246,7 @@ static void test_two_threads(void) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, .05, false);
         CHECK(!ui.layer.hidden && planck_darwin_window_direct_size(handle, &w, &h) == 0);
         t = land(6);
-        CHECK(t.texture.width == 400 && is(t, 30, 20, 0, 0, 0));
+        CHECK(t.texture.width == 400 && is(t, 30, 20, 255, 0, 0) && is(t, 10, 20, 0, 0, 0));
 
         // Closed while direct, and another stream opens before the window's thread comes round.
         CHECK(planck_darwin_window_set_direct(handle, 1) == PLANCK_DARWIN_OK);
