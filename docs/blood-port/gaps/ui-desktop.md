@@ -19,7 +19,7 @@ Tracked toolkit, host-ABI, and workspace gaps encountered while porting Planck's
 | Full system-key interception (`Alt+Tab`, `Cmd+Tab`, Win/Super key) | **Gap (macOS Carbon `CAP_HOTKEYS` registers individual chords only; no full grab/passthrough)** | `pkg/ui/mac/shell_mac.m:4`, `pkg/ui/linux/AGENTS.md` | `WindowBridgeCaps.system_key_capture` + host-side key-hook bridge |
 | Linux `ui.desktop` (file dialogs, open URL, notifications, file/PNG clipboard) | **Gap (Linux compiles `desktop_stub.c`, returning `BLOOD_DESKTOP_ERR_UNSUPPORTED`)** | `pkg/ui/desktop/package.blood:22-24`, `pkg/ui/desktop/desktop_stub.c:11-118` | Abstracted behind `UiBackend` (`copy_text`, clipboard, diagnostics) |
 | Linux GPU host build deps & Wayland IME / modifier remapping | **Environment & host gap (`wgpu-native` v29 in `/usr/local`, no `text-input-v3`, `Ctrl`->`Cmd` bit 0)** | `pkg/ui/package.blood:27-44`, `pkg/ui/linux/AGENTS.md` | Headless tests run with zero GPU/display libs; live desktop build notes below |
-| Per-canvas vector primitive budget (`CTX_STROKES = 256`, `CTX_TRIS = 128`) | **Hard limit** (overflow drops primitives and flags `LayoutRule.CanvasOverflow`) | `pkg/ui/canvas.blood` | Telemetry charts downsample to `<= 96` points before drawing |
+| Per-canvas vector primitive budget (`CTX_STROKES = 256`, `CTX_TRIS = 128`) | **Hard limit** (overflow drops primitives and flags `LayoutRule.CanvasOverflow`) | `pkg/ui/canvas.blood` | `area_chart` draws at most 64 points a line (`charts.blood`). The others have few enough readings by themselves |
 | Workspace-root `package.lock` required for any `source: .Blood` member | **Workspace tooling rule** (`pkg_lock_check` looks only at `<ws_root>/package.lock`) | `compiler/drive_core/workspace/discover.blood:279-284,430-440` | Documented in Section 8 below |
 
 ---
@@ -234,7 +234,8 @@ No OS drag-enter, drag-leave, or dropped-file-path event is emitted by `shell_li
 
 ### Mitigation in `planck.ui_app`
 
-- `sparkline_canvas` and `bar_chart_canvas` in `blood/pkg/ui_app/widgets.blood` downsample any telemetry series (such as 300-sample `5m` or unbounded `Session` latency histories) to `<= 96` buckets before issuing canvas primitives, keeping stroke/triangle counts well under the `0.0.22` budget with zero overflow.
+- `area_chart` (`blood/pkg/ui_app/charts.blood`) reduces its series, such as an hour of latency, to at most 64 points a line before it draws. Statistics uses it for latency and bitrate.
+- The metrics window's small stage lines (`stage_spark`) and the frame pacing bars (`frame_pacing.blood`) don't share that limit. They draw a fixed, short stretch of readings.
 
 ---
 
@@ -246,18 +247,31 @@ In `compiler/drive_core/workspace/discover.blood:279-284,430-440`, `pkg_found_ch
 
 ---
 
-## 9. Verification Matrix (`blood 0.0.22`)
+## 9. Layout and Focus Limits Found While Matching Go's Look
 
-Run after `blood pkg lock && blood pkg fetch` with `BLOOD_JOBS=2` under `MemoryMax=6G` on Linux and native `arm64-apple-darwin` on macOS:
+| Limit in `0.0.22` | What the port does |
+|---|---|
+| A `Row` doesn't wrap. `ui.Box` has no such option (`slab/slab.blood:551`), and what doesn't fit is cut off | `chip_flow` (`chips.blood`) measures and breaks lines. Elsewhere grids with a fixed number of columns, or drop-downs |
+| Text wraps or is clipped. There is no ellipsis | Names get a line of their own, or a length limit |
+| An `overlay` is on top of everything, but a scroll view still clips it | Flyouts and drop-downs are drawn outside the scrolled page, at a place measured after the frame (`stream_menu_layout`, `metrics_layout`, `pick_layout`). `-demo` doesn't measure, so they stay hidden there |
+| Moving the focus doesn't scroll to it | Long lists draw their own window of entries (`dropdown.blood`) |
+| A box at opacity 0 can't be clicked or focused | Hidden controls that must stay reachable keep a trace of opacity |
+| `ui.engine.Role` has no slider, and no choice in a list (`a11y.blood`) | A slider is announced as a button with its value. `describe_choice` says which setting a choice belongs to |
+| `UI_CAP_REDUCE_MOTION` is reserved and never set on desktop (`window/caps.blood`) | None yet (planck-ymt) |
+
+---
+
+## 10. Verification Matrix (`blood 0.0.22`)
+
+Run after `blood pkg lock && blood pkg fetch`.
 
 | Platform / Command | Result | Notes |
 |---|---|---|
-| Linux (`x86_64-pc-linux-gnu`): `blood check blood/pkg/ui_app/ blood/cmd/planck_gui/` | **PASS** (`ok: check`) | Full type-check across all `planck.ui_app` and `planck.gui_cli` files (`ui.Scene`, `ui.FakeShell`, `ui.Window.headless`, `ui.Window.open`, `ui.OutlineText`, `std.perf.heap_allocs`) |
-| Linux (`x86_64-pc-linux-gnu`): `blood lint blood/pkg/ui_app/ blood/cmd/planck_gui/` | **PASS** (`ok: 0 lint findings`) | Zero lint warnings or errors across both UI packages |
-| Linux (`x86_64-pc-linux-gnu`): `blood test --engine vm -k "pure:" blood/cmd/planck_gui/ blood/pkg/ui_app/` | **PASS** (`10/10 passed, 0 failed, 0 skipped, 0 refused`) | Exercises `planck_gui` CLI flags/dispatch plus theme tokens, anchor/snap/dock geometry, formatters, host sorting, overrides, hotkeys, navigation, hosting capsule, Hosts CRUD, PIN & tailnet pairing, all 7 Settings tabs + search, Statistics, Calibration wizard, File Transfer drop/offer/accept/cancel, and Stream Overlay / HUD / bridge intents |
-| Linux (`x86_64-pc-linux-gnu`): `blood test --engine vm blood/pkg/ui_app/` | **9 passed / 5 refused** (`host effects require native execution`) | The 4 `scene:*` tests and 1 `native:*` test in `ui_app_scene_tests.blood` transitively touch `pkg/ui` host effects / `SystemFs` / `std.perf.heap_allocs` and require native execution |
-| Linux (`x86_64-pc-linux-gnu`): `scripts/build-blood-gui-linux.sh --test` | **PASS** | Native session, GUI, UI and power tests using the locked toolkit |
-| **macOS Apple Silicon (`arm64-apple-darwin`, `blood 0.0.22`)**: `blood test --release blood/pkg/ui_app/` | **PASS** (`14/14 passed, 0 failed, 0 skipped, 0 refused`) | Live native Metal verification covering `ui.Window.headless`, `ui.Scene`, `ui.FakeShell`, real `assets/tokens.json` parity, and 0-alloc steady-state idle redraw (macOS does not compile `linux/*.c`) |
+| Linux: `blood check` and `blood lint` on `blood/pkg/ui_app/` and `blood/cmd/planck_gui/` | **PASS** | Run on every change |
+| Linux: `blood test --engine vm blood/pkg/ui_app/` | **Partly refused** (`host effects require native execution`) | Tests that draw a scene need native code. Use the script below |
+| Linux: `scripts/build-blood-gui-linux.sh --test` | **PASS** at e46e5171, 705 of 705 | Session, GUI, UI and power tests with the locked toolkit. Another 340 tests of other packages pass too |
+| macOS on Apple silicon: `blood test --release blood/pkg/ui_app/ blood/cmd/planck_gui/` | **PASS** at 37834cd3, 389 of 389 | A commit of #160, without a window. Nothing newer has run there |
+| Windows 11: the same tests with `blood.exe` | **PASS** at e46e5171 | Without a window, within 758 of 758 across the packages tested there. All three programs build |
 
 ### Native Desktop Binary Isolation (`blood/cmd/planck_gui/`)
 
