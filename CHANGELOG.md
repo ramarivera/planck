@@ -26,6 +26,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: on Windows the stream's own window opens sooner after a click on Connect, because the app keeps one ready while it is idle.
 - Blood port: on Windows a stream keeps playing while its window or the main window is dragged to another size, and both windows keep drawing. Until now the picture froze until the mouse button was up. On Linux with X11, sound and input no longer wait for the window either.
 - Blood port: the app takes 10-bit HEVC and AV1 streams on Windows.
+- Blood port: hosts with an NVIDIA GPU stream the desktop's colours as they are. Saturated ones used to come out slightly off, as with the Go build.
 - Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
 - Blood port: a host takes in mouse, keyboard and gamepad input at once, also while it waits for the display or encodes a picture. On Windows that wait was about 8 ms on a still desktop.
 - Blood port: a host opens the sound beside the stream, so a sound server that is slow or doesn't answer no longer delays the picture and the mouse.
