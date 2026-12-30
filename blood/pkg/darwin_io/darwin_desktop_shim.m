@@ -264,6 +264,10 @@ int32_t planck_darwin_power_release_awake(
     return PLANCK_DARWIN_OK;
 }
 
+int32_t planck_darwin_less_motion(void) {
+    @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1 : 0; }
+}
+
 int32_t planck_darwin_power_lock_screen(uint8_t *err_ptr, size_t err_len) {
     @autoreleasepool {
         void *lib = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW | RTLD_GLOBAL);

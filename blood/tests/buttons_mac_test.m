@@ -14,6 +14,7 @@ static float ui_scale = 1;
 static NSWindow *viewer, *launcher, *in_front;
 float blood_ui_ui_scale(uint64_t host) { CHECK(host == 9); return ui_scale; }
 void *blood_mac_nswindow(uint64_t host) { return host == 9 ? (__bridge void *)viewer : NULL; }
+int32_t planck_gui_window_wake(uint64_t host) { (void)host; return 1; }
 
 @interface FlippedView : NSView
 @end

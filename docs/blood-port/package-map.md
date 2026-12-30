@@ -25,7 +25,7 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 
 - **PyroWave from Linux and macOS hosts.** Only Windows hosts stream it.
 - **The viewer** shows HDR10 only on macOS, and on X11 copies every picture through main memory.
-- **Holding the stream's window.** On Windows and X11 each stream runs on a thread of its own (#172), so it goes on while its window is moved, resized or held. On X11 the window still draws the picture, so whatever keeps the window busy keeps the picture, not the sound. On macOS and Wayland the stream shares the window's thread and stands still until the window is let go.
+- **Holding the stream's window on X11.** Each stream runs on a thread of its own (#172, #178), so it goes on while its window is moved, resized or held. On X11 the window still draws the picture, so whatever keeps the window busy keeps the picture, not the sound.
 - **Auto-tune measures full screen without "Direct to display".** Only a normal stream takes that path on macOS, so the result holds for the slower one.
 - **Smaller differences from Go's app**, found by reading both on 2026-12-30: the pairing panel says less (planck-u8j, #177), and a few small states are missing (planck-ymt, #179).
 
