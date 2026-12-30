@@ -117,7 +117,23 @@ done:
     if (icon.hbmMask) DeleteObject(icon.hbmMask);
     return rc;
 }
+
+void planck_dxgi_cursor_context(int32_t x, int32_t y, uint64_t *hwnd, uint32_t *pid, int32_t *dpi) {
+    HWND w = GetForegroundWindow();
+    DWORD owner = 0;
+    if (w) GetWindowThreadProcessId(w, &owner);
+    *hwnd = (uintptr_t)w;
+    *pid = owner;
+    *dpi = cursor_dpi((POINT){x, y});
+}
 #else
+void planck_dxgi_cursor_context(int32_t x, int32_t y, uint64_t *hwnd, uint32_t *pid, int32_t *dpi) {
+    (void)x; (void)y;
+    *hwnd = 0;
+    *pid = 0;
+    *dpi = 0;
+}
+
 int32_t planck_dxgi_cursor_read(int32_t *s, size_t n, uint64_t *handle) {
     (void)s; (void)n; (void)handle;
     return PLANCK_DXGI_ERR_UNSUPPORTED;

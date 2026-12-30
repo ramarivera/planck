@@ -13,7 +13,21 @@ struct HostTrust {
     pin: str,
     pairing: PairingStore,
     limiter: PinLimiter = PinLimiter.new(),
+    require_lan_pin: bool = true,
+    tailscale_same_user: bool = false,
+    whois_retry_ns: u64 = 0u64,
+    board: SignInBoard = SignInBoard {},
 }
+
+/// What the pairing file and the PIN alone can settle.
+enum TrustAnswer {
+    Decided(planck.transport.AuthDecision),
+    AskTailnet,
+}
+
+const NOT_PAIRED: str = "this device is not paired: enter the host's PIN"
+priv const WHOIS_BACKOFF_NS: u64 = 10_000_000_000u64
+priv const TRUST_CHECK_NS: u64 = 1_000_000_000u64
 
 fn deny(message: str) -> planck.transport.AuthDecision {
     planck.transport.AuthDecision { message: message.clone() }
@@ -38,8 +52,8 @@ priv fn HostTrust.rotate_pin(mut t: HostTrust) -> Option<str> needs { std.sys.Ra
 
 fn HostTrust.decide(
     mut t: HostTrust, info: planck.transport.AuthInfo, now_ns: u64,
-) -> planck.transport.AuthDecision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if t.allow_all { return t.admit() }
+) -> TrustAnswer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if t.allow_all { return .Decided(t.admit()) }
     let by_pin = info.method is .Pin
     if by_pin {
         let ip = planck.linkinfo.unmap_ip(info.peer_addr.ip()).text()
@@ -47,21 +61,61 @@ fn HostTrust.decide(
         if !ok {
             let refusal = deny("wrong PIN")
             if rotate { refusal.next_pin = t.rotate_pin() }
-            return refusal
+            return .Decided(refusal)
         }
     }
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
-    let known = t.pairing.seen(info.fingerprint, now) catch { e => return deny(e.detail) }
-    if known { return t.admit() }
+    let known = t.pairing.seen(info.fingerprint, now) catch { e => return .Decided(deny(e.detail)) }
+    if known { return .Decided(t.admit()) }
     if by_pin {
         t.pairing.add(info.fingerprint, PairedClient {
             name: info.device_name.clone(), method: "pin", paired_at: now.clone(), last_seen: now,
-        }) catch { e => return deny(e.detail) }
+        }) catch { e => return .Decided(deny(e.detail)) }
         let admitted = t.admit()
         admitted.next_pin = t.rotate_pin()
-        return admitted
+        return .Decided(admitted)
     }
-    deny("this device is not paired: enter the host's PIN")
+    if info.method is .Tailscale && t.tailscale_same_user && now_ns >= t.whois_retry_ns
+        && !(t.require_lan_pin && needs_lan_pin(info.peer_addr.ip())) { return .AskTailnet }
+    .Decided(deny(NOT_PAIRED))
+}
+
+/// Settles `.AskTailnet` with what the local Tailscale daemon said.
+fn HostTrust.decide_tailnet(
+    mut t: HostTrust, info: planck.transport.AuthInfo, answer: WhoisAnswer, now_ns: u64,
+) -> planck.transport.AuthDecision needs { std.sys.Fs, std.sys.Clock } {
+    match answer {
+        .SameUser { login } => {
+            let now = std.time.format_rfc3339(std.sys.Clock.wall())
+            t.pairing.add(info.fingerprint, PairedClient {
+                name: info.device_name.clone(), method: "tailscale:$login", paired_at: now.clone(), last_seen: now,
+            }) catch { e => return deny(e.detail) }
+            t.admit()
+        }
+        .Refused => deny(NOT_PAIRED)
+        .Unreachable => {
+            // Clients naming a daemon that hangs must not keep every lookup busy.
+            t.whois_retry_ns = now_ns + WHOIS_BACKOFF_NS
+            deny(NOT_PAIRED)
+        }
+    }
+}
+
+/// The host's whole answer to one sign-in, or `wait` until the daemon's is in.
+fn HostTrust.answer(
+    mut t: HostTrust, info: planck.transport.AuthInfo, now_ns: u64,
+) -> planck.transport.AuthDecision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !t.board.has(info.conn_id) {
+        match t.decide(info, now_ns) {
+            .Decided(d) => return d
+            .AskTailnet => ()
+        }
+    }
+    let peer = std.sys.SocketAddr.from_ip(planck.linkinfo.unmap_ip(info.peer_addr.ip()), info.peer_addr.port())
+    match t.board.poll(info.conn_id, peer.text(), now_ns) {
+        .Some(who) => t.decide_tailnet(info, who, now_ns)
+        .None => planck.transport.AuthDecision { wait: true }
+    }
 }
 
 /// Reads the pairing file again. A client that cannot be confirmed is refused.
@@ -69,12 +123,20 @@ fn HostTrust.still_trusts(mut t: HostTrust, fp: [u8; 32]) -> bool needs { std.sy
     t.allow_all || ((try t.pairing.reload()).is_ok() && t.pairing.is_trusted(fp))
 }
 
+/// Whether a client that is already streaming lost its trust. Unlike a new
+/// one, it stays while the file cannot be read, as in Go.
+fn HostTrust.revoked(mut t: HostTrust, fp: [u8; 32]) -> bool needs { std.sys.Fs } {
+    !t.allow_all && (try t.pairing.reload()).is_ok() && !t.pairing.is_trusted(fp)
+}
+
 /// Why something other than the client ends a stream.
 @derive(Copy, Eq, Show)
-enum StreamAsk { Run, TakenOver }
+enum StreamAsk { Run, TakenOver, Revoked }
 
 /// Shared by a stream and the acceptor beside it.
 struct StreamTurn {
+    peer: [u8; 32] = [0u8; 32],
+    checked_ns: u64 = 0u64,
     ask: StreamAsk = .Run,
     by: str = "",
     /// The stream released its capture, display and media port.
@@ -130,9 +192,7 @@ fn take_turn(turn: std.sync.Shared<std.sync.Mutex<StreamTurn>>, name: str) needs
 layer HostGate(trust: std.sync.Shared<std.sync.Mutex<HostTrust>>, turn: std.sync.Shared<std.sync.Mutex<StreamTurn>>): planck.transport.SessionGate
 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, planck.transport_core.Native, SessionObserver } {
     fn authorize(info: planck.transport.AuthInfo) -> Option<planck.transport.AuthDecision> {
-        let decision = std.sync.Shared.with_mutex(trust) { mut t =>
-            t.decide(info, planck.transport_core.mono_ns())
-        }
+        let decision = std.sync.Shared.with_mutex(trust) { mut t => t.answer(info, planck.transport_core.mono_ns()) }
         if decision.next_pin is .Some(pin) { SessionObserver.on_pin_change(pin) }
         .Some(move decision)
     }
@@ -143,8 +203,19 @@ needs { std.sys.Fs, std.sys.Clock, std.sys.Random, planck.transport_core.Native,
         take_turn(turn, peer_name)
         true
     }
-    fn keep_accepting(_now_ns: u64) -> bool {
-        std.sync.Shared.with_mutex(turn) { mut t => t.idle || !t.gone }
+    // A settings window or another process can revoke the client that streams.
+    fn keep_accepting(now_ns: u64) -> bool {
+        let (go_on, watched) = std.sync.Shared.with_mutex(turn) { mut t =>
+            let due = !t.idle && !t.gone && t.ask is .Run && now_ns - t.checked_ns >= TRUST_CHECK_NS
+            if due { t.checked_ns = now_ns }
+            let watched: Option<[u8; 32]> = if due { .Some(t.peer) } else { .None }
+            (t.idle || !t.gone, watched)
+        }
+        if watched is .Some(fp) {
+            let revoked = std.sync.Shared.with_mutex(trust) { mut t => t.revoked(fp) }
+            if revoked { std.sync.Shared.with_mutex(turn) { mut t => if t.ask is .Run { t.ask = .Revoked } } }
+        }
+        go_on
     }
 }
 
