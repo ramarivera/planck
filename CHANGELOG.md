@@ -4,6 +4,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 
 ## [Unreleased]
 
+- On macOS, launch Planck.app with `-host` to host without a window under the app's Screen Recording permission.
 - macOS local installs preserve the Developer ID signatures that macOS uses to recognize the app and host across updates.
 - Blood port: Linux tarball (x86_64) and macOS disk image (Apple silicon) with installers, under the same names and paths as the Go build.
 - Windows: install for all users with the optional Planck Host service enabled by default for UAC and elevated apps. Choose the EXE for per-user setup, the MSI for managed deployment, or the portable zip.

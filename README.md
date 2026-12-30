@@ -114,6 +114,8 @@ mise run mac-mini:launch
 
 The first task installs the Blood build at `/Applications/Planck.app` without launching it. The second verifies that exact app and opens it with Tailscale disabled. Quit any running Planck client first, since macOS can't apply new launch arguments to an existing process. Both tasks require the project's Developer ID team for `gg.planck.app` and `gg.planck.app.host`. Use the installed app for privacy permissions. Keep isolated builds in their own directories.
 
+macOS can approve Planck.app while denying Screen Recording to the separate `planck-host` executable. To host without a window under the app's own identity, launch the signed app through Launch Services with `-host` as its first argument. The remaining arguments are the usual `planck-host run` flags. The app still checks macOS permission before sharing a display. For interactive use, the Hosting switch runs under the same identity and lets you stop the stream from the app.
+
 On Windows, choose one of these PowerShell commands.
 
 ```powershell
