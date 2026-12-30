@@ -29,6 +29,7 @@ enum WorkerEvent {
     PadStatus(planck.gamepad.PadDriverStatus)
     Hosting { revision: u64, state: planck.ui_app.HostingState }
     Announces { revision: u64, beacon: planck.discovery.Beacon }
+    HostStream { started: bool, codec: str, path: str }
     Progress { revision: u64, snapshot: CalibrationProgress }
     Finished { revision: u64, result: Result<planck.calibrate.CalibrationResult, planck.calibrate.CalibrateError> }
 }
@@ -121,6 +122,8 @@ fn apply_event(mut app: LiveApp, move ev: WorkerEvent) -> bool needs { std.sys.F
             if revision != app.backend.host_revision { return false }
             app.backend.announced = .Some(move beacon)
         }
+        // The loop counts these before they get here.
+        .HostStream { .. } => return false
         .Progress { revision, snapshot } => {
             if !accept_calibration_event(app, revision) { return false }
             update_calibration_progress(mut app.ui.calibration, move snapshot)
@@ -188,7 +191,7 @@ fn calibration_worker(
 /// Keep native effects outside Blood's pure MVU callbacks. Drain each event
 /// before routing the next so rapid edits can't overwrite a pending action.
 fn run_live_window(
-    mut sh: ui.Window, mut scene: ui.Scene<planck.ui_app.Msg>, mut app: LiveApp,
+    mut sh: ui.Window, mut scene: ui.Scene<planck.ui_app.Msg>, mut app: LiveApp, usage: planck.telemetry.Reporter,
 ) needs {
     NativePointer, planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.encode_amf.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.vdd.Native, planck.audio.Native,
@@ -317,10 +320,14 @@ fn run_live_window(
         defer restore_cursor(window)
         defer { let _ = NativePointer.keys_enable(window, 0) }
         defer { let _ = NativePointer.system_keys(window, 0) }
+        // This thread receives, decodes and shows the stream.
+        let raised: Option<planck.session.MediaThread> = .None
         let dock = DockGuard {}
         defer dock.show(false, false)
         let pixels = std.bytes.Bytes.new()
+        let picture_ns = 0u64
         let shortcuts = HostShortcuts { os: std.os.target() }
+        let streamed = UsageStream { enabled: app.backend.client.telemetry_on() }
         let alive = true
         while alive {
             app.backend.audio_queue.cancel_hidden(app.ui)
@@ -339,6 +346,7 @@ fn run_live_window(
             app.backend.now_ns = planck.transport_core.mono_ns()
             wanted.store(if app.backend.client.desktop is .Some(d) { d.lan_discovery } else { true }, .Release)
             while events.try_recv() is .Ok(event) {
+                if count_hosted(event, usage.events) { continue }
                 if apply_event(mut app, move event) { scene.invalidate() }
             }
             if app.backend.expire_hosts(mut app.ui) { scene.invalidate() }
@@ -348,6 +356,7 @@ fn run_live_window(
                 std.sync.Shared.with_mutex(own_beacon) { mut b => b = beacon.clone() }
                 answering = move beacon
             }
+            planck.session.MediaThread.follow(mut raised, active.is_some() || stage.client.is_some())
             shortcuts.sync(mut sh, app.backend)
             if tick_encoder(mut app.ui, active.is_some() || app.backend.video_dial.is_some() || app.backend.dialing.is_some(),
                 planck.transport_core.mono_ns(), encoder_jobs, encoder_replies, encoder_gen) { scene.invalidate() }
@@ -368,6 +377,11 @@ fn run_live_window(
                 input.release_system_keys(window)
                 input.drop_pointer(window)
                 let _ = input.send(mut active, mut trace)
+            }
+            streamed.follow(if active.is_some() { app.backend.video_started_ns } else { 0u64 }, app.backend.usage_stream, usage.events)
+            if streamed.enabled != app.backend.client.telemetry_on() {
+                streamed.enabled = !streamed.enabled
+                usage.set_enabled(streamed.enabled)
             }
             if tick_dial(mut sh, mut app, mut dialer, mut active, helpers, scene.vp()) { scene.invalidate() }
             if tick_video(mut sh, mut app, mut active, mut pixels, mut drops, scene.vp()) {
@@ -395,14 +409,22 @@ fn run_live_window(
             input.sync_pointer(window, mut app, active.is_some(), scene.vp())
             dock.show(active.is_some() && input.focused && accepts_input(app), input.grabbed || input.confined)
             if requested != app.ui.bridge.cursor_lock { scene.invalidate() }
-            let kind = scene.step_host_with(app, mut sh, live_draw)
-            if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(scene.wants_frame()) {
-                let _ = sh.present(mut scene, kind, scene.wants_frame())
-                hardware.painted = true
-            }
-            if app.ui.screen == .Stream && !(kind is .Idle) {
-                let vp = scene.vp()
-                if planck.ui_app.metrics_layout(mut app.ui, scene, vp.w, vp.h) { scene.invalidate() }
+            // The stream in the window, or the one Auto-tune measures there.
+            let staged = active.is_none() && stage.client.is_some()
+            let waiting = (active.is_some() || staged) && app.backend.picture_waits
+            if draws_now(app, waiting, mut picture_ns, planck.transport_core.mono_ns()) {
+                let kind = scene.step_host_with(app, mut sh, live_draw)
+                let draws = !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(scene.wants_frame())
+                if waiting { if staged { show_waiting(mut stage.client, draws) } else { show_waiting(mut active, draws) } }
+                if draws {
+                    let _ = sh.present(mut scene, kind, scene.wants_frame())
+                    hardware.painted = true
+                    if waiting { if staged { release_waiting(mut stage.client) } else { release_waiting(mut active) } }
+                }
+                if app.ui.screen == .Stream && !(kind is .Idle) {
+                    let vp = scene.vp()
+                    if planck.ui_app.metrics_layout(mut app.ui, scene, vp.w, vp.h) { scene.invalidate() }
+                }
             }
             if hardware.painted { app.backend.schedule_discovery(discoveries) }
             if !hardware.refreshing && (!hardware.completed || app.ui.screen is .Settings) {
@@ -412,7 +434,8 @@ fn run_live_window(
             remote_applied = app.backend.cursor.apply(window, target, remote_applied)
             if NativePointer.keys_enable(window, input.key_mode(app, active.is_some())) == 0 { input.pause() }
             if input.sync_system_keys(window, mut app, active.is_some(), shortcuts.chords(app.backend.client)) { scene.invalidate() }
-            let count = sh.poll_window(if active.is_some() || stage.client.is_some() { 2u64 } else { 16u64 }, mut ev, mut scene, ui.OutlineText {})
+            let idle = active.is_none() && stage.client.is_none()
+            let count = sh.poll_window(if idle { 16u64 } else if app.backend.picture_queued { 1u64 } else { 2u64 }, mut ev, mut scene, ui.OutlineText {})
             while count < ev.len() && !input.system.fired.is_empty() {
                 // The capture kept a hosting shortcut from the desktop, so stand in for it.
                 let i = input.system.fired.remove(0u64) catch { NotFound => break }
@@ -524,8 +547,10 @@ fn run_live_window(
         hgen.store(std.u64.MAX, .Release)
         cgen.store(std.u64.MAX, .Release)
         cancel.cancel()
+        streamed.follow(0u64, app.backend.usage_stream, usage.events)
         dialer.stop()
         discoveries.close()
+        planck.session.MediaThread.follow(mut raised, false)
         encoder_gen.store(std.u64.MAX, .Release)
         encoder_jobs.close()
         encoder_replies.close()
@@ -539,6 +564,7 @@ fn run_live_window(
         let _ = dialing.join_ok()
         let _ = redialing.join_ok()
         let _ = hosting.join_ok()
+        while events.try_recv() is .Ok(event) { let _ = count_hosted(event, usage.events) }
         let _ = calibrating.join_ok()
         let _ = enumerating.join_ok()
         let _ = discovering.join_ok()

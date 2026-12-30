@@ -11,7 +11,7 @@
 } } while (0)
 
 static float ui_scale = 1;
-static NSWindow *viewer;
+static NSWindow *viewer, *launcher, *in_front;
 float blood_ui_ui_scale(uint64_t host) { CHECK(host == 9); return ui_scale; }
 void *blood_mac_nswindow(uint64_t host) { return host == 9 ? (__bridge void *)viewer : NULL; }
 
@@ -26,7 +26,7 @@ void *blood_mac_nswindow(uint64_t host) { return host == 9 ? (__bridge void *)vi
 @end
 @implementation FrontApplication
 - (BOOL)isActive { return YES; }
-- (NSWindow *)keyWindow { return viewer; }
+- (NSWindow *)keyWindow { return in_front ?: viewer; }
 @end
 
 // A real event of this kind for the viewer. AppKit takes the button number
@@ -173,6 +173,15 @@ int main(void) {
         CHECK(next() == (EDGE_BUTTON | 2) && at_x == 160 && at_y == 1440 && !next());
 
         mouse(NSEventTypeRightMouseDown, 1, 20, 90);
+        // With the launcher in front, none of its keys or clicks are the stream's.
+        launcher = in_front = [NSWindow new];
+        CHECK(planck_gui_keys_enable(9, 1) == 0);
+        mouse(NSEventTypeRightMouseDown, 1, 10, 20);
+        CHECK(!next());
+        double dx, dy;
+        CHECK(planck_gui_pointer(9, 1, &dx, &dy) == 0 && planck_gui_cursor(9, 1, 1, 0, 0, 0, 0, NULL, 0) == 0);
+        in_front = nil;
+        CHECK(planck_gui_keys_enable(9, 1) == 1);
         CHECK(planck_gui_keys_enable(9, 2) == 1 && !next());
         CHECK(planck_gui_keys_enable(9, 0) == 1);
         mouse(NSEventTypeRightMouseDown, 1, 20, 90);

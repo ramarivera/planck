@@ -35,6 +35,9 @@ pub layer KickFlag.Never: KickFlag {
 pub shareable service SessionObserver default SessionObserver.None {
     fn on_session_start(client_name: str, client_fingerprint: str, client_addr: str, media_port: u16);
     fn on_session_end(client_name: str, client_fingerprint: str, ended_by_host: bool);
+    /// A stream starts or ends: its codec and kind of route, nothing of who the
+    /// client is. Calibrations are not counted.
+    fn on_stream(_started: bool, _codec: str, _path: str) {}
     /// Asked on every tick of a stream. `true` gets the stream's stats now.
     fn wants_stats() -> bool { false }
     fn on_stats(_st: HostStats) {}
@@ -94,6 +97,7 @@ fn Host.run_network_calibration_session(
             break
         }
         let _ = h.take_settings()
+        h.follow_trace_switch()
         let now_ns = planck.transport_core.mono_ns()
         if h.cfg.max_duration_ms > 0u64 && now_ns - start_ns >= h.cfg.max_duration_ms * 1_000_000u64 {
             break
@@ -185,7 +189,11 @@ fn Host.run_accepted_session(
         video.cursor_area
     } else { .None }
     let shapes = sess.negotiated_feature(planck.wire.FEATURE_CURSOR_SHAPE)
-    let cursor_enabled = area.is_some()
+    // A display that is not open yet says where it is once it is. A shared Wayland
+    // screen never does: its pictures carry the pointer.
+    let cursor_enabled = area.is_some() || (video.loss.lost
+        && planck.capture_linux.backend() != planck.capture_linux.BACKEND_PORTAL
+        && cursor_allowed(video.params.source, mode, h.cfg.allow_all, events.cursor_supported))
     let cursor = std.sync.Shared.new_mutex(CursorExchange {})
     defer std.sync.Shared.release_mutex(move cursor)
     if cursor_enabled { events.retarget_cursor(cursor, area) }
@@ -208,9 +216,9 @@ fn Host.run_accepted_session(
                     let start = tx.transfer()
                     let result = scope {
                         let sender = fork {
-                            let boost = boost_win_thread()
+                            let raised = MediaThread.raise()
                             planck.transport.run_video_sender(start)
-                            revert_win_boost(boost)
+                            raised.restore()
                         }
                         let streamed = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, mut display, cursor, cursor_enabled)
                         let _ = sender.join_ok()
@@ -269,8 +277,8 @@ priv fn Host.stream_video(
     SessionObserver,
 } fails { SessionError } {
     let start_ns = planck.transport_core.mono_ns()
-    let boost = boost_win_thread()
-    defer revert_win_boost(boost)
+    let raised = MediaThread.raise()
+    defer raised.restore()
     sess.use_file_reader()
     let file = StagedFile {}
     defer file.close()
@@ -415,6 +423,7 @@ priv fn Host.stream_video(
         }
         if std.mem.replace(mut video.loss.moved, false) && video.params.source is .LiveDisplay { display_id: id } {
             events.retarget_input(mut input, id)
+            events.trace.describe(video, trace_path)
             if cursor_enabled { events.retarget_cursor(cursor, video.cursor_area) }
         }
         if send_res is .Err(se) {
@@ -447,7 +456,6 @@ priv fn Host.stream_video(
 
     events.finish_trace(h.itrace)
     events.input_tracer.settle(sess, planck.transport_core.mono_ns())
-    if (try events.input_tracer.flush()) is .Err(e) { SessionObserver.on_note("trace: ${e.detail}") }
     speakers.follow(false)
     let _ = try speakers.restore()
     // Every exit drains the last frame before closing its trace. Preserve
@@ -466,6 +474,8 @@ priv fn Host.stream_video(
         sess.begin_close(.Normal, close_reason)
         input.flush(mut events, .ReleaseHeld)
     }
+    // After the release: a slow disk must not keep a key down.
+    if (try events.input_tracer.flush()) is .Err(e) { SessionObserver.on_note("trace: ${e.detail}") }
     if move stream_error is .Some(e) {
         video.close()
         sess.close(.ProtocolError, close_reason)

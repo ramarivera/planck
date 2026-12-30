@@ -56,6 +56,74 @@ fn HostVideoPipeline.lose_capture(mut p: HostVideoPipeline, e: SessionError, now
     p.next_frame_ns = p.loss.retry_ns
 }
 
+/// A pipeline that has not opened yet. The client is connected and waits.
+fn HostVideoPipeline.waiting(params: HostVideoParams, trace_path: str, why: str, retry_ns: u64) -> HostVideoPipeline {
+    let kbps = start_kbps(params)
+    let fps = std.num.max(params.fps, 1u32)
+    let period_ns = 1_000_000_000u64 / fps.to_u64()
+    HostVideoPipeline {
+        params: HostVideoParams { bitrate_kbps: kbps, fps, ..params.clone() },
+        frames_encoded: 0u64, keyframes: 0u64, dropped: 0u64,
+        last_bitrate_kbps: kbps,
+        encode_ms: LatencyWindow.new(LATENCY_WINDOW),
+        rate: RateTracker.new(),
+        tracer: HostTracer.from_path(trace_path),
+        encoder: .Closed,
+        ten_bit: effective_ten_bit(params.codec, params.chroma),
+        win_pq: false,
+        loss: CaptureLoss { why: why.clone(), lost: true, retry_ns },
+        synth_ring: [],
+        live_source: .None,
+        enc_buf: std.bytes.Bytes.new(),
+        frame_id: 0u32,
+        force_idr: true,
+        recovery_next: false,
+        power: planck.encode_nvenc.PowerGuard.none(),
+        period_ns,
+        next_frame_ns: retry_ns,
+        phase: planck.phaselock.Controller.new(planck.phaselock.ControllerConfig { frame_period: period_ns.to_i64(), steerable: false }),
+        last_capture_us: 0u32, last_encode_us: 0u32,
+    }
+}
+
+/// Whether `reopen_video` would capture what this client may see. It takes the
+/// display made for the client, or else the desktop, which a client that was
+/// promised a virtual display or privacy must not get unasked.
+fn SessionDisplay.may_wait(
+    display: SessionDisplay, cfg: HostConfig, active: Option<planck.defaults.ResolvedProfile>,
+) -> bool {
+    if display.output.is_some() { return !cfg.privacy_mode || display.isolation.is_some() }
+    !cfg.privacy_mode && !(active is .Some(p) && p.virtual_display)
+}
+
+/// `open_video` for a client that just connected. A display that cannot open yet,
+/// or a screen-share dialog nobody has answered, keeps the client waiting.
+fn SessionDisplay.first_video(
+    mut display: SessionDisplay, cfg: HostConfig, caps: planck.defaults.HostCapabilities,
+    params: HostVideoParams, scale: f64, automatic: bool, trace: str, mut active: Option<planck.defaults.ResolvedProfile>,
+    mut sess: planck.transport.Session,
+) -> HostVideoPipeline needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, planck.transport_core.Native,
+    planck.quic_mtls.Native, planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native, SessionObserver,
+} fails { SessionError } {
+    let live = params.source is .LiveDisplay { .. }
+    if live && display.may_wait(cfg, active) && !planck.capture_linux.DisplaySource.ready() {
+        return HostVideoPipeline.waiting(
+            params, trace, "waiting for the screen to be shared", planck.transport_core.mono_ns() + ASK_AGAIN_NS,
+        )
+    }
+    match move (try display.open_video(cfg, caps, params, scale, automatic, trace, mut active, mut sess)) {
+        .Ok(v) => v
+        .Err(e) => {
+            if !live || !survives(e) || !display.may_wait(cfg, active) { fail move e }
+            SessionObserver.on_problem("video: ${e.detail}")
+            HostVideoPipeline.waiting(params, trace, e.detail, planck.transport_core.mono_ns() + REOPEN_DELAY_NS)
+        }
+    }
+}
+
 /// Opens the pipeline again where it stopped. The display may have another size
 /// or place by now. `false` while it still cannot, which includes a user who has
 /// not answered the desktop's screen-share dialog: nothing waits for that here.

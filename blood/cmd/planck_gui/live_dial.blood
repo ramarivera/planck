@@ -53,6 +53,8 @@ linear struct Dialer {
     replies: std.sync.Channel<DialReply>,
     revision: u64 = 0u64,
     current: std.tasks.CancelSource,
+    /// The last picture of the stream being dialed again.
+    held: Option<planck.session.WindowVideo> = .None,
 }
 
 fn Dialer.new(jobs: std.sync.Channel<DialJob>) -> Dialer {
@@ -103,12 +105,17 @@ fn Dialer.stop(mut d: Dialer) {
     d.jobs.close()
 }
 
+fn drop_held(move held: Option<planck.session.WindowVideo>) needs { planck.win_io.Native, planck.decode_vaapi.Native } {
+    match move held { .Some(w) => w.close(), .None => {} }
+}
+
 fn Dialer.close(move d: Dialer) needs {
     planck.gamepad.EvdevSys,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
     planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
 } {
-    let Dialer { jobs, replies, current, .. } = move d
+    let Dialer { jobs, replies, current, held, .. } = move d
+    drop_held(move held)
     std.tasks.CancelSource.close(move current)
     jobs.release()
     for reply in move replies.into_vec() {
@@ -236,7 +243,7 @@ fn LiveBackend.finish_resolve(mut b: LiveBackend, mut s: planck.ui_app.AppState,
         }
         .Stream(dial) => {
             if s.telemetry.connected && !b.disconnect_video && dial.host_id == b.video_host_id {
-                s.screen = .Stream
+                s.open_stream()
                 s.quick_connect = ""
             } else if b.client.pinned_hosts.get_view(dial.host_id) is .Some(pin)
                 && std.text.eq_fold(pin.cert_fingerprint, dial_fingerprint(dial)) {
@@ -386,7 +393,8 @@ fn LiveBackend.keep_display(b: LiveBackend, mut dial: VideoDial) {
 
 /// Shows the connect under way in place of the stream, with its Cancel button.
 priv fn show_connecting(mut app: LiveApp, move name: str) {
-    app.ui.screen = .Stream
+    // Looking an address up and then dialing it is one connect.
+    if !app.ui.shows_stream() || !app.ui.telemetry.connecting { app.ui.open_stream() }
     app.ui.connect_error = ""
     app.ui.telemetry = planck.ui_app.Telemetry { connecting: true, host_name: move name }
 }
@@ -428,6 +436,7 @@ fn tick_dial(
     planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, planck.decode_d3d11.Native,
     planck.win.Native, planck.win_io.Native, planck.gamepad.EvdevSys, NativeVideoWindow,
 } {
+    if dialer.held is .Some(w) { w.follow() }
     let changed = false
     if app.backend.disconnect_video { app.backend.redial_ns = 0u64 }
     if app.backend.redial_ns != 0u64 && planck.transport_core.mono_ns() >= app.backend.redial_ns {
@@ -440,8 +449,15 @@ fn tick_dial(
     }
     app.backend.cancel_dial = false
     if app.backend.disconnect_video || app.backend.video_dial.is_some() {
-        close_video(slot.take())
         let held = app.ui.telemetry.connected && replacing_stream(app)
+        match slot.take() {
+            .Some(client) => {
+                if held { drop_held(std.mem.replace(mut dialer.held, .Some(client.take_window()))) }
+                client.close()
+            }
+            .None => {}
+        }
+        if !held { drop_held(dialer.held.take()) }
         if held { hold_picture(mut app) } else { prepare_video_change(mut sh, mut app) }
         changed = true
         if app.backend.video_dial.take() is .Some(dial) {
@@ -452,11 +468,16 @@ fn tick_dial(
         }
     } else if app.backend.dial_task.take() is .Some(task) {
         // The dial this one replaces will never answer.
-        if app.backend.dialing.take().is_some() { stop_picture(mut sh, mut app, "") }
+        if app.backend.dialing.take().is_some() {
+            stop_picture(mut sh, mut app, "")
+            drop_held(dialer.held.take())
+        }
         // A stream stays up while an address is looked up. Without one the
         // window shows the connect, so it can be cancelled.
-        if slot.is_none() && task is .Resolve { address, .. } {
-            show_connecting(mut app, address.clone())
+        if slot.is_none() && task is .Resolve { address, id } {
+            // One that will ask to pair first opens no window for it, as in Go.
+            let pairs = app.backend.find_host(id) is .Some(h) && !h.paired
+            if !pairs || !app.ui.stream_window.split { show_connecting(mut app, address.clone()) }
         }
         dialer.submit(app.backend.dial_view(), move task)
         changed = true
@@ -473,10 +494,12 @@ fn tick_dial(
             let prefix = if app.backend.paired_now { "Paired, but the stream did not start: " } else { "" }
             app.backend.paired_now = false
             stop_picture(mut sh, mut app, "$prefix$message")
+            drop_held(dialer.held.take())
         }
         .Connected(client) => {
             app.backend.paired_now = false
             close_video(slot.take())
+            if dialer.held.take() is .Some(w) { client.give_window(move w) }
             start_stream(sh, mut app, mut client, helpers)
             close_video(std.mem.replace(mut slot, .Some(move client)))
         }
@@ -506,5 +529,6 @@ priv fn start_stream(
         })
         app.backend.remember_route(client.remote_addr)
     }
+    app.backend.usage_stream = usage_of(client)
     app.backend.video_started_ns = planck.transport_core.mono_ns()
 }

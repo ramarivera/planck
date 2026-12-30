@@ -4,11 +4,20 @@
 #include <string.h>
 #include <math.h>
 
+extern void *blood_mac_nswindow(uint64_t host);
+
+// The window while the user is in it. The launcher or the stream's can have the keyboard.
+static NSWindow *front_window(uint64_t host) {
+    NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
+    return window && NSApp.active && NSApp.keyWindow == window ? window : nil;
+}
+
 int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy) {
     static id monitor;
     static double x, y;
-    (void)host;
-    if (!enable || !NSApp.active || !NSApp.keyWindow) {
+    static __weak NSWindow *held;
+    NSWindow *window = enable ? front_window(host) : nil;
+    if (!window) {
         if (monitor) {
             [NSEvent removeMonitor:monitor];
             monitor = nil;
@@ -17,13 +26,14 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
         }
         return 0;
     }
+    held = window;
     if (!monitor) {
         if (CGAssociateMouseAndMouseCursorPosition(false) != kCGErrorSuccess) return 0;
         x = y = 0;
         monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved |
             NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged
             handler:^NSEvent *(NSEvent *e) {
-                if (e.window == NSApp.keyWindow) { x += e.deltaX; y += e.deltaY; }
+                if (e.window && e.window == held) { x += e.deltaX; y += e.deltaY; }
                 return e;
             }];
         if (!monitor) { CGAssociateMouseAndMouseCursorPosition(true); return 0; }
@@ -120,7 +130,7 @@ int32_t planck_gui_keys_enable(uint64_t host, int32_t mode) {
     // A right click doesn't bring a window to the front here, so mode 2 has nothing to hear.
     // Mode 3 is mode 1 for Settings recording a chord.
     BOOL keys = mode == 1 || mode == 3;
-    NSWindow *next = keys && NSApp.active ? NSApp.keyWindow : nil;
+    NSWindow *next = keys ? front_window(host) : nil;
     recording = mode == 3 && next;
     if (key_owner != next || !next) drop_edges();
     key_owner = next;
@@ -135,15 +145,13 @@ int32_t planck_gui_buttons_down(uint64_t host) {
     return (int32_t)((NSEvent.pressedMouseButtons & 0x1f) << 1);
 }
 
-// The Blood host handle is opaque. As in planck_gui_pointer, use the key window.
 static CGFloat cursor_scale(NSWindow *window) {
     CGFloat scale = window.backingScaleFactor;
     return scale > 0 ? scale : 1;
 }
 
 uint32_t planck_gui_cursor_dpi(uint64_t host) {
-    (void)host;
-    return (uint32_t)(96 * cursor_scale(NSApp.keyWindow) + 0.5);
+    return (uint32_t)(96 * cursor_scale((__bridge NSWindow *)blood_mac_nswindow(host)) + 0.5);
 }
 
 // GUI thread only. ARC owns the current shape until replacement or reset.
@@ -184,15 +192,14 @@ static NSCursor *make_stream_cursor(uint32_t width, uint32_t height,
 int32_t planck_gui_cursor(uint64_t host, int32_t mode, uint64_t revision,
                           uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y,
                           const uint8_t *bgra, uint64_t count) {
-    (void)host;
     if (mode == 0) {
         reset_stream_cursor();
         return 1;
     }
 
-    NSWindow *window = NSApp.keyWindow;
+    NSWindow *window = front_window(host);
     NSView *view = window.contentView;
-    if (!NSApp.active || !view || (mode != 1 && mode != 2) ||
+    if (!view || (mode != 1 && mode != 2) ||
         (mode == 2 && (!bgra || !width || width > 512 || !height || height > 512 ||
                        count != 4 * width * height || hot_x >= width || hot_y >= height))) {
         reset_stream_cursor();
@@ -222,8 +229,6 @@ int32_t planck_gui_cursor(uint64_t host, int32_t mode, uint64_t revision,
     if (NSCursor.currentCursor != stream_cursor) [stream_cursor set];
     return 1;
 }
-
-extern void *blood_mac_nswindow(uint64_t host);
 
 // AppKit has no ClipCursor. Like the Go viewer, keep the cursor associated
 // and correct escapes in screen points. Polling also catches motion outside

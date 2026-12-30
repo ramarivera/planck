@@ -13,6 +13,8 @@
 #
 # PLANCK_DIST_DIR changes the output folder. BLOOD_JOBS sets the number of
 # compile jobs, and PLANCK_BUILD_MEMORY the container's limit (default 12g).
+# PLANCK_OFFICIAL_BUILD and PLANCK_TELEMETRY_APP_ID do what they do in
+# scripts/bundle-linux.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
@@ -33,8 +35,6 @@ die() { echo "error: $*" >&2; exit 1; }
 [[ "$(uname -s)" == Linux ]] || die "the Blood port's Linux files can only be built on Linux"
 [[ "$arch" == "$host_arch" ]] || die "this machine is $host_arch; build the $arch tarball on an $arch machine"
 command -v blood >/dev/null || die "blood is not installed; workspace.blood names the version"
-[[ -z "${PLANCK_TELEMETRY_APP_ID:-}${PLANCK_OFFICIAL_BUILD:-}" ]] ||
-  echo "warning: the Blood programs have no telemetry sender yet, so PLANCK_TELEMETRY_APP_ID and PLANCK_OFFICIAL_BUILD do nothing" >&2
 
 version=$(scripts/version.sh)
 commit=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
@@ -70,6 +70,7 @@ else
   [[ "$engine" == *docker ]] && user=(--user "$(id -u):$(id -g)")
   "$engine" run --rm --memory "${PLANCK_BUILD_MEMORY:-12g}" "${user[@]}" \
     -v "$repo:/src" -v "$toolchain:/blood:ro" -v "$deps_root:/deps" -v "$work:/work" -w /src \
+    -e PLANCK_TELEMETRY_APP_ID -e PLANCK_OFFICIAL_BUILD \
     -e HOME=/work/scratch -e PATH=/blood:/usr/bin:/bin -e BLOOD_TOOLCHAIN=local -e PLANCK_DEPS_ROOT=/deps \
     -e BLOOD_GUI_SCRATCH=/work/scratch -e PLANCK_HOST_OUT="/work/$name/bin/planck-host" \
     planck-blood-build "${compile[@]}" bash -c "$steps" bash "/work/$name/bin" "/work/$name/licenses"
@@ -99,7 +100,13 @@ echo "    glibc $glibc or later"
 
 cp LICENSE THIRD_PARTY_NOTICES.md "$root/"
 scripts/blood-licenses.sh "$toolchain" "$root/licenses"
-sed -e "s/__VERSION__/$version/" -e "s/__ARCH__/$arch/" -e "s/__GLIBC__/$glibc/" packaging/linux/README-blood.txt > "$root/README.txt"
+telemetry='This build sends no telemetry.'
+if [[ -n "${PLANCK_TELEMETRY_APP_ID:-}" ]]; then
+  telemetry='Planck sends a few anonymous usage signals. Turn them off in Settings, or run\
+planck-host -no-telemetry. "Privacy" in the README at the address below lists\
+every field.'
+fi
+sed -e "s/__VERSION__/$version/" -e "s/__ARCH__/$arch/" -e "s/__GLIBC__/$glibc/" -e "s/__TELEMETRY__/$telemetry/" packaging/linux/README-blood.txt > "$root/README.txt"
 cp packaging/linux/planck.desktop "$root/share/applications/planck.desktop"
 cp packaging/linux/60-planck-uinput.rules "$root/share/planck/60-planck-uinput.rules"
 cp packaging/linux/planck-host.service "$root/share/systemd/user/planck-host.service"

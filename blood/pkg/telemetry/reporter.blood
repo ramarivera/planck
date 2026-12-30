@@ -1,0 +1,135 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.telemetry
+
+/// How long a program that quits waits for its last signals (Go's `Close(2 * time.Second)`).
+pub const CLOSE_WAIT_NS: u64 = 2_000_000_000u64
+// Far more than wait at once. A program without an App ID drops them all.
+priv const EVENTS_WAITING: u64 = 64u64
+
+/// What a program counts.
+@derive(Eq, Show)
+pub enum Event {
+    Launched
+    SessionStarted(Session)
+    SessionEnded(Session)
+}
+
+/// A client and the thread that sends for it, Go's `Client.loop`. Events reach it
+/// over a channel, so no caller waits for the state file or the network. Without
+/// an App ID there is no thread, no file and nothing to send.
+pub linear struct Reporter {
+    priv client: std.sync.Shared<std.sync.Mutex<Client>>,
+    /// Where any thread tells what happened, with `count`.
+    pub events: std.sync.Channel<Event>,
+    /// When the last send must end, 0 while the program runs.
+    priv quit_at: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv rereads: bool,
+    /// See `HttpTransport`. Only tests set it.
+    priv test_root: str = "",
+}
+
+/// `enabled` is the user's setting. With `rereads` each event asks `EnabledCheck`
+/// for it anew, for a host whose switch is in another program. A system without
+/// random numbers gives no IDs, so nothing is sent there.
+pub fn Reporter.new(o: Options, enabled: bool, rereads: bool) -> Reporter needs { std.sys.Fs, std.sys.Random } {
+    let client = Client.new(o, enabled) catch { std.os.Errno { .. } => Client.silent() }
+    Reporter {
+        client: std.sync.Shared.new_mutex<Client>(move client), events: std.sync.Channel.new<Event>(EVENTS_WAITING),
+        quit_at: std.sync.Shared.new_atomic<u64>(0u64), rereads,
+    }
+}
+
+pub fn Reporter.close(move r: Reporter) {
+    let Reporter { client, events, quit_at, .. } = move r
+    std.sync.Shared.release_mutex(move client)
+    events.release()
+    std.sync.Shared.release_atomic(move quit_at)
+}
+
+/// Never waits. After the program's end, or without an App ID, it does nothing.
+pub fn count(events: std.sync.Channel<Event>, move e: Event) { let _ = events.try_send(move e) }
+
+/// Follows the user's setting. Off drops what waits and stops a send in flight.
+/// Switching it back on brings none of that back.
+pub fn Reporter.set_enabled(r: Reporter, on: bool) {
+    let was = std.sync.Shared.with_mutex(r.client) { mut c => c.enabled }
+    if was == on { return }
+    // What happened before or while it was off is dropped on this side too: the
+    // sender may not have taken it yet.
+    if on { r.forget_events() }
+    std.sync.Shared.with_mutex(r.client) { mut c => c.set_enabled(on) }
+    if !on { r.forget_events() }
+}
+
+priv fn Reporter.forget_events(r: Reporter) { while r.events.try_recv() is .Ok(_) {} }
+
+/// Ends a send once telemetry goes off, or the program has waited long enough.
+priv layer ReporterStop(
+    client: std.sync.Shared<std.sync.Mutex<Client>>, gen: u64, quit_at: std.sync.Shared<std.sync.Atomic<u64>>,
+): SendStop needs { std.sys.Clock } {
+    fn is_stopped() -> bool {
+        let quit = quit_at.with { at => at.load(.Acquire) }
+        (quit != 0u64 && std.sys.Clock.now() >= quit) || std.sync.Shared.with_mutex(client) { mut c => c.gen } != gen
+    }
+}
+
+fn run_reporter(
+    client: std.sync.Shared<std.sync.Mutex<Client>>, events: std.sync.Channel<Event>,
+    quit_at: std.sync.Shared<std.sync.Atomic<u64>>, rereads: bool, test_root: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, EnabledCheck, Native } {
+    let (can_send, retry_ns) = std.sync.Shared.with_mutex(client) { mut c =>
+        (!c.options.app_id.trim().is_empty(), c.options.retry_after_ns.to_u64())
+    }
+    if !can_send { events.close(); return }
+    let retry = false
+    let quit = false
+    while !quit {
+        let next: Option<Event> = .None
+        if retry {
+            match events.recv_timeout(retry_ns) {
+                .Ok(e) => next = .Some(move e)
+                .Err(why) => quit = why is .Closed
+            }
+        } else {
+            match try events.recv() {
+                .Ok(e) => next = .Some(move e)
+                .Err(_) => quit = true
+            }
+        }
+        while next.take() is .Some(e) {
+            let on = !rereads || EnabledCheck.is_enabled()
+            std.sync.Shared.with_mutex(client) { mut c =>
+                if rereads { c.set_enabled(on) }
+                match e {
+                    .Launched => c.launched()
+                    .SessionStarted(s) => c.session_started(s)
+                    .SessionEnded(s) => c.session_ended(s)
+                }
+            }
+            // Whatever else happened meanwhile goes with it.
+            if events.try_recv() is .Ok(more) { next = .Some(move more) }
+        }
+        let gen = std.sync.Shared.with_mutex(client) { mut c => c.gen }
+        retry = !provide { ReporterStop(client, gen, quit_at), HttpTransport(test_root) } { flush_shared(client) }
+    }
+}
+
+/// Sends beside `serve`, and for up to two seconds after it.
+@inline
+pub fn Reporter.with_worker<R>(r: Reporter, serve: () -> R) -> R needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, EnabledCheck, Native,
+} {
+    let client: view std.sync.Shared<std.sync.Mutex<Client>> = r.client
+    let events: view std.sync.Channel<Event> = r.events
+    let quit_at: view std.sync.Shared<std.sync.Atomic<u64>> = r.quit_at
+    let rereads = r.rereads
+    let test_root = r.test_root.clone()
+    scope {
+        let sender = fork { run_reporter(client, events, quit_at, rereads, test_root) }
+        let result = serve()
+        quit_at.with { at => at.store(std.sys.Clock.now() + CLOSE_WAIT_NS, .Release) }
+        events.close()
+        sender.join_ok()
+        move result
+    }
+}
