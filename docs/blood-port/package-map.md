@@ -20,6 +20,8 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 - **The command line.** `-headless`, `-calibrate` and `-reset` in the same `planck-client` program as the window (#100), with Go's calibration report (#169).
 - **Recovery.** A host whose display or encoder stops keeps its client and brings the picture back (#119).
 - **Release files and installers** for Linux on x86-64 and ARM (#145), macOS on Apple silicon (#100) and Windows (#122), under Go's names. macOS files are unsigned.
+- **Linux clipboard sharing.** Text goes both ways on X11 and Wayland with `-no-tailscale`. A copy made while the viewer reconnects goes only to that viewer. We also verified PNG bytes on X11 ([#212](https://github.com/ramarivera/planck/pull/212)).
+- **Windows presentation.** On Zeph's Radeon 780M, the viewer now keeps the decoder's sample for repainting. In two 1080p60 HEVC runs the 95th percentile from the last packet to presentation was 0.98 and 0.99 ms. Go took 0.95 and 0.98 ms. PyroWave still needs a copy ([#210](https://github.com/ramarivera/planck/pull/210)).
 - **Capture through decode.** On Zeph's real display (Radeon 780M, 2560x1600 at 165 Hz) a change on screen reaches the viewer, decoded, in 4.61 to 4.65 ms at the median, against Go's 4.57 to 4.64 ms, and the slowest 1% take 6.22 to 6.37 ms against 6.28 to 6.50 ms. The host reads input as fast as Go's (#147). It reads input from the start of a stream (#158) and while it changes displays (#170). With generated pictures the Radeon is still about 0.2 ms behind at the median. On Linux with VA-API it is as fast or faster: [measurements](../perf/blood-port-comparison.md).
 
 ### Platform limits
@@ -30,7 +32,7 @@ On X11 both viewers copy the picture through main memory. Go uploads NV12 from a
 
 ### What still differs from Go
 
-- **Windows startup and presentation.** A later comparison found slow stream-window openings and a hang when creating a window during the graphics probe (planck-ibu, planck-h8j). On Zeph the 95th percentile from the last packet to presentation remained slower than Go in the shader trials (#193, planck-aex).
+- **Windows startup.** On Zeph, the stream window sometimes opened slowly. Opening a second window during the AMD encoder check could also crash the app. See [#213](https://github.com/ramarivera/planck/pull/213) for the reproduction and fix.
 
 ### What is unproven
 
