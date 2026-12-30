@@ -94,26 +94,39 @@ static void observe_edge(NSEvent *e) {
     }
 }
 
+// Settings records a chord. A press it takes goes no further, or Cmd+Q would quit from the menu.
+static BOOL recording;
+
+static BOOL recorded(NSEvent *e) {
+    return recording && key_owner && e.type == NSEventTypeKeyDown && e.window == key_owner && NSApp.keyWindow == key_owner;
+}
+
 @interface PlanckApplication : NSApplication
 @end
 @implementation PlanckApplication
 - (NSEvent *)nextEventMatchingMask:(NSEventMask)mask untilDate:(NSDate *)until
                            inMode:(NSRunLoopMode)mode dequeue:(BOOL)dequeue {
-    NSEvent *e = [super nextEventMatchingMask:mask untilDate:until inMode:mode dequeue:dequeue];
-    if (dequeue && e) observe_edge(e);
-    return e;
+    for (;;) {
+        NSEvent *e = [super nextEventMatchingMask:mask untilDate:until inMode:mode dequeue:dequeue];
+        if (!dequeue || !e) return e;
+        observe_edge(e);
+        if (!recorded(e)) return e;
+    }
 }
 @end
 
 int32_t planck_gui_keys_enable(uint64_t host, int32_t mode) {
     if (mode < 0) return [[PlanckApplication sharedApplication] isKindOfClass:PlanckApplication.class];
     // A right click doesn't bring a window to the front here, so mode 2 has nothing to hear.
-    NSWindow *next = mode == 1 && NSApp.active ? NSApp.keyWindow : nil;
+    // Mode 3 is mode 1 for Settings recording a chord.
+    BOOL keys = mode == 1 || mode == 3;
+    NSWindow *next = keys && NSApp.active ? NSApp.keyWindow : nil;
+    recording = mode == 3 && next;
     if (key_owner != next || !next) drop_edges();
     key_owner = next;
     key_host = host;
     edge_mode = next ? 1 : 0;
-    return mode != 1 || next != nil;
+    return !keys || next != nil;
 }
 
 // The buttons down now, as 1 << planck.input.Button.

@@ -1,14 +1,42 @@
 # Go -> Blood Package Map
 
-Complete mapping of all 70 Go packages (plus `third_party/mygo`) in `planck` (`4b022cd`, 90,467 prod LOC) to the Blood `0.0.22` port under `blood/`.
+Which Blood package under `blood/` replaces which Go package, and how far the port is. The Go code stays the reference and still ships.
 
-## Port Status
+## Status (2026-12-30)
 
-- **Coverage**: **100% package coverage (57 Blood packages: 52 library packages under `blood/pkg/` + 5 binary packages under `blood/cmd/`)**. All 57 workspace packages type-check cleanly (`blood check`) with zero `planck.*` lint findings (`blood lint`).
-- **Cross-platform runtime**: `planck.session` dispatches hardware capture, encode, decode, and capability probing natively across Linux (VA-API + X11/Wayland) and macOS (VideoToolbox + ScreenCaptureKit + Metal/BSD `darwin_io`), with portable C11 stubs on non-native OS targets and Windows `signal_shim.c` Ctrl-C support.
-- **Native GPU desktop UI**: `blood/cmd/planck_gui/` hosts `planck.ui_app` on Blood `0.0.22`'s `pkg/ui` (verified `14/14` passing natively on Apple Silicon Metal), isolated from `blood/cmd/planck_client` and `blood/pkg/session` so Linux headless CLIs avoid Blood `0.0.22`'s upstream `UI_LINUX_DEP_LIB` blocker.
-- **Performance & interop**: See [`docs/perf/blood-port-comparison.md`](../perf/blood-port-comparison.md) for Blood vs Go benchmark results and Go <-> Blood wire interop measurements.
-- **Tracked Blood `0.0.22` gaps**: [`docs/blood-port/gaps/`](./gaps/) (`ui-desktop.md`, `quic-mtls.md`, `audio-linux.md`, `encode-decode-registry.md`, `runtime-trace.md`, `signals.md`).
+Every shipped Go package has a Blood counterpart, and host and viewer stream to each other and to the Go programs. That is not the same as done. Some counterparts do less than Go, and some have never run on the hardware they are for. The pull requests named here hold the measurements.
+
+### What works
+
+- **Streaming in both directions with Go.** Pairing by PIN or Tailscale identity, video, audio, microphone, keyboard, mouse, controllers, clipboard and sending files to the host.
+- **Hosts.** Linux on AMD, with X11 or Wayland (#119). macOS with VideoToolbox. Windows on AMD with HEVC, AV1 and H.264 (#118), on NVIDIA (#116) and with PyroWave on either (#121), with SudoVDA virtual displays, as an app or as the Planck Host service (#105).
+- **The viewer app.** Hosts list that keeps itself current (#113), background connecting (#107), switching routes without losing the stream (#110, #112), video changes on a running stream (#111), immersive mode (#102), Auto-tune, settings and statistics.
+- **The command line.** `-headless`, `-calibrate` and `-reset` in the same `planck-client` program as the window (#100).
+- **Recovery.** A host whose display or encoder stops keeps its client and brings the picture back (#119).
+- **Release files and installers** for Linux, macOS on Apple silicon (#100) and Windows (#122), under Go's names. macOS files are unsigned.
+
+### What doesn't work yet
+
+- **Some Wayland hosts.** Pictures the desktop shares in plain memory instead of GPU memory, as some GNOME setups and virtual machines do, can't be encoded.
+- **PyroWave from Linux and macOS hosts.** Only Windows hosts stream it.
+- **The viewer decodes no PyroWave**, doesn't use NVIDIA's decoder on Linux, shows HDR10 only on macOS, and on Linux copies every picture through main memory.
+- **The stream has no window of its own.** It shows in the app's window, so "Open all host displays" shows one display and offers the rest in the stream menu.
+- **Some host settings restart hosting** and drop the client, where Go applies them to the running stream.
+- **No usage telemetry is sent.** The sender is ported but has no HTTPS. Go's own builds send none either without an app ID.
+- **Auto-tune skips its display phase**, and the viewer doesn't ask a host to trace its input.
+- **Speed on Windows.** On a Radeon 780M the host is 0.1 to 0.3 ms slower than Go at the median, end to end, and 0.4 to 0.7 ms for the slowest 1% (#118). On Linux with VA-API it is as fast or faster: [measurements](../perf/blood-port-comparison.md).
+
+### What is unproven
+
+Written and tested in parts, but never seen working in full:
+
+- NVIDIA encoding on Linux, and Intel encoding on Windows (#120). We have no such machines. The Intel encoder ran against a stand-in.
+- Signing in over a real tailnet. A stand-in Tailscale daemon answered in the tests (#108, #114).
+- Controller battery and connection on a real wireless controller.
+- Recording shortcuts, and keys held through a network loss, on a live macOS or Windows desktop.
+- Immersive mode's Ctrl+Q and F11 on a Wayland compositor. They were tested on X11.
+
+Blood's own cryptography and TLS are unaudited. The gaps in Blood 0.0.22 itself, and how the port gets around them, are in [`gaps/`](./gaps/).
 
 ## Workspace Layout
 
@@ -22,7 +50,7 @@ Complete mapping of all 70 Go packages (plus `third_party/mygo`) in `planck` (`4
 | `pkg/tls` (unaudited) | Pure-Blood TLS 1.3 + X.509 path validation | No client-cert mTLS or QUIC TLS integration. |
 | `pkg/quic` | Interoperable QUIC v1 via `libngtcp2` + `libngtcp2_crypto_ossl` + OpenSSL 3.5+ (`sendmmsg`/`recvmmsg` batched UDP) | Explicitly omits mTLS client certs, peer leaf DER extraction, and `SSL_export_keying_material`; no Windows `Link` block yet. Planck adds `blood/pkg/quic_mtls` (narrow ngtcp2/OpenSSL shim + documented minimal gap proof). |
 | `std.sys.Net`, `std.sys.Poll`, `std.tasks`, `std.sync` | UDP/TCP sockets, epoll/kqueue/WSAPoll, OS thread pools, atomics, mutexes, channels, `std.perf.now_ns` | Media thread scheduling priority (`SCHED_FIFO`/MMCSS/macOS QoS) and `SO_RCVBUF`/`SO_SNDBUF` tuning need small `extern service` OS calls. |
-| `pkg/ui`, `pkg/ui/app`, `pkg/ui/desktop`, `pkg/objc` | Retained GPU native UI (Metal on macOS, Wayland/X11+wgpu on Linux, D3D12/Win32 on Windows), `objc` handles/blocks | Desktop `pkg/ui` currently delivers only left mouse click (no right/middle button or raw relative pointer lock) and has no direct external video texture / DMA-BUF / IOSurface / D3D11 swapchain embed hook yet; Linux needs `wgpu-native` v29. We will prove each gap minimally and add a narrow native video-surface + input bridge where needed. |
+| `pkg/ui`, `pkg/ui/app`, `pkg/ui/desktop`, `pkg/objc` | Retained GPU native UI (Metal on macOS, Wayland/X11+wgpu on Linux, D3D12/Win32 on Windows), `objc` handles/blocks | `pkg/ui` itself delivers only left clicks, has no pointer lock and no system-key capture. `blood/cmd/planck_gui` adds those in C and Objective-C, and patches the toolkit on Linux (`scripts/blood-ui-linux-input.patch`). Linux needs `wgpu-native` v29. |
 | `pkg/audio`, `pkg/image` | Pure-Blood DSP, resamplers, WAV/PNG/etc. | No live OS audio I/O (Pulse/PipeWire, CoreAudio, WASAPI) and no Opus codec (`libopus` via FFI). |
 | `pkg/gpu` | Pure-Blood GPU fence/ring/LRU/row-layout abstractions | Hardware drivers (VA-API, NVENC/NVDEC, AMF, oneVPL, VideoToolbox, DXGI, Metal, D3D11) stay in platform FFI packages. |
 | (none) | Reed-Solomon GF(2^8) FEC, HEVC bitstream parser, PyroWave wavelet codec, Tailscale LocalAPI, evdev/uinput/portal | Written directly in Blood (`std.simd` for RS FEC and PyroWave). |
@@ -42,7 +70,7 @@ Complete mapping of all 70 Go packages (plus `third_party/mygo`) in `planck` (`4
 | `pkg/linkinfo` | `blood/pkg/linkinfo` | `std.sys.Fs`, `std.sys.Net` | Route/interface classification (wired/speed/MTU) | Linux netlink/sysfs; macOS `SCNetwork`/ioctl; Windows `GetIpForwardTable2`/`GetIfEntry2` |
 | `pkg/tailscale` | `blood/pkg/tailscale` | `pkg/http` / `std.json`, `std.sys.Net` | LocalAPI status, peer list, WhoIs auth, tailnet routes | Unix domain socket (`tailscaled.sock`) / macOS app-group / Windows named pipe |
 | `pkg/transport` | `blood/pkg/quic_mtls`, `blood/pkg/transport_core`, `blood/pkg/transport` | `std.crypto` (AES-128-GCM, ChaCha20-Poly1305, SHA-256, HMAC), `std.sys.Net`, `std.tasks`, `pkg/quic` patterns | Pinned-cert mTLS QUIC control stream (`planck-v1`), TLS 1.3 exporters, AEAD sealer/opener + replay window, UDP media session, pacer, impairment | `libngtcp2` + `libngtcp2_crypto_ossl` + OpenSSL 4.x (`quic_mtls`), UDP `sendmmsg`/`recvmmsg` & socket buffer tuning |
-| `internal/clock`, `internal/rtprio`, `internal/bench`, `internal/synth`, `internal/telemetry` | `blood/pkg/clock`, `blood/pkg/rtprio`, `blood/pkg/bench`, `blood/pkg/synth`, `blood/pkg/telemetry` | `std.perf`, `pkg/http` | Monotonic clock, thread priority helpers, latency benchmark harness, BGRA/NV12/P010 synth pattern, TelemetryDeck opt-in client | `clock_gettime` / QPC / `mach_absolute_time`; `sched_setscheduler` / RTKit / `pthread_set_qos_class_self_np` / MMCSS |
+| `internal/clock`, `internal/rtprio`, `internal/bench`, `internal/synth`, `internal/telemetry` | `blood/pkg/clock`, `blood/pkg/rtprio`, `blood/pkg/bench`, `blood/pkg/synth`, `blood/pkg/telemetry` | `std.perf`, `pkg/http` | Monotonic clock, thread priority helpers, latency benchmark harness, BGRA/NV12/P010 synth pattern, TelemetryDeck client, which no program uses yet | `clock_gettime` / QPC / `mach_absolute_time`; `sched_setscheduler` / RTKit / `pthread_set_qos_class_self_np` / MMCSS |
 | `pkg/codec/hevc` | `blood/pkg/codec_hevc` | `std.bytes` | Annex B NAL scanner, exp-Golomb reader, VPS/SPS/PPS/slice header & POC tracker | None |
 | `pkg/gpu` | `blood/pkg/gpu` | `pkg/gpu` (layout/lease primitives where useful) | GPU adapter enumeration, LUID/vendor model, high-perf power hints | Linux `libdrm` `/dev/dri/renderD*` + sysfs; macOS Metal/IOKit; Windows DXGI + NVAPI |
 | `pkg/capture`, `pkg/capture/hdrmath` | `blood/pkg/capture` | `std.math` | Capture `Frame`, `Format`, `Display`, `DMABuf`, HDR10 PQ/scRGB math | None (DMA-BUF fd wrapper on Linux) |
@@ -53,14 +81,14 @@ Complete mapping of all 70 Go packages (plus `third_party/mygo`) in `planck` (`4
 | `pkg/encode/vaapi` | `blood/pkg/encode_vaapi` | `std.ffi` | VA-API HEVC & H.264 (plus AV1) hardware encoder, VPP BGRA->NV12/P010 conversion | `libva`, `libva-drm`, `libdrm` |
 | `pkg/encode/nvenc`, `pkg/encode/amf`, `pkg/encode/vpl`, `pkg/encode/vt` | `blood/pkg/encode_nvenc`, `blood/pkg/encode_amf`, `blood/pkg/encode_vpl`, `blood/pkg/encode_vt` | `std.ffi` | NVENC (Linux CUDA + Windows D3D11, split & sub-frame slices), AMD AMF, Intel oneVPL, Apple VideoToolbox | `libnvidia-encode`/`nvEncodeAPI64.dll`, `amfrt64.dll`, `libvpl`, `VideoToolbox.framework` |
 | `pkg/decode`, `pkg/decode/linuxdec`, `pkg/decode/internal/hostbuf` | `blood/pkg/decode` | `std` | Decoder interface, pool/finisher contract, Linux VA-API/NVDEC selector | None |
-| `pkg/decode/vaapi`, `pkg/decode/nvdec`, `pkg/decode/vt`, `pkg/decode/d3d11` | `blood/pkg/decode_vaapi`, `blood/pkg/decode_nvdec`, `blood/pkg/decode_vt`, `blood/pkg/decode_d3d11` | `std.ffi` | VA-API HEVC/H.264 decode, NVDEC Linux, Apple VideoToolbox decode, Windows D3D11/Media Foundation decode | `libva`, `libnvcuvid`, `VideoToolbox.framework`, `mfplat.dll` + `d3d11.dll` |
-| `pkg/pyrowave`, `pkg/pyrowave/ref` | `blood/pkg/pyrowave`, `blood/pkg/pyrowave_d3d11` (Windows host encoder) | `std.simd` | Wavelet 4:4:4 intra codec: chunk packetizer, bitstream, CPU ref + GPU DWT shaders (Vulkan/Metal/D3D11) | Vulkan compute (Linux), Metal compute (macOS via `darwin_io`), D3D11 compute (Windows) |
+| `pkg/decode/vaapi`, `pkg/decode/nvdec`, `pkg/decode/vt`, `pkg/decode/d3d11` | `blood/pkg/decode_vaapi`, `blood/pkg/decode_nvdec`, `blood/pkg/decode_vt`, `blood/pkg/decode_d3d11` | `std.ffi` | VA-API HEVC/H.264 decode, NVDEC Linux (not used by the viewer yet), Apple VideoToolbox decode, Windows D3D11/Media Foundation decode | `libva`, `libnvcuvid`, `VideoToolbox.framework`, `mfplat.dll` + `d3d11.dll` |
+| `pkg/pyrowave`, `pkg/pyrowave/ref` | `blood/pkg/pyrowave`, `blood/pkg/pyrowave_d3d11` (Windows host encoder) | `std.simd` | Wavelet 4:4:4 intra codec: chunk packetizer, bitstream, CPU ref + GPU DWT shaders (Vulkan/Metal/D3D11). The viewer does not decode it yet | Vulkan compute (Linux), Metal compute (macOS via `darwin_io`), D3D11 compute (Windows) |
 | `pkg/audio` | `blood/pkg/audio` | `std.ffi` | 48 kHz stereo PCM pipeline, Opus encode/decode, adaptive jitter buffer, virtual mic routing | `libopus`; Linux PipeWire/PulseAudio; macOS CoreAudio Process Tap/HAL (`darwin_io`); Windows WASAPI (`win_io`) |
 | `pkg/input`, `pkg/inputtrace`, `pkg/gamepad`, `internal/linux/{evdev,uinput,portal}` | `blood/pkg/input`, `blood/pkg/inputtrace`, `blood/pkg/gamepad` | `std.json`, `std.sys.Fs` | HID scancodes, held-key tracking, input trace JSONL recorder/reader, gamepad calibration & rumble | Linux `evdev`/`uinput`/XTest/Portal; macOS `CGEvent`/IOHIDManager (`darwin_io`); Windows `SendInput`/XInput/ViGEm (`win_io`) |
 | `pkg/clipboard` | `blood/pkg/clipboard` | `std.sys.Fs`, `std.sys.Process` | Bidirectional text/image clipboard sync & loop suppression | Linux Wayland/X11 clipboard (`wl-clipboard`/XCB); macOS `NSPasteboard` (`darwin_io`); Windows Win32 clipboard (`win_io`) |
 | `pkg/power` | `blood/pkg/power` | `std.ffi` | Prevent display/system sleep during active streams | Linux D-Bus inhibit; macOS `IOPMAssertion` (`darwin_io`); Windows `SetThreadExecutionState` (`win_io`) |
 | `pkg/player` | `blood/pkg/player` | `std.tasks`, `std.sync` | Decoupled decode -> 1-slot mailbox present thread, pacing, HUD overlay stats | Linux Vulkan/EGL DMA-BUF surface; macOS `CAMetalLayer` direct-to-display (`darwin_io`); Windows DXGI flip-model swapchain (`win_io`) |
-| `internal/session`, `internal/calibrate` | `blood/pkg/session`, `blood/pkg/calibrate` | `std.tasks`, `std.sync` | Full cross-platform host & client streaming engines (Linux VA-API + macOS VideoToolbox/ScreenCaptureKit), stream switch, resize, audio/mic/input/gamepad/clipboard/file-transfer wiring, route calibration, POSIX & Windows signal shim | Orchestrates platform capture/encode/decode/audio/input/player packages |
+| `internal/session`, `internal/calibrate` | `blood/pkg/session`, `blood/pkg/calibrate` | `std.tasks`, `std.sync` | Host & client streaming engines for Linux, macOS and Windows, stream switch, resize, audio/mic/input/gamepad/clipboard/file-transfer wiring, route calibration, POSIX & Windows signal shim | Orchestrates platform capture/encode/decode/audio/input/player packages |
 | `internal/ui`, `internal/ui/theme`, `assets`, `third_party/mygo` | `blood/pkg/ui_app`, `blood/pkg/assets` | `ui`, `ui.tokens` | Native Planck client GUI (host list, pairing PIN, settings, stats HUD drawer, calibration, hosting switch) replacing MyGo/GTK | `pkg/ui` native GPU backends (AppKit+Metal on macOS, Win32+D3D12 on Windows, Wayland/X11+wgpu on Linux) + native video surface & relative mouse input bridge |
 | `cmd/planck-host`, `cmd/planck-client`, `cmd/planck-trace`, `cmd/planck-vdd` | `blood/cmd/planck_host`, `blood/cmd/planck_client`, `blood/cmd/planck_gui`, `blood/cmd/planck_trace`, `blood/cmd/planck_vdd` | `std.sys.Host`, `ui` (`planck_gui` only) | Production host & headless/calibrate client binaries, native GPU desktop GUI binary (`planck_gui`), which also holds the client's command line and ships as `planck-client`, trace analyzer, Windows VDD tool | Entrypoint wiring (`provide { ... }`) |
 | `cmd/planck-spike2`, `cmd/spike-mygo-surface`, `cmd/spike-transport` | (Phase 0 dev spikes; not shipped) | — | Replaced by Blood `blood bench` and integration tests | — |

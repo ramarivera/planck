@@ -230,10 +230,14 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
 
 // X11 and Wayland deliver their physical keys and first three buttons in the
 // toolkit event batch. Only Back and Forward come through the edge queue.
+// Mode 3 is Settings recording a chord, which may be one the toolkit acts on.
+static bool keys_recorded;
+
 int32_t planck_gui_keys_enable(uint64_t host, int32_t mode) {
     (void)host;
     if (mode <= 0) edge_count = 0;
     edge_mode = mode > 0 ? mode : 0;
+    keys_recorded = mode == 3;
     return 1;
 }
 

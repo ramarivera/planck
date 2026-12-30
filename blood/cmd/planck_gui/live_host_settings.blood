@@ -1,0 +1,83 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+/// Which hosting settings reach a running host, and which restart it. Port of
+/// `SetHostSettings` and `restartable` in cmd/planck-client/backend_host.go.
+namespace planck.gui_cli
+
+priv const MAX_HOST_NAME_LEN: u64 = 64u64
+
+/// What a running host takes at once.
+fn live_host_settings(h: planck.config.HostConfig) -> planck.session.LiveHostSettings needs { std.sys.Fs, std.sys.Env } {
+    planck.session.LiveHostSettings {
+        // Without a name of its own a host goes by the computer's.
+        name: if h.name.is_empty() { planck.config.hostname() } else { h.name.clone() },
+        file_transfer: h.file_transfer,
+        clipboard: planck.session.stored_clipboard_config(h.clipboard),
+        stay_awake: h.stay_awake,
+        lock_on_disconnect: h.lock_on_disconnect,
+        mute_speakers: h.mute_speakers,
+        privacy_mode: h.privacy_mode,
+        idle_timeout_ns: planck.session.idle_minutes_ns(h.idle_timeout_minutes.to_u64()),
+    }
+}
+
+/// Hands the running host what the window saved. The host answers with its new
+/// PIN once it asks for that one, and until then the window shows the old.
+fn LiveBackend.tell_host(mut b: LiveBackend, settings: planck.session.HostSettingsExchange) needs { std.sys.Fs, std.sys.Env } {
+    settings.set(live_host_settings(b.host))
+    if b.new_pin.take() is .Some(pin) { settings.set_pin(b.host_revision, pin) }
+}
+
+/// `s` without what a running host changes live. The encoder GPU is left out
+/// too: Go's app keeps a new one for the next time hosting starts.
+priv fn restartable(s: planck.ui_app.HostSettings) -> planck.ui_app.HostSettings {
+    let r = s.clone()
+    r.name = ""
+    r.adapter = ""
+    r.file_transfer = false
+    r.clipboard = ""
+    r.stay_awake = false
+    r.lock_on_disconnect = false
+    r.mute_speakers = false
+    r.privacy_mode = false
+    r.idle_timeout_minutes = 0
+    r.policy = s.policy.normalize()
+    r
+}
+
+/// Whether saving `next` over `prev` has to restart hosting, which disconnects the client.
+fn restarts_hosting(prev: planck.ui_app.HostSettings, next: planck.ui_app.HostSettings) -> bool {
+    restartable(prev) != restartable(next)
+}
+
+fn host_name_problem(name: str) -> Option<str> {
+    if name.len() > MAX_HOST_NAME_LEN { return .Some("a host name is at most $MAX_HOST_NAME_LEN bytes") }
+    .None
+}
+
+/// Holds the computer awake while it hosts and the setting says so. As in Go,
+/// a system that refuses is reported and hosting goes on.
+fn follow_stay_awake(
+    state: std.sync.Shared<std.sync.Mutex<planck.session.SettingsExchange>>, cancel: std.tasks.CancelSource,
+    report: (str) -> (),
+) needs { std.tasks.Tasks, planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native, planck.power.PowerSys } {
+    let settings = planck.session.HostSettingsExchange.from_worker(state)
+    defer settings.close()
+    let held: HostWake = .Disabled
+    let asked = false
+    let token = cancel.token()
+    loop {
+        let on = settings.current().stay_awake
+        if on != asked {
+            asked = on
+            let next: HostWake = if on {
+                match try prevent_sleep() {
+                    .Ok(guard) => move guard
+                    .Err(e) => { report(e.detail); .Disabled }
+                }
+            } else { .Disabled }
+            std.mem.replace(mut held, move next).close()
+        }
+        if token.wait_timeout(50_000_000u64) { break }
+    }
+    held.close()
+}

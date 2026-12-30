@@ -22,14 +22,13 @@ layer KickStop(current: std.sync.Atomic<u64>, baseline: u64): planck.session.Kic
 layer LiveSessionObserver(
     revision: u64,
     shared: std.sync.Shared<std.sync.Mutex<LiveHostTracker>>,
-    lock_on_disconnect: bool,
     events: std.sync.Channel<WorkerEvent>,
 ): planck.session.SessionObserver {
-    fn on_session_start(client_name: str, _client_fingerprint: str, _client_addr: str, media_port: u16) {
+    fn on_session_start(client_name: str, client_fingerprint: str, _client_addr: str, media_port: u16) {
         let snap = std.sync.Shared.with_mutex(shared) { mut tr =>
             tr.state.bound_ports.media = media_port
             tr.state.connected_client = client_name.clone()
-            tr.state.connected_since_secs = 0u64
+            tr.state.connected_fingerprint = client_fingerprint.clone()
             tr.state.error = ""
             tr.lock_requested = false
             tr.state.clone()
@@ -48,14 +47,24 @@ layer LiveSessionObserver(
         let snap = std.sync.Shared.with_mutex(shared) { mut tr =>
             tr.state.bound_ports.media = 0u16
             tr.state.connected_client = ""
-            tr.state.connected_since_secs = 0u64
-            if lock_on_disconnect && !ended_by_host {
-                tr.lock_requested = true
-            }
+            tr.state.connected_fingerprint = ""
+            tr.lock_requested = !ended_by_host
             tr.state.clone()
         }
         let _ = events.try_send(.Hosting { revision, state: move snap })
     }
+    fn on_problem(text: str) { report_problem(revision, shared, events, text) }
+}
+
+/// Hosting goes on, and its card says what did not work.
+fn report_problem(
+    revision: u64, shared: std.sync.Shared<std.sync.Mutex<LiveHostTracker>>, events: std.sync.Channel<WorkerEvent>, text: str,
+) {
+    let snap = std.sync.Shared.with_mutex(shared) { mut tr =>
+        tr.state.error = text.clone()
+        tr.state.clone()
+    }
+    let _ = events.try_send(.Hosting { revision, state: move snap })
 }
 
 priv fn lock_host_screen() needs {
@@ -75,7 +84,7 @@ priv fn lock_host_screen() needs {
 fn host_options(b: LiveBackend) -> planck.session.HostConfig {
     let h = b.host
     let opts = planck.session.HostConfig {
-        config_dir: b.config_dir.clone(), name: h.name.clone(),
+        config_dir: b.config_dir.clone(), name: h.name.clone(), input_trace: b.run.input_trace,
         listen_addr: std.sys.SocketAddr.unspecified(h.control_port), media_port: h.media_port,
         display: h.display.clone(), adapter: h.adapter.clone(), policy: h.policy.clone(),
         fps: h.fps.to_u32(), bitrate_kbps: h.max_bitrate_kbps.to_u32(),
@@ -97,8 +106,7 @@ fn host_options(b: LiveBackend) -> planck.session.HostConfig {
         "yuv444p10" => .Yuv444P10
         _ => .Nv12
     }
-    opts.clipboard.send = h.clipboard == planck.config.CLIPBOARD_BOTH || h.clipboard == planck.config.CLIPBOARD_HOST_TO_CLIENT
-    opts.clipboard.receive = h.clipboard == planck.config.CLIPBOARD_BOTH || h.clipboard == planck.config.CLIPBOARD_CLIENT_TO_HOST
+    opts.clipboard = planck.session.stored_clipboard_config(h.clipboard)
     opts
 }
 
@@ -132,6 +140,7 @@ fn take_host_job(mut b: LiveBackend) -> HostJob needs {
         }
     }
     let cfg = host_options(b)
+    cfg.name = live_host_settings(b.host).name
     if !b.host.next_pin.is_empty() {
         let saved = planck.config.load_host_config(b.config_dir)?
         if saved.next_pin != b.host.next_pin {
@@ -150,17 +159,16 @@ fn take_host_job(mut b: LiveBackend) -> HostJob needs {
     }
 }
 
-priv linear enum HostWake {
+linear enum HostWake {
     Disabled,
     Mac(planck.darwin_io.WakeAssertion),
     Windows(planck.win_io.WakeGuard),
     Linux(planck.power.Inhibitor),
 }
 
-priv fn prevent_sleep(enabled: bool) -> HostWake needs {
+fn prevent_sleep() -> HostWake needs {
     planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native, planck.power.PowerSys,
 } fails { planck.session.SessionError } {
-    if !enabled { return .Disabled }
     let reason = "Hosting a Planck session"
     if planck.encode_vt.is_darwin() {
         let guard = planck.darwin_io.keep_awake(reason) catch {
@@ -180,7 +188,7 @@ priv fn prevent_sleep(enabled: bool) -> HostWake needs {
     .Linux(move guard)
 }
 
-priv fn HostWake.close(move wake: HostWake) needs {
+fn HostWake.close(move wake: HostWake) needs {
     planck.darwin_io.Native, planck.win_io.Native, planck.power.PowerSys,
 } {
     match move wake {
@@ -198,6 +206,7 @@ fn serve_host(
     mock_locks: std.sync.Atomic<u64>,
     events: std.sync.Channel<WorkerEvent>,
     slots: planck.session.HostGamepadSlots,
+    settings: planck.session.HostSettingsExchange,
 ) needs {
     planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     planck.win.Native, planck.capture_win.Native, planck.encode_amf.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.vdd.Native, planck.audio.Native,
@@ -208,13 +217,19 @@ fn serve_host(
     planck.linkinfo.RouteSys, planck.win_io.Native, planck.power.PowerSys, planck.session.FileStorageNative, planck.session.PeerWhois, planck.session.StopFlag,
 } fails { planck.session.SessionError } {
     let cfg = job.cfg
-    let wake = prevent_sleep(job.stay_awake)?
-    defer wake.close()
+    // A change made since this job was queued is already in there.
+    settings.start_from(planck.session.LiveHostSettings {
+        name: cfg.name.clone(), file_transfer: cfg.file_transfer, clipboard: cfg.clipboard,
+        stay_awake: job.stay_awake, lock_on_disconnect: job.lock_on_disconnect, mute_speakers: cfg.mute_speakers,
+        privacy_mode: cfg.privacy_mode, idle_timeout_ns: planck.session.idle_minutes_ns(cfg.idle_timeout_minutes),
+    })
     let listener = planck.session.HostDiscovery.open(cfg.listen_addr.ip(), job.discovery_port)?
     defer listener.close()
+    let rev = job.revision
     let host = planck.session.Host.start(cfg)?
     defer host.stop()
     host.attach_gamepad_slots(slots)
+    host.attach_settings(settings, rev)
     let state = planck.ui_app.HostingState {
         running: true, pin: host.pin(), fixed_pin: cfg.fixed_pin,
         fingerprint: planck.quic_mtls.fingerprint_hex(host.fingerprint()),
@@ -224,14 +239,19 @@ fn serve_host(
         },
     }
     let beacon = host.beacon()
-    let rev = job.revision
     let clipboard = host.clipboard_worker()
     defer clipboard.close()
     let background = host.worker()
     defer background.close()
     let shared = std.sync.Shared.new_mutex<LiveHostTracker>(LiveHostTracker { state: state.clone() })
     defer { std.sync.Shared.release_mutex_with(move shared) { move _ => () } }
-    let result = background.with_worker() { clipboard.with_worker() { try listener.with_worker(beacon) { stopped =>
+    let live = settings.worker_state()
+    defer std.sync.Shared.release_mutex(move live)
+    let ended = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move ended)
+    let result = scope {
+        let keeper = fork { follow_stay_awake(live, ended) { text => report_problem(rev, shared, events, text) } }
+        let result = background.with_worker() { clipboard.with_worker() { try listener.with_live_worker(beacon, settings) { stopped =>
         let _ = events.try_send(.Hosting { revision: rev, state: state.clone() })
         let _ = events.try_send(.Announces { revision: rev, beacon: beacon.clone() })
         while !stopped.is_cancelled() && !planck.session.StopFlag.is_stopped() {
@@ -239,7 +259,7 @@ fn serve_host(
             let observer_shared = std.sync.Shared.share(shared)
             let served = provide {
                 KickStop(kick_generation, kick_base),
-                LiveSessionObserver(rev, observer_shared, job.lock_on_disconnect, events),
+                LiveSessionObserver(rev, observer_shared, events),
             } {
                 try host.accept_and_serve_one_observed(150u64)
             }
@@ -251,7 +271,7 @@ fn serve_host(
                 need
             }
             let lock_err = ""
-            if do_lock {
+            if do_lock && settings.current().lock_on_disconnect {
                 if mock_lock {
                     mock_locks.store(mock_locks.load(.Acquire) + 1u64, .Release)
                 } else if (try lock_host_screen()) is .Err(CliError { message }) {
@@ -262,7 +282,7 @@ fn serve_host(
                 tr.state.pin = host.pin()
                 tr.state.bound_ports.media = 0u16
                 tr.state.connected_client = ""
-                tr.state.connected_since_secs = 0u64
+                tr.state.connected_fingerprint = ""
                 if served is .Ok(st) && !st.audio_error.is_empty() {
                     tr.state.error = "Audio unavailable: ${st.audio_error}"
                 }
@@ -273,6 +293,10 @@ fn serve_host(
             let _ = events.try_send(.Hosting { revision: rev, state: move snap })
         }
     } } }
+        ended.cancel()
+        keeper.join_ok()
+        move result
+    }
     if result is .Err(e) { fail planck.session.err(.Io, "LAN discovery failed: $e") }
 }
 
@@ -284,6 +308,7 @@ fn host_worker_with_lock(
     mock_locks: std.sync.Atomic<u64>,
     events: std.sync.Channel<WorkerEvent>,
     slots: planck.session.HostGamepadSlots,
+    settings: planck.session.HostSettingsExchange,
 ) needs {
     planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     planck.win.Native, planck.capture_win.Native, planck.encode_amf.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.vdd.Native, planck.audio.Native,
@@ -297,7 +322,7 @@ fn host_worker_with_lock(
         let .Ok(job) = (try jobs.recv()) else { break }
         if job.revision != generation.load(.Acquire) { continue }
         let result = provide { RevisionStop(generation, job.revision) } {
-            try serve_host(job, kick_generation, mock_lock, mock_locks, events, slots)
+            try serve_host(job, kick_generation, mock_lock, mock_locks, events, slots, settings)
         }
         if result is .Err(e) {
             let _ = events.try_send(.Hosting {
@@ -313,6 +338,7 @@ fn host_worker(
     kick_generation: std.sync.Atomic<u64>,
     events: std.sync.Channel<WorkerEvent>,
     slots: planck.session.HostGamepadSlots,
+    settings: planck.session.HostSettingsExchange,
 ) needs {
     planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
     planck.win.Native, planck.capture_win.Native, planck.encode_amf.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.vdd.Native, planck.audio.Native,
@@ -323,5 +349,5 @@ fn host_worker(
     planck.linkinfo.RouteSys, planck.win_io.Native, planck.power.PowerSys, planck.session.FileStorageNative, planck.session.PeerWhois,
 } {
     let unused_locks = std.sync.Atomic.new(0u64)
-    host_worker_with_lock(jobs, generation, kick_generation, false, unused_locks, events, slots)
+    host_worker_with_lock(jobs, generation, kick_generation, false, unused_locks, events, slots, settings)
 }
