@@ -41,10 +41,6 @@ fn stored_header(id: u64) -> planck.wire.FileHeader { planck.wire.FileHeader { t
 
 /// "new" and its digest, as they come over the wire, in two pieces.
 fn hand_new(mut store: FileStore, dir: str, id: u64) needs { planck.transport_core.Native } {
-    hand_new_at(mut store, dir, id, planck.transport_core.mono_ns())
-}
-
-fn hand_new_at(mut store: FileStore, dir: str, id: u64, now: u64) {
     let st = IncomingFileState.new(true, dir)
     let offer = storage_offer("notes")
     offer.transfer_id = id
@@ -56,6 +52,7 @@ fn hand_new_at(mut store: FileStore, dir: str, id: u64, now: u64) {
     first.push_bytes(whole.view_range(0u64, 2u64))
     let rest = std.bytes.Bytes.new()
     rest.push_bytes(whole.view_range(2u64, whole.len()))
+    let now = planck.transport_core.mono_ns()
     store.hand_over(st, stored_header(id), first, false, now)
     store.hand_over(st, stored_header(id), rest, true, now)
 }
@@ -201,20 +198,33 @@ test "a stream that ends in the middle of a file leaves no part of it" {
 }
 
 test "what the disk says late about a file isn't taken for the next one with its header" {
-    let (store, seat) = FileStore.open()
-    defer seat.close()
-    defer store.close()
-    hand_new_at(mut store, "", 1u64, 1u64)
-    store.drop_file()
-    hand_new_at(mut store, "", 1u64, 1u64)
-    assert store.queued == 4u64
-    for state in [StoreState.Writing, StoreState.Saved, StoreState.Failed] {
-        let _ = seat.news.send(StoreNews { turn: 1u64, piece: false, written: 3u64, state })
-        assert store.hear(1u64) is .Writing && store.written == 0u64
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native } {
+        let (store, seat) = FileStore.open()
+        defer seat.close()
+        defer store.close()
+        hand_new(mut store, "", 1u64)
+        store.drop_file()
+        hand_new(mut store, "", 1u64)
+        assert store.queued == 4u64
+        // The disk's thread is only now done with the first, and says so of its two pieces too.
+        let news = std.sync.Channel.new<std.sync.Sink<StoreNews>>(1u64)
+        match news.send(seat.news.share()) { .Ok(()) => {}, .Err(e) => match move e { .Closed { item } => item.release(), .Full { item } => item.release() } }
+        news.close()
+        scope {
+            let disk = fork {
+                if move (try news.recv()) is .Ok(late) {
+                    for state in [StoreState.Writing, StoreState.Saved, StoreState.Failed] {
+                        let _ = late.send(StoreNews { turn: 1u64, piece: false, written: 3u64, state })
+                    }
+                    for _ in 0u64..2u64 { let _ = late.send(StoreNews { turn: 1u64, piece: true, written: 3u64, state: .Failed }) }
+                    late.release()
+                }
+            }
+            disk.join_ok()
+        }
+        news.close_drain { move s => s.release() }
+        assert store.hear(planck.transport_core.mono_ns()) is .Writing && store.written == 0u64 && store.queued == 2u64
+        let _ = seat.news.send(StoreNews { turn: 2u64, piece: true, written: 3u64, state: .Saved })
+        assert store.hear(planck.transport_core.mono_ns()) is .Saved && store.written == 3u64 && store.queued == 1u64
     }
-    // Its pieces are done with all the same.
-    for _ in 0u64..2u64 { let _ = seat.news.send(StoreNews { turn: 1u64, piece: true, written: 3u64, state: .Failed }) }
-    assert store.hear(1u64) is .Writing && store.queued == 2u64
-    let _ = seat.news.send(StoreNews { turn: 2u64, piece: true, written: 3u64, state: .Saved })
-    assert store.hear(1u64) is .Saved && store.written == 3u64 && store.queued == 1u64
 }
