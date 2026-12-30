@@ -87,3 +87,100 @@ test "Windows cursor uses refreshed physical display bounds and delivers cached 
     let .Some(reference) = sender.prepare_cursor_shape(11, move sh) else { assert false; return }
     assert reference.is_ref() && reference.id == image.id
 }
+
+/// A 1920x1080 display alone, or with a second one of that size to its left.
+priv fn made_up_displays(second: bool) -> Vec<planck.capture.Display> {
+    let one = planck.capture.Display {
+        id: "\\\\.\\DISPLAY1", name: "one", adapter: planck.gpu.Adapter.empty(), x: 0i32, y: 0i32,
+        width: 1920u32, height: 1080u32, refresh: 60.0, hdr: false, primary: true,
+    }
+    if !second { return [one] }
+    [one, planck.capture.Display { id: "\\\\.\\DISPLAY2", name: "two", x: -1920i32, primary: false, ..one.clone() }]
+}
+
+priv fn streamed_at(x: i32) -> Option<planck.capture_linux.CursorRect> {
+    .Some(planck.capture_linux.CursorRect { x, y: 0, w: 1920, h: 1080 })
+}
+
+test "absolute moves follow the desktop when a display is added or the streamed one moves" {
+    let name = "\\\\.\\DISPLAY1"
+    let one = planck.capture.Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let two = planck.capture.Rect { x: -1920, y: 0, w: 3840, h: 1080 }
+    let screen = planck.input.Rect { x: 0, y: 0, w: 1920, h: 1080 }
+    let wide = planck.input.Rect { x: -1920, y: 0, w: 3840, h: 1080 }
+    let l = WindowsCursorLayout {}
+    let asked = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move asked)
+    let poll = 0u64
+    // (desktop, whether the list has the second display yet, where the streamed one is, what input gets)
+    let steps: Vec<(planck.capture.Rect, bool, i32, InputPlace)> = [
+        (one, false, 0i32, InputPlace { display: screen, desktop: screen }),
+        (one, false, 0i32, InputPlace { display: screen, desktop: screen }),
+        // Windows' list lags behind the desktop for a poll.
+        (two, false, 0i32, InputPlace { display: screen, desktop: screen }),
+        (two, true, 0i32, InputPlace { display: screen, desktop: wide }),
+        (two, true, 0i32, InputPlace { display: screen, desktop: wide }),
+    ]
+    for (desktop, second, x, want) in steps {
+        l.refresh(name, desktop, { => streamed_at(x) }, { =>
+            let _ = asked.with { n => n.fetch_add(1u64, .AcqRel) }
+            made_up_displays(second)
+        })
+        poll += 1u64
+        assert l.place == .Some(want)
+    }
+    // Once at the start, and until the list agreed. A still desktop is left alone.
+    assert asked.with { n => n.load(.Acquire) } == 3u64
+
+    // The two swap places, which leaves the desktop's size as it was.
+    for _ in 0u64..AREA_SETTLE_POLLS.to_u64() {
+        l.refresh(name, two, { => streamed_at(-1920) }, { =>
+            let all = made_up_displays(true)
+            all[0u64].x = -1920i32
+            all[1u64].x = 0i32
+            all
+        })
+    }
+    assert l.place == .Some(InputPlace { display: planck.input.Rect { x: -1920, ..screen }, desktop: wide })
+}
+
+test "a moved display keeps what the client holds and aims the next move at the new place" {
+    provide {
+        std.sys.Host, planck.win_io.Native, planck.darwin_io.Native, planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live,
+        planck.input.XTestFFI, planck.input.XTestSys.Live, planck.input.PortalFFI, planck.input.PortalSys.Live,
+        planck.input.UinputPadBus(std.sync.Shared.new_mutex(planck.gamepad.UinputPadPool.new())),
+    } {
+        let screen = planck.input.Rect { x: 0, y: 0, w: 1920, h: 1080 }
+        let wide = planck.input.Rect { x: -1920, y: 0, w: 3840, h: 1080 }
+        let events = HostSessionEvents.new(false, "", GamepadHostSettings { allow: false }, "")
+        events.held.note(planck.input.Event { kind: .Key, key: planck.input.KeyEvent { usage: planck.input.KEY_A, pressed: true } })
+        let dev = planck.win_io.SendInputInjector.new()
+        dev.set_target(screen, screen)
+        let input: DesktopInput = .Windows(move dev)
+
+        // The pointer's worker tells it once, and never of a display the stream has left.
+        let target = CursorPollTarget { layout: WindowsCursorLayout { place: .Some(InputPlace { display: screen, desktop: wide }) } }
+        let c = CursorExchange {}
+        target.tell_place(mut c)
+        let told = c.place.take()
+        target.tell_place(mut c)
+        let again = c.place.take()
+        target.told = .None
+        c.revision = 1u64
+        target.tell_place(mut c)
+        let stale = c.place.take()
+
+        if told is .Some(at) { events.place_input(mut input, at) }
+        let (aimed, held) = match move (std.mem.replace(mut input, .Closed)) {
+            .Windows(dev) => {
+                let aimed = dev.display == screen && dev.desktop == wide
+                dev.close()
+                (aimed, events.held.any_key_down())
+            }
+            other => { other.close(mut events); (false, false) }
+        }
+        input.close(mut events)
+        assert told.is_some() && again.is_none() && stale.is_none()
+        assert aimed && held
+    }
+}
