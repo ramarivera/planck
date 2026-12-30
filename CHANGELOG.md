@@ -17,16 +17,22 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a computer can stop answering LAN discovery while it hosts (Settings, Network), metrics can start compact or full, and shortcuts on a Mac show as ⌃⌥O.
 - Blood port: the Audio page says where a client's microphone plays on this computer, and the General page where the input trace is written.
 - Blood port: in full screen, a game that hides the cursor without capturing the mouse turns its camera without stopping at the screen's edge. Locking the mouse on a desktop keeps the cursor visible and on the picture. Coming back to the stream waits for a click before it locks the mouse again.
-- Blood port: errors from audio, the clipboard, controllers, the network and the graphics card read as sentences on screen and in the log, and `planck-host -synth` streams the codec the client picks unless `-codec` names one.
+- Blood port: errors from audio, the clipboard, controllers, the network and the graphics card read as sentences on screen and in the log, and `planck-host -synth` takes the codec, frame rate and bitrate the client picks unless `-codec`, `-fps` or `-bitrate` name them.
 - Blood port: `-no-tailscale` makes the app, `planck-client` and `planck-host` leave this machine's Tailscale alone: they ask it nothing and send nothing to its addresses.
 - Blood port: Auto-tune's result shows what the Go build's does: the gain and what it measures, the whole route, and each candidate's network time, bitrate, bad frames and score. On Windows it no longer reports packet loss that isn't there.
 - Blood port: the main window has a smallest size, Settings shows this computer's name, each GPU is one choice beside Automatic and can be measured again on Windows, and a screen reader hears which setting a choice belongs to.
+- Blood port: on Windows the stream's own window opens sooner after a click on Connect, because the app keeps one ready while it is idle.
 - Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
 - Blood port: a host takes in mouse, keyboard and gamepad input at once, also while it waits for the display or encodes a picture. On Windows that wait was about 8 ms on a still desktop.
+- Blood port: the mouse and keyboard work as soon as a stream starts, not only once the host's capture and encoder are open, which took up to a second.
 - Blood port: a host opens its control port again when it stops working, raises an AMD GPU's clocks on Linux while it streams (where the user may), says which port another app is using, and logs who connects and leaves.
 - Blood port: the headless client's report has the same lines as the Go build's, and the round trip no longer starts out seconds too high.
 - Blood port: changing the host name, file transfers, the clipboard, stay awake, lock, mute, privacy mode or the idle limit while hosting, or rotating the PIN, no longer disconnects the device that is streaming.
 - Blood port: Settings sets a bitrate up to 1000 Mbps, leaves out apps that aren't running by name, and shows every left-out app and never-sent key when there are many.
+- Blood port: on Windows, a mouse that reports places instead of motion turns a game's camera too, as in a virtual machine, over a remote desktop or on some pen tablets.
+- Blood port: `planck-client -calibrate` prints the same report as the Go build: the receive queue, a table of every candidate, the display settings it tried and the routes a reset covered. `-json` prints one value a line.
+- Blood port: the mouse and keyboard no longer stall while a host switches to another display, changes the size of a virtual one or makes it.
+- Blood port: Settings lists the encoder GPUs with what each measured, tells displays apart by number, size and refresh rate, can follow the primary display again, and puts the device that paired last first.
 - Blood port: the pairing panel takes the code in its six cells, says by which route it reaches the host and what a different fingerprint means, and a host shows its whole fingerprint to compare.
 
 ## [0.2.1]
