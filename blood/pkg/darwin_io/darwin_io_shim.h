@@ -507,6 +507,13 @@ int32_t planck_darwin_present_texture(
 
 int32_t planck_darwin_present_follow(void *ctx);
 
+/* The window's thread only: they reach the presenter that shows in this NSWindow. */
+int32_t planck_darwin_window_set_direct(uint64_t ns_window, uint32_t direct);
+int32_t planck_darwin_window_direct_size(uint64_t ns_window, uint32_t *w_out, uint32_t *h_out);
+int32_t planck_darwin_window_set_rest(
+    uint64_t ns_window, const uint8_t *pix_ptr, size_t pix_len, uint32_t w, uint32_t h,
+    const planck_darwin_overlay_rect_t *rects_ptr, size_t rects_len);
+
 int32_t planck_darwin_present_drain_events(
     void *ctx,
     planck_darwin_present_event_t *events_ptr,

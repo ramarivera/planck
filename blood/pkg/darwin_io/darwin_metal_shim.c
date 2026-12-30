@@ -85,6 +85,14 @@ int32_t planck_darwin_present_set_overlay(
 }
 
 int32_t planck_darwin_present_follow(void *ctx) { (void)ctx; return 0; }
+int32_t planck_darwin_window_set_direct(uint64_t w, uint32_t direct) { (void)w; (void)direct; return PLANCK_DARWIN_ERR_UNSUPPORTED; }
+int32_t planck_darwin_window_direct_size(uint64_t w, uint32_t *w_out, uint32_t *h_out) { (void)w; (void)w_out; (void)h_out; return 0; }
+int32_t planck_darwin_window_set_rest(
+    uint64_t ns_window, const uint8_t *pix_ptr, size_t pix_len, uint32_t w, uint32_t h,
+    const planck_darwin_overlay_rect_t *rects_ptr, size_t rects_len) {
+    (void)ns_window; (void)pix_ptr; (void)pix_len; (void)w; (void)h; (void)rects_ptr; (void)rects_len;
+    return PLANCK_DARWIN_ERR_UNSUPPORTED;
+}
 
 int32_t planck_darwin_present_texture(
     void *ctx, uint64_t texture, int64_t tag,

@@ -336,11 +336,10 @@ fn run_live_window(
         defer restore_cursor(window)
         defer { let _ = NativePointer.keys_enable(window, 0) }
         defer { let _ = NativePointer.system_keys(window, 0) }
-        // This thread receives, decodes and shows the stream, unless one of its own does.
-        let raised: Option<planck.session.MediaThread> = .None
         let dock = DockGuard {}
         defer dock.show(false, false)
         let picture_ns = 0u64
+        let pictures_drawn = 0u64
         let direct = DirectMode {}
         let shortcuts = HostShortcuts { os: std.os.target() }
         let streamed = UsageStream { enabled: app.backend.client.telemetry_on() }
@@ -355,7 +354,6 @@ fn run_live_window(
             let desk = launcher_turn(app)
             let stream = two.stream_turn(app)
             window = sh.host_handle()
-            planck.session.MediaThread.follow(mut raised, active is .Some(link) && link.runs_here() || stage.client.is_some())
             app.backend.now_ns = planck.transport_core.mono_ns()
             if desk {
                 app.backend.audio_queue.cancel_hidden(app.ui)
@@ -411,13 +409,14 @@ fn run_live_window(
                     streamed.enabled = !streamed.enabled
                     usage.set_enabled(streamed.enabled)
                 }
+                settle_streams(mut pool, mut dialer, mut stage)
                 if tick_dial(mut sh, mut app, mut dialer, mut active, helpers, mut pool, scene.vp()) { two.touch(mut scene) }
                 if tick_video(mut sh, mut app, mut active, mut drops, scene.vp()) {
                     two.flow(mut scene)
                 }
                 let shows = stage.lent || stage_jobs.len() != 0u64
-                if two.lend(mut app, shows, active.is_none() && !app.ui.telemetry.connecting) && !pool.uses(window)
-                    && stage.tick(mut sh, mut app, stage_jobs, stage_replies) { two.touch(mut scene) }
+                if two.lend(mut app, shows, active.is_none() && !app.ui.telemetry.connecting)
+                    && stage.tick(mut sh, mut app, stage_jobs, stage_replies, mut pool) { two.touch(mut scene) }
                 // A held key must not stay down on a host that stopped hearing us.
                 if app.ui.drop_active || app.ui.telemetry.reconnecting { input.pause() }
                 if active.is_none() {
@@ -439,32 +438,28 @@ fn run_live_window(
             }
             if app.ui.tick_toast(app.backend.now_ns) { two.touch(mut scene) }
             if desk && tick_readings(mut app) { scene.invalidate() }
-            // The stream in the window, or the one Auto-tune measures there.
-            let staged = active.is_none() && stage.client.is_some()
-            let waiting = stream && (active.is_some() || staged) && app.backend.picture_waits
+            // A picture has just gone to its own surface under the window's.
+            let waiting = stream && app.backend.pictures_shown != pictures_drawn
+            if waiting { pictures_drawn = app.backend.pictures_shown }
             // The launcher never waits for a picture, nor holds one up for its own last frame.
             let draws_turn = if stream {
                 sh.is_open() && !(input.mac && NativeWindows.unshown(window) != 0)
                     && draws_now(app, waiting, mut picture_ns, planck.transport_core.mono_ns())
             } else { NativeWindows.unshown(window) == 0 }
-            if stream && direct.hides_window() {
-                if waiting { show_waiting(mut active, false) }
-            } else if draws_turn {
+            if draws_turn && !(stream && direct.hides_window()) {
                 let kind = scene.step_host_with(app, mut sh, live_draw)
                 let draws = !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(scene.wants_frame())
-                if waiting { if staged { show_waiting(mut stage.client, draws) } else { show_waiting(mut active, draws) } }
                 if draws {
                     let _ = sh.present(mut scene, kind, scene.wants_frame())
                     hardware.painted = true
                     if stream { direct.stale = false }
-                    if waiting { if staged { release_waiting(mut stage.client) } else { release_waiting(mut active) } }
                 }
                 if app.ui.in_stream() && !(kind is .Idle) {
                     let vp = scene.vp()
                     if planck.ui_app.metrics_layout(mut app.ui, scene, vp.w, vp.h) { scene.invalidate() }
                 }
             }
-            if stream && direct.follow(sh, app, input, scene, mut active) { scene.invalidate() }
+            if stream && direct.follow(sh, app, input, scene, active) { scene.invalidate() }
             if hardware.painted { app.backend.schedule_discovery(discoveries) }
             if !hardware.refreshing && (!hardware.completed || app.ui.screen is .Settings) {
                 hardware.request(planck.transport_core.mono_ns(), app.ui.screen is .Settings, hardware_jobs)
@@ -477,10 +472,8 @@ fn run_live_window(
             if stream && input.sync_system_keys(window, mut app, active.is_some(), shortcuts.chords(app.backend.client)) { scene.invalidate() }
             let idle = active.is_none() && stage.client.is_none()
             // Only the stream's turn waits, once there are two.
-            let wait_ms = if desk && two.exists() { 0u64 } else if idle { 16u64 } else if app.backend.picture_queued { 1u64 } else { 2u64 }
-            // The window's own wait ends up to 16 ms late on Windows, and pictures wait for this loop.
-            // A message to either window ends this one.
-            if wait_ms != 0u64 && (wait_for_video(mut active, wait_ms) || wait_for_video(mut stage.client, wait_ms)) { wait_ms = 0u64 }
+            let wait_ms = if desk && two.exists() { 0u64 } else if idle { 16u64 } else { 2u64 }
+            // A session with news ends the wait.
             let count = sh.poll_window(wait_ms, mut ev, mut scene, ui.OutlineText {})
             while count < ev.len() && !input.system.fired.is_empty() {
                 // The capture kept a hosting shortcut from the desktop, so stand in for it.
@@ -592,14 +585,15 @@ fn run_live_window(
         input.drop_pointer(window)
         dialer.drop_picture()
         close_video(move active)
-        stage.close()
+        stage.end()
         // A session elsewhere may need its window to answer while it lets go of it.
         let give_up_ns = planck.transport_core.mono_ns() + LEAVE_NS
         loop {
-            dialer.settle(mut pool)
+            settle_streams(mut pool, mut dialer, mut stage)
             if pool.idle() || planck.transport_core.mono_ns() >= give_up_ns { break }
             let _ = sh.poll_window(5u64, mut ev, mut scene, ui.OutlineText {})
         }
+        stage.close()
         two.close(mut app, mut drops)
         sh.release_image(app.ui.bridge.video.image)
         hgen.store(std.u64.MAX, .Release)
@@ -609,7 +603,6 @@ fn run_live_window(
         dialer.stop()
         pool.stop()
         discoveries.close()
-        planck.session.MediaThread.follow(mut raised, false)
         encoder_gen.store(std.u64.MAX, .Release)
         encoder_jobs.close()
         encoder_replies.close()

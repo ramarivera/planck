@@ -118,6 +118,12 @@ typedef struct {
     IOSurfaceRef lastSurface;
     PlanckWrapped wrapped[PLANCK_WRAP_CACHE];
     unsigned nextWrap;
+    // Guards all that follows. A session draws on its own thread, and the window's thread follows
+    // the window, hides its layers and closes.
+    pthread_mutex_t work;
+    // The window's display as last seen by the window's thread.
+    uint32_t screenW, screenH;
+    int64_t refreshNs;
 }
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
@@ -147,6 +153,10 @@ typedef struct {
 @property (nonatomic, assign) BOOL lastTen;
 // It has yet to be drawn at the layer's new size.
 @property (nonatomic, assign) BOOL redraw;
+// It has its place in the window, or needs none.
+@property (nonatomic, assign) BOOL placed;
+@property (nonatomic, assign) BOOL closed;
+@property (nonatomic, strong) NSArray *watching;
 @end
 
 @implementation PlanckPresentCtx
@@ -154,6 +164,12 @@ typedef struct {
     self = [super init];
     if (self) {
         pthread_mutex_init(&lock, NULL);
+        pthread_mutexattr_t again;
+        pthread_mutexattr_init(&again);
+        pthread_mutexattr_settype(&again, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&work, &again);
+        pthread_mutexattr_destroy(&again);
+        refreshNs = 1000000000LL / 60;
         ring_head = 0;
         ring_count = 0;
     }
@@ -163,6 +179,7 @@ typedef struct {
     if (lastSurface) { IOSurfaceDecrementUseCount(lastSurface); CFRelease(lastSurface); }
     for (int i = 0; i < PLANCK_WRAP_CACHE; i++) if (wrapped[i].surface) CFRelease(wrapped[i].surface);
     pthread_mutex_destroy(&lock);
+    pthread_mutex_destroy(&work);
 }
 - (void)pushEvent:(planck_darwin_present_event_t)ev {
     pthread_mutex_lock(&lock);
@@ -176,6 +193,8 @@ typedef struct {
     pthread_mutex_unlock(&lock);
 }
 @end
+
+#include "darwin_present_window.h"
 
 static id<MTLRenderPipelineState> build_present_pipe(
     id<MTLDevice> dev, id<MTLLibrary> lib, NSString *vsName, NSString *fsName,
@@ -282,38 +301,6 @@ void *planck_darwin_present_open(
         apply_layer_hdr_config(layer, hdr10 != 0, 0, 0, 0, 0);
 
         NSWindow *win = ns_window ? (__bridge NSWindow *)(void *)(uintptr_t)ns_window : nil;
-        uint32_t init_w = 1920, init_h = 1080;
-        NSView *host = nil;
-        if (win) {
-            NSView *content = win.contentView;
-            if (content) {
-                CGFloat scale = win.backingScaleFactor > 0.0 ? win.backingScaleFactor : 1.0;
-                NSRect bounds = content.bounds;
-                layer.contentsScale = scale;
-                layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-                layer.frame = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
-                layer.drawableSize = CGSizeMake(bounds.size.width * scale, bounds.size.height * scale);
-                init_w = (uint32_t)layer.drawableSize.width;
-                init_h = (uint32_t)layer.drawableSize.height;
-                // A view of its own under the UI's, hosting the layer itself:
-                // direct mode needs it to be the only thing composited.
-                host = [[NSView alloc] initWithFrame:bounds];
-                host.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-                host.layer = layer;
-                host.wantsLayer = YES;
-                // Right under the view the UI draws in, above the window's opaque
-                // backing. The UI shows the picture where it paints nothing.
-                NSView *ui = nil;
-                for (NSView *view in content.subviews) {
-                    if ([view.layer isKindOfClass:[CAMetalLayer class]]) { ui = view; break; }
-                }
-                [content addSubview:host positioned:NSWindowBelow relativeTo:ui];
-                [CATransaction flush];
-            }
-        } else {
-            layer.drawableSize = CGSizeMake(init_w, init_h);
-        }
-
         PlanckPresentCtx *ctx = [[PlanckPresentCtx alloc] init];
         ctx.device = dev;
         ctx.queue = queue;
@@ -327,11 +314,16 @@ void *planck_darwin_present_open(
         ctx.drawable10Bit = drawable_10bit != 0;
         ctx.hdr10 = hdr10 != 0;
         ctx.direct = NO;
-        ctx.host = host;
         ctx.hidden = [NSMutableArray array];
         (void)composite;
-        ctx.width = init_w;
-        ctx.height = init_h;
+        if (win) {
+            on_window_thread(^{ place(ctx); });
+        } else {
+            ctx.width = 1920;
+            ctx.height = 1080;
+            layer.drawableSize = CGSizeMake(ctx.width, ctx.height);
+            ctx.placed = YES;
+        }
         return (__bridge_retained void *)ctx;
     }
 }
@@ -353,62 +345,10 @@ int32_t planck_darwin_present_resize(
             return PLANCK_DARWIN_ERR_CLOSED;
         }
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        WORK(ctx);
         ctx.width = width;
         ctx.height = height;
         if (!ctx.direct) ctx.layer.drawableSize = CGSizeMake((CGFloat)width, (CGFloat)height);
-        return PLANCK_DARWIN_OK;
-    }
-}
-
-static int32_t present_textures(
-    PlanckPresentCtx *ctx, id<MTLTexture> a, id<MTLTexture> b, BOOL ten, IOSurfaceRef surf, int64_t tag,
-    int64_t *submitted_ns_out, int64_t *encoded_ns_out, uint8_t *err_ptr, size_t err_len);
-
-// Draws the held picture again. With both drawables out it stays to be done,
-// for present_follow or the next picture.
-static BOOL redraw_last(PlanckPresentCtx *ctx) {
-    ctx.redraw = ctx.lastA && present_textures(ctx, ctx.lastA, ctx.lastB, ctx.lastTen, ctx->lastSurface, 0, NULL, NULL, NULL, 0) != PLANCK_DARWIN_OK;
-    return ctx.lastA && !ctx.redraw;
-}
-
-static CGSize screen_pixels(NSScreen *screen) {
-    CGFloat scale = screen.backingScaleFactor;
-    return CGSizeMake(round(screen.frame.size.width * scale), round(screen.frame.size.height * scale));
-}
-
-int32_t planck_darwin_present_set_direct(
-    void *raw_ctx, uint32_t direct, uint8_t *err_ptr, size_t err_len) {
-    @autoreleasepool {
-        if (!raw_ctx) {
-            set_err(err_ptr, err_len, "presenter closed");
-            return PLANCK_DARWIN_ERR_CLOSED;
-        }
-        PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
-        BOOL on = direct != 0;
-        if (on == ctx.direct) return PLANCK_DARWIN_OK;
-        if (on) {
-            NSScreen *screen = ctx.window.screen;
-            if (!ctx.host || !screen) {
-                set_err(err_ptr, err_len, "the window is on no screen");
-                return PLANCK_DARWIN_ERR_BACKEND;
-            }
-            // AppKit sets a new view's layer.hidden on its first commit.
-            [CATransaction flush];
-            for (NSView *view in ctx.window.contentView.subviews) {
-                CALayer *l = view.layer;
-                if (view == ctx.host || !l) continue;
-                [ctx.hidden addObject:@[l, @(l.hidden)]];
-                l.hidden = YES;
-            }
-            ctx.layer.drawableSize = screen_pixels(screen);
-        } else {
-            for (NSArray *was in ctx.hidden) ((CALayer *)was[0]).hidden = [was[1] boolValue];
-            [ctx.hidden removeAllObjects];
-            ctx.layer.drawableSize = CGSizeMake(ctx.width, ctx.height);
-        }
-        ctx.direct = on;
-        redraw_last(ctx);
-        [CATransaction flush];
         return PLANCK_DARWIN_OK;
     }
 }
@@ -422,6 +362,7 @@ int32_t planck_darwin_present_set_hdr10(
             return PLANCK_DARWIN_ERR_CLOSED;
         }
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        WORK(ctx);
         if (hdr10 && !ctx.drawable10Bit) {
             set_err(err_ptr, err_len, "HDR10 requires a 10-bit drawable");
             return PLANCK_DARWIN_ERR_HDR_10BIT;
@@ -441,6 +382,7 @@ int32_t planck_darwin_present_set_overlay_atlas(
             return PLANCK_DARWIN_ERR_CLOSED;
         }
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        WORK(ctx);
         if (w == 0 || h == 0 || !pix_ptr || pix_len == 0) {
             ctx.atlasTex = nil;
             return PLANCK_DARWIN_OK;
@@ -474,6 +416,7 @@ int32_t planck_darwin_present_set_overlay(
             return PLANCK_DARWIN_ERR_CLOSED;
         }
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        WORK(ctx);
         if (!rects_ptr || rects_len == 0) {
             ctx.overlayBuf = nil;
             ctx.overlayCount = 0;
@@ -499,6 +442,10 @@ static int32_t present_textures(
     PlanckPresentCtx *ctx, id<MTLTexture> a, id<MTLTexture> b, BOOL ten, IOSurfaceRef surf, int64_t tag,
     int64_t *submitted_ns_out, int64_t *encoded_ns_out, uint8_t *err_ptr, size_t err_len) {
     int64_t submitted = mach_now_ns_internal();
+    if (!ctx.placed) {
+        set_err(err_ptr, err_len, "the window has yet to take the layer in");
+        return PLANCK_DARWIN_ERR_BUSY;
+    }
     // With both drawables out there is none to be had, for up to a second.
     // The caller tries again, with a newer picture.
     if (atomic_load(&ctx->flying) >= 2 && submitted - ctx->lastPresent < 1000000000) {
@@ -639,6 +586,7 @@ int32_t planck_darwin_present_iosurface(
             return raw_ctx ? PLANCK_DARWIN_ERR_INVALID : PLANCK_DARWIN_ERR_CLOSED;
         }
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        WORK(ctx);
         IOSurfaceRef surf = (IOSurfaceRef)(uintptr_t)iosurface_handle;
         PlanckWrapped *w = wrap(ctx, surf);
         if (!w) {
@@ -663,6 +611,7 @@ int32_t planck_darwin_present_texture(
             return raw_ctx ? PLANCK_DARWIN_ERR_INVALID : PLANCK_DARWIN_ERR_CLOSED;
         }
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        WORK(ctx);
         id<MTLTexture> t = (__bridge id<MTLTexture>)(void *)(uintptr_t)texture;
         if (t.device != ctx.device) {
             set_err(err_ptr, err_len, "the texture is on another device");
@@ -671,34 +620,6 @@ int32_t planck_darwin_present_texture(
         int32_t rc = present_textures(ctx, t, nil, NO, NULL, tag, submitted_ns_out, encoded_ns_out, err_ptr, err_len);
         if (rc == PLANCK_DARWIN_OK) keep_last(ctx, t, nil, NO, NULL);
         return rc;
-    }
-}
-
-// Follows the window's size and draws the held picture again. 1 when it did.
-int32_t planck_darwin_present_follow(void *raw_ctx) {
-    @autoreleasepool {
-        if (!raw_ctx) return 0;
-        PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
-        if (!ctx.host || !ctx.window) return 0;
-        CGFloat scale = ctx.window.backingScaleFactor > 0 ? ctx.window.backingScaleFactor : 1;
-        uint32_t w = (uint32_t)lround(ctx.host.bounds.size.width * scale), h = (uint32_t)lround(ctx.host.bounds.size.height * scale);
-        if (w && h && (w != ctx.width || h != ctx.height)) {
-            ctx.width = w;
-            ctx.height = h;
-            ctx.layer.contentsScale = scale;
-            // Direct mode keeps the screen's size, and takes this one when it ends.
-            if (!ctx.direct) {
-                ctx.layer.drawableSize = CGSizeMake(w, h);
-                ctx.redraw = YES;
-            }
-        }
-        NSScreen *screen = ctx.direct ? ctx.window.screen : nil;
-        if (screen && !CGSizeEqualToSize(screen_pixels(screen), ctx.layer.drawableSize)) {
-            // Its resolution changed, or the window went to another one.
-            ctx.layer.drawableSize = screen_pixels(screen);
-            ctx.redraw = YES;
-        }
-        return ctx.redraw && redraw_last(ctx);
     }
 }
 
@@ -726,13 +647,15 @@ int32_t planck_darwin_present_info(
     @autoreleasepool {
         if (!raw_ctx) return PLANCK_DARWIN_ERR_CLOSED;
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
-        uint32_t sw = ctx.width, sh = ctx.height;
-        int64_t refresh_ns = 1000000000LL / 60LL;
-        NSScreen *scr = ctx.window ? ctx.window.screen : [NSScreen mainScreen];
+        WORK(ctx);
+        // Without a window it stands for the main display.
+        NSScreen *scr = ctx.window || !NSThread.isMainThread ? nil : NSScreen.mainScreen;
+        uint32_t sw = ctx->screenW ? ctx->screenW : ctx.width, sh = ctx->screenH ? ctx->screenH : ctx.height;
+        int64_t refresh_ns = ctx->refreshNs;
         if (scr) {
-            CGFloat scale = scr.backingScaleFactor > 0.0 ? scr.backingScaleFactor : 1.0;
-            sw = (uint32_t)(scr.frame.size.width * scale);
-            sh = (uint32_t)(scr.frame.size.height * scale);
+            CGSize size = screen_pixels(scr);
+            sw = (uint32_t)size.width;
+            sh = (uint32_t)size.height;
             if (scr.minimumRefreshInterval > 0) refresh_ns = (int64_t)(scr.minimumRefreshInterval * 1e9);
         }
         if (screen_w_out) *screen_w_out = sw;
@@ -748,11 +671,21 @@ void planck_darwin_present_close(void *raw_ctx) {
     @autoreleasepool {
         if (!raw_ctx) return;
         PlanckPresentCtx *ctx = (__bridge_transfer PlanckPresentCtx *)raw_ctx;
-        for (NSArray *was in ctx.hidden) ((CALayer *)was[0]).hidden = [was[1] boolValue];
-        [ctx.layer removeFromSuperlayer];
-        [ctx.host removeFromSuperview];
+        pthread_mutex_lock(&ctx->work);
+        ctx.closed = YES;
         ctx.overlayBuf = nil;
         ctx.atlasTex = nil;
+        pthread_mutex_unlock(&ctx->work);
+        on_window_thread(^{
+            for (id seen in ctx.watching) [NSNotificationCenter.defaultCenter removeObserver:seen];
+            ctx.watching = nil;
+            for (NSArray *was in ctx.hidden) ((CALayer *)was[0]).hidden = [was[1] boolValue];
+            [ctx.layer removeFromSuperlayer];
+            [ctx.host removeFromSuperview];
+            // Another one may show in the window already.
+            NSWindow *w = ctx.window;
+            if (w && [shown_in() objectForKey:w] == ctx) [shown_in() removeObjectForKey:w];
+        });
     }
 }
 
