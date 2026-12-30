@@ -25,6 +25,17 @@ static void nv_set_rate(NvSession *s, uint32_t kbps) {
     nv_set_passes(s, kbps);
 }
 
+// BT.2020 with PQ, or BT.709, both in limited range. NVENC converts RGB by the matrix it is told here,
+// and by BT.601 when it is told none, which no viewer expects.
+static void nv_put_colour(uint8_t *vui, bool hdr10) {
+    put_u32(vui, VUI_SIGNAL_TYPE_PRESENT, 1);
+    put_u32(vui, VUI_VIDEO_FORMAT, VUI_VIDEO_FORMAT_UNSPEC);
+    put_u32(vui, VUI_COLOUR_DESC_PRESENT, 1);
+    put_u32(vui, VUI_COLOUR_PRIMARIES, hdr10 ? 9 : 1);
+    put_u32(vui, VUI_TRANSFER, hdr10 ? 16 : 1);
+    put_u32(vui, VUI_COLOUR_MATRIX, hdr10 ? 9 : 1);
+}
+
 // Writes the codec's own part of the configuration.
 static int32_t nv_codec_config(NvSession *s, const uint32_t *cfg, uint8_t *err_buf, size_t err_cap) {
     bool ten_bit = s->chroma_id == CHROMA_P010 || s->chroma_id == CHROMA_YUV444P10;
@@ -60,15 +71,7 @@ static int32_t nv_codec_config(NvSession *s, const uint32_t *cfg, uint8_t *err_b
         if (s->ref_invalidation) {
             put_u32(cc, HEVC_MAX_REF_DPB, REF_DPB);
         }
-        if (hdr10) {
-            uint8_t *vui = cc + HEVC_VUI;
-            put_u32(vui, VUI_SIGNAL_TYPE_PRESENT, 1);
-            put_u32(vui, VUI_VIDEO_FORMAT, VUI_VIDEO_FORMAT_UNSPEC);
-            put_u32(vui, VUI_COLOUR_DESC_PRESENT, 1);
-            put_u32(vui, VUI_COLOUR_PRIMARIES, 9);
-            put_u32(vui, VUI_TRANSFER, 16);
-            put_u32(vui, VUI_COLOUR_MATRIX, 9);
-        }
+        nv_put_colour(cc + HEVC_VUI, hdr10);
         return SHIM_OK;
     case CODEC_AV1:
         if (full) {
@@ -93,12 +96,10 @@ static int32_t nv_codec_config(NvSession *s, const uint32_t *cfg, uint8_t *err_b
         if (s->ref_invalidation) {
             put_u32(cc, AV1_MAX_REF_DPB, REF_DPB);
         }
-        if (hdr10) {
-            put_u32(cc, AV1_COLOR_PRIMARIES, 9);
-            put_u32(cc, AV1_TRANSFER, 16);
-            put_u32(cc, AV1_MATRIX, 9);
-            put_u32(cc, AV1_COLOR_RANGE, 0);
-        }
+        put_u32(cc, AV1_COLOR_PRIMARIES, hdr10 ? 9 : 1);
+        put_u32(cc, AV1_TRANSFER, hdr10 ? 16 : 1);
+        put_u32(cc, AV1_MATRIX, hdr10 ? 9 : 1);
+        put_u32(cc, AV1_COLOR_RANGE, 0);
         return SHIM_OK;
     case CODEC_H264:
         // At 4:4:4 an RTX 4090 codes H.264 at twice the CBR target.
@@ -110,6 +111,7 @@ static int32_t nv_codec_config(NvSession *s, const uint32_t *cfg, uint8_t *err_b
         set_bits(cc, H264_BITS, H264_BIT_REPEAT_SPSPPS, 1, 1);
         put_u32(cc, H264_IDR_PERIOD, INFINITE_GOP);
         put_u32(cc, H264_CHROMA_FORMAT, chroma_idc);
+        nv_put_colour(cc + H264_VUI, false);
         put_u32(cc, H264_INPUT_BIT_DEPTH, in_depth);
         put_u32(cc, H264_OUTPUT_BIT_DEPTH, out_depth);
         if (period > 0) {
