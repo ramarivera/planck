@@ -12,7 +12,7 @@ priv fn local_options(dir: str, port: u16) -> Options {
 priv const STREAM: Session = Session { mode: "host", codec: "HEVC", transport: "tailscale-derp" }
 
 /// Takes requests until `until` says so. Answers each, or keeps the caller waiting.
-priv fn take_requests(listener: std.os.Fd, done: std.sync.Atomic<bool>, answer: bool) -> Vec<str> needs {
+priv fn take_requests(listener: std.os.Fd, done: std.sync.Atomic<bool>, arrived: std.sync.Atomic<u64>, answer: bool) -> Vec<str> needs {
     std.sys.Net, std.sys.Clock,
 } {
     let got: Vec<str> = []
@@ -25,6 +25,7 @@ priv fn take_requests(listener: std.os.Fd, done: std.sync.Atomic<bool>, answer: 
             if n == 0u64 { break }
         }
         got.push(buf.into_str_lossy())
+        arrived.store(got.len(), .Release)
         if answer {
             let reply: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
             let _ = try std.sys.Net.send(conn, reply)
@@ -38,24 +39,27 @@ priv fn take_requests(listener: std.os.Fd, done: std.sync.Atomic<bool>, answer: 
 
 struct ServerSaw { requests: Vec<str>, took_ns: u64 }
 
-/// Runs a program's telemetry against a server here. `quit_after` requests, or a
-/// second without that many, the program ends.
+/// Runs a program's telemetry against a server here, from its first event to its end.
 priv fn run_program(
     o: Options, listener: std.os.Fd, enabled: bool, rereads: bool, answer: bool, sends: [Event], turn_off: bool,
 ) -> ServerSaw needs {
     std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, EnabledCheck, Native,
 } {
     let done = std.sync.Atomic.new(false)
+    let arrived = std.sync.Atomic.new(0u64)
     let r = Reporter.new(o, enabled, rereads)
     let took_ns = 0u64
     let requests: Vec<str> = []
     scope {
-        let server = fork { take_requests(listener, done, answer) }
+        let server = fork { take_requests(listener, done, arrived, answer) }
         let quit_from = r.with_worker() {
             for e in sends {
                 count(r.events, e.clone())
                 std.sys.Clock.sleep(std.time.millis(120i64))
             }
+            // A server that keeps the program waiting must have its request first.
+            let until = std.sys.Clock.now() + 20_000_000_000u64
+            while !answer && arrived.load(.Acquire) == 0u64 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(2i64)) }
             if turn_off { r.set_enabled(false) }
             std.sys.Clock.now()
         }
