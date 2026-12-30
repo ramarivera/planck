@@ -12,19 +12,29 @@ pub fn ClientVideoDecoder.on_frame_stats(mut v: ClientVideoDecoder, stats: planc
     // With reference invalidation the gap shows in the next picture. The host goes on without what
     // is missing then, so a keyframe on top would only cost bandwidth.
     if stats.complete || !v.key_only || v.codec is .PyroWave { return }
-    if v.recovery.have_last && !newer_frame_id(stats.frame_id, v.recovery.last) { return }
+    if v.recovery.too_late(stats.frame_id) { return }
     v.recovery.last = stats.frame_id
     v.recovery.have_last = true
-    v.lost_reference()
+    v.recovery.need_key()
+    v.loss_pli = true
 }
 
+/// The decoder refused a picture. What waits and is built on it is no use, up to the next keyframe.
+/// With a keyframe among what waits, all that came after it is as good as it was.
 fn ClientVideoDecoder.lost_reference(mut v: ClientVideoDecoder) {
     if v.codec is .PyroWave { return }
-    if v.key_only {
-        v.recovery.waiting = true
+    let waiting = std.mem.replace(mut v.ready, [])
+    for f in move waiting {
+        if v.ready.is_empty() && !f.meta.info.keyframe {
+            let QueuedVideoFrame { .. } = move f
+            v.frames_dropped += 1u64
+            continue
+        }
+        v.ready.push(move f)
+    }
+    if v.ready.is_empty() {
+        v.recovery.need_key()
         v.loss_pli = true
-    } else {
-        v.need_pli = true
     }
 }
 
@@ -32,32 +42,26 @@ fn ClientVideoDecoder.admit_video(
     mut v: ClientVideoDecoder, meta: planck.transport.VideoFrameMeta, has_data: bool, now_ns: i64,
 ) -> FrameAdmission {
     if v.codec is .PyroWave { return FrameAdmission { decode: true } }
-    let info = meta.info
-    if !v.key_only { return v.recovery.admit(info, now_ns) }
+    let late = v.recovery.too_late(meta.info.frame_id)
+    let a = v.recovery.admit(meta.info, now_ns, !meta.partial && has_data, !v.key_only)
+    // As in Go each picture that only a keyframe could have helped asks for one.
+    if a.decode && meta.info.keyframe { v.loss_pli = false } else if !a.decode && !late && v.recovery.needs_key { v.loss_pli = true }
+    a
+}
 
-    // Without negotiated reference invalidation neither a Recovery flag
-    // nor the invalidation timeout can restore a broken prediction chain.
-    let last = v.recovery.last
-    if v.recovery.have_last && !newer_frame_id(info.frame_id, last) { return FrameAdmission {} }
-    // Go wraps through zero. Blood skips zero on automatic frame IDs.
-    let next = last.wrapping_add(1u32)
-    let contiguous = info.frame_id == next || (next == 0u32 && info.frame_id == 1u32)
-    let need_key = !v.recovery.have_last || v.recovery.waiting || !contiguous
-    v.recovery.last = info.frame_id
-    v.recovery.have_last = true
-    if meta.partial || !has_data || (need_key && !info.keyframe) {
-        v.lost_reference()
-        return FrameAdmission {}
-    }
-    v.recovery.waiting = false
+/// Forgets the pictures of a stream or route that ended. The next one begins with a keyframe.
+fn ClientVideoDecoder.restart_pictures(mut v: ClientVideoDecoder) {
+    v.ready.clear()
+    v.recovery = RefRecovery.for_stream()
     v.loss_pli = false
-    FrameAdmission { decode: true }
+    v.need_pli = false
+    v.has_pending_inv = false
 }
 
 // Sending the request consumes the budget, not the wait for a usable key.
 // Manual requests survive a key arriving in the same receive batch.
-fn ClientVideoDecoder.take_pli(mut v: ClientVideoDecoder, now_ns: u64, waiting_key: bool, rtt_ns: u64 = 0u64) -> bool {
-    if !(waiting_key && !(v.codec is .PyroWave)) && !v.need_pli && !v.loss_pli { return false }
+fn ClientVideoDecoder.take_pli(mut v: ClientVideoDecoder, now_ns: u64, rtt_ns: u64 = 0u64) -> bool {
+    if !v.need_pli && !v.loss_pli { return false }
     // Go's transport waits as long. On a slow route the keyframe of the last request is still on its way.
     let gap = std.num.max(CLIENT_PLI_MIN_INTERVAL_NS, 2u64 * rtt_ns)
     if v.last_pli_ns != 0u64 && now_ns - v.last_pli_ns < gap { return false }

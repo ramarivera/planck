@@ -411,6 +411,7 @@ int32_t planck_darwin_power_release_awake(
     uint8_t *err_ptr,
     size_t err_len);
 
+int32_t planck_darwin_less_motion(void);
 int32_t planck_darwin_power_lock_screen(uint8_t *err_ptr, size_t err_len);
 
 int32_t planck_darwin_link_probe_iface(
@@ -506,6 +507,13 @@ int32_t planck_darwin_present_texture(
     uint8_t *err_ptr, size_t err_len);
 
 int32_t planck_darwin_present_follow(void *ctx);
+
+/* The window's thread only: they reach the presenter that shows in this NSWindow. */
+int32_t planck_darwin_window_set_direct(uint64_t ns_window, uint32_t direct);
+int32_t planck_darwin_window_direct_size(uint64_t ns_window, uint32_t *w_out, uint32_t *h_out);
+int32_t planck_darwin_window_set_rest(
+    uint64_t ns_window, const uint8_t *pix_ptr, size_t pix_len, uint32_t w, uint32_t h,
+    const planck_darwin_overlay_rect_t *rects_ptr, size_t rects_len);
 
 int32_t planck_darwin_present_drain_events(
     void *ctx,

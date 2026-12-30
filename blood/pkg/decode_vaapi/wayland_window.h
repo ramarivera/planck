@@ -13,10 +13,11 @@ typedef struct PlanckWaylandWindow {
     struct wl_display *display;
     struct wl_surface *surface;
     void *shell;
-    // The content's size in surface units. False once the window is gone.
+    // The content's size in surface units. False once the window is gone. Any thread may ask.
     bool (*size)(void *shell, int32_t *width, int32_t *height);
-    // Lets what lies under the window show where the UI paints nothing.
-    // False when the window cannot.
+    // Lets what lies under the window show where the UI paints nothing. The window's thread
+    // does it with its next frame, which also puts the picture's surfaces in their place.
+    // False when the window cannot. Any thread may ask.
     bool (*see_through)(void *shell, bool on);
 } PlanckWaylandWindow;
 #endif

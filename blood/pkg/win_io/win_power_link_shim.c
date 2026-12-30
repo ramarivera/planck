@@ -39,6 +39,7 @@ static void pl_write_win32_err(uint8_t *buf, size_t cap, const char *op, DWORD e
 
 typedef DWORD (WINAPI *pfn_set_exec_state)(DWORD);
 typedef BOOL (WINAPI *pfn_lock_workstation)(void);
+typedef BOOL (WINAPI *pfn_spi)(UINT, UINT, PVOID, UINT);
 typedef HDESK (WINAPI *pfn_open_input_desktop)(DWORD, BOOL, ACCESS_MASK);
 typedef BOOL (WINAPI *pfn_set_thread_desktop)(HDESK);
 typedef BOOL (WINAPI *pfn_close_desktop)(HDESK);
@@ -51,6 +52,7 @@ typedef DWORD (WINAPI *pfn_get_best_iface_ex)(struct sockaddr *, PDWORD);
 typedef struct win_pl_api {
     pfn_set_exec_state set_exec_state;
     pfn_lock_workstation lock_workstation;
+    pfn_spi system_parameters;
     pfn_open_input_desktop open_input_desktop;
     pfn_set_thread_desktop set_thread_desktop;
     pfn_close_desktop close_desktop;
@@ -77,6 +79,7 @@ static BOOL CALLBACK pl_init_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     }
     if (u32) {
         g_pl_api.lock_workstation = (pfn_lock_workstation)(void *)GetProcAddress(u32, "LockWorkStation");
+        g_pl_api.system_parameters = (pfn_spi)(void *)GetProcAddress(u32, "SystemParametersInfoW");
         g_pl_api.open_input_desktop = (pfn_open_input_desktop)(void *)GetProcAddress(u32, "OpenInputDesktop");
         g_pl_api.set_thread_desktop = (pfn_set_thread_desktop)(void *)GetProcAddress(u32, "SetThreadDesktop");
         g_pl_api.close_desktop = (pfn_close_desktop)(void *)GetProcAddress(u32, "CloseDesktop");
@@ -244,6 +247,14 @@ void planck_winio_power_release_awake(void *ctx) {
         w->stop_ev = NULL;
     }
     free(w);
+}
+
+int32_t planck_winio_less_motion(void) {
+    ensure_pl_api();
+    BOOL animate = TRUE;
+    /* SPI_GETCLIENTAREAANIMATION */
+    if (!g_pl_api.system_parameters || !g_pl_api.system_parameters(0x1042u, 0, &animate, 0)) return 0;
+    return animate ? 0 : 1;
 }
 
 int32_t planck_winio_power_lock_screen(

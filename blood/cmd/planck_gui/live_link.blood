@@ -1,8 +1,8 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 
-/// Between a window and the session it shows. The link alone touches the session. The window gives
-/// it orders and wishes and reads the view it leaves. Nothing else passes between the two, so that
-/// the session can run on a thread of its own (planck-b7l). Each window has a link of its own.
+/// Between a window and the session it shows, which runs on a thread of its own. The window gives it
+/// orders and wishes and reads the view it leaves. Nothing else passes between the two. Each window
+/// has a link of its own.
 namespace planck.gui_cli
 
 /// How often the figures are worked out. Windowed percentiles sort their samples.
@@ -27,6 +27,8 @@ enum StreamOrder {
     ConfigurePads(planck.session.GamepadClientSettings)
     /// Counts and figures begin anew.
     ResetFigures
+    /// The figures as they are now, for a measurement that ends.
+    Measure
 }
 
 /// How the window wants the session to be. Only the newest counts.
@@ -81,9 +83,10 @@ struct StreamView {
     /// Worked out with a picture, at most four times a second, until the window takes them.
     figures: Option<planck.session.ClientStats> = .None,
     frames: u64 = 0u64,
-    /// A picture waits for the window's next frame, or for its refresh.
-    picture_waits: bool = false,
-    picture_queued: bool = false,
+    /// The pictures handed to a surface under the window's own. The window draws along with one.
+    shown: u64 = 0u64,
+    /// The answer to `Measure`, until the window takes it.
+    measured: Option<planck.session.ClientStats> = .None,
     files: FilesView = FilesView {},
     /// Why the host would take no files now.
     file_refusal: str = "",
@@ -113,8 +116,8 @@ fn StreamView.take_in(mut v: StreamView, mut from: StreamView) {
     if v.profile != from.profile { v.profile = from.profile.clone() }
     v.cursor = from.cursor
     v.frames = from.frames
-    v.picture_waits = from.picture_waits
-    v.picture_queued = from.picture_queued
+    v.shown = from.shown
+    if from.measured.take() is .Some(x) { v.measured = .Some(move x) }
     v.follows_window = from.follows_window
     if v.file_refusal != from.file_refusal { v.file_refusal = from.file_refusal.clone() }
     v.files = from.files.clone()
@@ -137,7 +140,7 @@ fn StreamView.take_in(mut v: StreamView, mut from: StreamView) {
 /// Whether the window should hear of this view, having last heard of `known`.
 fn StreamView.has_news(v: StreamView, known: StreamView) -> bool {
     if v.picture is .Some(p) && (!p.native || known.picture != .Some(p)) { return true }
-    if v.shape.is_some() || v.figures.is_some() || v.display.is_some() || v.mic_refused.is_some() { return true }
+    if v.shown != known.shown || v.measured.is_some() || v.shape.is_some() || v.figures.is_some() || v.display.is_some() || v.mic_refused.is_some() { return true }
     if v.size_refused || !v.notices.is_empty() || !v.notes.is_empty() || v.ended.is_some() != known.ended.is_some() { return true }
     if v.pads is .Some(p) && p.fresh || v.pads.is_some() != known.pads.is_some() { return true }
     v.switches != known.switches || v.configured != known.configured || v.reconnecting != known.reconnecting || v.cursor != known.cursor
@@ -150,6 +153,7 @@ fn StreamView.remembered(v: StreamView) -> StreamView {
     let k = v.clone()
     k.shape = .None
     k.figures = .None
+    k.measured = .None
     k.display = .None
     k.mic_refused = .None
     k.size_refused = false
@@ -200,6 +204,7 @@ priv fn StreamSession.run(mut l: StreamSession, mut desk: StreamDesk) needs {
     l.grant(mut desk)
     l.carry_out(mut desk)?
     if !l.client.pump_once(0u64)? { fail planck.session.err(.Closed, "Host disconnected") }
+    if l.client.show_picture() { desk.view.shown += 1u64 }
     let now = planck.transport_core.mono_ns()
     l.look(mut desk)
     if desk.wishes.watch_pads && now >= l.pads_ns {
@@ -292,6 +297,7 @@ fn StreamSession.carry_out(mut l: StreamSession, mut desk: StreamDesk) needs {
                 l.renew_cfg(mut desk)
             }
             .ResetFigures => l.client.reset_stats()
+            .Measure => desk.view.measured = .Some(l.client.stats())
         }
     }
 }
@@ -317,21 +323,16 @@ priv fn StreamSession.look(mut l: StreamSession, mut desk: StreamDesk) {
     desk.view.follows_window = l.client.follows_window()
     desk.view.file_refusal = l.client.file_refusal()
     desk.view.frames = l.client.frames_received()
-    desk.view.picture_waits = l.client.picture_waits()
-    desk.view.picture_queued = l.client.picture_queued()
 }
-
-/// The figures as they are now, for a measurement that ends.
-fn StreamSession.figures(mut l: StreamSession) -> planck.session.ClientStats needs { planck.transport_core.Native } { l.client.stats() }
 
 /// Lets `wake` end this session's waits.
 fn StreamSession.wake_by(mut l: StreamSession, wake: planck.transport_core.Waker) needs { planck.transport_core.Native, std.sys.Poll } {
     l.client.wake_by(wake)
 }
 
-/// Waits for a packet, or for `wake`.
+/// Waits up to `wait_ms` for a packet, or for `wake`, and less while a picture waits for its refresh.
 fn StreamSession.wait(mut l: StreamSession, wait_ms: u64) needs { planck.transport_core.Native, std.sys.Poll, std.sys.Clock } {
-    l.client.wait(wait_ms)
+    l.client.wait(if l.client.picture_queued() { 1u64 } else { wait_ms })
 }
 
 fn StreamSession.close(move l: StreamSession, keep_picture: bool) -> Option<planck.session.WindowVideo> needs {
@@ -348,122 +349,27 @@ fn StreamSession.close(move l: StreamSession, keep_picture: bool) -> Option<plan
 /// A window's stream: its end, and the way to the session.
 linear struct StreamLink {
     desk: StreamDesk,
-    /// The session, on the window's own thread between its events. macOS and Wayland still tie the
-    /// picture to it.
-    priv here: Vec<StreamSession> = [],
-    /// Or the session's thread. One of the two holds one.
-    priv there: Vec<StreamThread> = [],
-}
-
-priv fn first_desk(client: planck.session.Client) -> StreamDesk {
-    StreamDesk { wishes: StreamWishes { mic_device: client.cfg.mic_device.clone() } }
-}
-
-fn StreamLink.here(move client: planck.session.Client) -> StreamLink {
-    let desk = first_desk(client)
-    let session = StreamSession { client: move client }
-    session.look(mut desk)
-    StreamLink { desk: move desk, here: [move session] }
+    priv thread: StreamThread,
 }
 
 /// Runs the session on one of the pool's threads. `window` is woken when it has news.
-fn StreamLink.there(move client: planck.session.Client, mut pool: StreamPool, window: u64) -> StreamLink needs {
+fn StreamLink.start(move client: planck.session.Client, mut pool: StreamPool, window: u64) -> StreamLink needs {
     planck.gamepad.EvdevSys, std.sys.Fs,
     std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
     planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
 } {
-    let desk = first_desk(client)
+    let desk = StreamDesk { wishes: StreamWishes { mic_device: client.cfg.mic_device.clone() } }
     let session = StreamSession { client: move client }
     session.look(mut desk)
-    StreamLink { desk: move desk, there: [pool.start(move session, window)] }
+    StreamLink { desk: move desk, thread: pool.start(move session, window) }
 }
 
-fn StreamLink.runs_here(l: StreamLink) -> bool { !l.here.is_empty() }
+/// Passes on what the window wants, and brings its view up to date.
+fn StreamLink.turn(mut l: StreamLink) needs { planck.transport_core.Native } { l.thread.exchange(mut l.desk) }
 
-/// Brings both ends up to date. Here that is a turn of the session.
-fn StreamLink.turn(mut l: StreamLink) needs {
-    planck.gamepad.EvdevSys, std.sys.Fs, planck.gpu.Native,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
-    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
-} {
-    if l.runs_here() { l.here[0].turn(mut l.desk) } else { l.there[0].exchange(mut l.desk) }
-}
-
-/// Passes on what was asked, without waiting for the next turn. False when the session here can't do
-/// it. One elsewhere says so in its view.
-fn StreamLink.carry_out(mut l: StreamLink) -> bool needs {
-    planck.gamepad.EvdevSys, std.sys.Fs,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
-    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
-} {
-    if l.runs_here() { return (try l.here[0].carry_out(mut l.desk)) is .Ok(_) }
-    l.there[0].exchange(mut l.desk)
-    true
-}
-
-/// The figures as they are now, for a measurement that ends. Only for a session here.
-fn StreamLink.figures(mut l: StreamLink) -> planck.session.ClientStats needs { planck.transport_core.Native } {
-    if l.runs_here() { l.here[0].figures() } else { planck.session.ClientStats {} }
-}
-
-/// Where the window's own wait is too coarse, waits for the stream or the window.
-fn StreamLink.wait(mut l: StreamLink, wait_ms: u64) -> bool needs { planck.transport_core.Native } {
-    if l.runs_here() { l.here[0].client.wait_in_window(wait_ms * 1_000_000u64) } else { false }
-}
-
-/// Ends the session. One on another thread says goodbye by itself: the pool tells when it is gone.
-fn StreamLink.close(move l: StreamLink) needs {
-    planck.gamepad.EvdevSys, std.sys.Fs,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
-    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
-} {
-    let StreamLink { desk, here, there } = move l
-    for session in move here { drop_held(session.close(false)) }
-    for t in move there { t.finish(desk, false) }
-}
-
-/// The same, with the picture left on screen. A session on another thread hands it over through the
-/// pool, and `.None` says so.
-fn StreamLink.close_but_picture(move l: StreamLink) -> Option<planck.session.WindowVideo> needs {
-    planck.gamepad.EvdevSys, std.sys.Fs,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
-    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
-} {
-    let StreamLink { desk, here, there } = move l
-    let picture: Option<planck.session.WindowVideo> = .None
-    for session in move here { drop_held(std.mem.replace(mut picture, session.close(true))) }
-    for t in move there { t.finish(desk, true) }
-    move picture
-}
-
-// --- The window's half of the picture -----------------------------------------
-// Views, layers and the frame a picture goes with belong to the window's thread, so far only for a
-// session here.
-
-fn StreamLink.show_picture(mut l: StreamLink, joined: bool) needs {
-    planck.darwin_io.Native, planck.transport_core.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native,
-} {
-    if l.runs_here() { l.here[0].client.show_picture(joined) }
-}
-
-fn StreamLink.release_picture(mut l: StreamLink) needs { planck.decode_vaapi.Native } {
-    if l.runs_here() { l.here[0].client.release_picture() }
-}
-
-fn StreamLink.direct(mut l: StreamLink) -> bool {
-    if l.runs_here() { l.here[0].client.direct() } else { false }
-}
-
-fn StreamLink.set_direct(mut l: StreamLink, on: bool) -> bool needs { planck.darwin_io.Native } {
-    if l.runs_here() { l.here[0].client.set_direct(on) } else { false }
-}
-
-fn StreamLink.direct_size(mut l: StreamLink) -> (u32, u32) needs { planck.darwin_io.Native } {
-    if l.runs_here() { l.here[0].client.direct_size() } else { (0u32, 0u32) }
-}
-
-fn StreamLink.set_rest(
-    mut l: StreamLink, atlas: [u8], w: u32, h: u32, rects: [planck.player.OverlayRect],
-) needs { planck.darwin_io.Native } {
-    if l.runs_here() { l.here[0].client.set_rest(atlas, w, h, rects) }
+/// Ends the session. It says goodbye by itself: the pool tells when it is gone, with the picture
+/// on screen if that is to stay.
+fn StreamLink.close(move l: StreamLink, keep_picture: bool = false) needs { planck.transport_core.Native } {
+    let StreamLink { desk, thread } = move l
+    thread.finish(desk, keep_picture)
 }
