@@ -89,7 +89,7 @@ $client = Join-Path $app 'planck-client.exe'
 $hostExe = Join-Path $app 'planck-host.exe'
 $helper = Join-Path $stage 'service-setup.exe'
 $saved = @{}
-foreach ($n in 'INCLUDE', 'CPATH', 'LIB', '_LINK_', 'BLOOD_JOBS') { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
+foreach ($n in 'INCLUDE', 'CPATH', 'LIB', '_LINK_', 'BLOOD_JOBS', 'BLOOD_CPU') { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
 try {
     # Stamp a copy, never the checkout: Blood has no -ldflags -X. The twin of
     # scripts/stamp-blood-version.sh.
@@ -111,6 +111,8 @@ try {
     $env:INCLUDE = "$deps\include;$deps\include\opus;$env:INCLUDE"
     $env:CPATH = "$deps\include;$deps\include\opus"
     $env:LIB = "$deps\lib;$env:LIB"
+    # As in bundle-blood-linux.sh: any x86-64 CPU, not only one with AVX2.
+    $env:BLOOD_CPU = 'x86-64'
     if (-not $env:BLOOD_JOBS) {
         $env:BLOOD_JOBS = if ((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory -gt 8MB) { '4' } else { '1' }
     }
