@@ -61,9 +61,11 @@ if (-not $Commit) { $Commit = try { git rev-parse --short=12 HEAD 2>$null } catc
 if (-not $Commit) { $Commit = 'unknown' }
 if ($Commit -notmatch '^[0-9A-Za-z._-]+$') { throw "bad commit '$Commit'" }
 if ($BuildDate -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') { throw "bad build date '$BuildDate'" }
-if ($env:PLANCK_TELEMETRY_APP_ID -or $env:PLANCK_OFFICIAL_BUILD) {
-    Write-Warning 'The Blood programs have no telemetry sender yet, so PLANCK_TELEMETRY_APP_ID and PLANCK_OFFICIAL_BUILD do nothing.'
-}
+# As in bundle-windows.ps1: PLANCK_OFFICIAL_BUILD=1 marks a published build, and
+# without the official app's TelemetryDeck App ID the programs send no telemetry.
+$official = if ($env:PLANCK_OFFICIAL_BUILD -eq '1') { '1' } else { '' }
+$appId = "$env:PLANCK_TELEMETRY_APP_ID"
+if ($appId -notmatch '^[0-9A-Za-z-]*$') { throw 'PLANCK_TELEMETRY_APP_ID is not an App ID' }
 $blood = (Get-Command blood.exe -ErrorAction SilentlyContinue).Source
 if (-not $blood) { throw 'blood is not on PATH; workspace.blood names the version' }
 # blood.exe is in <toolchain>\bin, or straight in <toolchain>.
@@ -96,14 +98,14 @@ try {
         New-Item -ItemType Directory -Force (Split-Path -Parent (Join-Path $src $p)) | Out-Null
         Copy-Item -Recurse $p (Join-Path $src $p)
     }
-    $stamp = Join-Path $src 'blood\pkg\version\stamp.blood'
-    $text = [IO.File]::ReadAllText($stamp)
-    foreach ($pair in @(@('COMMIT', $Commit), @('BUILD_DATE', $BuildDate))) {
-        $line = "(?m)^const $($pair[0]): str = `".*`"(?=\r?$)"
-        if (-not [regex]::IsMatch($text, $line)) { throw "$stamp has no $($pair[0]) line to stamp" }
-        $text = [regex]::Replace($text, $line, "const $($pair[0]): str = `"$($pair[1])`"")
+    foreach ($pair in @(@('version', 'COMMIT', $Commit), @('version', 'BUILD_DATE', $BuildDate),
+            @('version', 'OFFICIAL', $official), @('telemetry', 'APP_ID', $appId))) {
+        $stamp = Join-Path $src "blood\pkg\$($pair[0])\stamp.blood"
+        $text = [IO.File]::ReadAllText($stamp)
+        $line = "(?m)^const $($pair[1]): str = `".*`"(?=\r?$)"
+        if (-not [regex]::IsMatch($text, $line)) { throw "$stamp has no $($pair[1]) line to stamp" }
+        [IO.File]::WriteAllText($stamp, [regex]::Replace($text, $line, "const $($pair[1]): str = `"$($pair[2])`""))
     }
-    [IO.File]::WriteAllText($stamp, $text)
     $full = "$version ($Commit, $BuildDate)"
 
     $env:INCLUDE = "$deps\include;$deps\include\opus;$env:INCLUDE"
