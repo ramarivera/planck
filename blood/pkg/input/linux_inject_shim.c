@@ -17,6 +17,7 @@ typedef void *(*fn_x_open_display)(const char *);
 typedef int (*fn_x_close_display)(void *);
 typedef int (*fn_x_flush)(void *);
 typedef int (*fn_x_default_screen)(void *);
+typedef int (*fn_x_sync)(void *, int);
 typedef int (*fn_x_display_dim)(void *, int);
 typedef int (*fn_xtest_query_ext)(void *, int *, int *, int *, int *);
 typedef int (*fn_xtest_fake_key)(void *, unsigned int, int, unsigned long);
@@ -31,6 +32,7 @@ typedef struct {
     int screen;
     fn_x_close_display close_display;
     fn_x_flush flush;
+    fn_x_sync sync;
     fn_x_display_dim width;
     fn_x_display_dim height;
     fn_xtest_fake_key fake_key;
@@ -81,6 +83,7 @@ int32_t planck_xtest_open(uint64_t *out_handle) {
     ok &= load_sym(x11, "XOpenDisplay", &open_display);
     ok &= load_sym(x11, "XCloseDisplay", &h->close_display);
     ok &= load_sym(x11, "XFlush", &h->flush);
+    ok &= load_sym(x11, "XSync", &h->sync);
     ok &= load_sym(x11, "XDefaultScreen", &default_screen);
     ok &= load_sym(x11, "XDisplayWidth", &h->width);
     ok &= load_sym(x11, "XDisplayHeight", &h->height);
@@ -167,6 +170,15 @@ int32_t planck_xtest_flush(uint64_t handle) {
     }
     PlanckXTest *h = (PlanckXTest *)(uintptr_t)handle;
     h->flush(h->dpy);
+    return 0;
+}
+
+int32_t planck_xtest_sync(uint64_t handle) {
+    if (handle == 0) {
+        return 10;
+    }
+    PlanckXTest *h = (PlanckXTest *)(uintptr_t)handle;
+    h->sync(h->dpy, 0);
     return 0;
 }
 
