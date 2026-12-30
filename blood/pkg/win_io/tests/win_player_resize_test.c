@@ -225,9 +225,23 @@ int main(void) {
     on_player_thread(follow);
     check_picture(640, 180, 80, 90, 0);
     assert(!rc && presents == 10 && resizes == 6 && !p->feedback.len);
+    /* While AMD's encoder opens, the surface keeps its size and goes on showing pictures. */
+    UINT shown = presents, sized = resizes;
+    src = texture(320, 192, 2);
+    assert(WaitForSingleObject(swap_chain_gate(), 0) == WAIT_OBJECT_0);
+    set_size(400, 400);
+    on_player_thread(follow);
+    assert(!rc && resizes == sized && presents == shown && p->dirty && p->width == 640);
+    on_player_thread(show);
+    assert(!rc && resizes == sized && presents == shown + 1 && p->width == 640);
+    assert(ReleaseSemaphore(swap_chain_gate(), 1, NULL));
+    on_player_thread(show);
+    assert(!rc && resizes == sized + 1 && presents == shown + 2 && p->width == 400);
+    ID3D11Texture2D_Release(src);
+    shown = presents;
     assert(DestroyWindow(window));
     on_player_thread(follow);
-    assert(rc == PLANCK_WIN_ERR_INVALID && presents == 10);
+    assert(rc == PLANCK_WIN_ERR_INVALID && presents == shown);
     step = NULL;
     SetEvent(go);
     assert(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
