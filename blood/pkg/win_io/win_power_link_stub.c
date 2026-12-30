@@ -50,6 +50,8 @@ void planck_winio_power_release_awake(void *ctx) {
     (void)ctx;
 }
 
+int32_t planck_winio_less_motion(void) { return 0; }
+
 int32_t planck_winio_power_lock_screen(
     uint32_t *win32_err_out, uint8_t *err_ptr, size_t err_len) {
     if (win32_err_out) {

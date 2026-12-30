@@ -80,6 +80,11 @@ fn privacy_conflict(cfg: HostConfig, caps: planck.defaults.HostCapabilities) -> 
         || caps.forced.virtual_display == planck.defaults.TOGGLE_OFF
 }
 
+/// The scale of a virtual display for a client's screen, in percent.
+fn virtual_scale(scale: f64) -> u32 {
+    scale_percent(if std.f64.is_finite(scale) { std.num.clamp(scale, 1.0, 5.0) } else { 1.0 }).to_u32()
+}
+
 fn virtual_spec(
     params: HostVideoParams, fp: [u8; 32], scale: f64, primary: bool,
 ) -> planck.vdd.DisplaySpec fails { SessionError } {
@@ -88,12 +93,11 @@ fn virtual_spec(
         || params.fps == 0u32 || params.fps > 65535u32 {
         fail err(.InvalidArgument, "virtual display needs a live encoder GPU and a valid negotiated mode")
     }
-    let dpi = if std.f64.is_finite(scale) { std.num.clamp(scale, 1.0, 5.0) } else { 1.0 }
     planck.vdd.DisplaySpec {
         width: params.width, height: params.height, refresh_mhz: params.fps * 1000u32,
         id: planck.vdd.monitor_id(fp[0u64..32u64]), name: "", serial: "",
         render_adapter: planck.gpu.Luid.new(params.encoder_luid), hdr: params.hdr10,
-        scale_pct: scale_percent(dpi).to_u32(), primary, attach_timeout_ms: 0u64,
+        scale_pct: virtual_scale(scale), primary, attach_timeout_ms: 0u64,
     }
 }
 
@@ -189,16 +193,36 @@ fn SessionDisplay.fall_back(
     let (cfg, caps) = without_virtual(cfg, caps)
     // Nothing is open yet, so the display may sit on another GPU than the virtual one would have.
     let live = HostVideoParams { encoder_luid: output.adapter, ..video.params.clone() }
-    let p = display_profile(cfg, caps, output.id, live, sess, current, .None) catch { e => fail err(.Capture, "$why. ${output.id} can't take its place: ${e.detail}") }
+    let follows = sess.negotiated_feature(planck.wire.FEATURE_STREAM_SWITCH)
+    let settled: Result<planck.defaults.ResolvedProfile, SessionError> = try {
+        let d = display_target(caps, live, output.id)?
+        .Ok(settle_fallback(stream_host(cfg, caps, current), stream_offer(sess, current, .None)?, d, current, follows)?)
+    } catch { e => .Err(move e) }
+    let p = match settled { .Ok(q) => q.clone(), .Err(e) => fail err(.Capture, "$why. ${output.id} can't take its place: ${e.detail}") }
     p.warnings.push("Virtual display unavailable. Streaming a physical one instead.")
     let json = std.bytes.of_str(std.json.encode(p))
     let wire = planck.transport.session_config_from_profile(p, sess.config)
-    if json.len() > planck.wire.MAX_CAPS_JSON || wire.codec != sess.config.codec {
-        fail err(.Capture, "incompatible physical display fallback")
-    }
+    if json.len() > planck.wire.MAX_CAPS_JSON { fail err(.Capture, "incompatible physical display fallback") }
     let params = resolve_video_params(cfg, wire, .Some(p.clone()), false).framed_for(sess)
     SessionObserver.on_problem("virtual display: $why; capturing the physical display")
-    StreamChange { profile: move p, wire, json: move json, params, resize: false, epoch: true, must: true }
+    StreamChange { profile: move p, wire, json: move json, params, resize: false, epoch: follows, must: true }
+}
+
+/// The stream for the physical display. Nothing is open yet, so a client that follows a new
+/// stream may get another codec with it. Any other keeps the format it was told.
+fn settle_fallback(
+    host: planck.defaults.HostCapabilities, env: ClientCapsEnvelope, d: planck.defaults.HostDisplay,
+    current: planck.defaults.ResolvedProfile, follows: bool,
+) -> planck.defaults.ResolvedProfile fails { SessionError } {
+    if follows { return settle_display(host, env, d)? }
+    let offer = env.clone()
+    offer.overrides.codec = current.codec.as_str()
+    let p = settle_display(host, offer, d)?
+    if p.codec != current.codec || p.chroma444 != current.chroma444 || p.bit_depth != current.bit_depth {
+        fail err(.Unsupported, "the viewer can't follow to another format")
+    }
+    p.hdr10 = current.hdr10
+    p
 }
 
 /// The same host with no virtual display to offer or to insist on.
