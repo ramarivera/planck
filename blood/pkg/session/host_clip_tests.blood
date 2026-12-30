@@ -1,0 +1,341 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// A clipboard made up of one text, that never touches the desktop's own.
+struct PaperBoard {
+    text: str = "before",
+    /// How often it was looked at, and whether it takes a write.
+    looks: u64 = 0u64,
+    refuses: bool = false,
+    /// A read of what it holds now doesn't come back while this is set, and one is under way.
+    stuck: bool = false,
+    reading: bool = false,
+    /// The same for a write.
+    holds: bool = false,
+    writing: bool = false,
+}
+
+layer PaperTools(board: std.sync.Shared<std.sync.Mutex<PaperBoard>>): planck.clipboard.CmdRunner needs { std.sys.Clock } {
+    fn watch_start(_wayland: bool) -> u64 { 1u64 }
+    fn watch_end(_handle: u64) -> bool {
+        std.sync.Shared.with_mutex(board) { mut b => b.looks += 1u64 }
+        true
+    }
+    fn run(stdin: Option<Vec<u8>>, _max_out: u64, _timeout_ms: u64, name: str, args: Vec<str>) -> Vec<u8> fails { planck.clipboard.Error } {
+        let (text, refuses) = std.sync.Shared.with_mutex(board) { mut b => (b.text.clone(), b.refuses) }
+        if stdin is .Some(put) {
+            for _ in 0u64..2_500u64 {
+                let held = std.sync.Shared.with_mutex(board) { mut b => { b.writing = b.holds; b.holds } }
+                if !held { break }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+            if refuses { fail planck.clipboard.Error.Command { tool: name.clone(), msg: "refused" } }
+            let now = std.text.from_utf8_lossy(put.view_of())
+            std.sync.Shared.with_mutex(board) { mut b => b.text = now.clone() }
+            return []
+        }
+        if args.contains("--list-types") { return std.bytes.of_str("text/plain;charset=utf-8\n") }
+        for _ in 0u64..5_000u64 {
+            let stuck = std.sync.Shared.with_mutex(board) { mut b => { b.reading = b.stuck && b.text == text; b.reading } }
+            if !stuck { break }
+            std.sys.Clock.sleep(std.time.millis(2i64))
+        }
+        std.bytes.of_str(text)
+    }
+}
+
+/// The real clock, set forward by as much as `ahead` says.
+layer AheadClock(ahead: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() + ahead.with { a => a.load(.Acquire) } }
+    ..
+}
+
+const CLIP_BOTH: planck.clipboard.ClipboardConfig = planck.clipboard.ClipboardConfig { send: true, receive: true }
+
+/// Waits up to five seconds for something the worker does.
+fn clip_waits(p: ClipboardPump, seen: (mut ClipExchange) -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..500u64 {
+        let there = std.sync.Shared.with_mutex(p.state) { mut s => seen(mut s) }
+        if there { return true }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+/// Copies `text` and waits until the worker looked at the clipboard twice since.
+fn copy_text(board: std.sync.Shared<std.sync.Mutex<PaperBoard>>, text: str) -> bool needs { std.sys.Clock } {
+    let from = std.sync.Shared.with_mutex(board) { mut b => { b.text = text.clone(); b.looks } }
+    for _ in 0u64..300u64 {
+        let looked = std.sync.Shared.with_mutex(board) { mut b => b.looks >= from + 2u64 }
+        if looked { return true }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+/// What the peer that just connected gets, or "" when nothing comes for most of a second.
+fn first_clip(p: ClipboardPump) -> str needs { std.sys.Clock } {
+    let ready = clip_waits(p) { mut s => s.available.send }
+    if !ready { return "no clipboard" }
+    std.sync.Shared.with_mutex(p.state) { mut s => s.allowed = CLIP_BOTH }
+    for _ in 0u64..80u64 {
+        let got: Option<planck.wire.Clip> = std.sync.Shared.with_mutex(p.state) { mut s => s.outgoing.take() }
+        if got is .Some(c) { return std.text.from_utf8_lossy(c.data.view_of()) }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    ""
+}
+
+test "a copy made while a client is away waits ten seconds for that client alone" {
+    // Windows and macOS would open the real clipboard here.
+    if std.os.windows() || std.os.macos() { return }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
+    } {
+        let board = std.sync.Shared.new_mutex(PaperBoard {})
+        defer std.sync.Shared.release_mutex(move board)
+        let ahead = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ahead)
+        let pump = ClipboardPump.new(CLIP_BOTH)
+        defer pump.close()
+        let laptop = [1u8; 32]
+        let phone = [2u8; 32]
+        let got: Vec<str> = []
+        provide { PaperTools(board), AheadClock(ahead) } {
+            pump.with_tools(.Ok(planck.clipboard.ToolChoice { wayland: true })) {
+                pump.connected(laptop)
+                got.push(first_clip(pump))
+                // It left without being sent away, and is back in time.
+                pump.disconnected(false)
+                if !copy_text(board, "while away") { got.push("nobody looked") }
+                pump.connected(laptop)
+                got.push(first_clip(pump))
+                // Another client came instead.
+                pump.disconnected(false)
+                let _ = copy_text(board, "not for the phone")
+                pump.connected(phone)
+                got.push(first_clip(pump))
+                // It was away for too long.
+                pump.disconnected(false)
+                let _ = copy_text(board, "too old")
+                ahead.with { a => a.store(planck.clipboard.RECONNECT_GRACE_NS, .Release) }
+                std.sys.Clock.sleep(std.time.millis(200i64))
+                pump.connected(phone)
+                got.push(first_clip(pump))
+                // It is back just when the time is over. It gets a clipboard, and not the copy.
+                pump.disconnected(false)
+                let _ = copy_text(board, "too old as well")
+                ahead.with { a => a.store(2u64 * planck.clipboard.RECONNECT_GRACE_NS, .Release) }
+                pump.connected(phone)
+                got.push(first_clip(pump))
+                // An item was cut short, and a newer copy replaced it while the client was away.
+                std.sync.Shared.with_mutex(pump.state) { mut s => s.sending = .Some(planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("cut short"))) }
+                pump.disconnected(false)
+                let _ = copy_text(board, "newer")
+                pump.connected(phone)
+                got.push(first_clip(pump))
+                // An item was cut short, and one too large replaced it while the client was away.
+                std.sync.Shared.with_mutex(pump.state) { mut s => s.sending = .Some(planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("cut short"))) }
+                pump.disconnected(false)
+                let _ = copy_text(board, std.text.repeat("x", planck.clipboard.MAX_SIZE + 1u64))
+                pump.connected(phone)
+                got.push(first_clip(pump))
+                // It was sent away.
+                pump.disconnected(true)
+                std.sync.Shared.with_mutex(board) { mut b => b.text = "after it was sent away" }
+                std.sys.Clock.sleep(std.time.millis(400i64))
+                pump.connected(phone)
+                got.push(first_clip(pump))
+            }
+        }
+        assert got == ["", "while away", "", "", "", "newer", "", ""]
+        assert pump.take_notes() == ["clipboard item of 16 MiB not shared (the limit is 16 MiB)"]
+    }
+}
+
+test "a clipboard that hangs through all of it brings no copy to a client that was gone" {
+    if std.os.windows() || std.os.macos() { return }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
+    } {
+        let laptop = [1u8; 32]
+        let phone = [2u8; 32]
+        // Whether it was sent away, for how long it was gone, who else was there meanwhile, and
+        // whether the clipboard was switched off and on. The first is simply back.
+        for (for_good, gone_ns, other, switched, want) in [
+            (false, planck.clipboard.RECONNECT_GRACE_NS - 1_000_000_000u64, false, false, "for the laptop"),
+            (true, 0u64, false, false, ""), (false, planck.clipboard.RECONNECT_GRACE_NS, false, false, ""),
+            (false, 0u64, true, false, ""), (false, 0u64, false, true, ""),
+        ] {
+            let board = std.sync.Shared.new_mutex(PaperBoard {})
+            defer std.sync.Shared.release_mutex(move board)
+            let ahead = std.sync.Shared.new_atomic(0u64)
+            defer std.sync.Shared.release_atomic(move ahead)
+            let pump = ClipboardPump.new(CLIP_BOTH)
+            defer pump.close()
+            let (before, reading, after, later) = provide { AheadClock(ahead), PaperTools(board) } {
+                pump.with_tools(.Ok(planck.clipboard.ToolChoice { wayland: true })) {
+                    pump.connected(laptop)
+                    let before = first_clip(pump)
+                    std.sync.Shared.with_mutex(board) { mut b => { b.text = "for the laptop"; b.stuck = true } }
+                    let reading = false
+                    for _ in 0u64..1_000u64 {
+                        reading = std.sync.Shared.with_mutex(board) { mut b => b.reading }
+                        if reading { break }
+                        std.sys.Clock.sleep(std.time.millis(2i64))
+                    }
+                    pump.disconnected(for_good)
+                    ahead.with { a => a.store(gone_ns, .Release) }
+                    if other { pump.connected(phone); pump.disconnected(false) }
+                    if switched { pump.configure(planck.clipboard.ClipboardConfig {}); pump.configure(CLIP_BOTH) }
+                    pump.connected(laptop)
+                    std.sync.Shared.with_mutex(board) { mut b => b.stuck = false }
+                    let after = first_clip(pump)
+                    // Nor does it wait for the connection after that.
+                    pump.disconnected(false)
+                    pump.connected(laptop)
+                    (before, reading, after, first_clip(pump))
+                }
+            }
+            assert before.is_empty() && reading
+            assert after == want && later.is_empty()
+        }
+    }
+}
+
+test "a copy made while an item is on its way replaces it, also when the client leaves right after" {
+    if std.os.windows() || std.os.macos() { return }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
+    } {
+        // Each on a clipboard of its own: what is too large isn't read, so two of those look the same.
+        for (text, want, large) in [
+            (std.text.repeat("x", planck.clipboard.MAX_SIZE + 1u64), "", 1u64), ("newest", "newest", 0u64),
+        ] {
+            let board = std.sync.Shared.new_mutex(PaperBoard {})
+            defer std.sync.Shared.release_mutex(move board)
+            let pump = ClipboardPump.new(CLIP_BOTH)
+            defer pump.close()
+            let (looked, replaced, got) = provide { PaperTools(board) } {
+                pump.with_tools(.Ok(planck.clipboard.ToolChoice { wayland: true })) {
+                    pump.connected([1u8; 32])
+                    let _ = first_clip(pump)
+                    // The client takes nothing more just now, so a copy waits.
+                    std.sync.Shared.with_mutex(pump.state) { mut s =>
+                        s.allowed = planck.clipboard.ClipboardConfig {}
+                        s.sending = .Some(planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("on its way")))
+                    }
+                    let looked = copy_text(board, text)
+                    let replaced = std.sync.Shared.with_mutex(pump.state) { mut s => s.sending.is_none() }
+                    pump.disconnected(false)
+                    pump.connected([1u8; 32])
+                    (looked, replaced, first_clip(pump))
+                }
+            }
+            assert looked && replaced && got == want
+            assert pump.take_notes().len() == large
+        }
+    }
+}
+
+test "a large copy that was read for one client leaves alone what waits for the next" {
+    if std.os.windows() || std.os.macos() { return }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
+    } {
+        let board = std.sync.Shared.new_mutex(PaperBoard {})
+        defer std.sync.Shared.release_mutex(move board)
+        let pump = ClipboardPump.new(CLIP_BOTH)
+        defer pump.close()
+        let (reading, apart, kept) = provide { PaperTools(board) } {
+            pump.with_tools(.Ok(planck.clipboard.ToolChoice { wayland: true })) {
+                pump.connected([1u8; 32])
+                let _ = first_clip(pump)
+                std.sync.Shared.with_mutex(board) { mut b => {
+                    b.text = std.text.repeat("x", planck.clipboard.MAX_SIZE + 1u64)
+                    b.stuck = true
+                } }
+                let reading = false
+                for _ in 0u64..1_000u64 {
+                    reading = std.sync.Shared.with_mutex(board) { mut b => b.reading }
+                    if reading { break }
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                }
+                pump.disconnected(true)
+                pump.connected([2u8; 32])
+                let theirs = planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("for the next"))
+                std.sync.Shared.with_mutex(pump.state) { mut s => { s.outgoing = .Some(theirs.clone()); s.sending = .Some(theirs.clone()) } }
+                std.sync.Shared.with_mutex(board) { mut b => b.stuck = false }
+                // It serves the next one once it is done with that.
+                let served = clip_waits(pump) { mut s => s.available.send }
+                (reading, served && pump.take_notes().is_empty() && pump.stats().skipped == 0u64, std.sync.Shared.with_mutex(pump.state) { mut s => s.outgoing.is_some() && s.sending.is_some() })
+            }
+        }
+        assert reading && apart && kept
+    }
+}
+
+test "an item that a lost connection cut short is kept for the same client" {
+    provide { std.sys.Host } {
+        let item = planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("half sent"))
+        let laptop = [1u8; 32]
+        // Who comes next, whether the client was sent away, and whether the item is still there.
+        for (next, for_good, kept) in [(laptop, false, true), ([2u8; 32], false, false), (laptop, true, false)] {
+            let pump = ClipboardPump.new(CLIP_BOTH)
+            defer pump.close()
+            pump.connected(laptop)
+            std.sync.Shared.with_mutex(pump.state) { mut s => s.sending = .Some(item.clone()) }
+            pump.disconnected(for_good)
+            pump.connected(next)
+            assert std.sync.Shared.with_mutex(pump.state) { mut s => s.unsent.is_some() && s.sending.is_none() } == kept
+        }
+    }
+}
+
+test "the log says why a clipboard isn't shared and that an item could not be put there" {
+    if std.os.windows() || std.os.macos() { return }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
+    } {
+        let board = std.sync.Shared.new_mutex(PaperBoard { refuses: true })
+        defer std.sync.Shared.release_mutex(move board)
+        let none: Result<planck.clipboard.ToolChoice, str> = .Err("no tool here")
+        let some: Result<planck.clipboard.ToolChoice, str> = .Ok(planck.clipboard.ToolChoice { wayland: true })
+        for (tools, want) in [
+            (none, "clipboard sharing unavailable: no tool here"), (some, "clipboard not applied: Clipboard write failed"),
+        ] {
+            let pump = ClipboardPump.new(CLIP_BOTH)
+            defer pump.close()
+            let notes: Vec<str> = []
+            provide { PaperTools(board) } {
+                pump.with_tools(tools) {
+                    for fp in [[1u8; 32], [2u8; 32]] {
+                        pump.connected(fp)
+                        if tools.is_ok() && fp == [1u8; 32] {
+                            let _ = clip_waits(pump) { mut s => s.available.receive }
+                            std.sync.Shared.with_mutex(pump.state) { mut s =>
+                                s.allowed = CLIP_BOTH
+                                s.incoming = .Some(planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("theirs")))
+                            }
+                        }
+                        let _ = clip_waits(pump) { mut s => !s.notes.is_empty() }
+                        std.sys.Clock.sleep(std.time.millis(100i64))
+                    }
+                }
+            }
+            for n in pump.take_notes() { notes.push(n.clone()) }
+            assert notes == [want.clone()]
+        }
+    }
+}
+
+test "a client that another one replaced may come back, one whose access was removed may not" {
+    let turn = std.sync.Shared.new_mutex(StreamTurn {})
+    defer std.sync.Shared.release_mutex(move turn)
+    provide { KickFlag.Never, KickFlag.Turn(turn) } {
+        for (ask, gone) in [(StreamAsk.Run, false), (StreamAsk.TakenOver, false), (StreamAsk.Revoked, true)] {
+            std.sync.Shared.with_mutex(turn) { mut t => t.ask = ask }
+            assert KickFlag.for_good() == gone
+        }
+    }
+}
