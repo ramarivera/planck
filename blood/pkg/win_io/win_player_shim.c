@@ -12,7 +12,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
-#include <commctrl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -86,9 +85,6 @@ typedef struct player_api {
     pfn_d3d11_create d3d11_create;
     pfn_dcomp_create dcomp_create;
     pfn_get_dpi_wnd get_dpi_wnd;
-    BOOL (WINAPI *subclass)(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR);
-    BOOL (WINAPI *unsubclass)(HWND, SUBCLASSPROC, UINT_PTR);
-    LRESULT (WINAPI *forward)(HWND, UINT, WPARAM, LPARAM);
 } player_api;
 
 static player_api g_papi;
@@ -101,12 +97,6 @@ static BOOL CALLBACK papi_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     HMODULE d3d = LoadLibraryW(L"d3d11.dll");
     HMODULE dcomp = LoadLibraryW(L"dcomp.dll");
     HMODULE u32 = LoadLibraryW(L"user32.dll");
-    HMODULE controls = LoadLibraryW(L"comctl32.dll");
-    if (controls) {
-        g_papi.subclass = (void *)GetProcAddress(controls, "SetWindowSubclass");
-        g_papi.unsubclass = (void *)GetProcAddress(controls, "RemoveWindowSubclass");
-        g_papi.forward = (void *)GetProcAddress(controls, "DefSubclassProc");
-    }
     if (d3d) {
         g_papi.d3d11_create = (pfn_d3d11_create)(void *)GetProcAddress(d3d, "D3D11CreateDevice");
     }
@@ -157,7 +147,7 @@ typedef struct win_player_ctx {
     uint32_t swap_flags;
     uint32_t composite;
     BOOL follows_window;
-    BOOL hooked, busy, pending, dirty, closing;
+    BOOL dirty;
     ID3D11Texture2D *picture;
     UINT visible_width, visible_height;
     player_processor video;
@@ -365,10 +355,9 @@ void *planck_winio_player_open(
     return open_player(hwnd, composite, info, code, hr, err, len, NULL);
 }
 
-static BOOL owns_window(HWND hwnd) {
+static BOOL own_window(HWND hwnd) {
     DWORD pid = 0;
-    return GetWindowThreadProcessId(hwnd, &pid) == GetCurrentThreadId()
-        && pid == GetCurrentProcessId();
+    return GetWindowThreadProcessId(hwnd, &pid) && pid == GetCurrentProcessId();
 }
 
 static int32_t resize_buffers(
@@ -500,17 +489,10 @@ static int32_t fit_window(win_player_ctx *p, UINT w, UINT h, BOOL redraw,
     return PLANCK_WIN_OK;
 }
 
-/* DXGI can dispatch window messages while it holds a back buffer. Defer
- * nested resizes until after the submission, then read the latest size. */
-static void finish_video(win_player_ctx *p) {
-    while (p->pending && !p->closing && p->hwnd) {
-        p->pending = FALSE;
-        if (fit_window(p, 0, 0, TRUE, NULL, NULL, 0) != PLANCK_WIN_OK) break;
-    }
-    p->busy = FALSE;
-    if (p->closing) planck_winio_player_close(p);
-}
-
+/* A video player belongs to one thread at a time, which need not be the window's: a stream draws
+ * on its own while the user holds the window. So it asks for the window's size, and takes no part
+ * in its messages. With 0 by 0 this follows the window, and costs next to nothing when it did not
+ * change. */
 int32_t planck_winio_player_resize(
     void *ctx, uint32_t width, uint32_t height,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
@@ -518,48 +500,13 @@ int32_t planck_winio_player_resize(
     if (!p || !p->follows_window)
         return resize_buffers(ctx, width, height, hr_out, err_ptr, err_len);
     if (hr_out) *hr_out = 0;
-    if (!owns_window(p->hwnd) || p->busy) return PLANCK_WIN_ERR_INVALID;
-    p->busy = TRUE;
-    int32_t rc = fit_window(p, width, height, TRUE, hr_out, err_ptr, err_len);
-    finish_video(p);
-    return rc;
-}
-
-static LRESULT CALLBACK video_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
-                                          UINT_PTR id, DWORD_PTR data) {
-    win_player_ctx *p = (win_player_ctx *)data;
-    if (msg == WM_NCDESTROY) {
-        g_papi.unsubclass(hwnd, video_window_proc, id);
-        p->hooked = FALSE;
-        p->hwnd = NULL;
-    } else if (msg == WM_SIZE && wp == SIZE_MINIMIZED) {
-        p->dirty = TRUE;
-    } else if (msg == WM_SIZE || msg == WM_EXITSIZEMOVE) {
-        if (p->busy) p->pending = TRUE;
-        else if (p->picture) planck_winio_player_resize(p, 0, 0, NULL, NULL, 0);
-    }
-    /* The UI may close the player during forwarding. */
-    return g_papi.forward(hwnd, msg, wp, lp);
-}
-
-static BOOL follow_window(win_player_ctx *p) {
-    if (!g_papi.subclass || !g_papi.unsubclass || !g_papi.forward) return FALSE;
-    p->hooked = g_papi.subclass(p->hwnd, video_window_proc, (UINT_PTR)p, (DWORD_PTR)p);
-    return p->hooked;
+    return fit_window(p, width, height, TRUE, hr_out, err_ptr, err_len);
 }
 
 void *planck_winio_player_open_video(uint64_t hwnd, uint64_t device,
                                     planck_winio_player_info_t *info) {
-    HWND window = (HWND)(uintptr_t)hwnd;
-    if (!device || !owns_window(window)) return NULL;
-    win_player_ctx *p = open_player(hwnd, 1, info, NULL, NULL, NULL, 0,
-                                    (ID3D11Device *)(uintptr_t)device);
-    if (p && !follow_window(p)) {
-        planck_winio_player_close(p);
-        if (info) memset(info, 0, sizeof(*info));
-        return NULL;
-    }
-    return p;
+    if (!device || !own_window((HWND)(uintptr_t)hwnd)) return NULL;
+    return open_player(hwnd, 1, info, NULL, NULL, NULL, 0, (ID3D11Device *)(uintptr_t)device);
 }
 
 static int32_t p_present_slice(
@@ -577,8 +524,6 @@ static int32_t p_present_slice(
     if (!p->follows_window)
         return draw_slice(p, texture_ptr, subresource_slice, width, height, sync_interval,
                           present_flags, FALSE, tracked, frame_id, hr_out, err_ptr, err_len);
-    if (p->busy || !owns_window(p->hwnd)) return PLANCK_WIN_ERR_INVALID;
-    p->busy = TRUE;
     int32_t rc = fit_window(p, 0, 0, FALSE, hr_out, err_ptr, err_len);
     if (rc == PLANCK_WIN_OK) {
         rc = draw_slice(p, texture_ptr, subresource_slice, width, height, sync_interval,
@@ -586,7 +531,6 @@ static int32_t p_present_slice(
                         hr_out, err_ptr, err_len);
         if (rc != PLANCK_WIN_OK) p->dirty = TRUE;
     }
-    finish_video(p);
     return rc;
 }
 
@@ -628,14 +572,6 @@ void planck_winio_player_close(void *ctx) {
         return;
     }
     win_player_ctx *p = (win_player_ctx *)ctx;
-    if (p->hooked) {
-        g_papi.unsubclass(p->hwnd, video_window_proc, (UINT_PTR)p);
-        p->hooked = FALSE;
-    }
-    if (p->busy) {
-        p->closing = TRUE;
-        return;
-    }
     if (p->picture) ID3D11Texture2D_Release(p->picture);
     player_reset_processor(&p->video);
     if (p->dcomp_target && p->dcomp_dev) {
