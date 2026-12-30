@@ -30,16 +30,15 @@ fn ClientVideoDecoder.take_in(mut v: ClientVideoDecoder, mut h: ClientSessionEve
 priv fn ClientVideoDecoder.takes(
     mut v: ClientVideoDecoder, mut h: ClientSessionEvents, meta: planck.transport.VideoFrameMeta, has_data: bool, now_ns: i64,
 ) -> bool {
-    // A picture dropped just now can ask for a keyframe that comes later in the same batch.
-    if h.waiting_key && !(v.codec is .PyroWave) {
-        if !meta.info.keyframe { return false }
-        h.waiting_key = false
-    }
+    if v.needs_key && !meta.info.keyframe { return false }
     let adm = v.admit_video(meta, has_data, now_ns)
+    if adm.decode && meta.info.keyframe { v.needs_key = false }
+    // A keyframe that came too late opened the gate for arrivals all the same.
+    if v.needs_key { h.waiting_key = true }
     if adm.invalidate { v.go_on_without(adm.invalid_from, adm.invalid_through) }
     if adm.give_up {
         v.need_pli = true
-        h.waiting_key = true
+        v.wait_for_key(mut h)
     }
     if !adm.decode { return false }
     let room = 1u64 + if v.decoding { WAITING_PICTURES } else { WARMUP_PICTURES }
@@ -49,12 +48,17 @@ priv fn ClientVideoDecoder.takes(
         v.lost_reference()
     } else if meta.info.keyframe {
         v.need_pli = true
-        h.waiting_key = true
+        v.wait_for_key(mut h)
     } else {
         v.recovery.lose(meta.info.frame_id, now_ns)
         v.go_on_without(meta.info.frame_id, meta.info.frame_id)
     }
     false
+}
+
+priv fn ClientVideoDecoder.wait_for_key(mut v: ClientVideoDecoder, mut h: ClientSessionEvents) {
+    v.needs_key = true
+    h.waiting_key = true
 }
 
 /// Asks the host for pictures that need none of these. Several gaps in one turn go out as one.
@@ -67,18 +71,23 @@ priv fn ClientVideoDecoder.go_on_without(mut v: ClientVideoDecoder, first: u32, 
 /// After a picture the decoder refused, those built on it are no use to it.
 fn ClientSessionEvents.drop_to_key(mut h: ClientSessionEvents, mut v: ClientVideoDecoder) {
     if v.codec is .PyroWave { return }
-    h.waiting_key = true
+    v.wait_for_key(mut h)
     let waiting = std.mem.replace(mut h.ready_frames, [])
     for f in move waiting {
-        if h.waiting_key && !f.meta.info.keyframe {
+        if v.needs_key && !f.meta.info.keyframe {
             let QueuedVideoFrame { data, .. } = move f
             v.frames_dropped += 1u64
             h.recycle(move data)
             continue
         }
+        v.needs_key = false
         h.waiting_key = false
         h.ready_frames.push(move f)
     }
+    // That keyframe was let in before the error. If nothing got lost behind it, what comes next
+    // is built on it.
+    let n = h.ready_frames.len()
+    if !v.needs_key && n > 0u64 && h.ready_frames[n - 1u64].meta.info.frame_id == v.recovery.last { v.recovery.waiting = false }
 }
 
 /// Decodes what waited when the turn began. The socket is read in between, or a slow decoder's

@@ -1,0 +1,116 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// A computer whose second display, and virtual display driver, arrive while the host runs.
+/// `asked` counts the lists read.
+layer PluggedDisplays(
+    plugged: std.sync.Shared<std.sync.Atomic<bool>>, asked: std.sync.Shared<std.sync.Atomic<u64>>,
+): DisplayProbe {
+    fn displays() -> Vec<planck.defaults.HostDisplay> {
+        let _ = asked.with { n => n.fetch_add(1u64, .AcqRel) }
+        let out = vdd_test_caps().displays
+        if (plugged.with { p => p.load(.Acquire) }) {
+            out.push(planck.defaults.HostDisplay { id: "second", adapter: 42u64, width: 2560, height: 1440 })
+        }
+        out
+    }
+    fn vdd() -> planck.defaults.VDDCap {
+        planck.defaults.VDDCap { available: plugged.with { p => p.load(.Acquire) } }
+    }
+}
+
+/// For tests of who gets in.
+layer NoDisplays: DisplayProbe {
+    fn displays() -> Vec<planck.defaults.HostDisplay> { [] }
+    fn vdd() -> planck.defaults.VDDCap { planck.defaults.VDDCap {} }
+}
+
+/// What one client was told, and what its stream was settled to.
+struct ToldClient { displays: Vec<str>, vdd: bool, streams: str, kept: Vec<str> }
+
+fn display_ids(caps: planck.defaults.HostCapabilities) -> Vec<str> { caps.displays.map { d => d.id.clone() } }
+
+/// One client that asks for `display`, let in beside a stream.
+fn connect_for(
+    server: std.sync.Shared<std.sync.Mutex<planck.transport.Server>>, trust: std.sync.Shared<std.sync.Mutex<HostTrust>>,
+    addr: std.sys.SocketAddr, fp: [u8; 32], live: bool, display: str,
+) -> ToldClient needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.linkinfo.RouteSys,
+    planck.darwin_io.Native, planck.win_io.Native, SessionObserver, DisplayProbe,
+} fails { planck.quic_mtls.Error, SessionError } {
+    let viewer = planck.quic_mtls.Identity.generate("viewer")?
+    let offer = ClientCapsEnvelope {}
+    offer.client.decoders = [planck.defaults.CodecCap { codec: .HEVC }]
+    offer.overrides.display = display.clone()
+    offer.overrides.virtual_display = "off"
+    let caps = std.bytes.of_str(std.json.encode(offer))
+    let hooks = peer_link_hooks(planck.defaults.Link {})
+    hooks.host_caps = vdd_test_caps()
+    hooks.host_caps.vdd = planck.defaults.VDDCap {}
+    hooks.live_displays = live
+    // The stream running has let go already.
+    let turn = std.sync.Shared.new_mutex(StreamTurn { idle: true })
+    defer std.sync.Shared.release_mutex(move turn)
+    let next = std.sync.Channel.new<HostArrival>(1u64)
+    defer next.close_drain { move a => a.close("") }
+    let told: Vec<u8> = scope {
+        let beside = fork { accept_beside(server, addr, trust, turn, hooks.duplicate(), next) }
+        let told: Vec<u8> = match move (try planck.transport.dial(addr, planck.transport.ClientConfig {
+            identity: viewer.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(fp), capabilities_json: caps.clone(),
+        })) { .Ok(s) => { let told = s.peer_caps.clone(); s.close(.Normal, ""); told }, .Err(_) => [] }
+        std.sync.Shared.with_mutex(turn) { mut t => t.gone = true }
+        beside.join_ok()
+        told
+    }
+    let seen = parse_host_caps(told.view_of())? ?? planck.defaults.HostCapabilities {}
+    let out = ToldClient { displays: display_ids(seen), vdd: seen.vdd.available, streams: "", kept: [] }
+    if move (next.try_recv()) is .Ok(a) {
+        if a.hooks.resolved_profile is .Some(p) { out.streams = p.capture_display.clone() }
+        out.kept = display_ids(a.hooks.host_caps)
+        a.close("")
+    }
+    out
+}
+
+test "a client is offered the display that was plugged in while the host ran" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.linkinfo.RouteSys,
+        planck.darwin_io.Native, planck.win_io.Native, SessionObserver.None,
+    } {
+        let plugged = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move plugged)
+        let asked = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move asked)
+        let trust = std.sync.Shared.new_mutex(HostTrust {
+            identity: "host", allow_all: true, fixed_pin: false, pin: "", pairing: PairingStore.in_memory(),
+        })
+        defer std.sync.Shared.release_mutex(move trust)
+        let id = planck.quic_mtls.Identity.generate("host")?
+        let fp = id.fingerprint()
+        let atstart = vdd_test_caps()
+        atstart.vdd = planck.defaults.VDDCap {}
+        let listening = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig {
+            identity: id, allow_all: true, capabilities_json: std.bytes.of_str(std.json.encode(atstart)),
+        })?
+        let addr = listening.local_addr()
+        let server = std.sync.Shared.new_mutex(move listening)
+        defer std.sync.Shared.release_mutex_with(move server) { move s => s.close() }
+        provide { PluggedDisplays(plugged, asked) } {
+            let before = connect_for(server, trust, addr, fp, true, "")?
+            assert before.displays == ["physical"] && !before.vdd && before.streams == "physical"
+
+            plugged.with { p => p.store(true, .Release) }
+            let after = connect_for(server, trust, addr, fp, true, "second")?
+            assert after.displays == ["physical", "second"] && after.vdd
+            // The stream is settled from that same list, and later switches choose from it too.
+            assert after.streams == "second" && after.kept == ["physical", "second"]
+            assert asked.with { n => n.load(.Acquire) } == 2u64
+
+            // A host that was told what it has never looks.
+            let fixed = connect_for(server, trust, addr, fp, false, "")?
+            assert fixed.displays == ["physical"] && !fixed.vdd
+            assert asked.with { n => n.load(.Acquire) } == 2u64
+        }
+    }
+}
