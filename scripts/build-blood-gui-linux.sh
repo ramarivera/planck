@@ -45,10 +45,18 @@ for proto in relative-pointer pointer-constraints keyboard-shortcuts-inhibit; do
 done
 sed -i '/^#include "x11_linux.c"/i#include "fullscreen_linux.h"\n#include "hotkeys_linux.h"\n#include "pacing_linux.h"\n#include "pointer_linux.h"\n#include "syskeys_linux.h"' pkg/ui/linux/shell_linux.c
 sed -i '/^        uint8_t type = ev->response_type/i\        if ((ev->response_type \& 0x7Fu) == XCB_GE_GENERIC) planck_x11_motion(s, ev);' pkg/ui/linux/x11_linux.c
+# One of our windows can ask Wayland to raise the other.
+cp blood/cmd/planck_gui/window_linux.h pkg/ui/linux/
+xml="$(pkg-config --variable=pkgdatadir wayland-protocols)/staging/xdg-activation/xdg-activation-v1.xml"
+wayland-scanner client-header "$xml" pkg/ui/linux/xdg-activation.h
+wayland-scanner private-code "$xml" pkg/ui/linux/xdg-activation.c
+printf '\n#undef WL_PRIVATE\n#include "xdg-activation.c"\n' >> pkg/ui/linux/protocols_linux.c
+sed -i '/^#include "x11_linux.c"/a#include "window_linux.h"' pkg/ui/linux/shell_linux.c
 if [[ "${1:-}" == --test-?* ]]; then
     # Exercise the staged toolkit callbacks. Never connect to the desktop.
     unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
     name=${1#--test-}
+    wayland-scanner server-header "$xml" pkg/ui/linux/xdg-activation-server.h
     # shellcheck disable=SC2046
     clang -std=c23 -Wall -Wextra -Wshadow -Werror -O1 -ffunction-sections -fdata-sections \
         -I pkg/ui/linux -include "$OLDPWD/scripts/blood-ui-linux-libs.h" $(pkg-config --cflags dbus-1) \
