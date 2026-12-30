@@ -17,6 +17,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <mach/mach_time.h>
 #import <pthread.h>
+#import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
 
@@ -164,6 +165,9 @@ static NSString *const kPlanckPresentMsl =
     planck_darwin_present_event_t ring[PLANCK_EVENT_RING_CAP];
     size_t ring_head;
     size_t ring_count;
+    // Drawables handed over and not yet shown or dropped.
+    atomic_int flying;
+    IOSurfaceRef lastSurface;
 }
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
@@ -184,6 +188,10 @@ static NSString *const kPlanckPresentMsl =
 @property (nonatomic, strong) NSView *host;
 // Layers direct mode hid, and whether each was hidden before.
 @property (nonatomic, strong) NSMutableArray<NSArray *> *hidden;
+// The picture on screen, drawn again when the window changes size.
+@property (nonatomic, strong) id<MTLTexture> lastA;
+@property (nonatomic, strong) id<MTLTexture> lastB;
+@property (nonatomic, assign) BOOL lastTen;
 @end
 
 @implementation PlanckPresentCtx
@@ -197,6 +205,7 @@ static NSString *const kPlanckPresentMsl =
     return self;
 }
 - (void)dealloc {
+    if (lastSurface) { IOSurfaceDecrementUseCount(lastSurface); CFRelease(lastSurface); }
     pthread_mutex_destroy(&lock);
 }
 - (void)pushEvent:(planck_darwin_present_event_t)ev {
@@ -335,7 +344,13 @@ void *planck_darwin_present_open(
                 host.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
                 host.layer = layer;
                 host.wantsLayer = YES;
-                [content addSubview:host positioned:NSWindowBelow relativeTo:nil];
+                // Right under the view the UI draws in, above the window's opaque
+                // backing. The UI shows the picture where it paints nothing.
+                NSView *ui = nil;
+                for (NSView *view in content.subviews) {
+                    if ([view.layer isKindOfClass:[CAMetalLayer class]]) { ui = view; break; }
+                }
+                [content addSubview:host positioned:NSWindowBelow relativeTo:ui];
                 [CATransaction flush];
             }
         } else {
@@ -386,6 +401,10 @@ int32_t planck_darwin_present_resize(
     }
 }
 
+static int32_t present_textures(
+    PlanckPresentCtx *ctx, id<MTLTexture> a, id<MTLTexture> b, BOOL ten, IOSurfaceRef surf, int64_t tag,
+    int64_t *submitted_ns_out, int64_t *encoded_ns_out, uint8_t *err_ptr, size_t err_len);
+
 int32_t planck_darwin_present_set_direct(
     void *raw_ctx, uint32_t direct, uint8_t *err_ptr, size_t err_len) {
     @autoreleasepool {
@@ -418,6 +437,7 @@ int32_t planck_darwin_present_set_direct(
             ctx.layer.drawableSize = CGSizeMake(ctx.width, ctx.height);
         }
         ctx.direct = on;
+        if (ctx.lastA) (void)present_textures(ctx, ctx.lastA, ctx.lastB, ctx.lastTen, ctx->lastSurface, 0, NULL, NULL, NULL, 0);
         [CATransaction flush];
         return PLANCK_DARWIN_OK;
     }
@@ -503,130 +523,175 @@ int32_t planck_darwin_present_set_overlay(
     }
 }
 
+// Draws a picture into the next drawable and presents it at once. b is NULL for
+// RGB. surf, if any, stays in use until the GPU has read it.
+static int32_t present_textures(
+    PlanckPresentCtx *ctx, id<MTLTexture> a, id<MTLTexture> b, BOOL ten, IOSurfaceRef surf, int64_t tag,
+    int64_t *submitted_ns_out, int64_t *encoded_ns_out, uint8_t *err_ptr, size_t err_len) {
+    int64_t submitted = mach_now_ns_internal();
+    // With both drawables out nextDrawable would block the window's thread,
+    // for up to a second. The caller tries again, with a newer picture.
+    if (atomic_load(&ctx->flying) >= 2) {
+        set_err(err_ptr, err_len, "both drawables are on their way");
+        return PLANCK_DARWIN_ERR_BUSY;
+    }
+    id<CAMetalDrawable> drawable = [ctx.layer nextDrawable];
+    if (!drawable) {
+        set_err(err_ptr, err_len, "CAMetalLayer nextDrawable returned nil");
+        return PLANCK_DARWIN_ERR_BUSY;
+    }
+    id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = drawable.texture;
+    // A picture of another shape shows whole between black bars.
+    double fw = (double)a.width, fh = (double)a.height;
+    double dw = (double)drawable.texture.width, dh = (double)drawable.texture.height;
+    float fit[4] = { 1, 1, 0, 0 };
+    if (fw * dh > fh * dw) fit[1] = (float)(round(dw * fh / fw) / dh);
+    else if (fw * dh < fh * dw) fit[0] = (float)(round(dh * fw / fh) / dw);
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    rpd.colorAttachments[0].loadAction = fit[0] < 1 || fit[1] < 1 ? MTLLoadActionClear : MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    [enc setVertexBytes:fit length:sizeof(fit) atIndex:0];
+    [enc setRenderPipelineState:b ? ctx.ycbcrPipe : ctx.rgbaPipe];
+    [enc setFragmentTexture:a atIndex:0];
+    if (b) {
+        const float range8[4] = { 16.0f / 255, 255.0f / 219, 128.0f / 255, 255.0f / 224 };
+        const float range10[4] = { 64.0f * 64 / 65535, 65535.0f / (876 * 64), 512.0f * 64 / 65535, 65535.0f / (896 * 64) };
+        uint32_t bt2020 = ctx.hdr10 ? 1u : 0u;
+        [enc setFragmentTexture:b atIndex:1];
+        [enc setFragmentBytes:&bt2020 length:sizeof(bt2020) atIndex:0];
+        [enc setFragmentBytes:ten ? range10 : range8 length:sizeof(range8) atIndex:1];
+    }
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    if (ctx.overlayBuf && ctx.overlayCount > 0) {
+        float viewport[2] = { (float)dw, (float)dh };
+        [enc setRenderPipelineState:ctx.overlayPipe];
+        [enc setVertexBuffer:ctx.overlayBuf offset:0 atIndex:0];
+        [enc setVertexBytes:viewport length:sizeof(viewport) atIndex:1];
+        if (ctx.atlasTex) [enc setFragmentTexture:ctx.atlasTex atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:ctx.overlayCount];
+    }
+    [enc endEncoding];
+    if (surf) {
+        // The decoder may reuse a surface nobody counts as in use.
+        IOSurfaceIncrementUseCount(surf);
+        CFRetain(surf);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            (void)done;
+            IOSurfaceDecrementUseCount(surf);
+            CFRelease(surf);
+        }];
+    }
+    atomic_fetch_add(&ctx->flying, 1);
+    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+        // Holds ctx, so the count and the ring outlive a closed presenter.
+        atomic_fetch_sub(&ctx->flying, 1);
+        planck_darwin_present_event_t ev = {
+            .tag = tag, .submitted_ns = submitted,
+            .gpu_done_ns = cb.status == MTLCommandBufferStatusCompleted ? (int64_t)(cb.GPUEndTime * 1e9) : 0,
+            .presented_ns = (int64_t)(d.presentedTime * 1e9),
+        };
+        if (tag) [ctx pushEvent:ev];
+    }];
+    [cb presentDrawable:drawable];
+    [cb commit];
+    if (submitted_ns_out) *submitted_ns_out = submitted;
+    if (encoded_ns_out) *encoded_ns_out = mach_now_ns_internal();
+    return PLANCK_DARWIN_OK;
+}
+
+static void keep_last(PlanckPresentCtx *ctx, id<MTLTexture> a, id<MTLTexture> b, BOOL ten, IOSurfaceRef surf) {
+    if (surf) { IOSurfaceIncrementUseCount(surf); CFRetain(surf); }
+    if (ctx->lastSurface) { IOSurfaceDecrementUseCount(ctx->lastSurface); CFRelease(ctx->lastSurface); }
+    ctx->lastSurface = surf;
+    ctx.lastA = a;
+    ctx.lastB = b;
+    ctx.lastTen = ten;
+}
+
+static id<MTLTexture> plane_texture(PlanckPresentCtx *ctx, IOSurfaceRef surf, size_t plane, BOOL planar, MTLPixelFormat fmt) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:fmt
+                                     width:planar ? IOSurfaceGetWidthOfPlane(surf, plane) : IOSurfaceGetWidth(surf)
+                                    height:planar ? IOSurfaceGetHeightOfPlane(surf, plane) : IOSurfaceGetHeight(surf)
+                                 mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    return [ctx.device newTextureWithDescriptor:d iosurface:surf plane:plane];
+}
+
 int32_t planck_darwin_present_iosurface(
     void *raw_ctx, uint64_t iosurface_handle, int64_t tag,
     int64_t *submitted_ns_out, int64_t *encoded_ns_out,
     uint8_t *err_ptr, size_t err_len) {
     @autoreleasepool {
-        if (!raw_ctx) {
-            set_err(err_ptr, err_len, "presenter closed");
-            return PLANCK_DARWIN_ERR_CLOSED;
-        }
-        if (iosurface_handle == 0) {
-            set_err(err_ptr, err_len, "null IOSurface");
-            return PLANCK_DARWIN_ERR_INVALID;
+        if (!raw_ctx || !iosurface_handle) {
+            set_err(err_ptr, err_len, raw_ctx ? "null IOSurface" : "presenter closed");
+            return raw_ctx ? PLANCK_DARWIN_ERR_INVALID : PLANCK_DARWIN_ERR_CLOSED;
         }
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
-        int64_t submitted = mach_now_ns_internal();
         IOSurfaceRef surf = (IOSurfaceRef)(uintptr_t)iosurface_handle;
-        size_t plane_count = IOSurfaceGetPlaneCount(surf);
-        id<CAMetalDrawable> drawable = [ctx.layer nextDrawable];
-        if (!drawable) {
-            set_err(err_ptr, err_len, "CAMetalLayer nextDrawable returned nil");
-            return PLANCK_DARWIN_ERR_BUSY;
+        OSType pf = IOSurfaceGetPixelFormat(surf);
+        BOOL ten = pf == 'x420' || pf == 'xf20';
+        id<MTLTexture> a = nil, b = nil;
+        if (pf == '420v' || ten) {
+            a = plane_texture(ctx, surf, 0, YES, ten ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm);
+            b = plane_texture(ctx, surf, 1, YES, ten ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm);
+            if (!b) a = nil;
+        } else if (pf == 'BGRA' || pf == 'l10r') {
+            a = plane_texture(ctx, surf, 0, NO, pf == 'l10r' ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm);
         }
-
-        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
-        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = drawable.texture;
-        // A picture of another shape shows whole between black bars.
-        double fw = (double)IOSurfaceGetWidth(surf), fh = (double)IOSurfaceGetHeight(surf);
-        double dw = (double)drawable.texture.width, dh = (double)drawable.texture.height;
-        float fit[4] = { 1, 1, 0, 0 };
-        if (fw * dh > fh * dw) fit[1] = (float)(round(dw * fh / fw) / dh);
-        else if (fw * dh < fh * dw) fit[0] = (float)(round(dh * fw / fh) / dw);
-        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-        rpd.colorAttachments[0].loadAction = fit[0] < 1 || fit[1] < 1 ? MTLLoadActionClear : MTLLoadActionDontCare;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-        [enc setVertexBytes:fit length:sizeof(fit) atIndex:0];
-
-        if (plane_count >= 2) {
-            OSType pf = IOSurfaceGetPixelFormat(surf);
-            BOOL is_10bit = (pf == 'x420' || pf == 'p420' || pf == 'xf20');
-            MTLPixelFormat yFmt = is_10bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
-            MTLPixelFormat uvFmt = is_10bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
-            MTLTextureDescriptor *yd = [MTLTextureDescriptor
-                texture2DDescriptorWithPixelFormat:yFmt
-                                             width:IOSurfaceGetWidthOfPlane(surf, 0)
-                                            height:IOSurfaceGetHeightOfPlane(surf, 0)
-                                         mipmapped:NO];
-            yd.usage = MTLTextureUsageShaderRead;
-            MTLTextureDescriptor *uvd = [MTLTextureDescriptor
-                texture2DDescriptorWithPixelFormat:uvFmt
-                                             width:IOSurfaceGetWidthOfPlane(surf, 1)
-                                            height:IOSurfaceGetHeightOfPlane(surf, 1)
-                                         mipmapped:NO];
-            uvd.usage = MTLTextureUsageShaderRead;
-            id<MTLTexture> yTex = [ctx.device newTextureWithDescriptor:yd iosurface:surf plane:0];
-            id<MTLTexture> uvTex = [ctx.device newTextureWithDescriptor:uvd iosurface:surf plane:1];
-            uint32_t is_bt2020 = ctx.hdr10 ? 1u : 0u;
-            [enc setRenderPipelineState:ctx.ycbcrPipe];
-            [enc setFragmentTexture:yTex atIndex:0];
-            [enc setFragmentTexture:uvTex atIndex:1];
-            const float range8[4] = { 16.0f / 255, 255.0f / 219, 128.0f / 255, 255.0f / 224 };
-            const float range10[4] = { 64.0f * 64 / 65535, 65535.0f / (876 * 64), 512.0f * 64 / 65535, 65535.0f / (896 * 64) };
-            [enc setFragmentBytes:&is_bt2020 length:sizeof(is_bt2020) atIndex:0];
-            [enc setFragmentBytes:is_10bit ? range10 : range8 length:sizeof(range8) atIndex:1];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-        } else {
-            OSType pf = IOSurfaceGetPixelFormat(surf);
-            MTLPixelFormat texFmt = (pf == 'l10r' || pf == 'R10k')
-                ? MTLPixelFormatBGR10A2Unorm
-                : MTLPixelFormatBGRA8Unorm;
-            MTLTextureDescriptor *td = [MTLTextureDescriptor
-                texture2DDescriptorWithPixelFormat:texFmt
-                                             width:IOSurfaceGetWidth(surf)
-                                            height:IOSurfaceGetHeight(surf)
-                                         mipmapped:NO];
-            td.usage = MTLTextureUsageShaderRead;
-            id<MTLTexture> tex = [ctx.device newTextureWithDescriptor:td iosurface:surf plane:0];
-            [enc setRenderPipelineState:ctx.rgbaPipe];
-            [enc setFragmentTexture:tex atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        if (!a) {
+            set_err(err_ptr, err_len, "Metal can't read this picture's layout");
+            return PLANCK_DARWIN_ERR_INVALID;
         }
+        int32_t rc = present_textures(ctx, a, b, ten, surf, tag, submitted_ns_out, encoded_ns_out, err_ptr, err_len);
+        if (rc == PLANCK_DARWIN_OK) keep_last(ctx, a, b, ten, surf);
+        return rc;
+    }
+}
 
-        if (ctx.overlayBuf && ctx.overlayCount > 0) {
-            float viewport[2] = { (float)drawable.texture.width, (float)drawable.texture.height };
-            [enc setRenderPipelineState:ctx.overlayPipe];
-            [enc setVertexBuffer:ctx.overlayBuf offset:0 atIndex:0];
-            [enc setVertexBytes:viewport length:sizeof(viewport) atIndex:1];
-            if (ctx.atlasTex) {
-                [enc setFragmentTexture:ctx.atlasTex atIndex:0];
-            }
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                    vertexStart:0
-                    vertexCount:4
-                  instanceCount:ctx.overlayCount];
+// An RGB id<MTLTexture> of the presenter's own device. Work that draws it goes
+// on the presenter's queue first, so the picture is complete when it is read.
+int32_t planck_darwin_present_texture(
+    void *raw_ctx, uint64_t texture, int64_t tag,
+    int64_t *submitted_ns_out, int64_t *encoded_ns_out,
+    uint8_t *err_ptr, size_t err_len) {
+    @autoreleasepool {
+        if (!raw_ctx || !texture) {
+            set_err(err_ptr, err_len, raw_ctx ? "null texture" : "presenter closed");
+            return raw_ctx ? PLANCK_DARWIN_ERR_INVALID : PLANCK_DARWIN_ERR_CLOSED;
         }
-        [enc endEncoding];
+        PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        id<MTLTexture> t = (__bridge id<MTLTexture>)(void *)(uintptr_t)texture;
+        if (t.device != ctx.device) {
+            set_err(err_ptr, err_len, "the texture is on another device");
+            return PLANCK_DARWIN_ERR_INVALID;
+        }
+        int32_t rc = present_textures(ctx, t, nil, NO, NULL, tag, submitted_ns_out, encoded_ns_out, err_ptr, err_len);
+        if (rc == PLANCK_DARWIN_OK) keep_last(ctx, t, nil, NO, NULL);
+        return rc;
+    }
+}
 
-        // The decoder may reuse a surface nobody counts as in use.
-        IOSurfaceIncrementUseCount(surf);
-        CFRetain(surf);
-        __block int64_t gpu_done = 0;
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
-            gpu_done = (int64_t)(doneCb.GPUEndTime * 1e9);
-            IOSurfaceDecrementUseCount(surf);
-            CFRelease(surf);
-        }];
-        __weak PlanckPresentCtx *weakCtx = ctx;
-        [drawable addPresentedHandler:^(id<MTLDrawable> d) {
-            PlanckPresentCtx *strongCtx = weakCtx;
-            if (!strongCtx) return;
-            planck_darwin_present_event_t ev;
-            ev.tag = tag;
-            ev.submitted_ns = submitted;
-            ev.gpu_done_ns = gpu_done;
-            ev.presented_ns = (int64_t)(d.presentedTime * 1e9);
-            [strongCtx pushEvent:ev];
-        }];
-        [cb presentDrawable:drawable];
-        [cb commit];
-        int64_t encoded = mach_now_ns_internal();
-        if (submitted_ns_out) *submitted_ns_out = submitted;
-        if (encoded_ns_out) *encoded_ns_out = encoded;
-        return PLANCK_DARWIN_OK;
+// Follows the window's size and draws the held picture again. 1 when it did.
+int32_t planck_darwin_present_follow(void *raw_ctx) {
+    @autoreleasepool {
+        if (!raw_ctx) return 0;
+        PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
+        if (!ctx.host || !ctx.window) return 0;
+        CGFloat scale = ctx.window.backingScaleFactor > 0 ? ctx.window.backingScaleFactor : 1;
+        uint32_t w = (uint32_t)lround(ctx.host.bounds.size.width * scale), h = (uint32_t)lround(ctx.host.bounds.size.height * scale);
+        if (!w || !h || (w == ctx.width && h == ctx.height)) return 0;
+        ctx.width = w;
+        ctx.height = h;
+        ctx.layer.contentsScale = scale;
+        // Direct mode keeps the screen's size, and takes this one when it ends.
+        if (ctx.direct) return 0;
+        ctx.layer.drawableSize = CGSizeMake(w, h);
+        if (ctx.lastA) (void)present_textures(ctx, ctx.lastA, ctx.lastB, ctx.lastTen, ctx->lastSurface, 0, NULL, NULL, NULL, 0);
+        return 1;
     }
 }
 
@@ -661,11 +726,7 @@ int32_t planck_darwin_present_info(
             CGFloat scale = scr.backingScaleFactor > 0.0 ? scr.backingScaleFactor : 1.0;
             sw = (uint32_t)(scr.frame.size.width * scale);
             sh = (uint32_t)(scr.frame.size.height * scale);
-            NSInteger hz = 60;
-            if (@available(macOS 12.0, *)) {
-                hz = scr.maximumFramesPerSecond;
-            }
-            if (hz > 0) refresh_ns = 1000000000LL / (int64_t)hz;
+            if (scr.minimumRefreshInterval > 0) refresh_ns = (int64_t)(scr.minimumRefreshInterval * 1e9);
         }
         if (screen_w_out) *screen_w_out = sw;
         if (screen_h_out) *screen_h_out = sh;

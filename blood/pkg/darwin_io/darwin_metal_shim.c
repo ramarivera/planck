@@ -84,6 +84,19 @@ int32_t planck_darwin_present_set_overlay(
     return PLANCK_DARWIN_ERR_UNSUPPORTED;
 }
 
+int32_t planck_darwin_present_follow(void *ctx) { (void)ctx; return 0; }
+
+int32_t planck_darwin_present_texture(
+    void *ctx, uint64_t texture, int64_t tag,
+    int64_t *submitted_ns_out, int64_t *encoded_ns_out,
+    uint8_t *err_ptr, size_t err_len) {
+    (void)ctx; (void)texture; (void)tag;
+    if (submitted_ns_out) *submitted_ns_out = 0;
+    if (encoded_ns_out) *encoded_ns_out = 0;
+    set_unsup(err_ptr, err_len, "present_texture");
+    return PLANCK_DARWIN_ERR_UNSUPPORTED;
+}
+
 int32_t planck_darwin_present_iosurface(
     void *ctx, uint64_t iosurface, int64_t tag,
     int64_t *submitted_ns_out, int64_t *encoded_ns_out,
