@@ -41,8 +41,10 @@ case "$arch" in
   *) die "unsupported architecture $arch (want x86_64 or aarch64)" ;;
 esac
 [[ "$(uname -m)" == "$arch" ]] || die "this machine is $(uname -m), and the Blood build cannot be made for $arch here"
-# Release archives run on any x86-64 CPU. A build from source is for AVX2 unless told otherwise.
+# Release archives run on any CPU of their kind. A build from source is for AVX2, or for
+# ARMv8.2, unless told otherwise.
 if [[ "$arch" == x86_64 ]] && ! grep -qw avx2 /proc/cpuinfo; then export BLOOD_CPU=${BLOOD_CPU:-x86-64}; fi
+if [[ "$arch" == aarch64 ]] && ! grep -qw asimddp /proc/cpuinfo; then export BLOOD_CPU=${BLOOD_CPU:-generic}; fi
 prefix=$(mkdir -p "$prefix" && cd "$prefix" && pwd -P)
 
 here=$(cd "$(dirname "$0")" && pwd)
