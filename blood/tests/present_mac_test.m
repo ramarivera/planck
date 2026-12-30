@@ -97,6 +97,59 @@ static BOOL is(TestDrawable *t, NSUInteger x, NSUInteger y, int r, int g, int b)
     return ok;
 }
 
+static BOOL is10(TestDrawable *t, NSUInteger x, NSUInteger y, int r, int g, int b) {
+    uint32_t p;
+    [t.texture getBytes:&p bytesPerRow:4 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
+    int pr = p >> 20 & 1023, pg = p >> 10 & 1023, pb = p & 1023;
+    BOOL ok = abs(pr - r) <= 2 && abs(pg - g) <= 2 && abs(pb - b) <= 2;
+    if (!ok) fprintf(stderr, "(%lu,%lu) is %d %d %d of 1023, not %d %d %d\n", (unsigned long)x, (unsigned long)y, pr, pg, pb, r, g, b);
+    return ok;
+}
+
+// HDR10 stays in PQ and BT.2020 all the way, in a layer that says so.
+static void test_hdr10(void) {
+    @autoreleasepool {
+        int32_t code = 0;
+        CHECK(!planck_darwin_present_open(0, 1, 0, 1, &code, why, sizeof(why)) && code == PLANCK_DARWIN_ERR_HDR_10BIT);
+        ctx = planck_darwin_present_open(0, 1, 1, 1, &code, why, sizeof(why));
+        CHECK(ctx);
+        PlanckPresentCtx *c = (__bridge PlanckPresentCtx *)ctx;
+        CGColorSpaceRef pq = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
+        CHECK(c.layer.wantsExtendedDynamicRangeContent && CFEqual(c.layer.colorspace, pq) && !c.layer.EDRMetadata);
+        CGColorSpaceRelease(pq);
+        layer = [TestLayer layer];
+        layer.device = c.device;
+        layer.pixelFormat = c.layer.pixelFormat;
+        layer.drawableSize = CGSizeMake(64, 64);
+        layer.made = [NSMutableArray array];
+        c.layer = layer;
+        IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @64, (id)kIOSurfacePixelFormat: @((uint32_t)'x420'),
+            (id)kIOSurfacePlaneInfo: @[
+                @{(id)kIOSurfacePlaneWidth: @64, (id)kIOSurfacePlaneHeight: @64, (id)kIOSurfacePlaneBytesPerElement: @2},
+                @{(id)kIOSurfacePlaneWidth: @32, (id)kIOSurfacePlaneHeight: @32, (id)kIOSurfacePlaneBytesPerElement: @4},
+            ]});
+        CHECK(s && IOSurfaceLock(s, 0, NULL) == 0);
+        // Luma 502, Cb 400 and Cr 600 of 1023, in the high bits.
+        uint16_t *y = IOSurfaceGetBaseAddressOfPlane(s, 0), *cc = IOSurfaceGetBaseAddressOfPlane(s, 1);
+        for (size_t i = 0; i < IOSurfaceGetBytesPerRowOfPlane(s, 0) / 2 * 64; i++) y[i] = 502 << 6;
+        for (size_t i = 0; i + 1 < IOSurfaceGetBytesPerRowOfPlane(s, 1) / 2 * 32; i += 2) { cc[i] = 400 << 6; cc[i + 1] = 600 << 6; }
+        IOSurfaceUnlock(s, 0, NULL);
+        // White at 203 nits is code 594, as bright as text is among HDR pictures.
+        const planck_darwin_overlay_rect_t box = {.x = 0, .y = 0, .w = 16, .h = 16, .r = 1, .g = 1, .b = 1, .a = 1};
+        CHECK(planck_darwin_present_set_overlay(ctx, &box, 1, why, sizeof(why)) == PLANCK_DARWIN_OK);
+        CHECK(show(s, 1) == PLANCK_DARWIN_OK);
+        TestDrawable *t = land(1);
+        double l = (502 - 64) / 876.0, cb = (400 - 512) / 896.0, cr = (600 - 512) / 896.0;
+        CHECK(is10(t, 40, 40, (int)lround((l + 1.4746 * cr) * 1023), (int)lround((l - 0.16455 * cb - 0.57135 * cr) * 1023), (int)lround((l + 1.8814 * cb) * 1023)));
+        CHECK(is10(t, 8, 8, 594, 594, 594));
+        CFRelease(s);
+        c = nil;
+        [layer.made removeAllObjects];
+        planck_darwin_present_close(ctx);
+    }
+}
+
 static size_t events(planck_darwin_present_event_t *out) {
     size_t n = 0;
     CHECK(planck_darwin_present_drain_events(ctx, out, 8, &n) == PLANCK_DARWIN_OK);
@@ -232,6 +285,7 @@ int main(void) {
         planck_darwin_present_close(ctx);
         CHECK(win.contentView.subviews.count == 3 && !back.layer.hidden && !ui.layer.hidden && gone.layer.hidden);
     }
+    test_hdr10();
     printf("ok\n");
     return 0;
 }

@@ -205,15 +205,13 @@ static void apply_layer_hdr_config(
             layer.colorspace = cs;
             CGColorSpaceRelease(cs);
         }
-        if (@available(macOS 10.15, *)) {
-            float lo = min_nits >= 0.0f ? min_nits : 0.0001f;
-            float hi = max_nits > lo ? max_nits : 1000.0f;
-            float scale = max_cll > 0.0f ? max_cll : hi;
-            (void)max_fall;
-            layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:lo
-                                                                maxLuminance:hi
-                                                          opticalOutputScale:scale];
-        }
+        // macOS maps the picture to the display by itself unless told of the
+        // mastering display, which no stream says.
+        layer.EDRMetadata = max_nits > 0.0f
+            ? [CAEDRMetadata HDR10MetadataWithMinLuminance:min_nits maxLuminance:max_nits opticalOutputScale:10000.0f]
+            : nil;
+        (void)max_cll;
+        (void)max_fall;
     } else {
         layer.wantsExtendedDynamicRangeContent = NO;
         if (@available(macOS 10.15, *)) {
@@ -258,7 +256,8 @@ void *planck_darwin_present_open(
         MTLPixelFormat fmt = drawable_10bit ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm;
         id<MTLRenderPipelineState> rgbaPipe = build_present_pipe(dev, lib, @"planck_quad_vs", @"planck_rgba_fs", fmt, NO, &err);
         id<MTLRenderPipelineState> ycbcrPipe = build_present_pipe(dev, lib, @"planck_quad_vs", @"planck_ycbcr_fs", fmt, NO, &err);
-        id<MTLRenderPipelineState> overlayPipe = build_present_pipe(dev, lib, @"planck_overlay_vs", @"planck_overlay_fs", fmt, YES, &err);
+        NSString *overlayFs = hdr10 ? @"planck_overlay_pq_fs" : @"planck_overlay_fs";
+        id<MTLRenderPipelineState> overlayPipe = build_present_pipe(dev, lib, @"planck_overlay_vs", overlayFs, fmt, YES, &err);
         if (!rgbaPipe || !ycbcrPipe || !overlayPipe) {
             if (err_code_out) *err_code_out = PLANCK_DARWIN_ERR_BACKEND;
             set_err(err_ptr, err_len, err ? err.localizedDescription.UTF8String : "present pipeline build failed");
@@ -274,7 +273,7 @@ void *planck_darwin_present_open(
         layer.maximumDrawableCount = 2;
         layer.presentsWithTransaction = NO;
         layer.opaque = YES;
-        apply_layer_hdr_config(layer, hdr10 != 0, 0.0001f, 1000.0f, 1000.0f, 400.0f);
+        apply_layer_hdr_config(layer, hdr10 != 0, 0, 0, 0, 0);
 
         NSWindow *win = ns_window ? (__bridge NSWindow *)(void *)(uintptr_t)ns_window : nil;
         uint32_t init_w = 1920, init_h = 1080;

@@ -264,6 +264,10 @@ int32_t planck_darwin_input_display_bounds(
     uint8_t *err_ptr,
     size_t err_len);
 
+/* How much brighter than SDR white the main display can go: above 1 on an XDR
+ * display, or one in HDR mode. */
+double planck_darwin_display_headroom(void);
+
 int32_t planck_darwin_input_main_display_pixel_mode(
     uint32_t *pixel_w_out,
     uint32_t *pixel_h_out,
