@@ -198,6 +198,18 @@ int main(void) {
         t = land(7);
         CHECK(t.texture.width == 400 && is(t, 50, 40, 0, 0, 255));
 
+        // Two pictures nobody tells of, as when the window is out of sight, hold up the next for a second at most.
+        CHECK(show(red, 20) == PLANCK_DARWIN_OK && show(red, 21) == PLANCK_DARWIN_OK && show(red, 22) == PLANCK_DARWIN_ERR_BUSY);
+        TestDrawable *late = layer.made.lastObject;
+        usleep(1010000);
+        CHECK(show(red, 23) == PLANCK_DARWIN_OK && show(red, 24) == PLANCK_DARWIN_OK && show(red, 25) == PLANCK_DARWIN_ERR_BUSY);
+        // Word of an old one that comes after all makes no room.
+        late.seen(late);
+        CHECK(show(red, 26) == PLANCK_DARWIN_ERR_BUSY);
+        for (NSUInteger i = layer.made.count - 2; i < layer.made.count; i++) layer.made[i].seen(layer.made[i]);
+        CHECK(show(red, 27) == PLANCK_DARWIN_OK);
+        land(7.5);
+
         // Closing in direct mode leaves the window as it was, and nothing in use.
         CHECK(planck_darwin_present_set_direct(ctx, 1, why, sizeof(why)) == PLANCK_DARWIN_OK);
         land(8);

@@ -175,8 +175,11 @@ typedef struct {
     planck_darwin_present_event_t ring[PLANCK_EVENT_RING_CAP];
     size_t ring_head;
     size_t ring_count;
-    // Drawables handed over and not yet shown or dropped.
+    // Drawables handed over and not yet shown or dropped, of those since `since`.
     atomic_int flying;
+    atomic_uint since;
+    unsigned presents;
+    int64_t lastPresent;
     IOSurfaceRef lastSurface;
     PlanckWrapped wrapped[PLANCK_WRAP_CACHE];
     unsigned nextWrap;
@@ -544,7 +547,7 @@ static int32_t present_textures(
     int64_t submitted = mach_now_ns_internal();
     // With both drawables out nextDrawable would block the window's thread,
     // for up to a second. The caller tries again, with a newer picture.
-    if (atomic_load(&ctx->flying) >= 2) {
+    if (atomic_load(&ctx->flying) >= 2 && submitted - ctx->lastPresent < 1000000000) {
         set_err(err_ptr, err_len, "both drawables are on their way");
         return PLANCK_DARWIN_ERR_BUSY;
     }
@@ -597,10 +600,17 @@ static int32_t present_textures(
             CFRelease(surf);
         }];
     }
+    unsigned nth = ++ctx->presents;
+    ctx->lastPresent = submitted;
+    if (atomic_load(&ctx->flying) >= 2) {
+        // Nobody told of the last ones for a second, yet the layer had a drawable.
+        atomic_store(&ctx->since, nth);
+        atomic_store(&ctx->flying, 0);
+    }
     atomic_fetch_add(&ctx->flying, 1);
     [drawable addPresentedHandler:^(id<MTLDrawable> d) {
         // Holds ctx, so the count and the ring outlive a closed presenter.
-        atomic_fetch_sub(&ctx->flying, 1);
+        if (nth >= atomic_load(&ctx->since)) atomic_fetch_sub(&ctx->flying, 1);
         planck_darwin_present_event_t ev = {
             .tag = tag, .submitted_ns = submitted,
             .gpu_done_ns = cb.status == MTLCommandBufferStatusCompleted ? (int64_t)(cb.GPUEndTime * 1e9) : 0,
