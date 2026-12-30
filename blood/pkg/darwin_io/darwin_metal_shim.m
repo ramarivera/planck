@@ -496,8 +496,10 @@ static int32_t present_textures(
     int64_t *submitted_ns_out, int64_t *encoded_ns_out, uint8_t *err_ptr, size_t err_len) {
     int64_t submitted = mach_now_ns_internal();
     // With both drawables out nextDrawable would block the window's thread,
-    // for up to a second. The caller tries again, with a newer picture.
-    if (atomic_load(&ctx->flying) >= 2 && submitted - ctx->lastPresent < 1000000000) {
+    // for up to a second. The caller tries again, with a newer picture. Out of
+    // sight they stay out, and another window of ours may be in front.
+    BOOL seen = (ctx.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    if (atomic_load(&ctx->flying) >= 2 && (!seen || submitted - ctx->lastPresent < 1000000000)) {
         set_err(err_ptr, err_len, "both drawables are on their way");
         return PLANCK_DARWIN_ERR_BUSY;
     }

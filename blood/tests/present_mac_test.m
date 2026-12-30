@@ -52,12 +52,13 @@
 @end
 
 @interface TestWindow : NSWindow
-@property(nonatomic) BOOL away;
+@property(nonatomic) BOOL away, covered;
 @property(nonatomic, strong) NSScreen *other;
 @end
 @implementation TestWindow
 - (NSScreen *)screen { return _away ? nil : _other ?: NSScreen.mainScreen; }
 - (CGFloat)backingScaleFactor { return 1; }
+- (NSWindowOcclusionState)occlusionState { return _covered ? 0 : NSWindowOcclusionStateVisible; }
 @end
 
 static IOSurfaceRef nv12(size_t w, size_t h, uint8_t y, uint8_t cb, uint8_t cr) {
@@ -286,10 +287,13 @@ int main(void) {
         t = land(7);
         CHECK(t.texture.width == 400 && is(t, 50, 40, 0, 0, 255));
 
-        // Two pictures nobody tells of, as when the window is out of sight, hold up the next for a second at most.
+        // Two pictures nobody tells of hold up the next for a second at most, or while the window is out of sight.
         CHECK(show(red, 20) == PLANCK_DARWIN_OK && show(red, 21) == PLANCK_DARWIN_OK && show(red, 22) == PLANCK_DARWIN_ERR_BUSY);
         TestDrawable *late = layer.made.lastObject;
         usleep(1010000);
+        win.covered = YES;
+        CHECK(show(red, 22) == PLANCK_DARWIN_ERR_BUSY);
+        win.covered = NO;
         CHECK(show(red, 23) == PLANCK_DARWIN_OK && show(red, 24) == PLANCK_DARWIN_OK && show(red, 25) == PLANCK_DARWIN_ERR_BUSY);
         // Word of an old one that comes after all makes no room.
         late.seen(late);
