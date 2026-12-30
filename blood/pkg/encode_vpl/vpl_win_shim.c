@@ -94,6 +94,12 @@ enum {
     VPL_MEM_WIDTH_MAX = 8,
     VPL_MEM_HEIGHT_MAX = 20,
     VPL_CODEC_HEVC = 1129727304,
+
+    // mfxExtendedDeviceId, asked for with its own delivery format.
+    VPL_IMPLCAPS_DEVICE_ID_EXTENDED = 4,
+    VPL_DEV_LUID = 24,
+    VPL_DEV_LUID_VALID = 36,
+    VPL_ERR_NOT_FOUND = -9,
 };
 
 typedef struct com_obj {
@@ -272,6 +278,8 @@ static int32_t ensure_vpl_loaded(uint8_t *err_buf, size_t err_len) {
     return PLANCK_VPL_OK;
 }
 
+#include "vpl_win_impl.h"
+
 static int32_t set_filter_u32(void *loader, const char *name, uint32_t val, int32_t *st_out, uint8_t *err_buf, size_t err_len) {
     void *cfg = g_vpl.create_cfg(loader);
     if (!cfg) {
@@ -373,43 +381,10 @@ int32_t planck_vpl_probe_summary(
     return PLANCK_VPL_OK;
 }
 
-// One field of an encoder description that the dispatcher owns.
-static const uint8_t *desc_ptr(const uint8_t *b, size_t off) {
-    return (const uint8_t *)(uintptr_t)get64_le(b, off);
-}
-
-// What the Intel hardware's HEVC encoder is described with. The profiles say
-// which formats it codes: 1 Main, 2 Main 10, 4 the range extensions.
-static void read_hevc(const uint8_t *d, uint32_t *caps) {
-    const uint8_t *codecs = desc_ptr(d, VPL_ID_ENC_CODECS);
-    uint16_t n = get16_le(d, VPL_ID_ENC_NUM_CODECS);
-    for (uint16_t c = 0; codecs && c < n; c++) {
-        const uint8_t *e = codecs + (size_t)c * VPL_ENC_SIZE;
-        if (get32_le(e, 0) != VPL_CODEC_HEVC) {
-            continue;
-        }
-        caps[0] = 1u;
-        const uint8_t *profiles = desc_ptr(e, VPL_ENC_PROFILES);
-        for (uint16_t p = 0; profiles && p < get16_le(e, VPL_ENC_NUM_PROFILES); p++) {
-            const uint8_t *pr = profiles + (size_t)p * VPL_PROF_SIZE;
-            uint32_t profile = get32_le(pr, 0);
-            if (profile == 2u) caps[1] = 1u;
-            if (profile == 4u) caps[2] = 1u;
-            const uint8_t *mems = desc_ptr(pr, VPL_PROF_MEM_DESC);
-            for (uint16_t m = 0; mems && m < get16_le(pr, VPL_PROF_NUM_MEM); m++) {
-                const uint8_t *md = mems + (size_t)m * VPL_MEM_SIZE;
-                uint32_t w = get32_le(md, VPL_MEM_WIDTH_MAX);
-                uint32_t h = get32_le(md, VPL_MEM_HEIGHT_MAX);
-                if (w > caps[3]) caps[3] = w;
-                if (h > caps[4]) caps[4] = h;
-            }
-        }
-    }
-}
-
 // caps: found, 10-bit, 4:4:4, max width, max height. Found only when a session
 // opens too, which proves that the runtime behind the description loads.
 int32_t planck_vpl_probe_hevc(
+    uint64_t adapter_luid,
     uint32_t *caps,
     size_t caps_len,
     int32_t *status_out,
@@ -429,25 +404,14 @@ int32_t planck_vpl_probe_hevc(
         write_err(err_buf, err_len, "vpl: the dispatcher lists no implementations");
         return PLANCK_VPL_ERR_VPL;
     }
-    for (uint32_t i = 0; !caps[0]; i++) {
-        void *desc = NULL;
-        if (g_vpl.enum_impl(loader, i, 1u, &desc) != 0 || !desc) {
-            break;
-        }
-        const uint8_t *d = (const uint8_t *)desc;
-        if (get32_le(d, VPL_ID_VENDOR_ID) == VPL_VENDOR_INTEL && get32_le(d, VPL_ID_IMPL) == VPL_IMPL_HARDWARE) {
-            read_hevc(d, caps);
-        }
-        g_vpl.release_desc(loader, desc);
-        if (caps[0]) {
-            void *session = NULL;
-            int32_t st = g_vpl.create_session(loader, i, &session);
-            if (st < 0 || !session) {
-                if (status_out) *status_out = st;
-                memset(caps, 0, sizeof(uint32_t) * 5);
-                continue;
-            }
+    for (uint32_t i = 0; !caps[0] && next_impl(loader, adapter_luid, &i, caps); i++) {
+        void *session = NULL;
+        int32_t st = caps[0] ? g_vpl.create_session(loader, i, &session) : 0;
+        if (session) {
             (void)g_vpl.close(session);
+        } else {
+            if (status_out) *status_out = st;
+            memset(caps, 0, sizeof(uint32_t) * 5);
         }
     }
     g_vpl.unload(loader);
@@ -456,6 +420,7 @@ int32_t planck_vpl_probe_hevc(
 
 int32_t planck_vpl_open(
     uint64_t d3d11_device,
+    uint64_t adapter_luid,
     const uint8_t *video_param,
     size_t video_param_len,
     const uint8_t *ext_co,
@@ -499,8 +464,12 @@ int32_t planck_vpl_open(
         return rc;
     }
 
+    // The first implementation can be another Intel GPU's.
     void *session = NULL;
-    int32_t st = g_vpl.create_session(loader, 0u, &session);
+    int32_t st = VPL_ERR_NOT_FOUND;
+    for (uint32_t i = 0; !session && g_vpl.enum_impl && g_vpl.release_desc && next_impl(loader, adapter_luid, &i, NULL); i++) {
+        st = g_vpl.create_session(loader, i, &session);
+    }
     if (st < 0 || !session) {
         g_vpl.unload(loader);
         if (status_out) *status_out = st;
