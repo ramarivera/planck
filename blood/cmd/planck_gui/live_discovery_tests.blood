@@ -179,7 +179,7 @@ test "native: forgetting a host during startup queues discovery with the new pin
         planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
         planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
         planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native,
-        planck.tailscale.LocalApiNative, planck.discovery.DiscSys, planck.encode_vt.Native,
+        planck.tailscale.LocalApiFFI, planck.tailscale.LocalApiNative.Live, planck.discovery.DiscSys, planck.encode_vt.Native,
     } {
         let dir = std.r#test.TempDir.with_prefix("planck-forget-")?
         defer { let _ = try dir.close() }
@@ -231,4 +231,51 @@ test "native: Quick Connect keeps the current MagicDNS route during Refresh and 
     assert s.quick_connect == "workstation"
     let .Dial { address: next, id: key } = quick_connect(b, s.quick_connect)? else { assert false; return }
     assert key == "studio" && next == "127.0.0.1:49001"
+}
+
+/// Writes down where datagrams go, and sends none.
+priv layer SeenProbes(to: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Net needs { std.sys.Net } {
+    fn send_to(_fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(to) { mut t => t.push(addr.text()) }
+        bytes.len()
+    }
+    ..
+}
+
+test "a scan with -no-tailscale asks a saved host on the LAN and not on the tailnet" {
+    let b = discovery_backend()
+    b.client.pinned_hosts.insert("studio", planck.config.PinnedHost {
+        host_id: "studio", name: "Studio", cert_fingerprint: DISCOVERY_FP,
+        last_addr: "127.0.0.1:41001", last_tailscale_addr: "100.64.0.9:41001",
+    })
+    b.client.desktop = .Some(planck.config.DesktopPreferences { lan_discovery: false })
+    for off in [true, false] {
+        let to = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move to)
+        // Never the real daemon, whichever way the switch stands.
+        provide { std.sys.Host, std.tasks.PoolTasks, planck.discovery.DiscSys, planck.tailscale.LocalApiFFI, planck.tailscale.LocalApiNative.Live } {
+            provide { SeenProbes(to), planck.tailscale.NoDaemonSocket(true), planck.tailscale.NoDaemonNative(true) } {
+                provide { planck.tailscale.NoTailnet(off) } {
+                    let events = std.sync.Channel.new<WorkerEvent>(8u64)
+                    defer events.release()
+                    let cancel = std.tasks.CancelSource.new()
+                    defer std.tasks.CancelSource.close(move cancel)
+                    let found = scan_discovery(DiscoveryJob { revision: 1u64, port: 41999u16, cfg: b.client.clone() }, events, cancel)
+                    assert found.status is .Some(st) && st.peers.is_empty() && found.replies.is_empty()
+                }
+            }
+        }
+        let asked = std.sync.Shared.with_mutex(to) { mut t => t.clone() }
+        assert asked.contains("127.0.0.1:41999")
+        assert asked.contains("100.64.0.9:41999") == !off
+    }
+}
+
+test "a run with -no-tailscale shows Tailscale as off after every scan" {
+    let o = parse_args(["-no-tailscale"])?
+    assert o.run.no_tailscale && planck.tailscale.turned_off(["-no-tailscale"])
+    let b = LiveBackend { run: o.run.clone() }
+    let s = planck.ui_app.AppState {}
+    b.take_status(mut s, planck.tailscale.Status {})
+    assert s.tailnet.off && !s.tailnet.connected
 }
