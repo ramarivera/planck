@@ -37,7 +37,7 @@ try {
     Expand-Archive $zip.FullName $work
     $bin = Join-Path $work $zip.BaseName
     $version = $zip.BaseName -replace '^planck-(.+)-windows-x64$', '$1'
-    foreach ($f in 'planck-client.exe', 'planck-host.exe', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.md') { Check (Test-Path "$bin\$f") "has $f" }
+    foreach ($f in 'planck-client.exe', 'planck-host.exe', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.md', 'fonts\PlanckIcons.otf') { Check (Test-Path "$bin\$f") "has $f" }
     foreach ($f in 'OpenSSL-*', 'ngtcp2-*', 'Opus-*', 'Blood.txt', 'Blood-third-party-notices.md', 'Blood-Unicode.txt', 'MyGo.txt', 'Archivo-font.txt', 'Martian-Mono-font.txt') {
         if (-not (Test-Path "$bin\licenses\$f")) { throw "FAILED: has licenses\$f" }
     }
