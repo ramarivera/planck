@@ -148,7 +148,9 @@ typedef struct win_player_ctx {
     uint32_t composite;
     BOOL follows_window;
     BOOL dirty;
-    ID3D11Texture2D *picture;
+    ID3D11Texture2D *picture; /* the last one shown, to be drawn again */
+    UINT picture_slice;
+    IUnknown *keeper;         /* the decoder's sample it is in, or NULL for a copy of ours */
     UINT visible_width, visible_height;
     player_processor video;
     player_shader shader;
@@ -390,12 +392,33 @@ static int32_t resize_buffers(
     return PLANCK_WIN_OK;
 }
 
-/* A decoder may immediately reuse its array slice after submit returns. Keep
- * mip zero on the same GPU, including any padding outside the visible crop.
- * Only copy a validated slice after a successful Present. */
-static HRESULT save_picture(win_player_ctx *p, ID3D11Texture2D *src, UINT slice,
+static void drop_picture(win_player_ctx *p) {
+    if (p->picture) ID3D11Texture2D_Release(p->picture);
+    if (p->keeper) IUnknown_Release(p->keeper);
+    p->picture = NULL;
+    p->keeper = NULL;
+    p->picture_slice = 0;
+}
+
+/* Keeps the picture just shown, until the next one is. A decoder leaves a slice alone while
+ * somebody holds its sample, so that is all it takes, as in Go. Only a picture without a sample is
+ * copied, with any padding outside the visible crop. Nothing submits that copy before the next
+ * picture's work, which it then holds up: decoding and showing took half as long again. */
+static HRESULT save_picture(win_player_ctx *p, ID3D11Texture2D *src, UINT slice, IUnknown *sample,
                             UINT width, UINT height) {
     D3D11_TEXTURE2D_DESC d, cached;
+    if (sample) {
+        IUnknown_AddRef(sample);
+        ID3D11Texture2D_AddRef(src);
+        drop_picture(p);
+        p->picture = src;
+        p->picture_slice = slice;
+        p->keeper = sample;
+        p->visible_width = width;
+        p->visible_height = height;
+        return S_OK;
+    }
+    if (p->keeper) drop_picture(p);
     ID3D11Texture2D_GetDesc(src, &d);
     UINT index = slice * d.MipLevels;
     if (p->picture) ID3D11Texture2D_GetDesc(p->picture, &cached);
@@ -418,7 +441,7 @@ static HRESULT save_picture(win_player_ctx *p, ID3D11Texture2D *src, UINT slice,
 }
 
 static int32_t draw_slice(
-    win_player_ctx *p, uint64_t texture_ptr, uint32_t subresource_slice,
+    win_player_ctx *p, uint64_t texture_ptr, uint32_t subresource_slice, uint64_t sample,
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
     BOOL remember, int tracked, uint64_t frame_id,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
@@ -457,7 +480,7 @@ static int32_t draw_slice(
     }
     if (remember && !(present_flags & DXGI_PRESENT_TEST)) {
         HRESULT saved = save_picture(p, (ID3D11Texture2D *)(uintptr_t)texture_ptr,
-                                     subresource_slice, width, height);
+                                     subresource_slice, (IUnknown *)(uintptr_t)sample, width, height);
         if (FAILED(saved)) {
             p_set_hr(hr_out, err_ptr, err_len, "CreateTexture2D(picture)", (uint32_t)saved);
             return PLANCK_WIN_ERR_HRESULT;
@@ -491,7 +514,7 @@ static int32_t fit_window(win_player_ctx *p, UINT w, UINT h, BOOL redraw,
         /* Repainting isn't a new stream submission. Invalidate associations
          * via the untracked path, preserving the last observed QPC. */
         p->dirty = FALSE;
-        int32_t rc = draw_slice(p, (uintptr_t)p->picture, 0, p->visible_width,
+        int32_t rc = draw_slice(p, (uintptr_t)p->picture, p->picture_slice, 0, p->visible_width,
                                 p->visible_height, 0, 0, FALSE, 0, 0, hr, err, len);
         if (rc != PLANCK_WIN_OK) p->dirty = TRUE;
         return rc;
@@ -520,7 +543,7 @@ void *planck_winio_player_open_video(uint64_t hwnd, uint64_t device,
 }
 
 static int32_t p_present_slice(
-    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice, uint64_t sample,
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
     int tracked, uint64_t frame_id,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
@@ -532,11 +555,11 @@ static int32_t p_present_slice(
     }
     win_player_ctx *p = (win_player_ctx *)ctx;
     if (!p->follows_window)
-        return draw_slice(p, texture_ptr, subresource_slice, width, height, sync_interval,
+        return draw_slice(p, texture_ptr, subresource_slice, sample, width, height, sync_interval,
                           present_flags, FALSE, tracked, frame_id, hr_out, err_ptr, err_len);
     int32_t rc = fit_window(p, 0, 0, FALSE, hr_out, err_ptr, err_len);
     if (rc == PLANCK_WIN_OK) {
-        rc = draw_slice(p, texture_ptr, subresource_slice, width, height, sync_interval,
+        rc = draw_slice(p, texture_ptr, subresource_slice, sample, width, height, sync_interval,
                         present_flags, TRUE, tracked && !p->dirty, frame_id,
                         hr_out, err_ptr, err_len);
         if (rc != PLANCK_WIN_OK) p->dirty = TRUE;
@@ -545,19 +568,19 @@ static int32_t p_present_slice(
 }
 
 int32_t planck_winio_player_present_slice(
-    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice, uint64_t sample,
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
-    return p_present_slice(ctx, texture_ptr, subresource_slice, width, height,
+    return p_present_slice(ctx, texture_ptr, subresource_slice, sample, width, height,
                            sync_interval, present_flags, 0, 0,
                            hr_out, err_ptr, err_len);
 }
 
 int32_t planck_winio_player_present_tracked(
-    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice, uint64_t sample,
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
     uint64_t frame_id, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
-    return p_present_slice(ctx, texture_ptr, subresource_slice, width, height,
+    return p_present_slice(ctx, texture_ptr, subresource_slice, sample, width, height,
                            sync_interval, present_flags, 1, frame_id,
                            hr_out, err_ptr, err_len);
 }
@@ -582,7 +605,7 @@ void planck_winio_player_close(void *ctx) {
         return;
     }
     win_player_ctx *p = (win_player_ctx *)ctx;
-    if (p->picture) ID3D11Texture2D_Release(p->picture);
+    drop_picture(p);
     player_reset_processor(&p->video);
     player_close_shader(&p->shader, (ID3D11DeviceContext *)p->context);
     if (p->dcomp_target && p->dcomp_dev) {

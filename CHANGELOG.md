@@ -30,6 +30,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: on macOS and Linux with Wayland a stream keeps playing while its window is moved, resized or held, too. On a Mac, entering and leaving full screen no longer stops the picture for up to 0.6 seconds.
 - Blood port: the app takes 10-bit HEVC and AV1 streams on Windows.
 - Blood port: 10-bit streams have the right colours on KDE with Wayland. They were far too strong, because KDE took them for HDR.
+- Blood port: on Windows the viewer shows each picture sooner. It no longer copies every picture on the GPU, only to have it when the window changes size.
 - Blood port: on Windows, coloured edges in a stream look the same on every GPU. Some drivers moved the colour by up to a row of pixels.
 - Blood port: hosts with an NVIDIA GPU stream the desktop's colours as they are. Saturated ones used to come out slightly off, as with the Go build.
 - Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
@@ -41,6 +42,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a graphics driver that hangs no longer locks everyone out of a host. After five seconds the host says so in its log and takes the next client.
 - Blood port: a sound server that never answers no longer locks everyone out of a host either.
 - Blood port: the mouse and keyboard no longer stall while a host writes a received file to its disk, however slow that is.
+- Blood port: a host that was killed while it received a file removes what is left of that file when it starts again.
 - Blood port: a host says why it can't move the mouse or type, which client it turned away and why, and when its picture stops during a stream.
 - Blood port: the headless client's report has the same lines as the Go build's, and the round trip no longer starts out seconds too high.
 - Blood port: `planck-host` shares the clipboard both ways unless `host.json` or `-clipboard` says otherwise, as the Go build does. Its log names the encoders, the route, what a client and the host agreed on, and what holds the GPU's clocks up, and a client that is turned away reads why.
@@ -54,6 +56,8 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a host's own video settings say what Auto follows and which values are its own, and Settings names the codec that streams now and every route Auto-tune has tuned.
 - Blood port: the pairing panel takes the code in its six cells, says by which route it reaches the host and what a different fingerprint means, and a host shows its whole fingerprint to compare.
 - Blood port: where the system asks for less motion, the stream button and messages neither slide nor fade. Dropping files says where they go, or that a transfer is still running.
+- Blood port: Linux hosts and viewers can share text and images again, including when started with `-no-tailscale`.
+- Blood port: what you copy while a viewer reconnects still reaches it, for ten seconds and for that viewer alone. The logs of the host and the viewer say why a clipboard isn't shared.
 - Blood port: a Linux host no longer encodes more pictures a second than its X11 display shows when an older client asks for more, so each picture gets its full share of the bitrate.
 - Blood port: a viewer whose decoder can't keep up skips pictures instead of falling seconds behind.
 - Blood port: a lost picture no longer costs the viewer's host a keyframe where it can do without, and the figures of lost and dropped pictures start again when the stream or its route changes.
@@ -62,6 +66,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a Windows host starts its encoder again when an Intel GPU hangs over a picture for two seconds, instead of sending an empty one.
 - Blood port: a host sends its last picture again, up to five more times if the viewer hasn't confirmed it. Before, one lost just as the desktop came to rest stayed missing until something moved.
 - Blood port: a viewer whose first keyframe is lost asks for another even if nothing else comes. Before, it could stay black until something moved.
+- Blood port: a sound server that answers slowly or never no longer holds up a host's input when the client's microphone is on or the speakers are muted.
 
 ## [0.2.1]
 

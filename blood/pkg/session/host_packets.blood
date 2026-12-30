@@ -14,22 +14,21 @@ struct StreamEnd {
 linear struct PacketWork {
     files: FileStore,
     pads: HostPadDevices,
-    receiver: MicReceiver,
+    voice: std.sync.Sink<VoicePacket>,
+    voice_lost: u64 = 0u64,
     sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>,
     audio_error: str = "",
-    speakers: SpeakerMute = .Disabled,
     idle: InputIdle,
     cursor_enabled: bool,
     mode: CalibrationMode,
 }
 
 fn PacketWork.close(move w: PacketWork, mut events: HostSessionEvents) needs {
-    FileStorageNative, planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.gamepad.PadBus, planck.gamepad.EvdevSys,
+    FileStorageNative, planck.win_io.Native, planck.gamepad.PadBus, planck.gamepad.EvdevSys,
 } {
-    let PacketWork { files, pads, receiver, sound, audio_error: _, speakers, idle: _, cursor_enabled: _, mode: _ } = move w
-    let _ = try speakers.restore()
+    let PacketWork { files, pads, voice, voice_lost: _, sound, audio_error: _, idle: _, cursor_enabled: _, mode: _ } = move w
     std.sync.Shared.release_mutex(move sound)
-    receiver.close()
+    voice.release()
     pads.close(mut events)
     files.close()
 }
@@ -52,13 +51,15 @@ fn Host.serve_packets(
     }
     let pumped_ns = planck.transport_core.mono_ns()
     if (try sess.resend_unconfirmed(pumped_ns)) is .Err(te) { return .Some(StreamEnd.failed(err_from_transport(te))) }
+    work.pass_voice(mut events)
     if sess.is_closed() || events.peer_closed || StopFlag.is_stopped() || KickFlag.is_kicked() {
         return .Some(StreamEnd { reason: "session finished" })
     }
     if h.take_settings() {
         events.allow_files(h.cfg.permits_files(work.mode, h.trusts(sess.peer_fingerprint),
             sess.local_features & sess.peer_features))
-        work.speakers.follow(work.mode is .None && h.cfg.mute_speakers)
+        let mute = work.mode is .None && h.cfg.mute_speakers
+        std.sync.Shared.with_mutex(work.sound) { mut x => x.mute = mute }
     }
     work.pads.flush(mut events, mut sess, h.gamepad_slots)
     events.input_tracer.injected(PAD_PLACE)
@@ -68,7 +69,7 @@ fn Host.serve_packets(
     h.follow_trace_switch()
     events.receive_file(mut sess, mut work.files, planck.transport_core.mono_ns())
     h.clipboard.exchange(mut sess, events.peer_state, mut events.pending_clip, events.mic)
-    if h.clipboard.take_note() is .Some(note) { SessionObserver.on_note(note) }
+    for note in h.clipboard.take_notes() { SessionObserver.on_note(note) }
     // The transport sent the probe train and its ProbeDone already.
     events.pending_probe = .None
     if (try events.flush_controls(mut sess)) is .Err(e) { return .Some(StreamEnd.failed(e)) }
@@ -85,7 +86,6 @@ fn Host.serve_packets(
         events.goodbye_reason = "Idle disconnect timeout"
         return .Some(StreamEnd { reason: events.goodbye_reason.clone() })
     }
-    work.receiver.pump(mut events.mic_queue, mut events.mic, now)
     if (try work.send_sound(mut sess, mut events)) is .Err(e) {
         if e.kind is .Closed { return .Some(StreamEnd { reason: "session finished" }) }
         work.audio_error = e.detail.clone()

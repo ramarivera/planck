@@ -63,10 +63,10 @@ try {
     $pin = '{0:d6}' -f (Get-Random -Maximum 1000000)
     $streamHost = Start-Process "$bin\planck-host.exe" -PassThru -NoNewWindow -RedirectStandardOutput "$work\host.log" -RedirectStandardError "$work\host.err" -ArgumentList (
         "-synth -width 1280 -height 720 -fps 60 -codec $Codec -listen 127.0.0.1:$port -media-port $($port + 1) -discovery-port 0 " +
-        "-no-audio -no-input -no-telemetry -clipboard off -vdd off -pin $pin -config `"$work\host`"")
+        "-no-audio -no-input -no-tailscale -mic-device off -no-telemetry -clipboard off -vdd off -pin $pin -config `"$work\host`"")
     $end = (Get-Date).AddSeconds(20)
     while (-not (Test-Path "$work\host\host.ready") -and -not $streamHost.HasExited -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 100 }
-    $code = Run "$bin\planck-client.exe" "-headless -json -connect 127.0.0.1:$port -pin $pin -codec $Codec -no-audio -duration 5s -config `"$work\client`"" 40 "$work\client.json"
+    $code = Run "$bin\planck-client.exe" "-headless -no-tailscale -clipboard off -json -connect 127.0.0.1:$port -pin $pin -codec $Codec -no-audio -duration 5s -config `"$work\client`"" 40 "$work\client.json"
     $json = "$(Get-Content "$work\client.json" -Raw)"
     if ($code -ne 0 -or -not $json) {
         foreach ($f in 'host.log', 'host.err', 'client.json.err') { "$(Get-Content "$work\$f" -Raw)".Replace($pin, '<pin>') | Write-Output }

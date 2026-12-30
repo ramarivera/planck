@@ -305,13 +305,15 @@ void *planck_winio_player_open(
 void *planck_winio_player_open_video(
     uint64_t hwnd, uint64_t device, planck_winio_player_info_t *info_out);
 
+/* `sample` is the Media Foundation sample the picture is in, held until the next one is shown,
+ * or 0: then the picture is copied. */
 int32_t planck_winio_player_present_slice(
-    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice, uint64_t sample,
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len);
 
 int32_t planck_winio_player_present_tracked(
-    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice,
+    void *ctx, uint64_t texture_ptr, uint32_t subresource_slice, uint64_t sample,
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
     uint64_t frame_id, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len);
 

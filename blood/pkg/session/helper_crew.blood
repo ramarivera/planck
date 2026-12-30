@@ -9,36 +9,54 @@ namespace planck.session
 shareable service SoundServer {
     /// Sends the desktop's sound until the stream stops.
     fn listen(cfg: HostConfig, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>);
-    fn find_mic(setting: str, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>);
+    /// Plays the client's microphone until the stream stops.
+    fn voice(mic: Option<str>, voice: std.sync.Channel<VoicePacket>, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>);
+    /// Mutes the speakers while the stream wants that, and gives them back.
+    fn hush(sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>);
 }
 
 layer SoundServer.System: SoundServer needs {
     planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native, planck.win.Native,
-    planck.transport_core.Native,
+    planck.transport_core.Native, std.sys.Clock,
 } {
     fn listen(cfg: HostConfig, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) { run_sound(cfg, sound) }
-    fn find_mic(setting: str, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) { run_mic_search(setting, sound) }
+    fn voice(mic: Option<str>, voice: std.sync.Channel<VoicePacket>, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) { run_voice(mic, voice, sound) }
+    fn hush(sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) {
+        provide { Speakers.System } { run_speakers(sound, desk) }
+    }
 }
 
 /// What one of the threads does for a stream. It holds all that it uses, so one that comes
 /// back late finds nothing of a later stream.
 linear enum HelperWork {
     Listen { cfg: HostConfig, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>> },
-    FindMic { setting: str, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>> },
+    Voice { mic: Option<str>, voice: std.sync.Channel<VoicePacket>, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>> },
+    /// Apart from the microphone, so that one that hangs doesn't leave the speakers mute.
+    Hush { sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>> },
     StoreFiles(FileSeat),
+    /// Once, when the host starts: what a killed one left of files it received.
+    RemoveOldParts { config_dir: str, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>> },
 }
 
 /// Whom a thread waits for.
 @derive(Copy, Eq, Show)
 enum HelpFrom { SoundServer, Disk }
 
-fn HelperWork.from(w: HelperWork) -> HelpFrom { if w is .StoreFiles(_) { .Disk } else { .SoundServer } }
+fn HelperWork.from(w: HelperWork) -> HelpFrom { if w is .StoreFiles(_) | .RemoveOldParts { .. } { .Disk } else { .SoundServer } }
 
 fn HelperWork.close(move w: HelperWork) needs { FileStorageNative } {
     match move w {
         .Listen { cfg: _, sound } => std.sync.Shared.release_mutex(move sound)
-        .FindMic { setting: _, sound } => std.sync.Shared.release_mutex(move sound)
+        .Voice { mic: _, voice, sound } => {
+            voice.release()
+            std.sync.Shared.release_mutex(move sound)
+        }
+        .Hush { sound, desk } => {
+            std.sync.Shared.release_mutex(move sound)
+            std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
+        }
         .StoreFiles(seat) => seat.close()
+        .RemoveOldParts { config_dir: _, desk } => std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
     }
 }
 
@@ -143,14 +161,16 @@ fn CrewDesk.helper_seat(mut d: CrewDesk, move seat: HelperSeat) -> Option<Helper
     }
 }
 
-/// Threads that every stream has work for: its sound, the microphone and received files.
-const HELPERS_EACH: u64 = 3u64
+/// Threads that every stream has work for: its sound, the microphone, the speakers and received files.
+const HELPERS_EACH: u64 = 4u64
+/// And one for the host's own work beside them.
+const HELPERS: u64 = 5u64
 
 /// One thread, and one more for each call: for the rest of a stream's work at the start, and
 /// for each that is kept.
 fn run_helper_crew(
     seats: std.sync.Channel<HelperSeat>, calls: std.sync.Channel<bool>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>,
-) needs { std.tasks.Tasks, SoundServer, FileStorageNative, FileDisk } {
+) needs { std.tasks.Tasks, SoundServer, FileStorageNative, FileDisk, std.sys.Fs } {
     scope {
         let thread = fork { take_helpers(seats, desk) }
         if (try calls.recv()) is .Ok(_) { run_helper_crew(seats, calls, desk) }
@@ -159,13 +179,18 @@ fn run_helper_crew(
 }
 
 /// Works for one stream after another, until there are none or one went on without it.
-fn take_helpers(seats: std.sync.Channel<HelperSeat>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) needs { SoundServer, FileStorageNative, FileDisk } {
+fn take_helpers(seats: std.sync.Channel<HelperSeat>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) needs { SoundServer, FileStorageNative, FileDisk, std.sys.Fs } {
     loop {
         let .Ok(seat) = (try seats.recv()) else { return }
         match seat.work {
             .Listen { cfg, sound } => SoundServer.listen(cfg, sound)
-            .FindMic { setting, sound } => SoundServer.find_mic(setting, sound)
+            .Voice { mic, voice, sound } => SoundServer.voice(mic, voice, sound)
+            .Hush { sound, desk: host } => SoundServer.hush(sound, host)
             .StoreFiles(files) => store_files(files)
+            .RemoveOldParts { config_dir, desk: host } => {
+                let gone = remove_old_parts(config_dir)
+                if gone > 0u64 { std.sync.Shared.with_mutex(host) { mut d => d.notes.push("removed $gone unfinished file(s) of an interrupted transfer") } }
+            }
         }
         let kept = seat.done.send(seat.work.from()).is_err()
         seat.close()
