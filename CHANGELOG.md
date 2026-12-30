@@ -51,7 +51,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a host's own video settings say what Auto follows and which values are its own, and Settings names the codec that streams now and every route Auto-tune has tuned.
 - Blood port: the pairing panel takes the code in its six cells, says by which route it reaches the host and what a different fingerprint means, and a host shows its whole fingerprint to compare.
 - Blood port: where the system asks for less motion, the stream button and messages neither slide nor fade. Dropping files says where they go, or that a transfer is still running.
-- Blood port: what you copy while a viewer reconnects still reaches it, for ten seconds and for that viewer alone. The logs of the host and the command line viewer say why a clipboard isn't shared.
+- Blood port: what you copy while a viewer reconnects still reaches it, for ten seconds and for that viewer alone. The logs of the host and the viewer say why a clipboard isn't shared.
 - Blood port: a Linux host no longer encodes more pictures a second than its X11 display shows when an older client asks for more, so each picture gets its full share of the bitrate.
 - Blood port: a viewer whose decoder can't keep up skips pictures instead of falling seconds behind.
 - Blood port: a lost picture no longer costs the viewer's host a keyframe where it can do without, and the figures of lost and dropped pictures start again when the stream or its route changes.
