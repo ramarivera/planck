@@ -92,14 +92,14 @@ The `cmd/spike-*` and `cmd/planck-spike2` programs are Phase 0 experiments, and 
 
 ## Local development install
 
-One command builds Planck from your checkout and installs it:
+The normal installers build the Blood client and host on Linux, Apple silicon and Windows x64. Intel Macs use Go because Blood 0.0.22 can't compile Planck for that target. The same defaults apply when you run `scripts/install-linux.sh`, `scripts/install-macos.sh` or `scripts/install-windows.ps1` directly. Use `make install-go` to install the reference build instead.
 
 ```sh
 make install              # macOS: /Applications/Planck.app, then launches it
 make install-no-launch    # same, without launching
 ```
 
-`mise run install` installs the Blood build without launching it.
+`mise run install` uses the same defaults without launching the client.
 
 On Linux, `make install` uses `~/.local`. To install elsewhere, run `make install PREFIX=/path/to/planck`. Blood and Go use the same installed names, so installing one over the other replaces it.
 
@@ -120,7 +120,7 @@ On Windows, choose one of these PowerShell commands.
 
 ```powershell
 make install  # client and host service, in an elevated shell
-powershell -ExecutionPolicy Bypass -File scripts\install-blood-windows.ps1 -HostMode none  # client only
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -HostMode none  # client only
 ```
 
 The client goes to `%LOCALAPPDATA%\Programs\Planck` with a Start Menu shortcut. The default host installation needs an elevated shell and runs as the `PlanckHost` service. Use `-HostMode task` for a per-user scheduled task or `-HostMode none` to leave the host alone.

@@ -48,7 +48,7 @@ for arch in "${arches[@]}"; do
   cp packaging/linux/planck.desktop "$root/share/applications/planck.desktop"
   cp packaging/linux/60-planck-uinput.rules "$root/share/planck/60-planck-uinput.rules"
   cp packaging/linux/planck-host.service "$root/share/systemd/user/planck-host.service"
-  cp scripts/install-linux.sh "$root/install.sh"
+  cp scripts/install-go-linux.sh "$root/install.sh"
   for png in assets/png/linux-hicolor/planck-*.png; do
     size=${png##*-}
     size=${size%.png}

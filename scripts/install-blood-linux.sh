@@ -3,7 +3,7 @@
 #
 #   scripts/install-blood-linux.sh [--prefix DIR] [--systemd] [--arch x86_64|aarch64]
 #
-# It installs what install-linux.sh does for the Go build, under the same
+# It installs what install-go-linux.sh does for the Go build, under the same
 # names. From a source checkout it builds planck-client and planck-host with
 # Blood, for this machine. From an unpacked release archive (install.sh next to bin/)
 # it copies the programs that came in it. It installs:
