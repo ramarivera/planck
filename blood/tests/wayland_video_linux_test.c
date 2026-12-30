@@ -12,17 +12,18 @@
 #include <sys/socket.h>
 #include <wayland-server.h>
 
-enum { NV12 = 0x3231564e, XRGB = FOURCC_XRGB };
+enum { NV12 = 0x3231564e, P010 = FOURCC_P010, XRGB = FOURCC_XRGB };
 static const uint64_t TILED = 0x0200000018601b04, UNSAID = 0x00ffffffffffffff; // DRM_FORMAT_MOD_INVALID
 
 static struct wl_display *server;
 static struct wl_client *peer;
 static atomic_bool stop, refuse;
 static bool colours_offered = true, dmabuf_offered = true, shm_yuv = true, unsaid = false;
+static bool manager_offered = true, gamma_offered = true, description_works = true;
 
 // What the compositor saw. Read only between fences.
 static struct {
-    int synced, commits_synced, surfaces, commits, buffers, buffers_gone, coefficients, planes;
+    int synced, commits_synced, surfaces, commits, buffers, buffers_gone, coefficients, planes, described, described_at;
     int32_t width, height, x, y;
     uint32_t fourcc;
     struct wl_resource *front, *view, *sub, *attached, *shown, *feedback[8];
@@ -109,7 +110,7 @@ static void shm_pool(struct wl_client *c, struct wl_resource *r, uint32_t id, in
 }
 static const struct wl_shm_interface shm_impl = {.create_pool = shm_pool};
 
-// The four extensions have no generated server types here: plain tables, in
+// The five extensions have no generated server types here: plain tables, in
 // the order of wayland_protocols.h.
 typedef void (*fn)(void);
 static void view_source(struct wl_client *c, struct wl_resource *r, wl_fixed_t x, wl_fixed_t y, wl_fixed_t w, wl_fixed_t h) {
@@ -172,6 +173,35 @@ static void get_colour(struct wl_client *c, struct wl_resource *r, uint32_t id, 
 }
 static const fn colours_impl[] = {(fn)gone, (fn)get_colour};
 
+static void creator_value(struct wl_client *c, struct wl_resource *r, uint32_t n) { (void)c; (void)r; (void)n; }
+static void creator_curve(struct wl_client *c, struct wl_resource *r, uint32_t n) { (void)c; (void)r; assert(n == CURVE_GAMMA22); }
+static void creator_primaries(struct wl_client *c, struct wl_resource *r, uint32_t n) { (void)c; (void)r; assert(n == PRIMARIES_SRGB); }
+static const fn description_impl[] = {(fn)gone};
+static void creator_create(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    struct wl_resource *d = wl_resource_create(c, &wv_description, 1, id);
+    wl_resource_set_implementation(d, description_impl, NULL, NULL);
+    wl_resource_destroy(r);
+    if (description_works) wl_resource_post_event(d, 1, 1u); else wl_resource_post_event(d, 0, 0u, "no");
+}
+static const fn creator_impl[] = {(fn)creator_create, (fn)creator_curve, (fn)creator_value, (fn)creator_primaries};
+static void managed_describe(struct wl_client *c, struct wl_resource *r, struct wl_resource *d, uint32_t intent) {
+    (void)c; (void)r;
+    assert(d && intent == INTENT_PERCEPTUAL);
+    seen.described++;
+    seen.described_at = seen.commits;
+}
+static const fn managed_impl[] = {(fn)gone, (fn)managed_describe};
+static void get_managed(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *s) {
+    (void)r;
+    assert(s == seen.front);
+    wl_resource_set_implementation(wl_resource_create(c, &wv_managed, 1, id), managed_impl, NULL, NULL);
+}
+static void get_creator(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    (void)r;
+    wl_resource_set_implementation(wl_resource_create(c, &wv_creator, 1, id), creator_impl, NULL, NULL);
+}
+static const fn manager_impl[] = {(fn)gone, NULL, (fn)get_managed, NULL, NULL, (fn)get_creator};
+
 static void bind_global(struct wl_client *c, void *data, uint32_t version, uint32_t id) {
     const struct wl_interface *i = data;
     struct wl_resource *r = wl_resource_create(c, i, (int)version, id);
@@ -179,6 +209,7 @@ static void bind_global(struct wl_client *c, void *data, uint32_t version, uint3
         : i == &wl_subcompositor_interface ? (const void *)&subcompositor_impl
         : i == &wl_shm_interface ? (const void *)&shm_impl : i == &wv_viewporter ? (const void *)viewporter_impl
         : i == &wv_presentation ? (const void *)presentation_impl : i == &wv_dmabuf ? (const void *)dmabuf_impl
+        : i == &wv_manager ? (const void *)manager_impl
         : (const void *)colours_impl;
     wl_resource_set_implementation(r, impl, NULL, NULL);
     if (i == &wv_presentation) wl_resource_post_event(r, 0, (uint32_t)CLOCK_MONOTONIC);
@@ -188,12 +219,20 @@ static void bind_global(struct wl_client *c, void *data, uint32_t version, uint3
     }
     if (i == &wv_dmabuf) {
         wl_resource_post_event(r, 1, (uint32_t)NV12, (uint32_t)(TILED >> 32), (uint32_t)TILED);
+        wl_resource_post_event(r, 1, (uint32_t)P010, (uint32_t)(TILED >> 32), (uint32_t)TILED);
         wl_resource_post_event(r, 1, (uint32_t)XRGB, (uint32_t)(TILED >> 32), (uint32_t)TILED);
         if (unsaid) wl_resource_post_event(r, 1, (uint32_t)NV12, (uint32_t)(UNSAID >> 32), (uint32_t)UNSAID);
     }
     if (i == &wv_colours) {
         wl_resource_post_event(r, 1, (uint32_t)COEFFICIENTS_BT709, (uint32_t)RANGE_LIMITED);
         wl_resource_post_event(r, 2);
+    }
+    if (i == &wv_manager) {
+        wl_resource_post_event(r, 0, (uint32_t)INTENT_PERCEPTUAL);
+        wl_resource_post_event(r, 1, (uint32_t)FEATURE_PARAMETRIC);
+        if (gamma_offered) wl_resource_post_event(r, 2, (uint32_t)CURVE_GAMMA22);
+        wl_resource_post_event(r, 3, (uint32_t)PRIMARIES_SRGB);
+        wl_resource_post_event(r, 4);
     }
 }
 
@@ -222,9 +261,10 @@ static void start(Fixture *f) {
     server = wl_display_create();
     peer = wl_client_create(server, s[0]);
     const struct wl_interface *globals[] = {&wl_compositor_interface, &wl_subcompositor_interface, &wl_shm_interface,
-        &wv_viewporter, &wv_presentation, dmabuf_offered ? &wv_dmabuf : NULL, colours_offered ? &wv_colours : NULL};
-    const int versions[] = {4, 1, 1, 1, 1, 3, 1};
-    for (int i = 0; i < 7; i++) {
+        &wv_viewporter, &wv_presentation, dmabuf_offered ? &wv_dmabuf : NULL, colours_offered ? &wv_colours : NULL,
+        manager_offered ? &wv_manager : NULL};
+    const int versions[] = {4, 1, 1, 1, 1, 3, 1, 1};
+    for (int i = 0; i < 8; i++) {
         if (globals[i]) wl_global_create(server, globals[i], versions[i], (void *)(uintptr_t)globals[i], bind_global);
     }
     pthread_create(&f->thread, NULL, serve, NULL);
@@ -255,7 +295,7 @@ static int32_t show(uint64_t v, uint32_t fourcc, uint32_t w, uint32_t h, uint64_
     int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     int32_t fds[4] = {fd, fd, -1, -1};
     uint32_t offsets[4] = {0, 2048 * h}, pitches[4] = {2048, 2048};
-    int32_t rc = planck_wayvideo_present(v, fourcc, TILED, w, h, fourcc == NV12 ? 2 : 1, fds, 4, offsets, 4, pitches, 4, serial, tag);
+    int32_t rc = planck_wayvideo_present(v, fourcc, TILED, w, h, fourcc == XRGB ? 1 : 2, fds, 4, offsets, 4, pitches, 4, serial, tag);
     close(fd);
     return rc;
 }
@@ -406,6 +446,36 @@ static void test_memory(void) {
     shm_yuv = dmabuf_offered = true;
 }
 
+// A compositor may take 10 bits for HDR10. It is told they are SDR with the
+// first such picture, or never gets one.
+static void test_ten_bits(void) {
+    Fixture f;
+    uint8_t why[128] = {0};
+    start(&f);
+    uint64_t v = planck_wayvideo_open((uint64_t)(uintptr_t)&f.window, why, sizeof why);
+    assert(v && planck_wayvideo_takes(v, P010, TILED));
+    assert(show(v, NV12, 1920, 1080, 7, 0) == 0);
+    fence(&f);
+    assert(seen.commits == 1 && seen.described == 0);
+    assert(show(v, P010, 1920, 1080, 8, 0) == 0 && show(v, P010, 1920, 1080, 9, 0) == 0);
+    fence(&f);
+    assert(seen.commits == 3 && seen.fourcc == P010 && seen.described == 1 && seen.described_at == 1 && seen.coefficients == 1);
+    planck_wayvideo_close(v);
+    fence(&f);
+    assert(seen.buffers == seen.buffers_gone);
+    end(&f);
+    bool *const missing[] = {&manager_offered, &gamma_offered, &description_works};
+    for (int i = 0; i < 3; i++) {
+        *missing[i] = false;
+        start(&f);
+        v = planck_wayvideo_open((uint64_t)(uintptr_t)&f.window, why, sizeof why);
+        assert(v && !planck_wayvideo_takes(v, P010, TILED) && planck_wayvideo_takes(v, NV12, TILED) && planck_wayvideo_takes(v, XRGB, TILED));
+        planck_wayvideo_close(v);
+        end(&f);
+        *missing[i] = true;
+    }
+}
+
 static void test_fallbacks(void) {
     Fixture f;
     uint8_t why[128] = {0};
@@ -424,6 +494,7 @@ int main(void) {
     test_pictures();
     test_unsaid();
     test_memory();
+    test_ten_bits();
     test_fallbacks();
     puts("ok: wayland video");
     return 0;
