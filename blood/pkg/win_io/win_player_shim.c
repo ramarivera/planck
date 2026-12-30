@@ -171,6 +171,21 @@ static void read_client_wh(HWND hwnd, uint32_t *w_out, uint32_t *h_out) {
     }
 }
 
+#define SWAP_CHAIN_WAIT_MS 3000u
+
+// The lock of amf_gate in encode_amf/amf_win_shim.c, by its name: AMD's driver crashes the program if
+// a swap chain is made while another thread opens AMD's encoder, for the app's check or for a host.
+static HANDLE swap_chain_gate(void) {
+    static PVOID volatile gate;
+    if (!gate) {
+        wchar_t name[48];
+        (void)swprintf(name, 48, L"Local\\PlanckSwapChain-%lu", GetCurrentProcessId());
+        HANDLE made = CreateSemaphoreW(NULL, 1, 1, name);
+        if (InterlockedCompareExchangePointer(&gate, made, NULL) && made) CloseHandle(made);
+    }
+    return (HANDLE)gate;
+}
+
 static void *open_player(
     uint64_t hwnd_u64, uint32_t composite, planck_winio_player_info_t *info_out,
     int32_t *err_code_out, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len,
@@ -290,8 +305,20 @@ static void *open_player(
     scd.alpha_mode = p->composite && !decoder_device ? 1u /* PREMULTIPLIED */ : 3u /* IGNORE */;
     scd.flags = p->swap_flags;
 
+    // Bounded, so that a driver that never answers doesn't hold the stream: its pictures go through
+    // memory then.
+    HANDLE gate = swap_chain_gate();
+    if (WaitForSingleObject(gate, SWAP_CHAIN_WAIT_MS) != WAIT_OBJECT_0) {
+        c_rel(&factory);
+        c_rel(&dxgi_dev);
+        if (err_ptr && err_len > 0) {
+            (void)snprintf((char *)err_ptr, err_len, "AMD's encoder kept the driver busy");
+        }
+        goto fail_open;
+    }
     if (p->composite) {
         if (!g_papi.dcomp_create) {
+            (void)ReleaseSemaphore(gate, 1, NULL);
             c_rel(&factory);
             c_rel(&dxgi_dev);
             if (err_ptr && err_len > 0) {
@@ -329,6 +356,7 @@ static void *open_player(
         hr = ((pfn_csh)factory->vtbl[VT_FAC_CREATE_SC_HWND])(factory, p->device, p->hwnd, &scd, NULL, NULL, &p->swapchain);
         (void)((pfn_mwa)factory->vtbl[VT_FAC_MAKE_WIN_ASSOC])(factory, p->hwnd, MWA_NO_ALT_ENTER);
     }
+    (void)ReleaseSemaphore(gate, 1, NULL);
     c_rel(&factory);
     c_rel(&dxgi_dev);
     if (hr_is_err(hr) || !p->swapchain || (p->composite && !p->dcomp_visual)) {
