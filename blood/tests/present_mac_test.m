@@ -29,9 +29,12 @@
 
 @interface TestLayer : CAMetalLayer
 @property(nonatomic, strong) NSMutableArray<TestDrawable *> *made;
+// While set, the display holds every drawable and nextDrawable waits for this.
+@property(strong) dispatch_semaphore_t stuck;
 @end
 @implementation TestLayer
 - (id<CAMetalDrawable>)nextDrawable {
+    if (self.stuck) dispatch_semaphore_wait(self.stuck, DISPATCH_TIME_FOREVER);
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:self.pixelFormat
         width:(NSUInteger)self.drawableSize.width height:(NSUInteger)self.drawableSize.height mipmapped:NO];
     d.usage = MTLTextureUsageRenderTarget;
@@ -171,6 +174,8 @@ static size_t events(planck_darwin_present_event_t *out) {
 
 int main(void) {
     @autoreleasepool {
+        // Only the test of a display that holds them all is about how long this takes.
+        drawable_wait_ns = 1000000000;
         TestWindow *win = [[TestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 180)
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
         win.releasedWhenClosed = NO;
@@ -297,6 +302,34 @@ int main(void) {
         for (NSUInteger i = layer.made.count - 2; i < layer.made.count; i++) layer.made[i].seen(layer.made[i]);
         CHECK(show(red, 27) == PLANCK_DARWIN_OK);
         land(7.5);
+
+        // The display holds every drawable: the window's thread hardly waits, and only one is asked for.
+        drawable_wait_ns = 2000000;
+        dispatch_semaphore_t held = layer.stuck = dispatch_semaphore_create(0);
+        NSUInteger made = layer.made.count;
+        int64_t before = mach_now_ns_internal();
+        for (int i = 0; i < 20; i++) CHECK(show(red, 28) == PLANCK_DARWIN_ERR_BUSY);
+        CHECK(mach_now_ns_internal() - before < 200000000 && layer.made.count == made);
+        // It comes after all, but the window has another size by then, so another one is drawn into.
+        drawable_wait_ns = 1000000000;
+        layer.stuck = nil;
+        dispatch_semaphore_signal(held);
+        usleep(100000);
+        CHECK(layer.made.count == made + 1);
+        [win setContentSize:NSMakeSize(320, 180)];
+        CHECK(planck_darwin_present_follow(ctx) == 1 && layer.made.count == made + 2);
+        t = land(7.8);
+        CHECK(t.texture.width == 320 && is(t, 160, 90, 255, 0, 0));
+        // One that comes in time is used, without asking again.
+        drawable_wait_ns = 2000000;
+        held = layer.stuck = dispatch_semaphore_create(0);
+        CHECK(show(red, 29) == PLANCK_DARWIN_ERR_BUSY);
+        layer.stuck = nil;
+        dispatch_semaphore_signal(held);
+        usleep(100000);
+        drawable_wait_ns = 1000000000;
+        CHECK(show(red, 29) == PLANCK_DARWIN_OK && layer.made.count == made + 3);
+        land(7.9);
 
         // Closing in direct mode leaves the window as it was, and nothing in use.
         CHECK(planck_darwin_present_set_direct(ctx, 1, why, sizeof(why)) == PLANCK_DARWIN_OK);

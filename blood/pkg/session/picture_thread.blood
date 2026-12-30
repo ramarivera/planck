@@ -1,0 +1,433 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Captures and encodes on a thread of its own, as Go's video loop does, so that
+/// packets, pings and input never wait for a display or an encoder. The pipeline
+/// itself moves between the two threads. Only one of them ever has it.
+namespace planck.session
+
+/// The slices of the picture being encoded, as far as they are finished.
+struct SliceBatch {
+    info: planck.wire.VideoInfo = planck.wire.VideoInfo {},
+    ends: Vec<u64> = [],
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// What the picture thread tells the session's thread while it has the pipeline.
+linear struct PictureFeed {
+    slices: std.sync.Shared<std.sync.Mutex<SliceBatch>>,
+    priv wake: Option<planck.transport_core.Waker>,
+}
+
+fn PictureFeed.new(wake: Option<planck.transport_core.Waker>) -> PictureFeed {
+    PictureFeed { slices: std.sync.Shared.new_mutex(SliceBatch {}), wake }
+}
+
+fn PictureFeed.close(move f: PictureFeed) {
+    let PictureFeed { slices, wake: _ } = move f
+    std.sync.Shared.release_mutex(move slices)
+}
+
+fn PictureFeed.wake(f: PictureFeed) needs { planck.transport_core.Native } {
+    if f.wake is .Some(w) { w.fire() }
+}
+
+/// Adds the slices up to `ends` of the picture in `data`.
+fn PictureFeed.offer(f: PictureFeed, info: planck.wire.VideoInfo, data: [u8], ends: [u64]) needs { planck.transport_core.Native } {
+    std.sync.Shared.with_mutex(f.slices) { mut b =>
+        if b.info.frame_id != info.frame_id {
+            b.info = info
+            b.ends.clear()
+            b.bytes.clear()
+        }
+        b.bytes.push_bytes(data[b.bytes.len()..ends[ends.len() - 1u64]])
+        for i in b.ends.len()..ends.len() { b.ends.push(ends[i]) }
+    }
+    f.wake()
+}
+
+/// The session thread's copy of a picture's slices, and how many of them it sent.
+struct SliceSender {
+    priv info: planck.wire.VideoInfo = planck.wire.VideoInfo {},
+    priv ends: Vec<u64> = [],
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv sent: u64 = 0u64,
+}
+
+/// Sends what is finished, unless the sender is busy: then the slices go together once
+/// it is free, and it wakes this thread. True when none is left.
+fn SliceSender.forward(mut s: SliceSender, feed: PictureFeed, mut sent: SentRows, mut sess: planck.transport.Session) -> bool needs {
+    planck.transport_core.Native, std.sys.Net, std.sys.Clock,
+} fails { SessionError } {
+    std.sync.Shared.with_mutex(feed.slices) { mut b =>
+        if b.info.frame_id != s.info.frame_id {
+            s.info = b.info
+            s.info.epoch = sess.stream_epoch
+            s.ends.clear()
+            s.bytes.clear()
+            s.sent = 0u64
+        }
+        s.bytes.push_bytes(b.bytes.view_of()[s.bytes.len()..b.bytes.len()])
+        for i in s.ends.len()..b.ends.len() { s.ends.push(b.ends[i]) }
+    }
+    if s.sent == s.ends.len() { return true }
+    if !(sess.video_idle() catch { te => fail err_from_transport(te) }) { return false }
+    sent.settle(mut sess)?
+    sess.submit_video_slices(s.info, s.sent, s.bytes.view_of(), s.ends.view_of()) catch {
+        te => fail err_from_transport(te)
+    }
+    s.sent = s.ends.len()
+    true
+}
+
+/// Trace rows of pictures that were still being sent when the pipeline left.
+struct SentRows {
+    priv open: Option<HostTraceRow> = .None,
+    priv done: Vec<HostTraceRow> = [],
+}
+
+/// Notes when the last picture left. Waits for that, so ask `video_idle` first.
+fn SentRows.settle(mut r: SentRows, mut sess: planck.transport.Session) fails { SessionError } {
+    let .Some(row) = r.open.take() else { return }
+    sess.finish_video_send() catch { te => fail err_from_transport(te) }
+    row.send_end = sess.last_send_trace().send_end_ns.to_i64()
+    r.done.push(row)
+}
+
+/// Gives the pipeline, back on this thread, its rows.
+fn SentRows.hand_back(mut r: SentRows, mut p: HostVideoPipeline) {
+    for row in r.done { p.count_sent(row) }
+    r.done.clear()
+    if r.open.take() is .Some(row) { p.pending_row = .Some(row) }
+}
+
+/// One finished picture. Its bytes are in the pipeline.
+struct EncodedPicture {
+    meta: HostEncodedMeta,
+    wait_start: i64, present: i64, acquired: i64, enc_start: i64, enc_end: i64, phase_adj: i64,
+    recovery: bool,
+}
+
+linear struct PictureJob {
+    video: HostVideoPipeline,
+    result: Result<Option<EncodedPicture>, SessionError> = .Ok(.None),
+}
+
+fn PictureJob.close(move j: PictureJob) needs {
+    std.sys.Fs, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native,
+    planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+    planck.capture_win.Native, planck.win.Native,
+} {
+    let PictureJob { video, result: _ } = move j
+    video.close()
+}
+
+/// The session thread's end of the picture thread.
+linear struct PictureThread {
+    jobs: std.sync.Channel<PictureJob>,
+    done: std.sync.Channel<PictureJob>,
+    feed: PictureFeed,
+}
+
+fn PictureThread.new(wake: Option<planck.transport_core.Waker>) -> PictureThread {
+    PictureThread { jobs: std.sync.Channel.new(1u64), done: std.sync.Channel.new(1u64), feed: PictureFeed.new(wake) }
+}
+
+/// Hands the pipeline over for one picture. The thread runs until `jobs` closes, and
+/// nobody else sends to it, so there is always room.
+fn PictureThread.start(t: PictureThread, move job: PictureJob) needs {
+    std.sys.Fs, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native,
+    planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+    planck.capture_win.Native, planck.win.Native,
+} {
+    match t.jobs.send(move job) {
+        .Ok(()) => {}
+        .Err(e) => {
+            match move e { .Closed { item } => item.close(), .Full { item } => item.close() }
+            assert false
+        }
+    }
+}
+
+/// Takes it back, after a capture or an encode that is still running.
+fn PictureThread.take(t: PictureThread) -> PictureJob {
+    loop {
+        if move (try t.done.recv()) is .Ok(job) { return move job }
+        assert false
+    }
+}
+
+/// After the thread ended, which `jobs.close` makes it do.
+fn PictureThread.close(move t: PictureThread) needs {
+    std.sys.Fs, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native,
+    planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+    planck.capture_win.Native, planck.win.Native,
+} {
+    let PictureThread { jobs, done, feed } = move t
+    jobs.close_drain { move left => left.close() }
+    done.close_drain { move left => left.close() }
+    feed.close()
+}
+
+fn run_pictures(
+    jobs: std.sync.Channel<PictureJob>, done: std.sync.Channel<PictureJob>,
+    slices: std.sync.Shared<std.sync.Mutex<SliceBatch>>, wake: Option<planck.transport_core.Waker>,
+) needs {
+    std.sys.Fs, planck.gpu.Native, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native,
+    planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native, planck.transport_core.Native, std.sys.Clock,
+} {
+    let raised = MediaThread.raise()
+    defer raised.restore()
+    let feed = PictureFeed { slices: slices.share(), wake }
+    defer feed.close()
+    loop {
+        let .Ok(job) = (try jobs.recv()) else { return }
+        job.video.wait_for_slot()
+        job.result = try job.video.take_picture(feed, planck.transport_core.mono_ns())
+        match done.send(move job) {
+            .Ok(()) => feed.wake()
+            .Err(e) => {
+                match move e { .Closed { item } => item.close(), .Full { item } => item.close() }
+                return
+            }
+        }
+    }
+}
+
+/// Waits until the next picture is due. A generated one starts on time, for which
+/// Windows stays awake at the end, as Go's `SleepUntilMono` does.
+priv fn HostVideoPipeline.wait_for_slot(p: HostVideoPipeline) needs { std.sys.Clock } {
+    if p.params.source is .Synth { planck.transport_core.sleep_until_mono(p.next_frame_ns); return }
+    let left = p.until_next_frame_ns(planck.transport_core.mono_ns())
+    if left > 0u64 { std.sys.Clock.sleep(std.time.nanos(left)) }
+}
+
+/// Captures or generates one picture and encodes it. `.None` when it isn't due or nothing
+/// changed. Slices that finish earlier go to `feed`.
+fn HostVideoPipeline.take_picture(
+    mut p: HostVideoPipeline, feed: PictureFeed, now_ns: u64,
+) -> Option<EncodedPicture> needs {
+    std.sys.Fs,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_vt.Native,
+    planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native,
+    planck.encode_vpl.Native,
+    planck.encode_amf.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.win.Native,
+    planck.transport_core.Native,
+    std.sys.Clock,
+} fails { SessionError } {
+    if p.next_frame_ns > 0u64 && now_ns < p.next_frame_ns {
+        return .None
+    }
+
+    // Advance the base cadence slot before capture so idle desktop timeouts do
+    // not busy-spin, while deferring `frame_id` allocation and phase steering
+    // until a frame is actually captured and encoded (zero gaps on static screens).
+    // As in Go, a Windows display sets its own pace: `AcquireNextFrame` waits for it.
+    let base_next_ns = if p.display_paced() { now_ns } else if p.next_frame_ns == 0u64 {
+        now_ns + p.period_ns
+    } else {
+        let candidate = p.next_frame_ns + p.period_ns
+        if now_ns > candidate + p.period_ns { now_ns + p.period_ns } else { candidate }
+    }
+    p.next_frame_ns = base_next_ns
+
+    p.repair_losses()
+    p.slices = SliceRun {}
+    let wait_start = now_ns.to_i64()
+    let present = wait_start
+    let acquired = planck.transport_core.mono_ns().to_i64()
+
+    let force_key = p.force_idr || p.frames_encoded == 0u64
+
+    let enc_start = planck.transport_core.mono_ns().to_i64()
+    let enc_end = 0i64
+    // VA-API can overwrite the previous packet in place. It returns an exact
+    // length and stages larger packets until the caller can grow the buffer.
+    if !(p.encoder is .Vaapi(_)) { p.enc_buf.clear() }
+    let pkt_meta: HostEncodedMeta = if p.live_source.is_some() {
+        let .Some(src) = p.live_source.take() else {
+            fail err(.Capture, "session: live source unavailable")
+        }
+        match move src {
+            .Linux(ds) => {
+                let cap_res = try ds.next(p.period_ns)
+                match move cap_res {
+                    .Err(ce) => {
+                        put_back_live_source(mut p.live_source, .Linux(move ds))
+                        if ce.kind is .Timeout {
+                            return .None
+                        }
+                        fail err(.Capture, "session: live capture next: ${ce.detail}")
+                    }
+                    .Ok(cf) => {
+                        present = if cf.frame.presented_ns > 0u64 { cf.frame.presented_ns.to_i64() } else { acquired }
+                        acquired = planck.transport_core.mono_ns().to_i64()
+                        enc_start = acquired
+                        let enc_res = try p.encode_linux(
+                            mut ds, feed, cf, force_key, present, mut enc_end,
+                        )
+                        ds.release()
+                        put_back_live_source(mut p.live_source, .Linux(move ds))
+                        match enc_res {
+                            .Ok(m) => m
+                            .Err(se) => fail move se
+                        }
+                    }
+                }
+            }
+            .Darwin(sck) => {
+                let timeout_ms = std.num.max(p.period_ns / 1_000_000u64, 1u64).to_u32()
+                let cap_res = try sck.next_frame(timeout_ms)
+                match move cap_res {
+                    .Err(ce) => {
+                        put_back_live_source(mut p.live_source, .Darwin(move sck))
+                        if ce.kind is .Timeout {
+                            return .None
+                        }
+                        fail err(.Capture, "session: ScreenCaptureKit next_frame: ${ce.detail}")
+                    }
+                    .Ok(cf) => {
+                        present = if cf.presented_ns > 0u64 { cf.presented_ns.to_i64() } else { acquired }
+                        acquired = planck.transport_core.mono_ns().to_i64()
+                        enc_start = acquired
+                        // Borrow SCK's original buffer, including its color attachments, until VT returns.
+                        let enc_res = try host_encoder_encode_pixel_buffer(
+                            mut p.encoder, sck.current_pixel_buffer(), force_key, mut p.enc_buf,
+                        )
+                        sck.release()
+                        put_back_live_source(mut p.live_source, .Darwin(move sck))
+                        match enc_res {
+                            .Ok(m) => m
+                            .Err(se) => fail move se
+                        }
+                    }
+                }
+            }
+            .Windows(dxgi) => {
+                let result = try p.encode_windows(
+                    mut dxgi, feed, force_key, mut present, mut acquired, mut enc_start, mut enc_end,
+                )
+                put_back_live_source(mut p.live_source, .Windows(move dxgi))
+                match move result {
+                    .Ok(.Some(m)) => m
+                    .Ok(.None) => return .None
+                    .Err(e) => fail e.clone()
+                }
+            }
+        }
+    } else if p.encoder is .Windows(_) {
+        p.encode_texture(feed, .None, force_key, present, mut enc_end)?
+    } else if p.encoder is .Nvenc(_) {
+        p.encode_cuda(feed, .Generated, force_key, present, mut enc_end)?
+    } else {
+        let empty_buf: [u8; 0] = []
+        let frame_view: [u8] = if p.synth_ring.is_empty() {
+            empty_buf[0u64..0u64]
+        } else {
+            let ring_idx = p.frames_encoded % p.synth_ring.len()
+            p.synth_ring[ring_idx].view_of()
+        }
+        host_encoder_encode_synth(
+            mut p.encoder,
+            frame_view,
+            p.params.width,
+            p.params.height,
+            p.ten_bit,
+            force_key,
+            mut p.enc_buf,
+        )?
+    }
+
+    if enc_end == 0i64 { enc_end = planck.transport_core.mono_ns().to_i64() }
+    let encoded_bytes = pkt_meta.bytes_written
+    if encoded_bytes == 0u64 {
+        p.dropped += 1u64
+        return .None
+    }
+    let is_recovery = p.recovery_next && !pkt_meta.keyframe
+    p.force_idr = false
+    p.recovery_next = false
+
+    let fid = next_transmitted_frame_id(p.frame_id)
+    p.frame_id = fid
+    p.pictures.sent(fid, pkt_meta.pts)
+    let phase_adj = p.phase.advance(fid)
+    let adjusted_ns = base_next_ns.to_i64() + phase_adj
+    if adjusted_ns > now_ns.to_i64() + 1_000_000i64 {
+        p.next_frame_ns = adjusted_ns.to_u64()
+    }
+
+    .Some(EncodedPicture {
+        meta: pkt_meta, wait_start, present, acquired, enc_start, enc_end, phase_adj, recovery: is_recovery,
+    })
+}
+
+/// Sends a picture that `take_picture` made. Waits for the one before it, so ask
+/// `video_idle` first.
+fn HostVideoPipeline.send_picture(
+    mut p: HostVideoPipeline, mut sess: planck.transport.Session, e: EncodedPicture,
+) needs {
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native,
+    planck.encode_vpl.Native, planck.encode_amf.Native, planck.win.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock,
+} fails { SessionError } {
+    let pkt_meta = e.meta
+    let present = e.present
+    let acquired = e.acquired
+    let enc_start = e.enc_start
+    let enc_end = e.enc_end
+    let encoded_bytes = pkt_meta.bytes_written
+    if !p.slices.begun {
+        let vinfo = planck.wire.VideoInfo {
+            frame_id: p.frame_id,
+            keyframe: pkt_meta.keyframe,
+            capture_ts: e.present,
+            encode_ts: e.enc_end,
+            slice_count: p.params.slices.to_u8(),
+            recovery: e.recovery,
+            epoch: sess.stream_epoch,
+        }
+        // Pacing can overlap all capture and encoder work above. Keep the
+        // preceding completion until its trace and rate sample have been read.
+        p.finish_frame(mut sess)?
+        let sent = match p.chunks {
+            .Some(c) => try sess.submit_chunked_frame(vinfo, p.enc_buf.view_of(), c.ends.view_of(), c.critical)
+            .None => try sess.submit_video_frame(vinfo, p.enc_buf.view_range(0u64, encoded_bytes))
+        }
+        if sent is .Err(te) { fail err_from_transport(te) }
+    }
+
+    p.frames_encoded += 1u64
+    if pkt_meta.keyframe {
+        p.keyframes += 1u64
+    }
+    let cap_ns = if acquired >= present { acquired - present } else { 0i64 }
+    let enc_ns = if enc_end >= enc_start { enc_end - enc_start } else { 0i64 }
+    p.last_capture_us = (cap_ns / 1_000i64).to_u32()
+    p.last_encode_us = (enc_ns / 1_000i64).to_u32()
+    p.encode_ms.add(ns_to_ms(enc_ns))
+    p.pending_row = .Some(HostTraceRow {
+        frame: p.frame_id, key: pkt_meta.keyframe, bytes: encoded_bytes,
+        wait_start: e.wait_start, present, acquired, enc_start, enc_end,
+        first_slice: if pkt_meta.first_slice_ns > 0i64 { enc_start + pkt_meta.first_slice_ns } else { enc_end },
+        kbps: p.last_bitrate_kbps.to_i64(),
+        submit_ns: if pkt_meta.tries > 0i64 {
+            pkt_meta.submit_ns
+        } else {
+            host_trace_submit_ns(p.encoder is .Vaapi(_) || pkt_meta.unstaged, enc_ns)
+        },
+        query_ns: pkt_meta.query_ns, tries: pkt_meta.tries,
+        phase_ns: e.phase_adj,
+    })
+    // The trace records the rate used for this picture. A correction
+    // takes effect on the next picture without forcing a keyframe.
+    let next = p.au_budget.observe(enc_end, encoded_bytes, p.last_bitrate_kbps)
+    p.set_encoder_rate(next)
+    if !sess.video_pending() { p.finish_frame(mut sess)? }
+}

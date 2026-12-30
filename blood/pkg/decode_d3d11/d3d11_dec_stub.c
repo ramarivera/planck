@@ -141,3 +141,41 @@ int32_t planck_d3d11_dec_convert_rgba(uint64_t *cache, uint64_t texture, uint32_
 void planck_d3d11_dec_free_converter(uint64_t handle) {
     (void)handle;
 }
+
+// Declared in pyro_dec_win.c.
+int32_t planck_d3d11_dec_pyro_open(
+    uint64_t device, uint32_t width, uint32_t height, uint32_t ten_bit, const uint8_t *bands, size_t bands_len,
+    const uint32_t *sizes, size_t sizes_len, uint64_t *handle, uint32_t *hr_out
+) {
+    (void)device; (void)width; (void)height; (void)ten_bit; (void)bands; (void)bands_len; (void)sizes; (void)sizes_len;
+    *handle = 0;
+    *hr_out = 0;
+    return -100;
+}
+
+int32_t planck_d3d11_dec_pyro_shader(uint64_t handle, uint32_t which, const uint8_t *code, size_t code_len, uint32_t *hr_out) {
+    (void)handle; (void)which; (void)code; (void)code_len;
+    *hr_out = 0;
+    return -100;
+}
+
+int32_t planck_d3d11_dec_pyro_decode(
+    uint64_t handle, const uint8_t *data, size_t data_len, const uint8_t *recs, size_t recs_len,
+    const uint8_t *params, size_t params_len, uint32_t coded, const uint32_t *passes, size_t passes_len,
+    uint64_t *texture
+) {
+    (void)handle; (void)data; (void)data_len; (void)recs; (void)recs_len; (void)params; (void)params_len;
+    (void)coded; (void)passes; (void)passes_len;
+    *texture = 0;
+    return -100;
+}
+
+int32_t planck_d3d11_dec_pyro_wait(uint64_t handle) { (void)handle; return -100; }
+
+int32_t planck_d3d11_dec_pyro_read(uint64_t handle, uint64_t texture, uint8_t *out, size_t cap, uint32_t *hr_out) {
+    (void)handle; (void)texture; (void)out; (void)cap;
+    *hr_out = 0;
+    return -100;
+}
+
+void planck_d3d11_dec_pyro_close(uint64_t handle) { (void)handle; }

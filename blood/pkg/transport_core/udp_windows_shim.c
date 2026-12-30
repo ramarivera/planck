@@ -36,15 +36,8 @@ typedef struct {
     SOCKET s;
     HANDLE readable;
     HANDLE timer;
+    HANDLE wake; /* another thread's, or NULL */
 } waiter_t;
-
-static uint64_t qpc_ns(void) {
-    LARGE_INTEGER f, t;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&t);
-    uint64_t hz = (uint64_t)f.QuadPart, n = (uint64_t)t.QuadPart;
-    return n / hz * 1000000000ULL + n % hz * 1000000000ULL / hz;
-}
 
 void planck_udp_waiter_close(uint64_t raw) {
     waiter_t *w = (waiter_t *)(uintptr_t)raw;
@@ -86,33 +79,30 @@ static BOOL start_timer(waiter_t *w, uint64_t wait_ns) {
     return SetWaitableTimer(w->timer, &due, 0, NULL, NULL, FALSE);
 }
 
+void planck_udp_waiter_wake_by(uint64_t raw, uint64_t wake) { ((waiter_t *)(uintptr_t)raw)->wake = (HANDLE)(uintptr_t)wake; }
+
+/* What ends a wait: a datagram, the timer or another thread. */
+static DWORD handles_of(const waiter_t *w, HANDLE out[3]) {
+    out[0] = w->readable;
+    out[1] = w->timer;
+    out[2] = w->wake;
+    return w->wake ? 3 : 2;
+}
+
+/* Waits up to wait_ns for a datagram: 1 when there is one. */
+int32_t planck_udp_waiter_wait(uint64_t raw, uint64_t wait_ns) {
+    waiter_t *w = (waiter_t *)(uintptr_t)raw;
+    HANDLE any[3];
+    if (!w || wait_ns == 0 || !start_timer(w, wait_ns)) return 0;
+    return WaitForMultipleObjects(handles_of(w, any), any, FALSE, 100) == WAIT_OBJECT_0 ? seen_readable(w) : 0;
+}
+
 /* The same for the thread of a window, which also wakes for its messages. */
 int32_t planck_udp_waiter_wait_window(uint64_t raw, uint64_t wait_ns) {
     waiter_t *w = (waiter_t *)(uintptr_t)raw;
+    HANDLE any[3];
     if (!w || wait_ns == 0 || !start_timer(w, wait_ns)) return 0;
-    HANDLE both[2] = { w->readable, w->timer };
-    DWORD got = MsgWaitForMultipleObjectsEx(2, both, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-    return got == WAIT_OBJECT_0 ? seen_readable(w) : 0;
-}
-
-/* Waits up to wait_ns for a datagram: 1 when there is one. With precise it never
- * sleeps, for the last stretch before a moment that must not be missed. */
-int32_t planck_udp_waiter_wait(uint64_t raw, uint64_t wait_ns, uint32_t precise) {
-    waiter_t *w = (waiter_t *)(uintptr_t)raw;
-    if (!w || wait_ns == 0) return 0;
-    DWORD got = WAIT_TIMEOUT;
-    if (precise) {
-        uint64_t end = qpc_ns() + wait_ns;
-        while (got != WAIT_OBJECT_0 && qpc_ns() < end) {
-            uint64_t look = qpc_ns() + 20000u;
-            got = WaitForSingleObject(w->readable, 0);
-            while (got != WAIT_OBJECT_0 && qpc_ns() < look && qpc_ns() < end) YieldProcessor();
-        }
-    } else {
-        HANDLE both[2] = { w->readable, w->timer };
-        if (!start_timer(w, wait_ns)) return 0;
-        got = WaitForMultipleObjects(2, both, FALSE, 100);
-    }
+    DWORD got = MsgWaitForMultipleObjectsEx(handles_of(w, any), any, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     return got == WAIT_OBJECT_0 ? seen_readable(w) : 0;
 }
 
@@ -172,8 +162,9 @@ int32_t planck_udp_send_train(
 
 int32_t planck_udp_trains_off(void) { return 0; }
 uint64_t planck_udp_waiter_open(uint64_t fd) { (void)fd; return 0; }
-int32_t planck_udp_waiter_wait(uint64_t w, uint64_t wait_ns, uint32_t precise) {
-    (void)w; (void)wait_ns; (void)precise;
+void planck_udp_waiter_wake_by(uint64_t w, uint64_t wake) { (void)w; (void)wake; }
+int32_t planck_udp_waiter_wait(uint64_t w, uint64_t wait_ns) {
+    (void)w; (void)wait_ns;
     return 0;
 }
 int32_t planck_udp_waiter_wait_window(uint64_t w, uint64_t wait_ns) {
