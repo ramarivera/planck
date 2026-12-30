@@ -52,45 +52,58 @@ static struct xdg_activation_v1 *activation_of(LinuxShell *s) {
     return found;
 }
 
-typedef struct { bool done; char text[256]; } ActivationToken;
-static void activation_token_done(void *data, struct xdg_activation_token_v1 *obj, const char *text) {
-    (void)obj;
-    ActivationToken *t = data;
-    t->done = strlen(text) < sizeof t->text;
-    if (t->done) strcpy(t->text, text);
+// The one request under way. The compositor answers when it likes, and this thread carries the
+// stream, so nothing waits for it. The launcher's own events bring the answer.
+static struct {
+    struct xdg_activation_token_v1 *token;
+    uint64_t from, to, asked_ns;
+} raising;
+
+static void raise_answered(void *data, struct xdg_activation_token_v1 *token, const char *text) {
+    (void)data;
+    if (token != raising.token) return;
+    xdg_activation_token_v1_destroy(token);
+    raising.token = NULL;
+    // By now the user may be doing something else.
+    if (mono_ns() - raising.asked_ns > 2000000000uLL) return;
+    BORROW_SHELL(s, raising.to);
+    if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND || !s->wl_surf) return;
+    struct xdg_activation_v1 *mgr = activation_of(s);
+    if (!mgr) return;
+    if (s->wl_surf) xdg_activation_v1_activate(mgr, text, s->wl_surf);
+    xdg_activation_v1_destroy(mgr);
+    wl_display_flush(s->wl_dpy);
 }
 
 // The window the user acted in vouches for the other. Each has its own connection, and the
 // token is made to be passed between them. The compositor may still only mark the window.
-static bool raise_wayland(LinuxShell *s, LinuxShell *from) {
-    static const struct xdg_activation_token_v1_listener listener = { activation_token_done };
-    ActivationToken token = { 0 };
+static bool raise_wayland(LinuxShell *from, uint64_t from_host, uint64_t host) {
+    static const struct xdg_activation_token_v1_listener listener = { raise_answered };
+    // One left by a window that is gone went with its connection.
+    if (raising.token && raising.from == from_host) xdg_activation_token_v1_destroy(raising.token);
+    raising.token = NULL;
     struct xdg_activation_v1 *mgr = activation_of(from);
     if (!mgr) return false;
-    struct xdg_activation_token_v1 *ask = xdg_activation_v1_get_activation_token(mgr);
-    if (ask) {
-        xdg_activation_token_v1_add_listener(ask, &listener, &token);
-        WlClipState *input = wl_clip_find(from);
-        if (input && input->has_serial && from->wl_seat) xdg_activation_token_v1_set_serial(ask, input->last_serial, from->wl_seat);
-        if (from->wl_surf) xdg_activation_token_v1_set_surface(ask, from->wl_surf);
-        xdg_activation_token_v1_commit(ask);
-        if (wl_display_roundtrip(from->wl_dpy) < 0) token.done = false;
-        xdg_activation_token_v1_destroy(ask);
-    }
+    struct xdg_activation_token_v1 *token = xdg_activation_v1_get_activation_token(mgr);
     xdg_activation_v1_destroy(mgr);
-    wl_display_flush(from->wl_dpy);
-    if (!token.done || !(mgr = activation_of(s))) return false;
-    bool asked = s->wl_surf != NULL;
-    if (asked) xdg_activation_v1_activate(mgr, token.text, s->wl_surf);
-    xdg_activation_v1_destroy(mgr);
-    return wl_display_flush(s->wl_dpy) >= 0 && asked;
+    if (!token) return false;
+    raising.token = token;
+    raising.from = from_host;
+    raising.to = host;
+    raising.asked_ns = mono_ns();
+    xdg_activation_token_v1_add_listener(token, &listener, NULL);
+    WlClipState *input = wl_clip_find(from);
+    if (input && input->has_serial && from->wl_seat) xdg_activation_token_v1_set_serial(token, input->last_serial, from->wl_seat);
+    if (from->wl_surf) xdg_activation_token_v1_set_surface(token, from->wl_surf);
+    xdg_activation_token_v1_commit(token);
+    return wl_display_flush(from->wl_dpy) >= 0;
 }
 
 int32_t planck_gui_window_raise(uint64_t host, uint64_t from_host) {
     BORROW_SHELL(s, host);
     BORROW_SHELL(from, from_host);
     if (!s || !from || s->dead || from->dead || s->kind != from->kind) return 0;
-    if (s->kind == UI_SURFACE_WAYLAND) return raise_wayland(s, from);
+    if (s->kind == UI_SURFACE_WAYLAND) return raise_wayland(from, from_host, host);
     if (s->kind != UI_SURFACE_XCB || !s->xcb) return 0;
     // Source 2 is a direct request of the user's, such as a taskbar's. A window manager keeps
     // focus from windows that come forward by themselves.

@@ -81,7 +81,8 @@ static void test_x(void) {
 // The server's side. Its thread is idle whenever the test reads these.
 static struct wl_resource *asked_for, *vouched;
 static uint32_t serial;
-static bool silent;
+static bool late;
+static struct wl_resource *held;
 static char passed[64];
 
 static void drop_resource(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
@@ -97,7 +98,8 @@ static void token_surface(struct wl_client *c, struct wl_resource *r, struct wl_
 }
 static void token_commit(struct wl_client *c, struct wl_resource *r) {
     (void)c;
-    if (!silent) xdg_activation_token_v1_send_done(r, "from-the-launcher");
+    if (late) held = r;
+    else xdg_activation_token_v1_send_done(r, "from-the-launcher");
 }
 static const struct xdg_activation_token_v1_interface token_calls = {
     .set_serial = token_serial, .set_app_id = token_app, .set_surface = token_surface,
@@ -142,10 +144,22 @@ static void *serve(void *server) { wl_display_run(server); return NULL; }
 
 static void settle(void) { assert(wl_display_roundtrip(stream.wl_dpy) >= 0 && wl_display_roundtrip(launcher.wl_dpy) >= 0); }
 
-static int stop_server(int fd, uint32_t mask, void *server) {
-    (void)fd; (void)mask;
-    wl_display_terminate(server);
+// Runs on the server's thread: 't' answers the token held back, anything else ends it.
+static int told(int fd, uint32_t mask, void *server) {
+    (void)mask;
+    char what;
+    assert(read(fd, &what, 1) == 1);
+    if (what == 't') xdg_activation_token_v1_send_done(held, "late");
+    else wl_display_terminate(server);
     return 0;
+}
+
+static bool activated(void) {
+    for (int i = 0; i < 200 && !asked_for; i++) {
+        settle();
+        nanosleep(&(struct timespec){ 0, 5000000 }, NULL);
+    }
+    return asked_for;
 }
 
 static void test_wayland(bool offers) {
@@ -157,7 +171,7 @@ static void test_wayland(bool offers) {
     int a[2], b[2], stop[2];
     open_wl(&stream, server, a);
     open_wl(&launcher, server, b);
-    assert(!pipe(stop) && wl_event_loop_add_fd(wl_display_get_event_loop(server), stop[0], WL_EVENT_READABLE, stop_server, server));
+    assert(!pipe(stop) && wl_event_loop_add_fd(wl_display_get_event_loop(server), stop[0], WL_EVENT_READABLE, told, server));
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, serve, server));
     settle();
@@ -167,18 +181,29 @@ static void test_wayland(bool offers) {
 
     assert(planck_gui_window_place(stream_host, launcher_host) == 0);
     assert(planck_gui_window_raise(stream_host, launcher_host) == offers);
-    settle();
     if (offers) {
         // The click in the launcher vouches for the stream's window.
-        assert(serial == 73 && vouched && !strcmp(passed, "from-the-launcher"));
-        assert(asked_for && wl_resource_get_client(asked_for) != wl_resource_get_client(vouched));
-        // A compositor that gives no token is no reason to wait.
+        assert(activated() && serial == 73 && vouched && !strcmp(passed, "from-the-launcher"));
+        assert(wl_resource_get_client(asked_for) != wl_resource_get_client(vouched) && !raising.token);
+        // The compositor can take its time, and a second request replaces the first.
+        late = true;
         asked_for = NULL;
-        silent = true;
-        assert(planck_gui_window_raise(stream_host, launcher_host) == 0);
+        assert(planck_gui_window_raise(stream_host, launcher_host) == 1);
+        settle();
+        assert(planck_gui_window_raise(stream_host, launcher_host) == 1);
+        settle();
+        assert(!asked_for && raising.token);
+        assert(write(stop[1], "t", 1) == 1 && activated() && !strcmp(passed, "late"));
+        // Too late, and the user is elsewhere.
+        asked_for = NULL;
+        assert(planck_gui_window_raise(stream_host, launcher_host) == 1);
+        settle();
+        raising.asked_ns -= 3000000000uLL;
+        assert(write(stop[1], "t", 1) == 1);
+        while (raising.token) settle();
         settle();
         assert(!asked_for);
-        silent = false;
+        late = false;
     }
 
     // A frame on its way holds the next one up, unless it was given up on.
@@ -193,7 +218,7 @@ static void test_wayland(bool offers) {
     launcher.frame_skipped = false;
 
     wl_clip_release(&launcher);
-    assert(write(stop[1], "", 1) == 1 && !pthread_join(thread, NULL));
+    assert(write(stop[1], "q", 1) == 1 && !pthread_join(thread, NULL));
     wl_display_disconnect(stream.wl_dpy);
     wl_display_disconnect(launcher.wl_dpy);
     wl_display_destroy_clients(server);
