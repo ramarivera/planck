@@ -55,3 +55,60 @@ test "live loopback a lost ping is left out of the round trips" {
         for r in rtts { assert r > 0i64 }
     }
 }
+
+test "live loopback pings that waited for a busy host don't count as the network's time" {
+    provide {
+        planck.quic_mtls.Native, planck.transport_core.Native,
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("ping-host")?
+        let client_id = planck.quic_mtls.Identity.generate("ping-client")?
+        let host_fp = host_id.fingerprint()
+        let client_fp = client_id.fingerprint()
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+        let ran: Result<Vec<i64>, Error> = scope {
+            let host = fork {
+                let port_tx = port_ch.sink()
+                defer port_tx.release()
+                let served: Result<bool, Error> = try {
+                    let srv = listen(std.sys.SocketAddr.localhost(0u16), ServerConfig {
+                        identity: host_id.clone(), name: "ping-host", trusted_fingerprints: [client_fp],
+                        handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+                    })?
+                    defer srv.close()
+                    let _ = port_tx.send(srv.local_addr().port().to_u64())
+                    let sess = srv.accept(8_000u64)?
+                    defer sess.close(.Normal, "host done")
+                    // As while it opens an encoder.
+                    std.sys.Clock.sleep(std.time.millis(400i64))
+                    let noop = NoopHandler {}
+                    sess.catch_up(mut noop)?
+                    let until = planck.transport_core.mono_ns() + 5_000_000_000u64
+                    while !sess.is_closed() && planck.transport_core.mono_ns() < until {
+                        let _ = sess.poll_media(mut noop)?
+                        sess.wait_media_readable(1u64)
+                    }
+                    true
+                }
+                let _ = served
+            }
+            let got: Result<Vec<i64>, Error> = try {
+                let port = (try port_ch.recv()).ok() ?? 0u64
+                let sess = dial(std.sys.SocketAddr.localhost(port.to_u16()), ClientConfig {
+                    identity: client_id.clone(), name: "ping-client", host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                    handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+                })?
+                defer sess.close(.Normal, "client done")
+                sess.pings(40u64, 20u64, 1_500u64)?
+            }
+            host.join_ok()
+            move got
+        }
+        let rtts = ran?
+        // The first gets no answer. It would have said 400 ms.
+        assert rtts.len() >= 20u64 && rtts.len() < 40u64
+        for r in rtts { assert r > 0i64 && r < 150_000_000i64 }
+    }
+}
