@@ -97,12 +97,23 @@ static void paint(uint32_t colour) {
     for (size_t j = 0; j < 320 * 192; ++j) pixels[j] = colour;
     ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)src, 1, NULL, pixels, 320 * 4, 0);
 }
+/* Stands in for a decoder's sample: while it is held, the decoder leaves the slice alone. */
+static LONG holders = 1;
+static HRESULT WINAPI sample_query(IUnknown *u, REFIID iid, void **out) { (void)u; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI sample_hold(IUnknown *u) { (void)u; return (ULONG)InterlockedIncrement(&holders); }
+static ULONG WINAPI sample_release(IUnknown *u) { (void)u; return (ULONG)InterlockedDecrement(&holders); }
+static IUnknownVtbl sample_methods = {sample_query, sample_hold, sample_release};
+static IUnknown sample = {&sample_methods};
+static void show_sample(void) {
+    paint(0xffff0000);
+    rc = planck_winio_player_present_slice(p, (uintptr_t)src, 1, (uintptr_t)&sample, 320, 180, 0, 0, NULL, NULL, 0);
+}
 static void show_tracked(void) {
     paint(0xffff0000);
-    rc = planck_winio_player_present_tracked(p, (uintptr_t)src, 1, 320, 180, 0, 0, 71, NULL, NULL, 0);
+    rc = planck_winio_player_present_tracked(p, (uintptr_t)src, 1, 0, 320, 180, 0, 0, 71, NULL, NULL, 0);
     paint(0xff0000ff);
 }
-static void show(void) { rc = planck_winio_player_present_slice(p, (uintptr_t)src, 1, 320, 180, 0, 0, NULL, NULL, 0); }
+static void show(void) { rc = planck_winio_player_present_slice(p, (uintptr_t)src, 1, 0, 320, 180, 0, 0, NULL, NULL, 0); }
 static void follow(void) { rc = planck_winio_player_resize(p, 0, 0, NULL, NULL, 0); }
 /* The real thing: a composition layer on another thread's window. */
 static void open_and_close(void) {
@@ -188,18 +199,35 @@ int main(void) {
     on_player_thread(show);
     assert(!rc && presents == 4 && resizes == 2);
     check_picture(300, 300, 150, 30, 0);
+    /* A picture in a decoder's sample is held rather than copied, and drawn again from there. */
+    on_player_thread(show_sample);
+    assert(!rc && presents == 5 && holders == 2 && p->picture == src && p->picture_slice == 1);
+    on_player_thread(show_sample);
+    assert(!rc && presents == 6 && holders == 2);
+    set_size(400, 400);
+    on_player_thread(follow);
+    assert(!rc && presents == 7 && resizes == 3 && holders == 2);
+    check_picture(400, 400, 200, 30, 2);
+    /* The next one without a sample gives it back. */
+    paint(0xff0000ff);
+    on_player_thread(show);
+    assert(!rc && presents == 8 && holders == 1 && p->picture != src && !p->picture_slice);
+    set_size(300, 300);
+    on_player_thread(follow);
+    assert(!rc && presents == 9 && resizes == 4);
+    check_picture(300, 300, 150, 30, 0);
     ID3D11Texture2D_Release(src);
     fail_resize = TRUE;
     set_size(640, 180);
     on_player_thread(follow);
-    assert(rc && p->dirty && presents == 4 && p->width == 300 && p->height == 300);
+    assert(rc && p->dirty && presents == 9 && p->width == 300 && p->height == 300);
     fail_resize = FALSE;
     on_player_thread(follow);
     check_picture(640, 180, 80, 90, 0);
-    assert(!rc && presents == 5 && resizes == 4 && !p->feedback.len);
+    assert(!rc && presents == 10 && resizes == 6 && !p->feedback.len);
     assert(DestroyWindow(window));
     on_player_thread(follow);
-    assert(rc == PLANCK_WIN_ERR_INVALID && presents == 5);
+    assert(rc == PLANCK_WIN_ERR_INVALID && presents == 10);
     step = NULL;
     SetEvent(go);
     assert(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
