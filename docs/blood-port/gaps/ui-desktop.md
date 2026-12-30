@@ -270,7 +270,7 @@ Run after `blood pkg lock && blood pkg fetch`.
 | Linux: `blood test --engine vm blood/pkg/ui_app/` | **Partly refused** (`host effects require native execution`) | Tests that draw a scene need native code. Use the script below |
 | Linux: `scripts/build-blood-gui-linux.sh --test` | **PASS** | Session, GUI, UI and power tests with the locked toolkit |
 | macOS on Apple silicon: `blood test --release blood/pkg/ui_app/ blood/cmd/planck_gui/` | **PASS** at 37834cd3, 389 of 389 | A commit of #160, without a window. Nothing newer has run there |
-| Windows 11: the same tests with `blood.exe` | **PASS** at #163, 392 of 392 | Without a window |
+| Windows 11: the same tests with `blood.exe` | **PASS** at #166 (bcf62aca), with the other packages 907 of 907 | Without a window |
 
 ### Native Desktop Binary Isolation (`blood/cmd/planck_gui/`)
 
