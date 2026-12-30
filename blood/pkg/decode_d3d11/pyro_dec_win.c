@@ -192,6 +192,12 @@ int32_t planck_d3d11_dec_pyro_open(
     }
     p->dev = (ID3D11Device *)(uintptr_t)device;
     ID3D11Device_AddRef(p->dev);
+    // The kernels are cs_5_0.
+    if (ID3D11Device_GetFeatureLevel(p->dev) < D3D_FEATURE_LEVEL_11_0) {
+        *hr_out = (uint32_t)DXGI_ERROR_UNSUPPORTED;
+        planck_d3d11_dec_pyro_close((uint64_t)(uintptr_t)p);
+        return PYRO_ERR_D3D;
+    }
     HRESULT hr = open_context(p->dev, &p->ctx, &p->cb, &p->done);
     if (SUCCEEDED(hr)) hr = raw_buffer(p->dev, sizes[0], NULL, 0, &p->buf[BUF_COEF], &p->uav[BUF_COEF]);
     if (SUCCEEDED(hr)) hr = raw_buffer(p->dev, (uint32_t)bands_len, bands, bands_len, &p->buf[BUF_BANDS], &p->uav[BUF_BANDS]);
