@@ -134,9 +134,13 @@ static int publish(Dir d, Output h, const char *tmp, const char *dest) {
     return -1;
 }
 
-// Opening it to delete it fails while another program writes it.
+// NTFS alone. Its file numbers count how often each was given, so a new file never has an old
+// one's. Elsewhere a new file can have the number, and Windows gives one that takes a deleted
+// file's name within 15 seconds the old one's creation time too.
 static int identity(HANDLE h, uint64_t *id) {
     BY_HANDLE_FILE_INFORMATION info;
+    WCHAR kind[16];
+    if (!GetVolumeInformationByHandleW(h, NULL, 0, NULL, NULL, NULL, kind, 16) || wcscmp(kind, L"NTFS")) return 0;
     if (!GetFileInformationByHandle(h, &info)) return 0;
     id[0] = info.dwVolumeSerialNumber;
     id[1] = (uint64_t)info.nFileIndexHigh << 32 | info.nFileIndexLow;
@@ -144,6 +148,7 @@ static int identity(HANDLE h, uint64_t *id) {
     return id[2] != 0;
 }
 
+// Opening it to delete it fails while another program writes it.
 static int discard(Dir d, const char *tmp, const uint64_t *made) {
     HANDLE there = relative(d, tmp, FILE_OPEN, FILE_NON_DIRECTORY_FILE, FILE_READ_ATTRIBUTES);
     if (!there) return -1;

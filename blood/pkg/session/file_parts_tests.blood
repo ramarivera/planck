@@ -129,6 +129,63 @@ test "two parts of the same transfer number are written down apart" {
     }
 }
 
+test "two threads that store the same transfer number in two folders each forget their own part" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, FileStorageNative } {
+        let tmp = std.r#test.TempDir.with_prefix("planck-parts-")?
+        defer { let _ = try tmp.close() }
+        let config = std.path.join(tmp.path(), "config")
+        let (here, there) = (std.path.join(tmp.path(), "first"), std.path.join(tmp.path(), "second"))
+        std.sys.Fs.make_dir_all(here)?
+        std.sys.Fs.make_dir_all(there)?
+        let hold_a = std.sync.Shared.new_atomic(1u64)
+        defer std.sync.Shared.release_atomic(move hold_a)
+        let hold_b = std.sync.Shared.new_atomic(1u64)
+        defer std.sync.Shared.release_atomic(move hold_b)
+        let reached_a = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move reached_a)
+        let reached_b = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move reached_b)
+        let (a, seat_a) = FileStore.open(config)
+        let (b, seat_b) = FileStore.open(config)
+        let seats_a = std.sync.Channel.new<FileSeat>(1u64)
+        match seats_a.send(move seat_a) { .Ok(()) => {}, .Err(e) => match move e { .Closed { item } => item.close(), .Full { item } => item.close() } }
+        seats_a.close()
+        let seats_b = std.sync.Channel.new<FileSeat>(1u64)
+        match seats_b.send(move seat_b) { .Ok(()) => {}, .Err(e) => match move e { .Closed { item } => item.close(), .Full { item } => item.close() } }
+        seats_b.close()
+        let (both, first, one, live, second) = scope {
+            let one_thread = fork {
+                provide { HeldDisk(HangsAt.Flush, hold_a, reached_a) } { if move (try seats_a.recv()) is .Ok(s) { store_files(s); s.close() } }
+            }
+            let other_thread = fork {
+                provide { HeldDisk(HangsAt.Flush, hold_b, reached_b) } { if move (try seats_b.recv()) is .Ok(s) { store_files(s); s.close() } }
+            }
+            hand_new(mut a, here, 1u64)
+            hand_new(mut b, there, 1u64)
+            wait_for(reached_a)
+            wait_for(reached_b)
+            let both = records(config)
+            hold_a.with { h => h.store(0u64, .Release) }
+            let first = heard(mut a)
+            // The second still writes its part. Its record is there, and nobody takes the part.
+            let one = records(config)
+            let live = remove_old_parts(config) == 0u64 && (std.sys.Fs.exists(std.path.join(there, part_name(1u64, 0u32))) ?? false)
+            hold_b.with { h => h.store(0u64, .Release) }
+            let second = heard(mut b)
+            a.close()
+            b.close()
+            one_thread.join_ok()
+            other_thread.join_ok()
+            (both, first, one, live, second)
+        }
+        seats_a.close_drain { move s => s.close() }
+        seats_b.close_drain { move s => s.close() }
+        assert both == 2u64 && one == 1u64 && live && first is .Saved && second is .Saved
+        assert records(config) == 0u64
+        assert std.sys.Fs.read_text(std.path.join(here, "notes"))? == "new" && std.sys.Fs.read_text(std.path.join(there, "notes"))? == "new"
+    }
+}
+
 test "no link leads out of the folder, and no record names a file outside it" {
     provide { std.sys.Host, FileStorageNative } {
         let tmp = std.r#test.TempDir.with_prefix("planck-parts-")?
