@@ -196,6 +196,7 @@ pub fn Client.wake_by(mut c: Client, wake: planck.transport_core.Waker) needs { 
 
 /// Waits up to `wait_ms` for a datagram, or for the waker.
 pub fn Client.wait(mut c: Client, wait_ms: u64) needs { planck.transport_core.Native, std.sys.Poll, std.sys.Clock } {
+    if !c.video.ready.is_empty() { return }
     if c.session.is_closed() { std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64())) } else { c.session.wait_media_readable(wait_ms) }
 }
 
@@ -228,7 +229,8 @@ priv fn Client.pump_session(
     if c.session.is_closed() || c.events.peer_closed {
         return false
     }
-    let pump_res = try c.session.pump(mut c.events, timeout_ms)
+    // Nothing to wait for while the decoder has pictures left.
+    let pump_res = try c.session.pump(mut c.events, if c.video.ready.is_empty() { timeout_ms } else { 0u64 })
     if pump_res is .Err(te) {
         if te.is_closed() {
             return false
@@ -236,32 +238,14 @@ priv fn Client.pump_session(
         fail err_from_transport(te)
     }
 
-    if c.events.accept_audio && c.events.audio_packets > 0u64 {
-        c.audio.pump(mut c.events.audio_queue, planck.transport_core.mono_ns(), c.cfg)
-    }
+    c.pump_audio()
     c.apply_stream()?
     c.video.poll_window()
     c.video.window.smooth = c.profile is .Some(p) && p.vsync
     c.video.window.hdr = c.profile is .Some(p) && p.hdr10
     c.video.poll_wayland()
     c.video.poll_metal()
-    if !c.events.pending_frames.is_empty() {
-        let frames = std.mem.replace(mut c.events.pending_frames, [])
-        // Each earlier entry in this batch was still queued at enqueue time.
-        let ahead = 0i64
-        let clock_ready = c.session.clock_ready()
-        let off_ns = c.session.clock_offset_ns()
-        let rtt_ns = c.session.rtt_ns()
-        for qf in move frames {
-            let QueuedVideoFrame { meta, data } = move qf
-            c.video.decode_frame(meta, data.view_of(), ahead, clock_ready, off_ns, rtt_ns)
-            ahead += 1i64
-            c.events.recycle(move data)
-            if c.cfg.target_frames > 0u64 && c.video.frames_decoded >= c.cfg.target_frames {
-                break
-            }
-        }
-    }
+    c.decode_waiting()
     // FEC finalizes frames several IDs later. Process the batch in decode
     // order first, then ignore losses already covered by a newer keyframe.
     c.events.apply_frame_stats(mut c.video)
@@ -269,7 +253,7 @@ priv fn Client.pump_session(
     // Control messages wait for room, which a silent route may never give.
     let silent = c.reconnecting()
     if !silent { c.tell_trace() }
-    let rec_res: Result<(), SessionError> = if silent { .Ok(()) } else { try c.video.flush_recovery(mut c.session, step_now, c.events.waiting_key) }
+    let rec_res: Result<(), SessionError> = if silent || c.cfg.calibrate is .Network { .Ok(()) } else { try c.video.flush_recovery(mut c.session, step_now) }
     if rec_res is .Err(re) {
         if re.kind is .Closed {
             return false
