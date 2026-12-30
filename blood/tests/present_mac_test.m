@@ -11,6 +11,9 @@
     fprintf(stderr, "line %d failed: %s\n", __LINE__, #x); exit(1); \
 } } while (0)
 
+// Longer than between two pictures of a stream, which draws the window's new size by itself.
+#define PAUSE usleep(30000)
+
 @interface TestDrawable : NSObject <CAMetalDrawable>
 @property(nonatomic, strong) id<MTLTexture> texture;
 @property(nonatomic, strong) CAMetalLayer *layer;
@@ -52,6 +55,7 @@
 @implementation TestScreen
 - (NSRect)frame { return NSMakeRect(0, 0, 800, 500); }
 - (CGFloat)backingScaleFactor { return 2; }
+- (NSTimeInterval)minimumRefreshInterval { return 1.0 / 120; }
 @end
 
 @interface TestWindow : NSWindow
@@ -172,6 +176,94 @@ static size_t events(planck_darwin_present_event_t *out) {
     return n;
 }
 
+static void elsewhere(dispatch_block_t work) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ work(); dispatch_semaphore_signal(done); });
+    CHECK(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5000000000)) == 0);
+}
+
+// A stream opens, draws and closes on a thread of its own, and never waits for the window's.
+static void test_two_threads(void) {
+    @autoreleasepool {
+        TestWindow *win = [[TestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 180)
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
+        win.releasedWhenClosed = NO;
+        NSView *ui = [[NSView alloc] initWithFrame:win.contentView.bounds];
+        ui.layer = [CAMetalLayer layer];
+        ui.wantsLayer = YES;
+        [win.contentView addSubview:ui];
+        uint64_t handle = (uint64_t)(uintptr_t)(__bridge void *)win;
+        IOSurfaceRef red = nv12(320, 180, 63, 102, 240);
+        uint32_t w = 0, h = 0;
+        // The window's thread is held here, as at a corner: nothing is in the window yet, and a picture is turned away at once.
+        elsewhere(^{
+            int32_t code = 0;
+            ctx = planck_darwin_present_open(handle, 1, 0, 0, &code, why, sizeof(why));
+            CHECK(ctx && show(red, 1) == PLANCK_DARWIN_ERR_BUSY && planck_darwin_present_follow(ctx) == 0);
+        });
+        CHECK(win.contentView.subviews.count == 1 && planck_darwin_window_set_direct(handle, 1) == PLANCK_DARWIN_ERR_CLOSED);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, .05, false);
+        CHECK(win.contentView.subviews.count == 2 && planck_darwin_window_direct_size(handle, &w, &h) == 0);
+
+        PlanckPresentCtx *c = (__bridge PlanckPresentCtx *)ctx;
+        layer = [TestLayer layer];
+        layer.device = c.device;
+        layer.pixelFormat = c.layer.pixelFormat;
+        layer.drawableSize = c.layer.drawableSize;
+        layer.made = [NSMutableArray array];
+        c.layer = layer;
+        elsewhere(^{ CHECK(show(red, 2) == PLANCK_DARWIN_OK); });
+        land(1);
+        // The window changes, and its thread alone hears of it. The held picture is drawn anew at once.
+        PAUSE;
+        [win setContentSize:NSMakeSize(400, 200)];
+        CHECK(layer.drawableSize.width == 400);
+        TestDrawable *t = land(2);
+        CHECK(t.texture.width == 400 && is(t, 200, 100, 255, 0, 0));
+        elsewhere(^{ CHECK(planck_darwin_present_follow(ctx) == 0 && show(red, 3) == PLANCK_DARWIN_OK); });
+        land(3);
+
+        // Direct mode is the window's to begin. The stream hears of it, and can ask to end it.
+        const uint8_t ink[4] = {0, 0, 0, 255};
+        const planck_darwin_overlay_rect_t box = {.x = 20, .y = 10, .w = 40, .h = 40, .r = 1, .g = 1, .b = 1, .a = 1};
+        CHECK(planck_darwin_window_set_direct(handle, 1) == PLANCK_DARWIN_OK && ui.layer.hidden);
+        land(4);
+        CHECK(planck_darwin_window_direct_size(handle, &w, &h) == 1 && w == (uint32_t)layer.drawableSize.width);
+        CHECK(planck_darwin_window_set_rest(handle, ink, 4, 1, 1, &box, 1) == PLANCK_DARWIN_OK);
+        elsewhere(^{
+            uint32_t sw, sh, direct = 0, hdr;
+            int64_t refresh = 0;
+            CHECK(planck_darwin_present_info(ctx, &sw, &sh, &refresh, &direct, &hdr) == PLANCK_DARWIN_OK && direct && refresh > 0);
+            CHECK(show(red, 5) == PLANCK_DARWIN_OK);
+            CHECK(planck_darwin_present_set_direct(ctx, 0, NULL, 0) == PLANCK_DARWIN_OK);
+        });
+        CHECK(is(land(5), 30, 20, 255, 255, 255) && ui.layer.hidden);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, .05, false);
+        CHECK(!ui.layer.hidden && planck_darwin_window_direct_size(handle, &w, &h) == 0);
+        t = land(6);
+        CHECK(t.texture.width == 400 && is(t, 30, 20, 255, 0, 0) && is(t, 10, 20, 0, 0, 0));
+
+        // Closed while direct, and another stream opens before the window's thread comes round.
+        CHECK(planck_darwin_window_set_direct(handle, 1) == PLANCK_DARWIN_OK);
+        land(7);
+        c = nil;
+        __block void *next = NULL;
+        elsewhere(^{
+            int32_t code = 0;
+            planck_darwin_present_close(ctx);
+            next = planck_darwin_present_open(handle, 1, 0, 0, &code, why, sizeof(why));
+        });
+        CHECK(next && ui.layer.hidden);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, .05, false);
+        CHECK(!ui.layer.hidden && win.contentView.subviews.count == 2);
+        CHECK(planck_darwin_window_set_direct(handle, 1) == PLANCK_DARWIN_OK && ui.layer.hidden);
+        planck_darwin_present_close(next);
+        CHECK(!ui.layer.hidden && win.contentView.subviews.count == 1);
+        ctx = NULL;
+        CFRelease(red);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         // Only the test of a display that holds them all is about how long this takes.
@@ -230,8 +322,9 @@ int main(void) {
 
         // The window grows while no picture comes: the held one is drawn anew and reports nothing.
         CHECK(planck_darwin_present_follow(ctx) == 0);
+        PAUSE;
         [win setContentSize:NSMakeSize(400, 200)];
-        CHECK(planck_darwin_present_follow(ctx) == 1);
+        CHECK(atomic_load(&c->flying) == 1 && planck_darwin_present_follow(ctx) == 0);
         t = land(4);
         CHECK(t.texture.width == 400 && t.texture.height == 200 && is(t, 151, 100, 255, 0, 0) && is(t, 148, 100, 0, 0, 0));
         CHECK(events(ev) == 0 && planck_darwin_present_follow(ctx) == 0);
@@ -239,14 +332,28 @@ int main(void) {
         // Both drawables out while it changes again: the held picture waits its turn, and is not forgotten.
         CHECK(show(red, 0) == PLANCK_DARWIN_OK && show(red, 0) == PLANCK_DARWIN_OK);
         [win setContentSize:NSMakeSize(320, 180)];
+        PAUSE;
         CHECK(planck_darwin_present_follow(ctx) == 0 && planck_darwin_present_follow(ctx) == 0);
         for (NSUInteger i = layer.made.count - 2; i < layer.made.count; i++) layer.made[i].seen(layer.made[i]);
         CHECK(planck_darwin_present_follow(ctx) == 1);
         t = land(4.5);
         CHECK(t.texture.width == 320 && is(t, 0, 0, 255, 0, 0) && planck_darwin_present_follow(ctx) == 0);
+        PAUSE;
         [win setContentSize:NSMakeSize(400, 200)];
-        CHECK(planck_darwin_present_follow(ctx) == 1);
+        CHECK(atomic_load(&c->flying) == 1 && planck_darwin_present_follow(ctx) == 0);
         land(4.6);
+
+        // While pictures come, the next one takes the new size, and the held one is not drawn between them.
+        CHECK(show(red, 0) == PLANCK_DARWIN_OK);
+        land(4.7);
+        [win setContentSize:NSMakeSize(320, 180)];
+        CHECK(planck_darwin_present_follow(ctx) == 0 && atomic_load(&c->flying) == 0);
+        CHECK(show(red, 0) == PLANCK_DARWIN_OK && land(4.8).texture.width == 320);
+        PAUSE;
+        CHECK(planck_darwin_present_follow(ctx) == 0);
+        PAUSE;
+        [win setContentSize:NSMakeSize(400, 200)];
+        land(4.9);
 
         // Another decoder's picture is a texture of this device.
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:2 height:1 mipmapped:NO];
@@ -277,11 +384,13 @@ int main(void) {
         CHECK(is(t, 50, 40, 255, 255, 255) && is(t, 33, 23, 0, 255, 0) && is(t, 20, 10, 0, 0, 0) && is(t, 100, 100, 0, 0, 255));
         // The display changes its resolution: a direct picture takes the new one at once.
         CHECK(planck_darwin_present_follow(ctx) == 0);
+        PAUSE;
         win.other = [TestScreen new];
         CHECK(planck_darwin_present_follow(ctx) == 1);
         t = land(6.5);
         CHECK(t.texture.width == 1600 && t.texture.height == 1000 && is(t, 50, 40, 255, 255, 255) && is(t, 800, 500, 0, 0, 255));
         CHECK(planck_darwin_present_follow(ctx) == 0);
+        PAUSE;
         win.other = nil;
         CHECK(planck_darwin_present_follow(ctx) == 1);
         land(6.6);
@@ -316,8 +425,9 @@ int main(void) {
         dispatch_semaphore_signal(held);
         usleep(100000);
         CHECK(layer.made.count == made + 1);
+        PAUSE;
         [win setContentSize:NSMakeSize(320, 180)];
-        CHECK(planck_darwin_present_follow(ctx) == 1 && layer.made.count == made + 2);
+        CHECK(planck_darwin_present_follow(ctx) == 0 && layer.made.count == made + 2);
         t = land(7.8);
         CHECK(t.texture.width == 320 && is(t, 160, 90, 255, 0, 0));
         // One that comes in time is used, without asking again.
@@ -342,6 +452,7 @@ int main(void) {
         CHECK(win.contentView.subviews.count == 3 && !back.layer.hidden && !ui.layer.hidden && gone.layer.hidden);
     }
     test_hdr10();
+    test_two_threads();
     printf("ok\n");
     return 0;
 }
