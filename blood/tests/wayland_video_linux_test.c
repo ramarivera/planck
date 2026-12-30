@@ -18,7 +18,7 @@ static const uint64_t TILED = 0x0200000018601b04;
 static struct wl_display *server;
 static struct wl_client *peer;
 static atomic_bool stop, refuse;
-static bool colours_offered = true, dmabuf_offered = true;
+static bool colours_offered = true, dmabuf_offered = true, shm_yuv = true;
 
 // What the compositor saw. Read only between fences.
 static struct {
@@ -27,6 +27,7 @@ static struct {
     uint32_t fourcc;
     struct wl_resource *front, *view, *sub, *attached, *shown, *feedback[8];
     int feedbacks;
+    struct { int32_t bytes, offset, width, height, stride; uint32_t format; } memory;
 } seen;
 
 static void gone(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
@@ -91,13 +92,18 @@ static void buffer_gone(struct wl_resource *r) {
     if (seen.attached == r) seen.attached = NULL;
 }
 static void pool_buffer(struct wl_client *c, struct wl_resource *r, uint32_t id, int32_t o, int32_t w, int32_t h, int32_t s, uint32_t f) {
-    (void)r; (void)o; (void)w; (void)h; (void)s; (void)f;
-    wl_resource_set_implementation(wl_resource_create(c, &wl_buffer_interface, 1, id), &buffer_impl, NULL, NULL);
+    (void)r;
+    if (w > 1) { // not the backdrop
+        seen.memory.offset = o; seen.memory.width = w; seen.memory.height = h; seen.memory.stride = s; seen.memory.format = f;
+        seen.buffers++;
+    }
+    wl_resource_set_implementation(wl_resource_create(c, &wl_buffer_interface, 1, id), &buffer_impl, NULL, w > 1 ? buffer_gone : NULL);
 }
 static void pool_resize(struct wl_client *c, struct wl_resource *r, int32_t n) { (void)c; (void)r; (void)n; }
 static const struct wl_shm_pool_interface pool_impl = {.create_buffer = pool_buffer, .destroy = gone, .resize = pool_resize};
 static void shm_pool(struct wl_client *c, struct wl_resource *r, uint32_t id, int32_t fd, int32_t n) {
-    (void)r; (void)n;
+    (void)r;
+    seen.memory.bytes = n;
     close(fd);
     wl_resource_set_implementation(wl_resource_create(c, &wl_shm_pool_interface, 1, id), &pool_impl, NULL, NULL);
 }
@@ -176,6 +182,10 @@ static void bind_global(struct wl_client *c, void *data, uint32_t version, uint3
         : (const void *)colours_impl;
     wl_resource_set_implementation(r, impl, NULL, NULL);
     if (i == &wv_presentation) wl_resource_post_event(r, 0, (uint32_t)CLOCK_MONOTONIC);
+    if (i == &wl_shm_interface) {
+        wl_shm_send_format(r, WL_SHM_FORMAT_XRGB8888);
+        if (shm_yuv) wl_shm_send_format(r, NV12);
+    }
     if (i == &wv_dmabuf) {
         wl_resource_post_event(r, 1, (uint32_t)NV12, (uint32_t)(TILED >> 32), (uint32_t)TILED);
         wl_resource_post_event(r, 1, (uint32_t)XRGB, (uint32_t)(TILED >> 32), (uint32_t)TILED);
@@ -335,6 +345,48 @@ static void test_pictures(void) {
     end(&f);
 }
 
+// A decoder that leaves its pictures in memory shares that memory.
+static void test_memory(void) {
+    Fixture f;
+    uint8_t why[128] = {0};
+    dmabuf_offered = false; // which this needs nothing of
+    start(&f);
+    uint64_t v = planck_wayvideo_open((uint64_t)(uintptr_t)&f.window, why, sizeof why);
+    assert(v && planck_wayvideo_takes(v, NV12, IN_MEMORY) && planck_wayvideo_takes(v, XRGB, IN_MEMORY));
+    assert(!planck_wayvideo_takes(v, FOURCC_P010, IN_MEMORY) && !planck_wayvideo_takes(v, NV12, TILED) && !planck_wayvideo_takes(v, XRGB, TILED));
+    int fd = memfd_create("test", MFD_CLOEXEC);
+    assert(ftruncate(fd, 2048 * 270) == 0);
+    const int32_t fds[4] = {fd, fd, -1, -1};
+    uint32_t offsets[4] = {0, 2048 * 180}, pitches[4] = {2048, 2048};
+    assert(planck_wayvideo_present(v, NV12, IN_MEMORY, 320, 180, 2, fds, 4, offsets, 4, pitches, 4, 5, 0) == 0);
+    fence(&f);
+    assert(seen.buffers == 1 && seen.memory.bytes == 2048 * 270 && seen.memory.format == NV12 && seen.memory.stride == 2048);
+    assert(seen.memory.width == 320 && seen.memory.height == 180 && seen.coefficients == 1 && seen.commits == 1);
+    // The next picture in the same memory needs no new buffer.
+    assert(planck_wayvideo_present(v, NV12, IN_MEMORY, 320, 180, 2, fds, 4, offsets, 4, pitches, 4, 5, 0) == 0);
+    fence(&f);
+    assert(seen.buffers == 1 && seen.commits == 2);
+    // RGB has a name of its own in wl_shm.
+    assert(planck_wayvideo_present(v, XRGB, IN_MEMORY, 320, 180, 1, fds, 4, offsets, 4, pitches, 4, 6, 0) == 0);
+    fence(&f);
+    assert(seen.memory.format == WL_SHM_FORMAT_XRGB8888 && seen.memory.bytes == 2048 * 180);
+    // Chroma anywhere else is nothing wl_shm can say.
+    offsets[1] += 2048;
+    assert(planck_wayvideo_present(v, NV12, IN_MEMORY, 320, 180, 2, fds, 4, offsets, 4, pitches, 4, 7, 0) == 1);
+    close(fd);
+    planck_wayvideo_close(v);
+    fence(&f);
+    assert(seen.buffers == seen.buffers_gone);
+    end(&f);
+    shm_yuv = false;
+    start(&f);
+    v = planck_wayvideo_open((uint64_t)(uintptr_t)&f.window, why, sizeof why);
+    assert(v && !planck_wayvideo_takes(v, NV12, IN_MEMORY) && planck_wayvideo_takes(v, XRGB, IN_MEMORY));
+    planck_wayvideo_close(v);
+    end(&f);
+    shm_yuv = dmabuf_offered = true;
+}
+
 static void test_fallbacks(void) {
     Fixture f;
     uint8_t why[128] = {0};
@@ -343,18 +395,15 @@ static void test_fallbacks(void) {
     colours_offered = false;
     start(&f);
     uint64_t v = planck_wayvideo_open((uint64_t)(uintptr_t)&f.window, why, sizeof why);
-    assert(v && !planck_wayvideo_takes(v, NV12, TILED) && planck_wayvideo_takes(v, XRGB, TILED));
+    assert(v && !planck_wayvideo_takes(v, NV12, TILED) && planck_wayvideo_takes(v, XRGB, TILED) && !planck_wayvideo_takes(v, NV12, IN_MEMORY));
     planck_wayvideo_close(v);
-    end(&f);
-    dmabuf_offered = false;
-    start(&f);
-    assert(!planck_wayvideo_open((uint64_t)(uintptr_t)&f.window, why, sizeof why) && strstr((char *)why, "linux-dmabuf"));
     end(&f);
 }
 
 int main(void) {
     alarm(20);
     test_pictures();
+    test_memory();
     test_fallbacks();
     puts("ok: wayland video");
     return 0;
