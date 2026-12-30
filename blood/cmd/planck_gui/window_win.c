@@ -39,7 +39,7 @@ int32_t planck_gui_window_wake(uint64_t host) {
     return w && PostMessageW(w, WM_NULL, 0, 0);
 }
 
-int32_t planck_gui_window_unshown(uint64_t host) {
-    (void)host;
-    return 0;
-}
+extern int32_t planck_gui_soft_drawing(uint64_t host);
+
+// A graphics card is done with the launcher's last frame before the next is due.
+int32_t planck_gui_window_unshown(uint64_t host) { return planck_gui_soft_drawing(host); }
