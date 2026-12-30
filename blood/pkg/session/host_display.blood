@@ -119,7 +119,7 @@ priv fn check_display_profile(
     }
 }
 
-priv fn stream_host(
+fn stream_host(
     cfg: HostConfig, caps: planck.defaults.HostCapabilities, current: planck.defaults.ResolvedProfile,
 ) -> planck.defaults.HostCapabilities {
     let host = caps.clone()
@@ -130,7 +130,7 @@ priv fn stream_host(
     host
 }
 
-priv fn stream_offer(
+fn stream_offer(
     sess: planck.transport.Session, current: planck.defaults.ResolvedProfile,
     client_display: Option<planck.defaults.ClientDisplay>,
 ) -> ClientCapsEnvelope fails { SessionError } {
@@ -194,56 +194,57 @@ priv fn display_reply(active: Option<planck.defaults.ResolvedProfile>, why: str)
 
 priv fn decline_display(
     mut sess: planck.transport.Session, active: Option<planck.defaults.ResolvedProfile>, why: str,
-) -> bool needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SessionError } {
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SessionError } {
     sess.send_control(display_reply(active, why)) catch { e => fail err_from_transport(e) }
-    false
 }
 
-priv fn switch_host_display(
+/// The plan for another display, or a refusal that is on its way to the client.
+priv fn plan_switch(
     cfg: HostConfig, caps: planck.defaults.HostCapabilities, id: str,
-    client_display: Option<planck.defaults.ClientDisplay>,
-    mut active: Option<planck.defaults.ResolvedProfile>, mut video: HostVideoPipeline,
-    mut sess: planck.transport.Session,
-) -> bool needs {
-    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
-    planck.quic_mtls.Native, planck.gpu.Native, planck.darwin_io.Native,
-    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
-    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
-} fails { SessionError } {
-    if video.params.source is .LiveDisplay { display_id: current } && id == current { return false }
-    let .Some(current) = active else { return false }
+    client_display: Option<planck.defaults.ClientDisplay>, active: Option<planck.defaults.ResolvedProfile>,
+    video: HostVideoPipeline, mut sess: planck.transport.Session,
+) -> Option<StreamChange> needs { std.sys.Env, planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SessionError } {
+    if video.params.source is .LiveDisplay { display_id: current } && id == current { return .None }
+    let .Some(current) = active else { return .None }
     let p = display_profile(cfg, caps, id, video.params, sess, current, client_display) catch {
-        e => return decline_display(mut sess, active, e.detail)?
+        e => {
+            decline_display(mut sess, active, e.detail)?
+            return .None
+        }
     }
     let wire = planck.transport.session_config_from_profile(p, sess.config)
     let json = std.bytes.of_str(std.json.encode(p))
     if wire.codec != sess.config.codec || json.len() > planck.wire.MAX_CAPS_JSON {
-        return decline_display(mut sess, active, "incompatible stream profile")?
+        decline_display(mut sess, active, "incompatible stream profile")?
+        return .None
     }
     let params = resolve_video_params(cfg, wire, .Some(p.clone()), false).framed_for(sess)
-    video.finish_frame(mut sess)?
-    let next = HostVideoPipeline.open(params, "") catch {
-        _ => return decline_display(mut sess, active, "could not open output and encoder")?
+    .Some(StreamChange { profile: move p, wire, json: move json, params, resize: false, epoch: true })
+}
+
+/// Opens another display and lets the old one go. The client is refused when it can't.
+fn HostVideoPipeline.switch_to(
+    mut video: HostVideoPipeline, mut display: SessionDisplay, params: HostVideoParams,
+) -> ChangeOutcome needs {
+    std.sys.Env, std.sys.Fs, planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} {
+    let next = match move (try HostVideoPipeline.open(params, "")) {
+        .Ok(v) => v
+        .Err(_) => return .Declined("could not open output and encoder")
     }
     if next.params != params {
         next.close()
-        return decline_display(mut sess, active, "capture opened with different settings")?
-    }
-
-    // set_stream mutates the epoch before writing. A write failure is terminal.
-    let parity = planck.transport.ParityProfile.from_defaults(p.fec)
-    let _ = sess.set_stream(wire, json, p.max_bitrate_kbps, parity, .None) catch {
-        e => {
-            next.close()
-            fail err_from_transport(e)
-        }
+        return .Declined("capture opened with different settings")
     }
     replace_video(mut video, move next)
-    active = .Some(move p)
-    true
+    if (try display.close()) is .Err(e) { return .Failed(e.clone()) }
+    .Changed
 }
 
-priv fn replace_video(
+/// Every pipeline that opens later comes in here: after a loss, a switch or a new size.
+fn replace_video(
     mut video: HostVideoPipeline, move next: HostVideoPipeline,
 ) needs {
     std.sys.Fs, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
@@ -260,28 +261,97 @@ priv fn replace_video(
     previous.close()
 }
 
-fn HostSessionEvents.change_stream(
+/// Another display or size for a running stream. The session's thread plans it and tells
+/// the client. The picture thread carries it out in between, so that input goes on.
+struct StreamChange {
+    profile: planck.defaults.ResolvedProfile,
+    wire: planck.wire.SessionConfig,
+    json: Vec<u8>,
+    params: HostVideoParams,
+    /// A new size for the display made for the client, instead of another display.
+    resize: bool,
+    /// The client follows a new stream. An older one takes the new size alone.
+    epoch: bool,
+    /// Without it the session has no picture at all, and ends.
+    must: bool = false,
+}
+
+/// What came of it on the picture thread.
+enum ChangeOutcome {
+    Changed,
+    /// The old size is back, perhaps under another display name.
+    Restored,
+    Unchanged,
+    Declined(str),
+    /// The session can't go on.
+    Failed(SessionError),
+}
+
+fn HostSessionEvents.plan_change(
     mut events: HostSessionEvents, cfg: HostConfig, caps: planck.defaults.HostCapabilities,
-    mut display: SessionDisplay, mut active: Option<planck.defaults.ResolvedProfile>,
-    mut video: HostVideoPipeline, mut sess: planck.transport.Session,
-) -> bool needs {
-    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
-    planck.quic_mtls.Native, planck.gpu.Native, planck.vdd.Native, planck.darwin_io.Native,
-    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
-    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+    display: SessionDisplay, active: Option<planck.defaults.ResolvedProfile>,
+    video: HostVideoPipeline, mut sess: planck.transport.Session,
+) -> Option<StreamChange> needs {
+    std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.capture_win.Native,
 } fails { SessionError } {
     // At most one new epoch per pump. A queued resize cannot replace the
     // first keyframe of a display switch before it reaches the sender.
     if events.pending_display.take() is .Some(id) {
         if cfg.privacy_mode {
-            return decline_display(mut sess, active, "privacy mode requires the session's virtual monitor")?
+            decline_display(mut sess, active, "privacy mode requires the session's virtual monitor")?
+            return .None
         }
-        let switched = switch_host_display(cfg, caps, id, events.client_display, mut active, mut video, mut sess)?
-        if switched { display.close()? }
-        return switched
+        return plan_switch(cfg, caps, id, events.client_display, active, video, mut sess)?
     }
     if events.pending_resize.take() is .Some(rz) {
-        return answer_resize(cfg, caps, rz, events.client_display, mut display, mut active, mut video, mut sess)?
+        return plan_resize(cfg, caps, rz, events.client_display, display, active, video, sess)
     }
-    false
+    .None
+}
+
+/// Tells the client what the pipeline is now, before its first picture.
+fn StreamChange.publish(
+    move c: StreamChange, mut active: Option<planck.defaults.ResolvedProfile>, mut sess: planck.transport.Session,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SessionError } {
+    if c.epoch {
+        // set_stream mutates the epoch before writing. A write failure is terminal.
+        let parity = planck.transport.ParityProfile.from_defaults(c.profile.fec)
+        let _ = sess.set_stream(c.wire, c.json, c.profile.max_bitrate_kbps, parity, .None) catch { e => fail err_from_transport(e) }
+    } else {
+        sess.send_control(.Profile(planck.wire.Profile { json: c.json.clone() })) catch { e => fail err_from_transport(e) }
+        sess.config = c.wire
+        sess.profile_json = c.json.clone()
+    }
+    active = .Some(c.profile.clone())
+}
+
+/// Back on the session's thread. Whether the display may sit elsewhere now.
+fn HostSessionEvents.finish_change(
+    mut events: HostSessionEvents, move c: StreamChange, outcome: ChangeOutcome,
+    mut active: Option<planck.defaults.ResolvedProfile>, mut video: HostVideoPipeline, mut sess: planck.transport.Session,
+) -> bool needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SessionError } {
+    match outcome {
+        .Changed => {
+            // The last picture of the old stream leaves before the new one is announced.
+            video.finish_frame(mut sess)?
+            c.publish(mut active, mut sess)?
+            true
+        }
+        // Refresh input and cursor geometry without a new profile or epoch.
+        .Restored => true
+        .Unchanged => false
+        .Declined(why) => {
+            if c.must { fail err(.Capture, why) }
+            decline_display(mut sess, active, why)?
+            false
+        }
+        .Failed(e) => fail e.clone()
+    }
+}
+
+/// Whether the client asked for another display or size, and it can be had now. A request
+/// that comes while the first capture opens stays until that is done: nothing could be
+/// resized yet, and the client doesn't ask again.
+fn HostSessionEvents.wants_change(events: HostSessionEvents, video: HostVideoPipeline) -> bool {
+    (events.pending_display.is_some() || events.pending_resize.is_some()) && !video.loss.first
 }
