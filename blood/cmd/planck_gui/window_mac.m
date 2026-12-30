@@ -1,5 +1,6 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 #import <AppKit/AppKit.h>
+#import <stdatomic.h>
 
 extern void *blood_mac_nswindow(uint64_t host);
 static NSWindow *window_of(uint64_t host) { return (__bridge NSWindow *)blood_mac_nswindow(host); }
@@ -56,8 +57,16 @@ int32_t planck_gui_window_unshown(uint64_t host) {
     return [seen containsObject:w];
 }
 
-// Sessions still run on the window's own thread here.
+// Ends the wait for the next event. Any thread may call it, and several calls before the window's
+// thread looks count once. The toolkit throws events of this type away.
 int32_t planck_gui_window_wake(uint64_t host) {
     (void)host;
-    return 0;
+    static atomic_bool pending;
+    if (atomic_exchange(&pending, true)) return 1;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        atomic_store(&pending, false);
+        [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
+            timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
+    });
+    return 1;
 }

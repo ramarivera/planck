@@ -7,7 +7,11 @@
 #import <Carbon/Carbon.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#define SYS_WAKES
 #include "syskeys.h"
+
+extern int32_t planck_gui_window_wake(uint64_t host);
+static void sys_wake(void) { (void)planck_gui_window_wake(0); }
 
 #define INJECT_MARKER 0x504C4E4B // planck.input.INJECT_MARKER
 
