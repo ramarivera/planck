@@ -150,7 +150,7 @@ static HANDLE amf_gate(void) {
 }
 // False without the gate, when Windows couldn't make it or something else has its name. Then nobody may
 // call into the driver, nor leave the gate. The next call tries to make it again.
-static bool amf_gate_take(void) { return WaitForSingleObject(amf_gate(), INFINITE) == WAIT_OBJECT_0; }
+static BOOL amf_gate_take(void) { return WaitForSingleObject(amf_gate(), INFINITE) == WAIT_OBJECT_0; }
 static void amf_gate_leave(void) { (void)ReleaseSemaphore(amf_gate(), 1, NULL); }
 static const char AMF_NO_GATE[] = "amf: the lock that keeps AMD's driver from crashing is not available";
 
@@ -670,7 +670,7 @@ void planck_amf_close(uint64_t handle) {
     amf_encoder_state *st = (amf_encoder_state *)(uintptr_t)handle;
     if (!st) return;
     // Without the gate the encoder stays open until the program ends. Its owner is done with it.
-    bool gate = amf_gate_take();
+    BOOL gate = amf_gate_take();
     if (gate && st->comp) {
         typedef int32_t (WINAPI *pfn_term)(amf_iface *);
         (void)((pfn_term)st->comp->vtbl[VT_COMP_TERMINATE])(st->comp);
