@@ -5,6 +5,7 @@
 #pragma once
 #import <QuartzCore/QuartzCore.h>
 #import <pthread.h>
+#import <time.h>
 
 // A free drawable comes in far less. One the display still holds is for the caller's next try.
 static int64_t drawable_wait_ns = 2000000;
@@ -17,6 +18,7 @@ static int64_t drawable_wait_ns = 2000000;
     pthread_cond_t _answered;
     id<CAMetalDrawable> _ready;
     BOOL _asking;
+    uint64_t _asked;
     // What the layer was when it was last asked.
     CAMetalLayer *_layer;
     CGSize _size;
@@ -42,6 +44,7 @@ static int64_t drawable_wait_ns = 2000000;
 - (void)ask:(CAMetalLayer *)layer {
     if (_asking) return;
     _asking = YES;
+    _asked = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     _layer = layer;
     _size = layer.drawableSize;
     _format = layer.pixelFormat;
@@ -61,12 +64,17 @@ static int64_t drawable_wait_ns = 2000000;
 // has the next one ready before it is needed: waking the other thread takes a third of a millisecond.
 - (id<CAMetalDrawable>)next:(CAMetalLayer *)layer {
     pthread_mutex_lock(&_lock);
-    // One of another size or format is no use.
-    if (_layer != layer || !CGSizeEqualToSize(_size, layer.drawableSize) || _format != layer.pixelFormat) _ready = nil;
-    if (!_ready && !_asking) {
+    for (;;) {
+        // One of another size or format is no use, nor is one asked for before the change.
+        if (_layer != layer || !CGSizeEqualToSize(_size, layer.drawableSize) || _format != layer.pixelFormat) _ready = nil;
+        if (_ready) break;
         [self ask:layer];
-        struct timespec limit = { drawable_wait_ns / 1000000000, drawable_wait_ns % 1000000000 };
-        while (_asking && pthread_cond_timedwait_relative_np(&_answered, &_lock, &limit) == 0) {}
+        // The wait counts from when it was asked for, so one the display holds is waited for once.
+        int64_t left = drawable_wait_ns - (int64_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _asked);
+        struct timespec limit = { left / 1000000000, left % 1000000000 };
+        if (left <= 0 || pthread_cond_timedwait_relative_np(&_answered, &_lock, &limit) != 0) break;
+        // The layer had none to give.
+        if (!_asking && !_ready) break;
     }
     id<CAMetalDrawable> got = _ready;
     _ready = nil;
