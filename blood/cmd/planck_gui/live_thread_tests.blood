@@ -1,0 +1,113 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+test "a view tells its news once, and what the window hasn't taken stays" {
+    let session = StreamView { frames: 1u64, picture: .Some(StreamPicture { width: 8u32, height: 4u32, native: true }) }
+    let post = StreamView {}
+    let known = StreamView {}
+    assert session.has_news(known)
+    session.notices.push("one")
+    known = session.remembered()
+    post.take_in(mut session)
+    assert session.picture.is_none() && session.notices.is_empty()
+    // Another picture on the window's own surface is nothing to wake it for. A copied one is, and so is another size.
+    session.frames = 2u64
+    session.picture = .Some(StreamPicture { width: 8u32, height: 4u32, native: true })
+    assert !session.has_news(known)
+    session.picture = .Some(StreamPicture { width: 8u32, height: 4u32, native: false })
+    assert session.has_news(known)
+    session.picture = .Some(StreamPicture { width: 16u32, height: 4u32, native: true })
+    assert session.has_news(known)
+    session.notices.push("two")
+    session.display = .Some(.Full)
+    post.take_in(mut session)
+    session.display = .None
+    post.take_in(mut session)
+
+    // Settings that changed on the way.
+    assert !session.has_news(session.remembered())
+    known = session.remembered()
+    session.cfg = .Some(planck.session.ClientConfig { mic_device: "new" })
+    session.configured = 1u64
+    assert session.has_news(known)
+    post.take_in(mut session)
+
+    let desk = StreamDesk {}
+    desk.view.take_in(mut post)
+    assert desk.view.cfg is .Some(c) && c.mic_device == "new"
+    assert desk.view.notices == ["one", "two"] && desk.view.display is .Some(.Full) && desk.view.frames == 2u64
+    assert desk.view.picture is .Some(p) && p.width == 16u32
+    assert post.notices.is_empty() && post.display.is_none()
+    assert !session.has_news(session.remembered())
+}
+
+test "a learnt button reaches the window once, however many looks come after it" {
+    let session = StreamView { pads: .Some(PadsView { fresh: true, obeyed: 3u64, learn_failed: true }) }
+    let post = StreamView {}
+    assert session.has_news(StreamView {})
+    post.take_in(mut session)
+    assert session.pads is .Some(p) && !p.fresh && !p.learn_failed && p.obeyed == 3u64
+    session.pads = .Some(PadsView { fresh: true, obeyed: 4u64 })
+    post.take_in(mut session)
+    let desk = StreamDesk {}
+    desk.view.take_in(mut post)
+    assert desk.view.pads is .Some(p) && p.fresh && p.learn_failed && p.obeyed == 4u64
+    assert post.pads is .Some(p) && !p.learn_failed
+    session.pads = .None
+    post.take_in(mut session)
+    desk.view.take_in(mut post)
+    assert desk.view.pads.is_none()
+}
+
+priv fn dial_to(move id: str) -> DialTask {
+    .Stream(VideoDial { host_id: id, address: std.sys.SocketAddr.localhost(41001u16), cfg: planck.session.ClientConfig {} })
+}
+
+test "a stream waits until the last session has let go of its window, and a lookup or a pairing doesn't" {
+    provide {
+        std.sys.Host, planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native,
+        planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+    } {
+        let jobs = std.sync.Channel.new<DialJob>(0u64)
+        let dialer = Dialer.new(jobs)
+        defer jobs.close_drain { move job => job.close() }
+        defer dialer.close()
+        let streams = std.sync.Channel.unbounded<StreamJob>()
+        let pool = StreamPool.new(streams)
+        defer streams.close_drain { move job => job.close() }
+        defer pool.close()
+        let done = pool.done.sink()
+        defer done.release()
+        pool.windows.push(7u64)
+        pool.windows.push(8u64)
+        // The stream stays up while an address is looked up or another host paired.
+        dialer.ask(.Resolve { address: "a", id: "" })
+        assert dialer.start(LiveBackend {}, pool.uses(7u64)) && jobs.len() == 1u64
+        if jobs.try_recv() is .Ok(looked) { looked.close() }
+        dialer.ask(dial_to("a"))
+        assert !dialer.start(LiveBackend {}, pool.uses(7u64)) && jobs.len() == 0u64
+        // Another window's session is no reason to wait.
+        send_done(done, 8u64)
+        dialer.settle(mut pool)
+        assert pool.uses(7u64) && !pool.uses(8u64)
+        send_done(done, 7u64)
+        dialer.settle(mut pool)
+        assert pool.idle() && dialer.start(LiveBackend {}, pool.uses(7u64)) && jobs.len() == 1u64
+        // Cancel takes back one that still waits.
+        dialer.ask(dial_to("b"))
+        dialer.abandon()
+        assert !dialer.start(LiveBackend {}, false) && jobs.len() == 1u64
+    }
+}
+
+priv fn send_done(done: std.sync.Sink<StreamDone>, window: u64) needs { planck.darwin_io.Native, planck.win_io.Native, planck.decode_vaapi.Native } {
+    match done.try_send(StreamDone { window, picture: .None }) {
+        .Ok(()) => {}
+        .Err(e) => {
+            let unsent = match move e { .Full { item } => move item, .Closed { item } => move item }
+            let StreamDone { picture, .. } = move unsent
+            drop_held(move picture)
+        }
+    }
+}

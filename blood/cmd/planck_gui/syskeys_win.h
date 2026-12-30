@@ -3,6 +3,7 @@
 // on a thread of its own, which pumps the messages the hook is called through.
 // Windows drops the hook with the thread, so a crash frees the keyboard.
 #pragma once
+#define SYS_WAKES
 #include "syskeys.h"
 
 #define INJECT_MARKER 0x504C4E4Bu // planck.input.INJECT_MARKER
@@ -14,6 +15,9 @@ static struct {
     DWORD id;
     BOOL installed;
 } hook;
+
+// Any message does.
+static void sys_wake(void) { PostMessageW(hook.window, WM_NULL, 0, 0); }
 
 static uint8_t hook_usage(DWORD vk, DWORD scan, bool extended) {
     // Injected text, no key.
