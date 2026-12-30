@@ -55,6 +55,10 @@ linear struct Dialer {
     current: std.tasks.CancelSource,
     /// The last picture of the stream being dialed again.
     held: Option<planck.session.WindowVideo> = .None,
+    /// That picture is still to come from a session that ends on its own thread.
+    wants_picture: bool = false,
+    /// A task for when the last session has let go of the window.
+    waiting: Option<DialTask> = .None,
 }
 
 fn Dialer.new(jobs: std.sync.Channel<DialJob>) -> Dialer {
@@ -66,10 +70,45 @@ fn Dialer.new(jobs: std.sync.Channel<DialJob>) -> Dialer {
 
 /// Gives up on the running task. Its reply, if it still finishes, is stale.
 fn Dialer.abandon(mut d: Dialer) {
+    d.waiting = .None
     d.current.cancel()
     d.revision += 1u64
     let next = std.tasks.CancelSource.new()
     std.tasks.CancelSource.close(std.mem.replace(mut d.current, move next))
+}
+
+/// Lets go of the last stream's picture, here or on its way.
+fn Dialer.drop_picture(mut d: Dialer) needs { planck.darwin_io.Native, planck.win_io.Native, planck.decode_vaapi.Native } {
+    d.wants_picture = false
+    drop_held(d.held.take())
+}
+
+/// Takes in the sessions that are gone.
+fn Dialer.settle(mut d: Dialer, mut pool: StreamPool) needs { planck.darwin_io.Native, planck.win_io.Native, planck.decode_vaapi.Native } {
+    while pool.next_done() is .Some(gone) {
+        let StreamDone { picture, .. } = move gone
+        if picture.is_some() && d.wants_picture {
+            d.wants_picture = false
+            drop_held(std.mem.replace(mut d.held, move picture))
+        } else {
+            drop_held(move picture)
+        }
+    }
+}
+
+/// Replaces the running task. The new one starts once no session uses the window: a host takes one
+/// session, and so does a window.
+fn Dialer.ask(mut d: Dialer, move task: DialTask) {
+    d.abandon()
+    d.waiting = .Some(move task)
+}
+
+/// Hands the waiting task to a worker, unless a session still uses the window.
+fn Dialer.start(mut d: Dialer, move view: LiveBackend, busy: bool) -> bool {
+    if busy { return false }
+    let .Some(task) = d.waiting.take() else { return false }
+    d.submit(move view, move task)
+    true
 }
 
 fn Dialer.submit(mut d: Dialer, move view: LiveBackend, move task: DialTask) {
@@ -429,13 +468,14 @@ fn StreamWorkers.close(move w: StreamWorkers) {
 /// and takes in what they finished. True when the window must be drawn.
 fn tick_dial(
     mut sh: ui.Window, mut app: LiveApp, mut dialer: Dialer, mut slot: Option<StreamLink>,
-    helpers: StreamWorkers, viewport: ui.Size,
+    helpers: StreamWorkers, mut pool: StreamPool, viewport: ui.Size,
 ) -> bool needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, ui.WindowHost,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native,
     planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, planck.decode_d3d11.Native,
     planck.win.Native, planck.win_io.Native, planck.gamepad.EvdevSys, NativeVideoWindow,
 } {
+    dialer.settle(mut pool)
     if dialer.held is .Some(w) { w.follow() }
     let changed = false
     if app.backend.disconnect_video { app.backend.redial_ns = 0u64 }
@@ -460,11 +500,15 @@ fn tick_dial(
         let held = app.ui.telemetry.connected && replacing_stream(app)
         match slot.take() {
             .Some(link) => {
-                if held { drop_held(std.mem.replace(mut dialer.held, .Some(link.close_but_picture()))) } else { link.close() }
+                if held {
+                    let picture = link.close_but_picture()
+                    dialer.wants_picture = picture.is_none()
+                    drop_held(std.mem.replace(mut dialer.held, move picture))
+                } else { link.close() }
             }
             .None => {}
         }
-        if !held { drop_held(dialer.held.take()) }
+        if !held { dialer.drop_picture() }
         // The connect is on screen already. Clearing up must not count as leaving it.
         let shown = app.ui.shows_stream() && app.ui.telemetry.connecting && app.backend.video_dial.is_some()
         if held { hold_picture(mut app) } else { prepare_video_change(mut sh, mut app) }
@@ -474,13 +518,13 @@ fn tick_dial(
             dial.cfg.window = .Some(window_display(sh, viewport, app.ui.displays))
             if !held { show_connecting(mut app, dial_name(app.backend, dial)) }
             app.backend.dialing = .Some(dial.clone())
-            dialer.submit(app.backend.dial_view(), .Stream(move dial))
+            dialer.ask(.Stream(move dial))
         }
     } else if app.backend.dial_task.take() is .Some(task) {
         // The dial this one replaces will never answer.
         if app.backend.dialing.take().is_some() {
             stop_picture(mut sh, mut app, "")
-            drop_held(dialer.held.take())
+            dialer.drop_picture()
         }
         // A stream stays up while an address is looked up. Without one the
         // window shows the connect, so it can be cancelled.
@@ -489,9 +533,10 @@ fn tick_dial(
             let pairs = app.backend.find_host(id) is .Some(h) && !h.paired
             if !pairs || !app.ui.stream_window.split { show_connecting(mut app, address.clone()) }
         }
-        dialer.submit(app.backend.dial_view(), move task)
+        dialer.ask(move task)
         changed = true
     }
+    if dialer.waiting.is_some() { let _ = dialer.start(app.backend.dial_view(), pool.uses(sh.host_handle())) }
     let .Some(result) = dialer.poll() else { return changed }
     match move result {
         .Resolved(outcome) => {
@@ -504,17 +549,29 @@ fn tick_dial(
             let prefix = if app.backend.paired_now { "Paired, but the stream did not start: " } else { "" }
             app.backend.paired_now = false
             stop_picture(mut sh, mut app, "$prefix$message")
-            drop_held(dialer.held.take())
+            dialer.drop_picture()
         }
         .Connected(client) => {
             app.backend.paired_now = false
             close_video(slot.take())
             if dialer.held.take() is .Some(w) { client.give_window(move w) }
             start_stream(sh, mut app, mut client, helpers)
-            close_video(std.mem.replace(mut slot, .Some(StreamLink.new(move client))))
+            let window = sh.host_handle()
+            let link = if runs_apart(window) { StreamLink.there(move client, mut pool, window) } else { StreamLink.here(move client) }
+            close_video(std.mem.replace(mut slot, .Some(move link)))
         }
     }
     true
+}
+
+/// Whether a stream in `window` runs on a thread of its own. macOS and Wayland tie the picture to the
+/// window's thread, and there it stays for now.
+priv fn runs_apart(window: u64) -> bool needs { NativeVideoWindow } {
+    match std.os.target() {
+        .Windows => true
+        .Linux => NativeVideoWindow.hwnd(window) == 0u64
+        _ => false
+    }
 }
 
 /// Gives a connected client the window. The picture follows from its first frame.
