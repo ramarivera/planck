@@ -31,6 +31,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: on Windows, a mouse that reports places instead of motion turns a game's camera too, as in a virtual machine, over a remote desktop or on some pen tablets.
 - Blood port: `planck-client -calibrate` prints the same report as the Go build: the receive queue, a table of every candidate, the display settings it tried and the routes a reset covered. `-json` prints one value a line.
 - Blood port: the mouse and keyboard no longer stall while a host switches to another display, changes the size of a virtual one or makes it.
+- Blood port: Settings lists the encoder GPUs with what each measured, tells displays apart by number, size and refresh rate, can follow the primary display again, and puts the device that paired last first.
 
 ## [0.2.1]
 
