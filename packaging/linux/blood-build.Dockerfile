@@ -4,7 +4,7 @@
 # toolchain and the source are mounted into it.
 FROM docker.io/library/debian:12-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git make patch perl pkg-config unzip xz-utils \
+      ca-certificates curl git make patch perl pkg-config qemu-user unzip xz-utils \
       gcc g++ clang-19 lld-19 libwayland-bin wayland-protocols \
       libdbus-1-dev libdrm-dev libegl-dev libfontconfig-dev libfreetype-dev \
       libgbm-dev libgles-dev libharfbuzz-dev libpipewire-0.3-dev libpulse-dev \
