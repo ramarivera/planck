@@ -42,7 +42,7 @@
     TestDrawable *t = [TestDrawable new];
     t.texture = [self.device newTextureWithDescriptor:d];
     t.layer = self;
-    [_made addObject:t];
+    @synchronized(self) { [_made addObject:t]; }
     return t;
 }
 @end
@@ -87,10 +87,18 @@ static int32_t show(IOSurfaceRef s, int64_t tag) {
     return planck_darwin_present_iosurface(ctx, (uint64_t)(uintptr_t)s, tag, &submitted, &encoded, why, sizeof(why));
 }
 
+// The newest drawable a picture went into, or the one before it. The layer's last is ready for the next.
+static TestDrawable *drawn(NSUInteger back) {
+    @synchronized(layer) {
+        for (TestDrawable *t in layer.made.reverseObjectEnumerator) if (t.seen && back-- == 0) return t;
+    }
+    return nil;
+}
+
 // Waits for the GPU, then says the newest drawable reached the screen.
 static TestDrawable *land(double at) {
-    TestDrawable *t = layer.made.lastObject;
-    CHECK(t.seen);
+    TestDrawable *t = drawn(0);
+    CHECK(t);
     id<MTLCommandBuffer> after = [((__bridge PlanckPresentCtx *)ctx).queue commandBuffer];
     [after commit];
     [after waitUntilCompleted];
@@ -161,6 +169,7 @@ static void test_hdr10(void) {
         CHECK(show(s, 3) == PLANCK_DARWIN_OK && is10(land(3), 8, 8, 594, 594, 594));
         CFRelease(s);
         c = nil;
+        usleep(50000);
         [layer.made removeAllObjects];
         planck_darwin_present_close(ctx);
     }
@@ -209,9 +218,9 @@ int main(void) {
         IOSurfaceRef red = nv12(320, 180, 63, 102, 240), black = nv12(320, 180, 16, 128, 128), tall = nv12(80, 160, 63, 102, 240);
         CHECK(show(red, 7) == PLANCK_DARWIN_OK);
         CHECK(IOSurfaceIsInUse(red));
-        // A second may wait for the screen. A third would block this thread.
+        // A second may be on its way to the screen. A third would queue behind it, though the layer has one.
         CHECK(show(black, 8) == PLANCK_DARWIN_OK);
-        CHECK(show(red, 9) == PLANCK_DARWIN_ERR_BUSY && layer.made.count == 2);
+        CHECK(show(red, 9) == PLANCK_DARWIN_ERR_BUSY);
         TestDrawable *first = layer.made[0];
         TestDrawable *second = land(2.5);
         first.presentedTime = 2.0;
@@ -240,7 +249,7 @@ int main(void) {
         CHECK(show(red, 0) == PLANCK_DARWIN_OK && show(red, 0) == PLANCK_DARWIN_OK);
         [win setContentSize:NSMakeSize(320, 180)];
         CHECK(planck_darwin_present_follow(ctx) == 0 && planck_darwin_present_follow(ctx) == 0);
-        for (NSUInteger i = layer.made.count - 2; i < layer.made.count; i++) layer.made[i].seen(layer.made[i]);
+        for (int i = 0; i < 2; i++) { TestDrawable *out = drawn(0); out.seen(out); out.seen = nil; }
         CHECK(planck_darwin_present_follow(ctx) == 1);
         t = land(4.5);
         CHECK(t.texture.width == 320 && is(t, 0, 0, 255, 0, 0) && planck_darwin_present_follow(ctx) == 0);
@@ -293,43 +302,38 @@ int main(void) {
 
         // Two pictures nobody tells of, as when the window is out of sight, hold up the next for a second at most.
         CHECK(show(red, 20) == PLANCK_DARWIN_OK && show(red, 21) == PLANCK_DARWIN_OK && show(red, 22) == PLANCK_DARWIN_ERR_BUSY);
-        TestDrawable *late = layer.made.lastObject;
+        TestDrawable *late = drawn(0);
         usleep(1010000);
         CHECK(show(red, 23) == PLANCK_DARWIN_OK && show(red, 24) == PLANCK_DARWIN_OK && show(red, 25) == PLANCK_DARWIN_ERR_BUSY);
         // Word of an old one that comes after all makes no room.
         late.seen(late);
         CHECK(show(red, 26) == PLANCK_DARWIN_ERR_BUSY);
-        for (NSUInteger i = layer.made.count - 2; i < layer.made.count; i++) layer.made[i].seen(layer.made[i]);
+        for (int i = 0; i < 2; i++) { TestDrawable *out = drawn(0); out.seen(out); out.seen = nil; }
         CHECK(show(red, 27) == PLANCK_DARWIN_OK);
         land(7.5);
 
-        // The display holds every drawable: the window's thread hardly waits, and only one is asked for.
+        // The next drawable is ready before it is needed. Then the display holds them all: the
+        // window's thread doesn't wait, and only one more is asked for.
         drawable_wait_ns = 2000000;
+        usleep(50000);
         dispatch_semaphore_t held = layer.stuck = dispatch_semaphore_create(0);
+        CHECK(show(red, 28) == PLANCK_DARWIN_OK);
+        land(7.6);
         NSUInteger made = layer.made.count;
         int64_t before = mach_now_ns_internal();
         for (int i = 0; i < 20; i++) CHECK(show(red, 28) == PLANCK_DARWIN_ERR_BUSY);
-        CHECK(mach_now_ns_internal() - before < 200000000 && layer.made.count == made);
+        CHECK(mach_now_ns_internal() - before < 100000000 && layer.made.count == made);
         // It comes after all, but the window has another size by then, so another one is drawn into.
         drawable_wait_ns = 1000000000;
         layer.stuck = nil;
         dispatch_semaphore_signal(held);
         usleep(100000);
+        TestDrawable *old = layer.made.lastObject;
         CHECK(layer.made.count == made + 1);
         [win setContentSize:NSMakeSize(320, 180)];
-        CHECK(planck_darwin_present_follow(ctx) == 1 && layer.made.count == made + 2);
+        CHECK(planck_darwin_present_follow(ctx) == 1);
         t = land(7.8);
-        CHECK(t.texture.width == 320 && is(t, 160, 90, 255, 0, 0));
-        // One that comes in time is used, without asking again.
-        drawable_wait_ns = 2000000;
-        held = layer.stuck = dispatch_semaphore_create(0);
-        CHECK(show(red, 29) == PLANCK_DARWIN_ERR_BUSY);
-        layer.stuck = nil;
-        dispatch_semaphore_signal(held);
-        usleep(100000);
-        drawable_wait_ns = 1000000000;
-        CHECK(show(red, 29) == PLANCK_DARWIN_OK && layer.made.count == made + 3);
-        land(7.9);
+        CHECK(t != old && t.texture.width == 320 && is(t, 160, 90, 255, 0, 0));
 
         // Closing in direct mode leaves the window as it was, and nothing in use.
         CHECK(planck_darwin_present_set_direct(ctx, 1, why, sizeof(why)) == PLANCK_DARWIN_OK);
@@ -337,6 +341,7 @@ int main(void) {
         CHECK(show(red, 13) == PLANCK_DARWIN_OK);
         land(9);
         c = nil;
+        usleep(50000);
         [layer.made removeAllObjects];
         planck_darwin_present_close(ctx);
         CHECK(win.contentView.subviews.count == 3 && !back.layer.hidden && !ui.layer.hidden && gone.layer.hidden);
