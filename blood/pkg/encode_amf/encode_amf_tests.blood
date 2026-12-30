@@ -107,16 +107,21 @@ test "component names, surface formats, version formatting, and backend info" {
     // AMF 1.5.3.0 packed as (1<<48)|(5<<32)|(3<<16)|0
     let packed: u64 = (1u64 << 48u64) | (5u64 << 32u64) | (3u64 << 16u64) | 42u64
     assert format_amf_version(packed) == "1.5.3.42"
-    assert is_keyframe_output_type(OUTPUT_DATA_IDR)
-    assert is_keyframe_output_type(OUTPUT_DATA_I)
-    assert !is_keyframe_output_type(2i64)
+    for codec in [planck.encode.Codec.H264, planck.encode.Codec.Hevc] {
+        assert is_keyframe_output_type(codec, OUTPUT_DATA_IDR)
+        assert is_keyframe_output_type(codec, OUTPUT_DATA_I)
+        assert !is_keyframe_output_type(codec, 2i64)
+    }
+    // AV1's intra-only frame keeps older references. The driver may report none.
+    assert is_keyframe_output_type(.Av1, 0i64) && !is_keyframe_output_type(.Av1, 1i64)
+    assert !is_keyframe_output_type(.Hevc, -1i64)
 
     let info = backend_info()
     assert info.name == "AMF"
     assert info.vendor == planck.gpu.Vendor.amd()
 }
 
-test "config validation accepts valid HEVC configs and refuses unsupported features" {
+test "config validation accepts valid configs of each codec and refuses unsupported features" {
     validate_config(hevc_cfg(.Nv12, .Bgra8))?
     validate_config(hevc_cfg(.Nv12, .Nv12))?
     validate_config(hevc_cfg(.P010, .P010))?
@@ -140,9 +145,15 @@ test "config validation accepts valid HEVC configs and refuses unsupported featu
     }
     assert err_444
 
-    // Non-HEVC codec refused.
+    // H.264 and AV1 are taken, 10-bit H.264 is refused.
     let h264_cfg = hevc_cfg(.Nv12, .Bgra8)
     h264_cfg.codec = .H264
+    validate_config(h264_cfg)?
+    let av1_cfg = hevc_cfg(.P010, .Rgb10A2)
+    av1_cfg.codec = .Av1
+    validate_config(av1_cfg)?
+    h264_cfg.chroma = .P010
+    h264_cfg.source = .Some(.P010)
     let err_h264 = try {
         validate_config(h264_cfg)?
         false
@@ -289,4 +300,46 @@ test "platform behavior returns UnsupportedPlatform on non-Windows hosts" {
             assert open_unsup
         }
     }
+}
+
+test "H.264 and AV1 plans use their own property names and numbers" {
+    let cfg = hevc_cfg(.Nv12, .Bgra8)
+    cfg.codec = .H264
+    cfg.slices = 4i32
+    let h = build_encoder_plan(cfg, .Studio)?
+    assert h.component == "AMFVideoEncoderVCE_AVC" && h.profile == 100i64
+    let hp = h.props.view_of()
+    assert find_plan_prop(hp, "Usage") == .Some(.Int64(1i64))
+    // CBR is 1 for H.264, and 3 there is a VBR.
+    assert find_plan_prop(hp, "RateControlMethod") == .Some(.Int64(1i64))
+    assert find_plan_prop(hp, "IDRPeriod") == .Some(.Int64(0i64))
+    assert find_plan_prop(hp, "SlicesPerFrame") == .Some(.Int64(4i64))
+    assert find_plan_prop(hp, "TargetBitrate") == .Some(.Int64(cfg.bitrate_kbps.to_i64() * 1000i64))
+    for p in hp { assert !p.name.contains("Hevc") && !p.name.contains("Av1") }
+
+    cfg.codec = .Av1
+    cfg.chroma = .P010
+    cfg.source = .Some(.Rgb10A2)
+    cfg.hdr10 = true
+    let a = build_encoder_plan(cfg, .Studio)?
+    assert a.component == "AMFVideoEncoderHW_AV1" && a.bit_depth == 10i64
+    let ap = a.props.view_of()
+    // Ultra low latency is 2 for AV1, and 1 there is only low latency.
+    assert find_plan_prop(ap, "Av1Usage") == .Some(.Int64(2i64))
+    assert find_plan_prop(ap, "Av1RateControlMethod") == .Some(.Int64(3i64))
+    assert find_plan_prop(ap, "Av1ColorBitDepth") == .Some(.Int64(10i64))
+    assert find_plan_prop(ap, "Av1NumTilesPerFrame") == .Some(.Int64(4i64))
+    assert find_plan_prop(ap, "Av1OutputColorTransferChar") == .Some(.Int64(16i64))
+    for p in ap { assert p.name.starts_with("Av1") }
+
+    cfg.codec = .H264
+    cfg.hdr10 = false
+    assert (try build_encoder_plan(cfg, .Studio)) is .Err(Error { kind: .Unsupported, .. })
+}
+
+test "plan values cross to AMF as typed variants" {
+    assert PropValue.Int64(-7i64).variant() == (2u32, -7i64)
+    assert PropValue.Bool(true).variant() == (1u32, 1i64)
+    assert PropValue.Size { width: 1920u32, height: 1080u32 }.variant() == (5u32, 1920i64 + 1080i64 * 4_294_967_296i64)
+    assert PropValue.Rate { num: 120u32, den: 1u32 }.variant() == (7u32, 120i64 + 4_294_967_296i64)
 }

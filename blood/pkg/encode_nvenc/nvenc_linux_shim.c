@@ -434,13 +434,38 @@ int32_t planck_nvenc_submit_host(
     uint32_t w, uint32_t h, uint32_t force_key,
     uint8_t *err_buf, size_t err_cap
 ) {
-    (void)plane0_len;
-    (void)plane1_len;
     CudaSession *s = (CudaSession *)session_of(handle, err_buf, err_cap);
     if (!s) {
         return SHIM_ERR;
     }
+    uint32_t fmt = 0, bpp = 0, nplanes = 0, rows = 0;
+    if (linux_format(drm_fourcc, &fmt, &bpp, &nplanes, h, &rows) != SHIM_OK) {
+        write_err(err_buf, err_cap, "nvenc: unsupported DRM format 0x%x", drm_fourcc);
+        return SHIM_UNSUPPORTED;
+    }
+    if (pitch0 / bpp < w || (uint64_t)pitch0 * h > plane0_len ||
+        (nplanes > 1 && (pitch1 / bpp < w || (uint64_t)pitch1 * (h / 2u) > plane1_len))) {
+        write_err(err_buf, err_cap, "nvenc: the picture is smaller than its size says");
+        return SHIM_INVALID_CONFIG;
+    }
     return upload_and_submit(s, drm_fourcc, plane0, pitch0, plane1, pitch1, w, h, force_key, err_buf, err_cap);
+}
+
+// Packed pixels that another library owns until the call returns.
+int32_t planck_nvenc_submit_pixels(
+    uint64_t handle, uint32_t drm_fourcc, const uint8_t *pixels, size_t size, uint32_t pitch,
+    uint32_t w, uint32_t h, uint32_t force_key,
+    uint8_t *err_buf, size_t err_cap
+) {
+    CudaSession *s = (CudaSession *)session_of(handle, err_buf, err_cap);
+    if (!s) {
+        return SHIM_ERR;
+    }
+    if (!pixels || (uint64_t)pitch * h > size || pitch / 4u < w) {
+        write_err(err_buf, err_cap, "nvenc: the frame is smaller than its size says");
+        return SHIM_INVALID_CONFIG;
+    }
+    return upload_and_submit(s, drm_fourcc, pixels, pitch, NULL, 0, w, h, force_key, err_buf, err_cap);
 }
 
 int32_t planck_nvenc_submit_dmabuf(

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Pure-Blood AMF encoder config validation, component/format mapping, CBR
-/// rate/VBV computation, and HEVC low-latency property plan builder.
+/// rate/VBV computation, and the low-latency property plan for each codec.
 namespace planck.encode_amf
 
 /// AMF surface format enum (`AMF_SURFACE_FORMAT` in `Surface.h`).
@@ -11,7 +11,8 @@ pub const SURFACE_BGRA: i32 = 3i32
 pub const SURFACE_P010: i32 = 10i32
 pub const SURFACE_R10G10B10A2: i32 = 13i32
 
-/// AMF HEVC encoder property enum values (`VideoEncoderHEVC.h`).
+/// AMF encoder property enum values (`VideoEncoderHEVC.h`). H.264 and AV1
+/// number some of them differently: see `build_encoder_plan`.
 pub const USAGE_ULTRA_LOW_LATENCY: i64 = 1i64
 pub const PROFILE_MAIN: i64 = 1i64
 pub const PROFILE_MAIN_10: i64 = 2i64
@@ -19,14 +20,33 @@ pub const RATE_CONTROL_CBR: i64 = 3i64
 pub const HEADER_INSERTION_IDR_ALIGNED: i64 = 2i64
 pub const QUALITY_PRESET_SPEED: i64 = 10i64
 pub const DEFAULT_QUERY_TIMEOUT_MS: i64 = 50i64
-pub const PICTURE_TYPE_IDR: i64 = 2i64
-pub const OUTPUT_DATA_IDR: i64 = 0i64
-pub const OUTPUT_DATA_I: i64 = 1i64
+
+/// `VideoEncoderVCE.h`.
+pub const H264_PROFILE_HIGH: i64 = 100i64
+pub const H264_RATE_CONTROL_CBR: i64 = 1i64
+pub const H264_QUALITY_PRESET_SPEED: i64 = 1i64
+
+/// `VideoEncoderAV1.h`.
+pub const AV1_USAGE_ULTRA_LOW_LATENCY: i64 = 2i64
+pub const AV1_PROFILE_MAIN: i64 = 1i64
+pub const AV1_QUALITY_PRESET_SPEED: i64 = 100i64
+pub const AV1_LATENCY_MODE_LOWEST: i64 = 3i64
+/// Any size is taken, and padded to what the hardware codes.
+pub const AV1_ALIGNMENT_NO_RESTRICTIONS: i64 = 3i64
 
 /// AMF codec probe selectors passed across FFI.
 pub const CODEC_ID_H264: u32 = 1u32
 pub const CODEC_ID_HEVC: u32 = 2u32
 pub const CODEC_ID_AV1: u32 = 3u32
+
+fn codec_id(codec: planck.encode.Codec) -> u32 fails { Error } {
+    match codec {
+        .H264 => CODEC_ID_H264
+        .Hevc => CODEC_ID_HEVC
+        .Av1 => CODEC_ID_AV1
+        .PyroWave => fail Error { kind: .Unsupported, code: 0i32, detail: "amf: PyroWave is not supported by AMF" }
+    }
+}
 
 /// Returns `(component_id, property_prefix)` for `codec` (exact parity with
 /// `componentName` in `pkg/encode/amf/amf_windows.go`).
@@ -70,12 +90,9 @@ pub fn validate_config(cfg: planck.encode.Config) fails { Error } {
             detail,
         }
     }
-    if !(cfg.codec is .Hevc) {
-        fail Error {
-            kind: .Unsupported,
-            code: 0i32,
-            detail: "amf: Planck drives AMF HEVC only (got ${cfg.codec.label()})",
-        }
+    let _ = component_name(cfg.codec)?
+    if cfg.codec is .H264 && cfg.chroma.is_ten_bit() {
+        fail Error { kind: .Unsupported, code: 0i32, detail: "amf: AMF H.264 is 8-bit" }
     }
     if cfg.chroma.is_full() {
         fail Error {
@@ -143,6 +160,19 @@ pub enum PropValue {
     Rate { num: u32, den: u32 },
 }
 
+/// The value as the shim takes it: its `AMF_VARIANT_TYPE`, and a pair's second
+/// half in the high word.
+fn PropValue.variant(v: PropValue) -> (u32, i64) {
+    match v {
+        .Bool(b) => (1u32, if b { 1i64 } else { 0i64 })
+        .Int64(n) => (2u32, n)
+        .Size { width, height } => (5u32, pack_pair(width, height))
+        .Rate { num, den } => (7u32, pack_pair(num, den))
+    }
+}
+
+priv fn pack_pair(a: u32, b: u32) -> i64 { (a.to_u64() | (b.to_u64() << 32u64)).to_i64() }
+
 /// One named AMF encoder property in the initialization plan.
 @derive(Eq, Show)
 pub struct EncoderProp {
@@ -165,50 +195,78 @@ pub struct EncoderPlan {
     pub props: Vec<EncoderProp>,
 }
 
-/// Validates `cfg` and constructs the complete AMF property list for HEVC
-/// ultra-low-latency CBR encoding.
+/// Validates `cfg` and constructs the complete AMF property list for
+/// ultra-low-latency CBR encoding. HEVC is `amf_windows.go:Open` exactly.
 pub fn build_encoder_plan(cfg: planck.encode.Config, range: ColorRange) -> EncoderPlan fails { Error } {
     validate_config(cfg)?
     let .Some(src) = cfg.source else {
         fail Error { kind: .InvalidConfig, code: 0i32, detail: "amf: source format is required" }
     }
     let fmt = surface_format(src)?
-    let (comp, _) = component_name(cfg.codec)?
+    let (comp, prefix) = component_name(cfg.codec)?
     let rate = compute_rate_params(cfg.bitrate_kbps, cfg.fps)?
-    let profile: i64 = if cfg.chroma.is_ten_bit() { PROFILE_MAIN_10 } else { PROFILE_MAIN }
-    let bit_depth: i64 = if cfg.chroma.is_ten_bit() { 10i64 } else { 8i64 }
+    let ten = cfg.chroma.is_ten_bit()
+    let bit_depth: i64 = if ten { 10i64 } else { 8i64 }
     let slices: u32 = if cfg.slices > 1i32 { cfg.slices.to_u32() } else { 1u32 }
+    let profile: i64 = match cfg.codec {
+        .H264 => H264_PROFILE_HIGH
+        .Av1 => AV1_PROFILE_MAIN
+        _ => if ten { PROFILE_MAIN_10 } else { PROFILE_MAIN }
+    }
 
-    let props: Vec<EncoderProp> = [
-        EncoderProp { name: "HevcUsage", value: .Int64(USAGE_ULTRA_LOW_LATENCY) },
-        EncoderProp { name: "HevcFrameSize", value: .Size { width: cfg.width, height: cfg.height } },
-        EncoderProp { name: "HevcFrameRate", value: .Rate { num: cfg.fps, den: 1u32 } },
-        EncoderProp { name: "HevcProfile", value: .Int64(profile) },
-        EncoderProp { name: "HevcColorBitDepth", value: .Int64(bit_depth) },
-        EncoderProp { name: "HevcRateControlMethod", value: .Int64(RATE_CONTROL_CBR) },
-        EncoderProp { name: "HevcTargetBitrate", value: .Int64(rate.target_bps) },
-        EncoderProp { name: "HevcPeakBitrate", value: .Int64(rate.peak_bps) },
-        EncoderProp { name: "HevcVBVBufferSize", value: .Int64(rate.vbv_buffer_bits) },
-        EncoderProp { name: "HevcGOPSize", value: .Int64(0i64) },
-        EncoderProp { name: "HevcGOPSPerIDR", value: .Int64(0i64) },
-        EncoderProp { name: "HevcHeaderInsertionMode", value: .Int64(HEADER_INSERTION_IDR_ALIGNED) },
-        EncoderProp { name: "HevcMaxNumRefFrames", value: .Int64(1i64) },
-        EncoderProp { name: "HevcQueryTimeout", value: .Int64(DEFAULT_QUERY_TIMEOUT_MS) },
-        EncoderProp { name: "HevcInputQueueSize", value: .Int64(1i64) },
-        EncoderProp { name: "LowLatencyInternal", value: .Bool(true) },
-        EncoderProp { name: "HevcQualityPreset", value: .Int64(QUALITY_PRESET_SPEED) },
-    ]
-    if slices > 1u32 {
-        props.push(EncoderProp { name: "HevcSlicesPerFrame", value: .Int64(slices.to_i64()) })
+    let props: Vec<EncoderProp> = []
+    let set = PropList { prefix, props: move props }
+    set.int("Usage", if cfg.codec is .Av1 { AV1_USAGE_ULTRA_LOW_LATENCY } else { USAGE_ULTRA_LOW_LATENCY })
+    set.add("FrameSize", .Size { width: cfg.width, height: cfg.height })
+    set.add("FrameRate", .Rate { num: cfg.fps, den: 1u32 })
+    set.int("Profile", profile)
+    if !(cfg.codec is .H264) { set.int("ColorBitDepth", bit_depth) }
+    set.int("RateControlMethod", if cfg.codec is .H264 { H264_RATE_CONTROL_CBR } else { RATE_CONTROL_CBR })
+    set.int("TargetBitrate", rate.target_bps)
+    set.int("PeakBitrate", rate.peak_bps)
+    set.int("VBVBufferSize", rate.vbv_buffer_bits)
+    set.int("MaxNumRefFrames", 1i64)
+    set.int("QueryTimeout", DEFAULT_QUERY_TIMEOUT_MS)
+    set.int("InputQueueSize", 1i64)
+    match cfg.codec {
+        .H264 => {
+            // Only the first picture and forced ones are IDRs, and each carries
+            // its parameter sets.
+            set.int("IDRPeriod", 0i64)
+            set.add("LowLatencyInternal", .Bool(true))
+            set.int("QualityPreset", H264_QUALITY_PRESET_SPEED)
+            if slices > 1u32 { set.int("SlicesPerFrame", slices.to_i64()) }
+        }
+        .Av1 => {
+            set.int("GOPSize", 0i64)
+            set.int("HeaderInsertionMode", HEADER_INSERTION_IDR_ALIGNED)
+            set.int("EncodingLatencyMode", AV1_LATENCY_MODE_LOWEST)
+            set.int("AlignmentMode", AV1_ALIGNMENT_NO_RESTRICTIONS)
+            set.int("QualityPreset", AV1_QUALITY_PRESET_SPEED)
+            if slices > 1u32 { set.int("NumTilesPerFrame", slices.to_i64()) }
+        }
+        _ => {
+            set.int("GOPSize", 0i64)
+            set.int("GOPSPerIDR", 0i64)
+            set.int("HeaderInsertionMode", HEADER_INSERTION_IDR_ALIGNED)
+            set.props.push(EncoderProp { name: "LowLatencyInternal", value: .Bool(true) })
+            set.int("QualityPreset", QUALITY_PRESET_SPEED)
+            if slices > 1u32 { set.int("SlicesPerFrame", slices.to_i64()) }
+        }
     }
     if cfg.hdr10 {
-        for p in hdr_props(planck.encode.hdr10_color()) {
-            props.push(EncoderProp { name: p.name.clone(), value: .Int64(p.value) })
+        for p in codec_hdr_props(cfg.codec, planck.encode.hdr10_color()) {
+            set.props.push(EncoderProp { name: p.name.clone(), value: .Int64(p.value) })
         }
     }
     if range.is_full() {
-        props.push(EncoderProp { name: "HevcNominalRange", value: .Int64(NOMINAL_RANGE_FULL) })
+        match cfg.codec {
+            .H264 => set.add("FullRangeColor", .Bool(true))
+            .Av1 => set.add("NominalRange", .Bool(true))
+            _ => set.int("NominalRange", NOMINAL_RANGE_FULL)
+        }
     }
+    let PropList { prefix: _, props: plan_props } = move set
 
     EncoderPlan {
         component: comp,
@@ -220,9 +278,20 @@ pub fn build_encoder_plan(cfg: planck.encode.Config, range: ColorRange) -> Encod
         split_frame: cfg.split_frame(),
         hdr10: cfg.hdr10,
         color_range: range,
-        props,
+        props: plan_props,
     }
 }
+
+priv struct PropList {
+    prefix: str,
+    props: Vec<EncoderProp>,
+}
+
+priv fn PropList.add(mut l: PropList, name: str, value: PropValue) {
+    l.props.push(EncoderProp { name: "${l.prefix}$name", value })
+}
+
+priv fn PropList.int(mut l: PropList, name: str, value: i64) { l.add(name, .Int64(value)) }
 
 /// Formats an AMF 64-bit packed version (`AMF_MAKE_FULL_VERSION`) as
 /// `major.minor.release.build`.
@@ -234,9 +303,15 @@ pub fn format_amf_version(packed: u64) -> str {
     "$major.$minor.$release.$build"
 }
 
-/// Reports whether an AMF `HevcOutputDataType` value indicates a keyframe (IDR or I).
-pub fn is_keyframe_output_type(output_type: i64) -> bool {
-    output_type == OUTPUT_DATA_IDR || output_type == OUTPUT_DATA_I
+/// `AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_ENUM`, which H.264 shares. AV1's
+/// output frame types start with its key frame too, but its 1 is a frame that
+/// leaves older references usable, so nothing can start there.
+pub const OUTPUT_DATA_IDR: i64 = 0i64
+pub const OUTPUT_DATA_I: i64 = 1i64
+
+/// Reports whether an AMF output type is a picture a decoder can start with.
+pub fn is_keyframe_output_type(codec: planck.encode.Codec, output_type: i64) -> bool {
+    output_type == OUTPUT_DATA_IDR || (output_type == OUTPUT_DATA_I && !(codec is .Av1))
 }
 
 /// Per-frame AMF `SubmitInput` / `QueryOutput` stage timings (`Encoder.Stages`).
