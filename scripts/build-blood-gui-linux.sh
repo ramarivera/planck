@@ -105,7 +105,18 @@ if [[ "${1:-}" == --test || "${1:-}" == --test-all ]]; then
         # Run the entire suite in this workspace with its shared Go fixtures.
         (cd "$OLDPWD" && cp -R --parents cmd/planck-{host,client}/rsrc_windows_amd64.syso \
             pkg/{decode/vt,player,pyrowave/ref,wire}/testdata pkg/pyrowave/shaders/msl/decode.metal "$stage/")
-        blood test --release blood/pkg/* blood/cmd/*
+        # These cases expect an AMD render node first, with VA-API encode,
+        # decode and DMA-BUF export. Keep the fixtures in every run.
+        hardware=()
+        if [[ ${PLANCK_LIVE_RADEON_TEST:-0} != 1 ]]; then
+            echo "Live Radeon and VA-API tests require PLANCK_LIVE_RADEON_TEST=1" >&2
+            hardware=(--skip-tag live-radeon)
+            if ! compgen -G '/dev/dri/renderD*' >/dev/null && [[ -z ${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}} ]]; then
+                echo "Window tests need a render node or a Vulkan driver set in VK_DRIVER_FILES" >&2
+                hardware+=(--skip-tag live-vulkan)
+            fi
+        fi
+        blood test --release "${hardware[@]}" blood/pkg/* blood/cmd/*
     else
         blood test --release blood/pkg/session blood/cmd/planck_gui blood/pkg/ui_app blood/pkg/power
     fi

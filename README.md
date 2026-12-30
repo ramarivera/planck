@@ -71,6 +71,8 @@ make build
 make test
 ```
 
+On Linux, `make test` runs without a GPU. The two window tests need a render node or a Vulkan driver selected with `VK_DRIVER_FILES`, such as Mesa Lavapipe. To include the live Radeon tests, run `PLANCK_LIVE_RADEON_TEST=1 make test`. They expect the first render node to use amdgpu with VA-API H.264 and HEVC encode, decode and DMA-BUF export.
+
 With mise, use `mise run build` and `mise run test`. On Windows these tasks call PowerShell directly. To run them without mise or Make, use the following commands.
 
 ```powershell
