@@ -9,6 +9,7 @@
 extern void *ui_win_hwnd_for_host(uint64_t host);
 #endif
 
+#ifndef __linux__ /* video_linux.h */
 uint64_t planck_gui_video_hwnd(uint64_t host) {
 #ifdef _WIN32
     HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
@@ -19,6 +20,7 @@ uint64_t planck_gui_video_hwnd(uint64_t host) {
     return 0;
 #endif
 }
+#endif
 
 #ifdef _WIN32
 int32_t planck_gui_window_fullscreen(uint64_t host) {
