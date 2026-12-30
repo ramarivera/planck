@@ -1,0 +1,115 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.quic_mtls
+
+/// Added to a port, what is sent there vanishes and nobody hears of it.
+priv const VANISHES: u64 = 65_536u64
+
+/// A network where nothing can be sent to `port` any more, as when that peer's route is gone.
+priv layer NoRoute(port: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let gone = port.with { p => p.load(.Acquire) }
+        if gone == addr.port().to_u64() { fail std.sys.IoError { kind: .Other { code: 113i32 }, path: "" } }
+        if gone == addr.port().to_u64() + VANISHES { return bytes.len() }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+/// Connects, says something and waits for the answer. The answer it got.
+priv fn ask(addr: std.sys.SocketAddr, id: Identity, host_fp: [u8; 32]) -> str needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let c = Client.connect(addr, ClientConfig { identity: id.clone(), host_policy: HostPolicy.pinned(host_fp) })?
+    defer c.close(0u64, "")
+    let sid = c.open_bidi_stream()?
+    c.stream_write_all(sid, b"hello", true)?
+    let got = std.bytes.Bytes.new()
+    let _ = c.stream_read_to_end(sid, mut got, 64u64, 1_500u64)?
+    if got.view_of().eq(b"answer") { "answer" } else { "" }
+}
+
+test "a peer that can't be sent to loses its own connection and nobody else's" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let gone = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move gone)
+        let host = Identity.generate("host")?
+        let host_fp = host.fingerprint()
+        let near = Identity.generate("near")?
+        let far = Identity.generate("far")?
+        let far_fp = far.fingerprint()
+        provide { NoRoute(gone) } {
+            let server = Server.bind(std.sys.SocketAddr.localhost(0u16), ServerConfig { identity: host })?
+            defer server.close()
+            let addr = server.local_addr()
+            let (near_got, far_got) = scope {
+                let near_task = fork { provide { std.sys.Host } { (try ask(addr, near, host_fp)) is .Ok(s) && s == "answer" } }
+                let far_task = fork { provide { std.sys.Host } { (try ask(addr, far, host_fp)) is .Ok(s) && s == "answer" } }
+                errdefer { let _ = near_task.join_ok(); let _ = far_task.join_ok() }
+                let a = server.accept_conn(5_000u64)?
+                let b = server.accept_conn(5_000u64)?
+                let (lost, kept) = if fingerprint_eq(server.peer_cert_fingerprint(a)?, far_fp) { (a, b) } else { (b, a) }
+                let lost_sid = server.accept_stream(lost, 5_000u64)?
+                let kept_sid = server.accept_stream(kept, 5_000u64)?
+                gone.with { p => p.store((server.peer_addr(lost) ?? addr).port().to_u64(), .Release) }
+                assert !((try server.stream_write_all(lost, lost_sid, b"answer", true)) is .Ok(_))
+                // The port goes on as if nothing happened.
+                server.stream_write_all(kept, kept_sid, b"answer", true)?
+                for _ in 0u64..20u64 { server.drive_once(5u64)? }
+                assert (try server.peer_addr(lost)).is_err()
+                let told = false
+                while server.next_event() is .Some(ev) { if ev is .PeerClosed { conn_id: id, .. } && id == lost { told = true } }
+                assert told
+                (near_task.join_ok(), far_task.join_ok())
+            }
+            assert near_got && !far_got && server.local_addr() == addr
+        }
+    }
+}
+
+test "a port that could not be opened again is not mistaken for an open one" {
+    provide { std.sys.Host, Native } {
+        let server = Server.bind(std.sys.SocketAddr.localhost(0u16), ServerConfig { identity: Identity.generate("host")? })?
+        defer server.close()
+        let real = server.local
+        // An address this computer does not have.
+        server.local = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xC0000201u32), real.port())
+        assert (try server.reopen()).is_err()
+        assert (try server.drive_once(0u64)) is .Err(.IoError { .. })
+        server.local = real
+        server.reopen()?
+        server.drive_once(0u64)?
+    }
+}
+
+test "a peer that can't be sent to any more is closed by the packets its timer sends again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let gone = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move gone)
+        let host = Identity.generate("host")?
+        let host_fp = host.fingerprint()
+        let far = Identity.generate("far")?
+        provide { NoRoute(gone) } {
+            let server = Server.bind(std.sys.SocketAddr.localhost(0u16), ServerConfig { identity: host })?
+            defer server.close()
+            let addr = server.local_addr()
+            let closed = scope {
+                let far_task = fork { provide { std.sys.Host } { let _ = try ask(addr, far, host_fp) } }
+                errdefer { far_task.join_ok() }
+                let id = server.accept_conn(5_000u64)?
+                let sid = server.accept_stream(id, 5_000u64)?
+                // All that was said is acknowledged, so the peer has no reason to send.
+                for _ in 0u64..20u64 { server.drive_once(5u64)? }
+                let port = server.peer_addr(id)?.port().to_u64()
+                gone.with { p => p.store(port + VANISHES, .Release) }
+                server.stream_write_all(id, sid, b"answer", true)?
+                gone.with { p => p.store(port, .Release) }
+                // Only the timer sends now.
+                let until = std.sys.Clock.now() + 1_000_000_000u64
+                while std.sys.Clock.now() < until && (try server.peer_addr(id)).is_ok() { server.drive_once(5u64)? }
+                let closed = (try server.peer_addr(id)).is_err()
+                far_task.join_ok()
+                closed
+            }
+            assert closed
+        }
+    }
+}
