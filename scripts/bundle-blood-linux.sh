@@ -55,7 +55,10 @@ mkdir -p "$deps_root" "$work/scratch"
 # Fetch the locked packages here, so the container needs no Git credentials.
 blood pkg fetch
 # BLOOD_NO_RELR: the packed relocations of newer linkers need glibc 2.36.
+# BLOOD_CPU: Blood compiles for AVX2 unless told otherwise. What needs it for speed
+# looks for it at run time (blood/pkg/transport_core/gf256_shim.c).
 compile=(env BLOOD_NO_RELR=1 PLANCK_STAMP="$commit $build_date" BLOOD_JOBS="${BLOOD_JOBS:-4}")
+[[ "$arch" != x86_64 ]] || compile+=(BLOOD_CPU=x86-64)
 # shellcheck disable=SC2016
 steps='set -e; PLANCK_DEPS=$(scripts/build-blood-deps.sh); export PLANCK_DEPS
   scripts/build-blood-gui-linux.sh "$1/planck-client"; cp "$PLANCK_DEPS"/licenses/* "$2/"'
@@ -68,6 +71,12 @@ else
   # Rootless podman maps the container's root to this user; docker needs --user.
   user=()
   [[ "$engine" == *docker ]] && user=(--user "$(id -u):$(id -g)")
+  # The programs must also start on a CPU from before AVX2. The container's own
+  # libraries run there. This machine's may not.
+  [[ "$arch" != x86_64 ]] || steps+='
+  for run in "planck-host -version" "planck-client -version" "planck-client -headless-smoke"; do
+    qemu-x86_64 -cpu qemu64 "$1/${run% *}" "${run#* }" > /dev/null || { echo "error: $run does not run on a CPU without AVX2" >&2; exit 1; }
+  done; echo "==> both programs start on an x86-64 CPU without AVX2"'
   "$engine" run --rm --memory "${PLANCK_BUILD_MEMORY:-12g}" "${user[@]}" \
     -v "$repo:/src" -v "$toolchain:/blood:ro" -v "$deps_root:/deps" -v "$work:/work" -w /src \
     -e PLANCK_TELEMETRY_APP_ID -e PLANCK_OFFICIAL_BUILD \
