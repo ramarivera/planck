@@ -67,12 +67,12 @@ fn heard(mut store: FileStore) -> StoreState needs { planck.transport_core.Nativ
     }
 }
 
-test "a disk that hangs keeps its own thread, and a file called off meanwhile is gone after it" {
+test "a disk that hangs keeps its own thread, and only a file without its name is taken back" {
     provide { std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, FileStorageNative } {
         for (at, ends) in [
             (HangsAt.Flush, false), (HangsAt.Name, false), (HangsAt.Named, false),
             // Here the whole stream ends instead.
-            (HangsAt.Name, true), (HangsAt.Named, true),
+            (HangsAt.Flush, true), (HangsAt.Name, true), (HangsAt.Named, true),
         ] {
             let dir = std.r#test.TempDir.with_prefix("planck-slow-disk-")?
             defer { let _ = try dir.close() }
@@ -86,12 +86,14 @@ test "a disk that hangs keeps its own thread, and a file called off meanwhile is
             let own = std.sync.Channel.new<FileSeat>(1u64)
             match own.send(move seat) { .Ok(()) => {}, .Err(e) => match move e { .Closed { item } => item.close(), .Full { item } => item.close() } }
             own.close()
-            let (took_ns, busy, second) = provide { HeldDisk(at, hold, reached) } { scope {
+            let (took_ns, busy, second, edited) = provide { HeldDisk(at, hold, reached) } { scope {
                 let writer = fork {
                     if move (try own.recv()) is .Ok(s) { store_files(s); s.close() }
                 }
                 hand_new(mut store, path, 1u64)
                 wait_for(reached)
+                // Its user has it open already. Windows doesn't let them write yet.
+                let edited = at is .Named && (try std.sys.Fs.write(notes, b"edited".to_vec())).is_ok()
                 // The disk is at it. Neither asking nor calling the file off waits for it.
                 let began = planck.transport_core.mono_ns()
                 let busy = store.hear(began) is .Writing
@@ -112,16 +114,19 @@ test "a disk that hangs keeps its own thread, and a file called off meanwhile is
                     hold.with { h => h.store(0u64, .Release) }
                 }
                 writer.join_ok()
-                (took_ns, busy, second)
+                (took_ns, busy, second, edited)
             } }
             own.close_drain { move s => s.close() }
             assert busy && took_ns < 500_000_000u64
-            // The first left nothing, whether it had its name already or not.
+            // Called off in the flush, the first left nothing. Later it is whole and stays, with
+            // what its user made of it, and the next one gets another name.
+            let stays = !(at is .Flush)
             let left = std.sys.Fs.list(path)?
-            if ends { assert left.is_empty() } else {
-                assert second is .Saved && left.len() == 1u64 && left[0u64].name == "notes"
-                assert std.sys.Fs.read_text(notes)? == "new"
-            }
+            assert left.len() == (if stays { 1u64 } else { 0u64 }) + (if ends { 0u64 } else { 1u64 })
+            assert ends || second is .Saved
+            if stays { assert std.sys.Fs.read_text(notes)? == (if edited { "edited" } else { "new" }) }
+            if !ends { assert std.sys.Fs.read_text(std.path.join(path, if stays { "notes (1)" } else { "notes" }))? == "new" }
+            assert std.os.windows() || edited == (at is .Named)
         }
     }
 }
