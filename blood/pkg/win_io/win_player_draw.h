@@ -16,11 +16,12 @@ static const char player_hlsl[] =
     "  float2 p = float2((id << 1) & 2, id & 2); Out o;\n"
     "  o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = p * visible; return o;\n"
     "}\n"
-    "Texture2D<float4> a : register(t0); Texture2D<float4> b : register(t1); SamplerState s : register(s0);\n"
+    "Texture2DArray<float4> a : register(t0); Texture2DArray<float4> b : register(t1); SamplerState s : register(s0);\n"
     "cbuffer Range : register(b0) { float y0, ys, c0, cs; };\n"
-    "float4 rgb(Out i) : SV_Target { return float4(a.Sample(s, min(i.uv, lastA)).rgb, 1); }\n"
+    "float4 rgb(Out i) : SV_Target { return float4(a.Sample(s, float3(min(i.uv, lastA), 0)).rgb, 1); }\n"
     "float4 yuv(Out i) : SV_Target {\n"
-    "  float l = (a.Sample(s, min(i.uv, lastA)).r - y0) * ys; float2 c = (b.Sample(s, min(i.uv, lastB)).rg - c0) * cs;\n"
+    "  float l = (a.Sample(s, float3(min(i.uv, lastA), 0)).r - y0) * ys;\n"
+    "  float2 c = (b.Sample(s, float3(min(i.uv, lastB), 0)).rg - c0) * cs;\n"
     "  return float4(l + 1.5748 * c.y, l - 0.1873 * c.x - 0.4681 * c.y, l + 1.8556 * c.x, 1);\n" /* BT.709 */
     "}\n";
 
@@ -143,14 +144,10 @@ static player_views *player_view(player_shader *s, ID3D11Device *dev, ID3D11Text
     PLAYER_FREE(ID3D11ShaderResourceView, v->plane[1]);
     PLAYER_FREE(ID3D11Buffer, v->part);
     *v = (player_views){.slice = slice, .w = w, .h = h};
+    /* An array of one, also of a single texture, for that is what the shader declares. */
     D3D11_SHADER_RESOURCE_VIEW_DESC view = {.Format = first, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY};
     view.Texture2DArray.MipLevels = view.Texture2DArray.ArraySize = 1;
     view.Texture2DArray.FirstArraySlice = slice;
-    if (d.ArraySize == 1) {
-        view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        view.Texture2D.MostDetailedMip = 0;
-        view.Texture2D.MipLevels = 1;
-    }
     /* An odd visible size has half a chroma sample more. */
     const float tw = (float)d.Width, th = (float)d.Height;
     const float part[8] = {(float)w / tw, (float)h / th, ((float)w - 0.5f) / tw, ((float)h - 0.5f) / th,
@@ -177,7 +174,8 @@ static BOOL player_target(player_shader *s, ID3D11Device *dev, ID3D11Texture2D *
 /* Draws the visible `w` by `h` of the picture whole into the target, with black bars. */
 static void player_draw(player_shader *s, ID3D11DeviceContext *ctx, const player_views *v, UINT w, UINT h) {
     RECT fit = player_fit(w, h, s->tw, s->th);
-    if (fit.left || fit.top) {
+    /* A single spare column or row is on the right or below, and the back buffer holds anything. */
+    if (fit.left || fit.top || (UINT)fit.right != s->tw || (UINT)fit.bottom != s->th) {
         static const float black[4] = {0, 0, 0, 1};
         ID3D11DeviceContext_ClearRenderTargetView(ctx, s->target, black);
     }
