@@ -1,0 +1,94 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+/// `-no-tailscale`: a run that leaves this machine's Tailscale alone. The layers lie
+/// under everything a program does, so that no code can ask the daemon, run the
+/// `tailscale` program or send to a tailnet address, whatever the settings name.
+namespace planck.tailscale
+
+/// Whether a program's arguments turn Tailscale off. `main` needs the answer before
+/// anything parses them.
+pub fn turned_off(args: [str]) -> bool {
+    let off = false
+    for a in args {
+        let flag = if a.starts_with("--") { a[1u64..a.len()] } else { a }
+        if flag == "-no-tailscale" { off = true }
+        // A value that is no yes or no leaves it off. The parser refuses it.
+        if flag.starts_with("-no-tailscale=") {
+            let v = flag["-no-tailscale=".len()..flag.len()]
+            off = true
+            for no in ["0", "f", "false", "no"] { if std.text.eq_fold(v, no) { off = false } }
+        }
+    }
+    off
+}
+
+/// Whether `ip` is in the ranges Tailscale gives out: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
+pub fn is_tailnet_ip(ip: std.sys.IpAddr) -> bool {
+    match unmap_ip(ip) {
+        .V4(v4) => {
+            let o = v4.octets()
+            o[0] == 100u8 && (o[1] & 0xc0u8) == 64u8
+        }
+        .V6(v6) => {
+            let o = v6.octets()
+            o[0] == 0xfdu8 && o[1] == 0x7au8 && o[2] == 0x11u8 && o[3] == 0x5cu8 && o[4] == 0xa1u8 && o[5] == 0xe0u8
+        }
+    }
+}
+
+priv fn allow(off: bool, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+    if off && is_tailnet_ip(addr.ip()) { fail std.sys.IoError { kind: .Denied, path: "${addr.text()} (-no-tailscale)" } }
+}
+
+/// No connection and no datagram to a tailnet address while `off`.
+pub layer NoTailnet(off: bool): std.sys.Net needs { std.sys.Net } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        allow(off, addr)?
+        std.sys.Net.connect(addr, timeout)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        allow(off, addr)?
+        std.sys.Net.connect_start(addr)?
+    }
+    fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        allow(off, addr)?
+        std.sys.Net.connect_fd(fd, addr)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        allow(off, addr)?
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+/// No LocalAPI socket (Linux, macOS) while `off`.
+pub layer NoDaemonSocket(off: bool): std.sys.Unix needs { std.sys.Unix } {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        if off && path.contains("tailscale") { fail std.sys.IoError { kind: .NotFound, path: "$path (-no-tailscale)" } }
+        std.sys.Unix.connect(path)?
+    }
+    ..
+}
+
+/// No LocalAPI pipe (Windows) and no search for the app's port (macOS) while `off`.
+pub layer NoDaemonNative(off: bool): LocalApiNative needs { LocalApiNative } {
+    fn open(mut handle: u64, ms: u32) -> i32 { if off { -1i32 } else { LocalApiNative.open(mut handle, ms) } }
+    fn close(handle: u64) { LocalApiNative.close(handle) }
+    fn io(handle: u64, mut buf: [u8], writing: i32, ms: u32) -> i32 { LocalApiNative.io(handle, mut buf, writing, ms) }
+    fn discover(mut buf: [u8], mut port: u32, ms: u32) -> i32 { if off { 0i32 } else { LocalApiNative.discover(mut buf, mut port, ms) } }
+}
+
+/// The `tailscale` program is not run while `off`.
+pub layer NoTailscaleProgram(off: bool): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if off && names_tailscale(cmd.program) { fail std.sys.IoError { kind: .NotFound, path: "${cmd.program} (-no-tailscale)" } }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+priv fn names_tailscale(program: str) -> bool {
+    let at: u64 = 0u64
+    for i in 0u64..program.len() { if program.byte(i) == '/' || program.byte(i) == '\\' { at = i + 1u64 } }
+    let name = program[at..program.len()]
+    name.len() >= 9u64 && std.text.eq_fold(name[0u64..9u64], "tailscale")
+}
