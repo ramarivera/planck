@@ -44,11 +44,19 @@
 }
 @end
 
+@interface TestScreen : NSScreen
+@end
+@implementation TestScreen
+- (NSRect)frame { return NSMakeRect(0, 0, 800, 500); }
+- (CGFloat)backingScaleFactor { return 2; }
+@end
+
 @interface TestWindow : NSWindow
 @property(nonatomic) BOOL away;
+@property(nonatomic, strong) NSScreen *other;
 @end
 @implementation TestWindow
-- (NSScreen *)screen { return _away ? nil : NSScreen.mainScreen; }
+- (NSScreen *)screen { return _away ? nil : _other ?: NSScreen.mainScreen; }
 - (CGFloat)backingScaleFactor { return 1; }
 @end
 
@@ -204,6 +212,16 @@ int main(void) {
         CHECK(t.texture.width == (NSUInteger)(screen.frame.size.width * screen.backingScaleFactor));
         // The box's corner is round, over the bar above a picture this wide.
         CHECK(is(t, 50, 40, 255, 255, 255) && is(t, 33, 23, 0, 255, 0) && is(t, 20, 10, 0, 0, 0) && is(t, 100, 100, 0, 0, 255));
+        // The display changes its resolution: a direct picture takes the new one at once.
+        CHECK(planck_darwin_present_follow(ctx) == 0);
+        win.other = [TestScreen new];
+        CHECK(planck_darwin_present_follow(ctx) == 1);
+        t = land(6.5);
+        CHECK(t.texture.width == 1600 && t.texture.height == 1000 && is(t, 50, 40, 255, 255, 255) && is(t, 800, 500, 0, 0, 255));
+        CHECK(planck_darwin_present_follow(ctx) == 0);
+        win.other = nil;
+        CHECK(planck_darwin_present_follow(ctx) == 1);
+        land(6.6);
         CHECK(planck_darwin_present_set_overlay(ctx, NULL, 0, why, sizeof(why)) == PLANCK_DARWIN_OK);
         CHECK(planck_darwin_present_set_direct(ctx, 0, why, sizeof(why)) == PLANCK_DARWIN_OK);
         CHECK(!back.layer.hidden && !ui.layer.hidden && gone.layer.hidden);
