@@ -92,10 +92,10 @@ static NSString *const kPlanckPresentMsl =
     @"#include <metal_stdlib>\n"
     @"using namespace metal;\n"
     @"struct QuadOut { float4 pos [[position]]; float2 uv; };\n"
-    @"vertex QuadOut planck_quad_vs(uint vid [[vertex_id]]) {\n"
+    @"vertex QuadOut planck_quad_vs(uint vid [[vertex_id]], constant float4 &fit [[buffer(0)]]) {\n"
     @"    const float2 pos[4] = { {-1.0, -1.0}, {1.0, -1.0}, {-1.0, 1.0}, {1.0, 1.0} };\n"
     @"    const float2 uv[4]  = { {0.0, 1.0},   {1.0, 1.0},  {0.0, 0.0},  {1.0, 0.0} };\n"
-    @"    QuadOut o; o.pos = float4(pos[vid], 0.0, 1.0); o.uv = uv[vid]; return o;\n"
+    @"    QuadOut o; o.pos = float4(pos[vid] * fit.xy + fit.zw, 0.0, 1.0); o.uv = uv[vid]; return o;\n"
     @"}\n"
     @"fragment float4 planck_rgba_fs(QuadOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
     @"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
@@ -103,12 +103,12 @@ static NSString *const kPlanckPresentMsl =
     @"}\n"
     @"fragment float4 planck_ycbcr_fs(\n"
     @"    QuadOut in [[stage_in]], texture2d<float> luma [[texture(0)]],\n"
-    @"    texture2d<float> chroma [[texture(1)]], constant uint &is_bt2020 [[buffer(0)]]) {\n"
+    @"    texture2d<float> chroma [[texture(1)]], constant uint &is_bt2020 [[buffer(0)]],\n"
+    @"    constant float4 &range [[buffer(1)]]) {\n"
     @"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
     @"    float y = luma.sample(s, in.uv).r;\n"
-    @"    float2 cbcr = chroma.sample(s, in.uv).rg - float2(0.5, 0.5);\n"
-    @"    y = clamp((y - 16.0 / 255.0) * (255.0 / 219.0), 0.0, 1.0);\n"
-    @"    cbcr *= (255.0 / 224.0);\n"
+    @"    float2 cbcr = (chroma.sample(s, in.uv).rg - range.z) * range.w;\n"
+    @"    y = (y - range.x) * range.y;\n"
     @"    float kr = is_bt2020 != 0 ? 0.2627 : 0.2126;\n"
     @"    float kb = is_bt2020 != 0 ? 0.0593 : 0.0722;\n"
     @"    float kg = 1.0 - kr - kb;\n"
@@ -180,6 +180,10 @@ static NSString *const kPlanckPresentMsl =
 @property (nonatomic, assign) BOOL direct;
 @property (nonatomic, assign) uint32_t width;
 @property (nonatomic, assign) uint32_t height;
+// The view that hosts the layer, at the back of the window's content.
+@property (nonatomic, strong) NSView *host;
+// Layers direct mode hid, and whether each was hidden before.
+@property (nonatomic, strong) NSMutableArray<NSArray *> *hidden;
 @end
 
 @implementation PlanckPresentCtx
@@ -305,27 +309,34 @@ void *planck_darwin_present_open(
         layer.pixelFormat = fmt;
         layer.framebufferOnly = YES;
         layer.displaySyncEnabled = NO;
-        layer.maximumDrawableCount = 3;
+        // One on screen, one drawn. A third only queues a frame behind it.
+        layer.maximumDrawableCount = 2;
+        layer.presentsWithTransaction = NO;
         layer.opaque = YES;
         apply_layer_hdr_config(layer, hdr10 != 0, 0.0001f, 1000.0f, 1000.0f, 400.0f);
 
         NSWindow *win = ns_window ? (__bridge NSWindow *)(void *)(uintptr_t)ns_window : nil;
         uint32_t init_w = 1920, init_h = 1080;
+        NSView *host = nil;
         if (win) {
             NSView *content = win.contentView;
             if (content) {
-                content.wantsLayer = YES;
                 CGFloat scale = win.backingScaleFactor > 0.0 ? win.backingScaleFactor : 1.0;
+                NSRect bounds = content.bounds;
                 layer.contentsScale = scale;
-                layer.frame = content.bounds;
-                layer.drawableSize = CGSizeMake(content.bounds.size.width * scale, content.bounds.size.height * scale);
+                layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+                layer.frame = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
+                layer.drawableSize = CGSizeMake(bounds.size.width * scale, bounds.size.height * scale);
                 init_w = (uint32_t)layer.drawableSize.width;
                 init_h = (uint32_t)layer.drawableSize.height;
-                if (!composite) {
-                    content.layer = layer;
-                } else {
-                    [content.layer insertSublayer:layer atIndex:0];
-                }
+                // A view of its own under the UI's, hosting the layer itself:
+                // direct mode needs it to be the only thing composited.
+                host = [[NSView alloc] initWithFrame:bounds];
+                host.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                host.layer = layer;
+                host.wantsLayer = YES;
+                [content addSubview:host positioned:NSWindowBelow relativeTo:nil];
+                [CATransaction flush];
             }
         } else {
             layer.drawableSize = CGSizeMake(init_w, init_h);
@@ -341,7 +352,10 @@ void *planck_darwin_present_open(
         ctx.overlayPipe = overlayPipe;
         ctx.drawable10Bit = drawable_10bit != 0;
         ctx.hdr10 = hdr10 != 0;
-        ctx.direct = composite == 0;
+        ctx.direct = NO;
+        ctx.host = host;
+        ctx.hidden = [NSMutableArray array];
+        (void)composite;
         ctx.width = init_w;
         ctx.height = init_h;
         return (__bridge_retained void *)ctx;
@@ -367,7 +381,7 @@ int32_t planck_darwin_present_resize(
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
         ctx.width = width;
         ctx.height = height;
-        ctx.layer.drawableSize = CGSizeMake((CGFloat)width, (CGFloat)height);
+        if (!ctx.direct) ctx.layer.drawableSize = CGSizeMake((CGFloat)width, (CGFloat)height);
         return PLANCK_DARWIN_OK;
     }
 }
@@ -380,15 +394,31 @@ int32_t planck_darwin_present_set_direct(
             return PLANCK_DARWIN_ERR_CLOSED;
         }
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
-        ctx.direct = direct != 0;
-        NSWindow *win = ctx.window;
-        if (win && win.contentView) {
-            NSView *content = win.contentView;
-            for (NSView *sub in content.subviews) {
-                sub.hidden = ctx.direct;
+        BOOL on = direct != 0;
+        if (on == ctx.direct) return PLANCK_DARWIN_OK;
+        if (on) {
+            NSScreen *screen = ctx.window.screen;
+            if (!ctx.host || !screen) {
+                set_err(err_ptr, err_len, "the window is on no screen");
+                return PLANCK_DARWIN_ERR_BACKEND;
             }
-            ctx.layer.opaque = YES;
+            // AppKit sets a new view's layer.hidden on its first commit.
+            [CATransaction flush];
+            for (NSView *view in ctx.window.contentView.subviews) {
+                CALayer *l = view.layer;
+                if (view == ctx.host || !l) continue;
+                [ctx.hidden addObject:@[l, @(l.hidden)]];
+                l.hidden = YES;
+            }
+            CGFloat scale = screen.backingScaleFactor;
+            ctx.layer.drawableSize = CGSizeMake(round(screen.frame.size.width * scale), round(screen.frame.size.height * scale));
+        } else {
+            for (NSArray *was in ctx.hidden) ((CALayer *)was[0]).hidden = [was[1] boolValue];
+            [ctx.hidden removeAllObjects];
+            ctx.layer.drawableSize = CGSizeMake(ctx.width, ctx.height);
         }
+        ctx.direct = on;
+        [CATransaction flush];
         return PLANCK_DARWIN_OK;
     }
 }
@@ -499,9 +529,17 @@ int32_t planck_darwin_present_iosurface(
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = drawable.texture;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        // A picture of another shape shows whole between black bars.
+        double fw = (double)IOSurfaceGetWidth(surf), fh = (double)IOSurfaceGetHeight(surf);
+        double dw = (double)drawable.texture.width, dh = (double)drawable.texture.height;
+        float fit[4] = { 1, 1, 0, 0 };
+        if (fw * dh > fh * dw) fit[1] = (float)(round(dw * fh / fw) / dh);
+        else if (fw * dh < fh * dw) fit[0] = (float)(round(dh * fw / fh) / dw);
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rpd.colorAttachments[0].loadAction = fit[0] < 1 || fit[1] < 1 ? MTLLoadActionClear : MTLLoadActionDontCare;
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        [enc setVertexBytes:fit length:sizeof(fit) atIndex:0];
 
         if (plane_count >= 2) {
             OSType pf = IOSurfaceGetPixelFormat(surf);
@@ -526,7 +564,10 @@ int32_t planck_darwin_present_iosurface(
             [enc setRenderPipelineState:ctx.ycbcrPipe];
             [enc setFragmentTexture:yTex atIndex:0];
             [enc setFragmentTexture:uvTex atIndex:1];
+            const float range8[4] = { 16.0f / 255, 255.0f / 219, 128.0f / 255, 255.0f / 224 };
+            const float range10[4] = { 64.0f * 64 / 65535, 65535.0f / (876 * 64), 512.0f * 64 / 65535, 65535.0f / (896 * 64) };
             [enc setFragmentBytes:&is_bt2020 length:sizeof(is_bt2020) atIndex:0];
+            [enc setFragmentBytes:is_10bit ? range10 : range8 length:sizeof(range8) atIndex:1];
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         } else {
             OSType pf = IOSurfaceGetPixelFormat(surf);
@@ -560,9 +601,14 @@ int32_t planck_darwin_present_iosurface(
         }
         [enc endEncoding];
 
+        // The decoder may reuse a surface nobody counts as in use.
+        IOSurfaceIncrementUseCount(surf);
+        CFRetain(surf);
         __block int64_t gpu_done = 0;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
             gpu_done = (int64_t)(doneCb.GPUEndTime * 1e9);
+            IOSurfaceDecrementUseCount(surf);
+            CFRelease(surf);
         }];
         __weak PlanckPresentCtx *weakCtx = ctx;
         [drawable addPresentedHandler:^(id<MTLDrawable> d) {
@@ -634,7 +680,9 @@ void planck_darwin_present_close(void *raw_ctx) {
     @autoreleasepool {
         if (!raw_ctx) return;
         PlanckPresentCtx *ctx = (__bridge_transfer PlanckPresentCtx *)raw_ctx;
+        for (NSArray *was in ctx.hidden) ((CALayer *)was[0]).hidden = [was[1] boolValue];
         [ctx.layer removeFromSuperlayer];
+        [ctx.host removeFromSuperview];
         ctx.overlayBuf = nil;
         ctx.atlasTex = nil;
     }
