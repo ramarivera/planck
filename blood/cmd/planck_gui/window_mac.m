@@ -55,3 +55,9 @@ int32_t planck_gui_window_unshown(uint64_t host) {
     }
     return [seen containsObject:w];
 }
+
+// Sessions still run on the window's own thread here.
+int32_t planck_gui_window_wake(uint64_t host) {
+    (void)host;
+    return 0;
+}
