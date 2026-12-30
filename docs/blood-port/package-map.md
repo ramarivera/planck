@@ -15,6 +15,8 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 - **Go's look.** The stream button (#156), the stream menu (#159), the metrics window and Statistics (#160), the Hosts page (#162) and Settings (#163) follow Go's layout, with Planck's icons and typefaces (#150).
 - **10-bit streams on Windows**, HEVC and AV1, shown in SDR as in Go (#174).
 - **PyroWave in the viewer** on Windows (#141) and macOS (#142). A Windows Radeon 780M host streamed synthetic 720p YUV444 over Wi-Fi to an M4 Pro Mac mini. The headless viewer decoded 541 of 542 and 543 of 543 pictures in two 10-second runs. In the second run it decoded at 60.14 fps over 9.01 seconds, or 54.28 fps including startup. Linux has no PyroWave viewer.
+- **Mac display.** The stream thread commits its Metal layer before giving it to the window. On a Mac mini M4 Pro, Metal reported presentation times for 547 of 549 drawables during a live Windows PyroWave stream and 461 of 462 during fullscreen Auto-tune with a Linux HEVC host. All three trials entered direct mode and returned to the launcher at the end. Before this change, the viewer counted frames but Metal reported no presentation times in either run.
+- **Keyboard recovery.** The Mac and Windows viewers each saved F8 in Settings. During live HEVC streams, a Linux test host discarded incoming control and media packets for 1.15 seconds. With the Mac viewer it released A after 501 ms and restored it 67 ms after packets resumed. With the Windows viewer those times were 499 ms and 71 ms. Both delivered the final keyup. These checks used events sent to Planck's window and a private X11 host display.
 - **Mice that report places** instead of motion, as over a remote desktop, turn a game's camera on Windows (#167), by the pixels they moved (#176). That is on purpose unlike Go, whose camera turns many times too far. No real remote desktop has been tried.
 - **Runs that leave Tailscale alone.** `-no-tailscale` keeps the viewer away from this machine's Tailscale (#161). Since then every live test run of the app has to use it.
 - **The command line.** `-headless`, `-calibrate` and `-reset` in the same `planck-client` program as the window (#100), with Go's calibration report (#169).
@@ -38,12 +40,9 @@ On X11 both viewers copy the picture through main memory. Go uploads NV12 from a
 
 These still need a live check on the relevant hardware.
 
-- Full-screen Auto-tune on macOS now follows each trial's Direct to display setting. The caption yields to the picture when Metal takes over. A real display must confirm the switch and the return to the launcher.
-- On-screen presentation of a live PyroWave stream from Windows on a Mac. The cross-machine runs ended at Metal decode.
 - NVIDIA encoding on Linux, and Intel encoding on Windows (#120). We have no such machines. The Intel encoder ran against a stand-in.
 - Signing in over a real tailnet. A stand-in Tailscale daemon answered in the tests (#108, #114).
 - Controller battery and connection on a real wireless controller.
-- Recording shortcuts, and keys held through a network loss, on a live macOS or Windows desktop.
 
 Blood's own cryptography and TLS are unaudited. The gaps in Blood 0.0.22 itself, and how the port gets around them, are in [`gaps/`](./gaps/).
 
