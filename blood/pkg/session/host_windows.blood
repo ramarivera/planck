@@ -1,0 +1,329 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// The Windows side of `HostVideoEncoder`: NVENC on NVIDIA and AMF on AMD, fed
+/// with textures of the D3D11 device that captured or generated them.
+/// Port of Go `internal/session/platform_windows.go` and `media.go:openEncoder`.
+namespace planck.session
+
+@derive(Copy, Eq, Show)
+enum WinBackend { Nvenc, Amf }
+
+/// The encoder this package can open on a GPU of `vendor`. Nothing else is
+/// advertised to a client.
+fn win_backend(vendor: planck.gpu.Vendor) -> Option<WinBackend> {
+    if vendor == planck.gpu.Vendor.nvidia() { return .Some(.Nvenc) }
+    if vendor == planck.gpu.Vendor.amd() { return .Some(.Amf) }
+    .None
+}
+
+// An encoder takes textures of its own device only: no cross-adapter copy.
+fn win_encodes_on(a: planck.gpu.Adapter, params: HostVideoParams) -> bool {
+    win_backend(a.vendor).is_some() && !a.software && matches_adapter(a, params.adapter_match)
+        && (params.encoder_luid == 0u64 || params.encoder_luid == a.luid.raw)
+}
+
+/// The first GPU, in DXGI order, that can encode `params`.
+fn select_win_adapter(
+    params: HostVideoParams,
+) -> planck.gpu.Adapter needs { planck.win.Native } fails { SessionError } {
+    let ads = planck.capture_win.adapters() catch {
+        ce => fail err(.Capture, "session: DXGI adapters: ${ce.detail}")
+    }
+    for a in ads {
+        if win_encodes_on(a, params) { return a.clone() }
+    }
+    fail err(.Unsupported, "session: no GPU with a hardware encoder matches the negotiated encoder and adapter filter")
+}
+
+linear struct WinEncoder {
+    /// Set for generated pictures only. A capture source owns its own device.
+    dev: Option<planck.capture_win.Device> = .None,
+    /// At most one of the two is open.
+    amf: Option<planck.encode_amf.Encoder> = .None,
+    nvenc: planck.encode_nvenc.Encoder = planck.encode_nvenc.Encoder.closed(),
+    pictures: Vec<planck.capture.Frame> = [],
+    next_picture: u64 = 0u64,
+}
+
+fn WinEncoder.close(
+    move w: WinEncoder,
+) needs { planck.encode_amf.Native, planck.encode_nvenc.Native, planck.win.Native } {
+    let WinEncoder { dev, amf, nvenc, pictures, next_picture: _ } = move w
+    if move amf is .Some(a) { a.close() }
+    nvenc.close()
+    release_pictures(pictures.view_of())
+    if dev is .Some(d) {
+        let owned = move d
+        owned.close()
+    }
+}
+
+priv fn release_pictures(pictures: [planck.capture.Frame]) needs { planck.win.Native } {
+    for p in pictures { let _ = try planck.win.com_release(p.surface) }
+}
+
+priv fn err_from_nvenc(e: planck.encode_nvenc.Error) -> SessionError {
+    let kind: ErrorKind = match e.kind {
+        .InvalidConfig => .InvalidArgument,
+        .Unsupported | .NotAvailable => .Unsupported,
+        .Nvenc | .Cuda | .Io => .Encode,
+    }
+    SessionError { kind, detail: e.detail.clone() }
+}
+
+/// What the encoder is asked for, for one format and size of its input.
+@derive(Copy)
+struct WinEncoderConfig {
+    codec: planck.encode.Codec,
+    chroma: planck.encode.Chroma,
+    source: planck.capture.Format,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    slices: u32,
+    sub_frame: bool,
+    split: planck.encode.Split,
+    hdr10: bool,
+}
+
+fn WinEncoderConfig.new(
+    p: HostVideoParams, source: planck.capture.Format, width: u32, height: u32, bitrate_kbps: u32, hdr10: bool,
+) -> WinEncoderConfig {
+    WinEncoderConfig {
+        codec: p.codec, chroma: p.chroma, source, width, height, fps: p.fps, bitrate_kbps,
+        slices: p.slices, sub_frame: p.sub_frame, split: p.split, hdr10,
+    }
+}
+
+priv fn open_win_backend(
+    device: u64, adapter: planck.gpu.Adapter, c: WinEncoderConfig,
+) -> WinEncoder needs { planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
+    match win_backend(adapter.vendor) {
+        .Some(.Nvenc) => {
+            let cfg = planck.encode_nvenc.Config {
+                codec: match c.codec {
+                    .H264 => .H264
+                    .Hevc => .Hevc
+                    .Av1 => .Av1
+                    .PyroWave => fail err(.Unsupported, "session: NVENC does not encode PyroWave")
+                },
+                chroma: match c.chroma {
+                    .Nv12 => .Nv12
+                    .P010 => .P010
+                    .Yuv444 => .Yuv444
+                    .Yuv444P10 => .Yuv444P10
+                },
+                source: c.source, width: c.width, height: c.height, fps: c.fps, bitrate_kbps: c.bitrate_kbps,
+                slices: c.slices, sub_frame: c.sub_frame,
+                split: match c.split {
+                    .Auto => .Auto
+                    .On => .On
+                    .Off => .Off
+                },
+                hdr10: c.hdr10,
+            }
+            let enc = planck.encode_nvenc.Encoder.open_d3d11(
+                device, adapter, cfg, planck.encode_nvenc.Options {},
+            ) catch { e => fail err_from_nvenc(e) }
+            WinEncoder { nvenc: move enc }
+        }
+        .Some(.Amf) => {
+            if !(c.codec is .Hevc) {
+                fail err(.Unsupported, "session: Windows AMF host encoder currently supports HEVC")
+            }
+            let enc = planck.encode_amf.Encoder.open(device, adapter, planck.encode.Config {
+                codec: .Hevc, chroma: c.chroma, source: .Some(c.source), width: c.width, height: c.height,
+                fps: c.fps, bitrate_kbps: c.bitrate_kbps, slices: c.slices.to_i32(), sub_frame: c.sub_frame,
+                adapter: adapter.luid, hdr10: c.hdr10,
+            }) catch { e => fail err_from_amf_enc(e) }
+            WinEncoder { amf: .Some(move enc) }
+        }
+        .None => fail err(.Unsupported, "session: no encoder for ${adapter.vendor.label()} (${adapter.name})")
+    }
+}
+
+/// Transport slices do not depend on codec slices, so an encoder without them
+/// encodes whole pictures instead.
+fn open_win_encoder(
+    device: u64, adapter: planck.gpu.Adapter, c: WinEncoderConfig,
+) -> WinEncoder needs { planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
+    let first = try open_win_backend(device, adapter, c)
+    match move first {
+        .Ok(w) => move w
+        .Err(e) => {
+            if !(e.kind is .Unsupported) || (c.slices <= 1u32 && !c.sub_frame) { fail move e }
+            open_win_backend(device, adapter, WinEncoderConfig { slices: 0u32, sub_frame: false, ..c })?
+        }
+    }
+}
+
+/// Generated desktop pictures on `adapter`, and an encoder for them.
+fn open_win_synth_encoder(
+    adapter: planck.gpu.Adapter, params: HostVideoParams,
+) -> WinEncoder needs {
+    planck.win.Native, planck.encode_amf.Native, planck.encode_nvenc.Native,
+} fails { SessionError } {
+    let dev = planck.capture_win.open_device(adapter.luid) catch {
+        ce => fail err(.Capture, "session: DXGI open_device: ${ce.detail}")
+    }
+    let _ = try planck.win.raise_gpu_thread_priority(dev.d3d)
+    let ten_bit = params.chroma.is_ten_bit()
+    let source: planck.capture.Format = if ten_bit { .Rgb10A2 } else { .Bgra8 }
+    let w = params.width.to_u64()
+    let h = params.height.to_u64()
+    let bytes = w * h * 4u64
+    let buf = std.bytes.Bytes.zeroed(bytes)
+    let pictures: Vec<planck.capture.Frame> = Vec.with_capacity(SYNTH_RING_LEN)
+    let desc = planck.win.Texture2DDesc {
+        width: params.width,
+        height: params.height,
+        format: if ten_bit { planck.win.DXGI_FORMAT_R10G10B10A2_UNORM } else { planck.win.DXGI_FORMAT_B8G8R8A8_UNORM },
+        usage: planck.win.D3D11_USAGE_DEFAULT,
+        bind_flags: planck.win.D3D11_BIND_RENDER_TARGET | planck.win.D3D11_BIND_SHADER_RESOURCE,
+    }
+    for i in 0u64..SYNTH_RING_LEN {
+        if ten_bit {
+            planck.synth.rgb10a2(mut buf.slice_mut(0u64, bytes), w, h, i * 8u64)
+        } else {
+            planck.synth.bgra(mut buf.slice_mut(0u64, bytes), w, h, i * 8u64)
+        }
+        let texture = planck.win.create_texture2d_init(dev.d3d, desc, buf.view_of(), params.width * 4u32) catch {
+            we => {
+                release_pictures(pictures.view_of())
+                dev.close()
+                fail err(.Capture, "session: synthetic ${params.width}x${params.height} texture: ${we.detail}")
+            }
+        }
+        pictures.push(planck.capture.Frame {
+            surface: texture, adapter: adapter.luid, format: source, width: params.width, height: params.height,
+            hdr: false, presented_ns: 0u64, acquired_ns: 0u64, dirty: [],
+        })
+    }
+    let cfg = WinEncoderConfig.new(params, source, params.width, params.height, params.bitrate_kbps, false)
+    let opened = try open_win_encoder(dev.d3d, dev.info, cfg)
+    match move opened {
+        .Ok(w) => {
+            w.dev = .Some(move dev)
+            w.pictures = move pictures
+            move w
+        }
+        .Err(e) => {
+            release_pictures(pictures.view_of())
+            dev.close()
+            fail move e
+        }
+    }
+}
+
+/// The next generated picture. The encoder it goes to owns the texture.
+fn WinEncoder.generated(mut w: WinEncoder) -> planck.capture.Frame fails { SessionError } {
+    if w.pictures.is_empty() { fail err(.Encode, "session: no synthetic D3D11 textures") }
+    let at = w.next_picture % w.pictures.len()
+    w.next_picture += 1u64
+    w.pictures[at].clone()
+}
+
+fn WinEncoder.force_idr(mut w: WinEncoder) needs { planck.encode_amf.Native } {
+    if w.amf.take() is .Some(a) {
+        a.force_idr()
+        w.put_back(move a)
+    } else {
+        w.nvenc.force_idr()
+    }
+}
+
+priv fn WinEncoder.put_back(mut w: WinEncoder, move a: planck.encode_amf.Encoder) needs { planck.encode_amf.Native } {
+    if move (std.mem.replace(mut w.amf, .Some(move a))) is .Some(old) { old.close() }
+}
+
+fn WinEncoder.set_bitrate(
+    mut w: WinEncoder, kbps: u32,
+) -> bool needs { planck.encode_amf.Native, planck.encode_nvenc.Native } {
+    if w.amf.take() is .Some(a) {
+        let ok = (try a.set_bitrate(kbps)) is .Ok(())
+        w.put_back(move a)
+        return ok
+    }
+    (try w.nvenc.set_bitrate(kbps)) is .Ok(())
+}
+
+/// Stops prediction from the picture `pts` numbers. `false` means only a
+/// keyframe recovers.
+fn WinEncoder.invalidate(mut w: WinEncoder, pts: i64) -> bool needs { planck.encode_nvenc.Native } {
+    w.nvenc.is_open() && (try w.nvenc.invalidate_refs(pts)) is .Ok(())
+}
+
+/// Starts encoding `frame`. NVENC returns `.None` at once and `advance` follows
+/// the picture. AMF returns when it is done.
+fn WinEncoder.submit(
+    mut w: WinEncoder, frame: planck.capture.Frame, force_key: bool, mut out: std.bytes.Bytes,
+) -> Option<HostEncodedMeta> needs { planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
+    out.clear()
+    if w.amf.take() is .Some(a) {
+        let res = try a.encode_into(frame, force_key, mut out)
+        w.put_back(move a)
+        return match res {
+            .Ok(m) => .Some(HostEncodedMeta { bytes_written: m.bytes_written, keyframe: m.keyframe })
+            .Err(e) => {
+                if !(e.kind is .NoOutput) { fail err_from_amf_enc(e) }
+                out.clear()
+                .Some(HostEncodedMeta { bytes_written: 0u64, keyframe: false })
+            }
+        }
+    }
+    w.nvenc.submit_d3d11(frame, force_key) catch { e => fail err_from_nvenc(e) }
+    .None
+}
+
+fn WinEncoder.advance(
+    mut w: WinEncoder, mut out: std.bytes.Bytes,
+) -> Option<HostEncodedMeta> needs { planck.encode_nvenc.Native } fails { SessionError } {
+    let done = w.nvenc.advance(mut out) catch { e => fail err_from_nvenc(e) }
+    if !done { return .None }
+    .Some(HostEncodedMeta {
+        bytes_written: out.len(), keyframe: w.nvenc.keyframe(), pts: w.nvenc.pts(),
+        first_slice_ns: w.nvenc.first_slice_ns().to_i64(), unstaged: true,
+    })
+}
+
+/// Encodes one whole picture, for a caller with nowhere to send its slices.
+fn WinEncoder.encode(
+    mut w: WinEncoder, frame: planck.capture.Frame, force_key: bool, mut out: std.bytes.Bytes,
+) -> HostEncodedMeta needs { planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
+    let meta = w.submit(frame, force_key, mut out)?
+    loop {
+        if meta is .Some(m) { return m }
+        meta = w.advance(mut out)?
+    }
+}
+
+/// The power policy for the GPU that drives display `id`, `""` for the primary.
+fn win_display_power(
+    id: str,
+) -> planck.encode_nvenc.PowerGuard needs { planck.capture_win.Native, planck.win.Native, planck.encode_nvenc.Native } {
+    if (try planck.capture_win.displays()) is .Ok(all) {
+        for d in all {
+            if d.id == id || (id.is_empty() && d.primary) {
+                return planck.encode_nvenc.PowerGuard.acquire(d.adapter.vendor)
+            }
+        }
+    }
+    planck.encode_nvenc.PowerGuard.none()
+}
+
+/// Puts the calling thread in MMCSS's "Games" task and takes the process out of
+/// EcoQoS. Without them a paced encode wakes late often enough to add tails of
+/// several milliseconds. Revert it on the same thread.
+fn boost_win_thread() -> Option<planck.win.ThreadBoostToken> needs { planck.win.Native, planck.encode_amf.Native } {
+    if !planck.encode_amf.is_windows() { return .None }
+    let _ = try planck.win.disable_power_throttling()
+    match try planck.win.boost_thread("Games") {
+        .Ok(token) => .Some(move token)
+        .Err(_) => .None
+    }
+}
+
+fn revert_win_boost(boost: Option<planck.win.ThreadBoostToken>) needs { planck.win.Native } {
+    if boost is .Some(token) { let _ = try planck.win.revert_thread_boost(token) }
+}

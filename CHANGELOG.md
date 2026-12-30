@@ -6,6 +6,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 
 - Blood port: Linux tarball (x86_64) and macOS disk image (Apple silicon) with installers, under the same names and paths as the Go build.
 - Windows: install for all users with the optional Planck Host service enabled by default for UAC and elevated apps. Choose the EXE for per-user setup, the MSI for managed deployment, or the portable zip.
+- Blood port: Windows hosts stream from NVIDIA GPUs with NVENC, in HEVC (also 10-bit and 4:4:4), AV1 (also 10-bit) and H.264. A picture's first slice leaves while the rest still encodes, and a lost frame no longer costs a keyframe.
 
 ## [0.2.1]
 

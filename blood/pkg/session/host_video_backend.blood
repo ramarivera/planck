@@ -2,15 +2,20 @@
 
 /// Platform video encoder and live display capture backends for `HostVideoPipeline`:
 /// Linux VA-API + X11/Wayland (`capture_linux`), macOS VideoToolbox +
-/// ScreenCaptureKit (`capture_darwin`), and Windows AMD AMF + DXGI Desktop
+/// ScreenCaptureKit (`capture_darwin`), and Windows NVENC or AMF + DXGI Desktop
 /// Duplication (`capture_win`) behind unified linear enums.
 namespace planck.session
 
-/// Unified encoded packet metadata across VA-API, VideoToolbox, and AMF host encoders.
+/// Unified encoded packet metadata across the host encoders.
 @derive(Copy, Eq, Show)
 priv struct HostEncodedMeta {
     bytes_written: u64,
     keyframe: bool,
+    /// The encoder's own number for the picture, where it takes references back.
+    pts: i64 = 0i64,
+    first_slice_ns: i64 = 0i64,
+    /// The encoder does not tell submitting from waiting.
+    unstaged: bool = false,
 }
 
 /// Active host hardware video encoder backend.
@@ -21,16 +26,7 @@ priv linear enum HostVideoEncoder {
         enc: planck.encode_vt.Encoder,
         synth_pb: Option<planck.encode_vt.PixelBuffer>,
     },
-    Amf {
-        dev: Option<planck.capture_win.Device>,
-        enc: planck.encode_amf.Encoder,
-        synth_textures: Vec<u64>,
-        synth_fmt: planck.capture.Format,
-        synth_w: u32,
-        synth_h: u32,
-        synth_luid: planck.gpu.Luid,
-        synth_idx: u64,
-    },
+    Windows(WinEncoder),
 }
 
 /// Active host live display capture backend.
@@ -88,37 +84,6 @@ priv fn err_from_amf_enc(e: planck.encode_amf.Error) -> SessionError {
     SessionError { kind, detail: e.detail.clone() }
 }
 
-priv fn release_d3d11_textures(textures: Vec<u64>) needs { planck.win.Native } {
-    for tex in textures {
-        if tex != 0u64 {
-            match try planck.win.com_release(tex) {
-                .Ok(_) => ()
-                .Err(_) => ()
-            }
-        }
-    }
-}
-
-// AMF consumes textures on the capture device. No cross-adapter copy is available.
-fn win_amf_capture_matches(a: planck.gpu.Adapter, params: HostVideoParams) -> bool {
-    a.vendor == planck.gpu.Vendor.amd() && !a.software && matches_adapter(a, params.adapter_match)
-        && (params.encoder_luid == 0u64 || params.encoder_luid == a.luid.raw)
-}
-
-fn select_win_amf_adapter(
-    params: HostVideoParams,
-) -> planck.gpu.Adapter needs { planck.win.Native } fails { SessionError } {
-    let ads = planck.capture_win.adapters() catch {
-        ce => fail err(.Capture, "session: DXGI adapters: ${ce.detail}")
-    }
-    for a in ads {
-        if win_amf_capture_matches(a, params) {
-            return a.clone()
-        }
-    }
-    fail err(.Unsupported, "session: no AMD hardware GPU matches the negotiated encoder and adapter filter")
-}
-
 priv fn parse_darwin_display_id(display_id: str) -> u32 fails { SessionError } {
     if display_id.is_empty() {
         return 0u32
@@ -132,7 +97,7 @@ priv fn parse_darwin_display_id(display_id: str) -> u32 fails { SessionError } {
 
 priv fn close_host_encoder(
     move enc: HostVideoEncoder,
-) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } {
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.win.Native } {
     match move enc {
         .Closed => {}
         .Vaapi(v) => v.close()
@@ -143,14 +108,7 @@ priv fn close_host_encoder(
                 .None => {}
             }
         }
-        .Amf { dev, enc: amf, synth_textures, synth_fmt: _, synth_w: _, synth_h: _, synth_luid: _, synth_idx: _ } => {
-            amf.close()
-            release_d3d11_textures(synth_textures)
-            if dev is .Some(d) {
-                let dd = move d
-                dd.close()
-            }
-        }
+        .Windows(w) => w.close()
     }
 }
 
@@ -170,7 +128,7 @@ priv fn close_host_live_source(
 priv fn put_back_host_encoder(
     mut slot: HostVideoEncoder,
     move enc: HostVideoEncoder,
-) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } {
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.win.Native } {
     let old = std.mem.replace(mut slot, move enc)
     close_host_encoder(move old)
 }
@@ -284,136 +242,9 @@ priv fn open_vt_encoder(
     .VideoToolbox { enc: move enc, synth_pb: .Some(move pb) }
 }
 
-priv fn open_amf_live_encoder(
-    d3d11_device: u64,
-    adapter: planck.gpu.Adapter,
-    codec: planck.encode.Codec,
-    ten_bit: bool,
-    src_fmt: planck.capture.Format,
-    width: u32,
-    height: u32,
-    fps: u32,
-    bitrate_kbps: u32,
-    slices: u32,
-    hdr10: bool,
-) -> HostVideoEncoder needs { planck.encode_amf.Native } fails { SessionError } {
-    if !(codec is .Hevc) {
-        fail err(.Unsupported, "session: Windows AMF host encoder currently supports HEVC")
-    }
-    let chroma: planck.encode.Chroma = if ten_bit { .P010 } else { .Nv12 }
-    let enc_cfg = planck.encode.Config {
-        codec: .Hevc,
-        chroma,
-        source: .Some(src_fmt),
-        width,
-        height,
-        fps,
-        bitrate_kbps,
-        slices: slices.to_i32(),
-        adapter: adapter.luid,
-        hdr10,
-    }
-    let enc = planck.encode_amf.Encoder.open(d3d11_device, adapter, enc_cfg) catch {
-        ee => fail err_from_amf_enc(ee)
-    }
-    .Amf {
-        dev: .None,
-        enc: move enc,
-        synth_textures: [],
-        synth_fmt: src_fmt,
-        synth_w: width,
-        synth_h: height,
-        synth_luid: adapter.luid,
-        synth_idx: 0u64,
-    }
-}
-
-priv fn open_amf_synth_encoder(
-    params: HostVideoParams,
-    ten_bit: bool,
-    width: u32,
-    height: u32,
-    fps: u32,
-    bitrate_kbps: u32,
-    slices: u32,
-) -> HostVideoEncoder needs { planck.win.Native, planck.encode_amf.Native } fails { SessionError } {
-    let codec = params.codec
-    if !(codec is .Hevc) {
-        fail err(.Unsupported, "session: Windows AMF host encoder currently supports HEVC")
-    }
-    let adapter = select_win_amf_adapter(params)?
-    let dev = planck.capture_win.open_device(adapter.luid) catch {
-        ce => fail err(.Capture, "session: DXGI open_device: ${ce.detail}")
-    }
-    let src_fmt: planck.capture.Format = if ten_bit { .Rgb10A2 } else { .Bgra8 }
-    let dxgi_fmt = if ten_bit {
-        planck.win.DXGI_FORMAT_R10G10B10A2_UNORM
-    } else {
-        planck.win.DXGI_FORMAT_B8G8R8A8_UNORM
-    }
-    let w64 = width.to_u64()
-    let h64 = height.to_u64()
-    let buf = std.bytes.Bytes.zeroed(w64 * h64 * 4u64)
-    let textures: Vec<u64> = Vec.with_capacity(SYNTH_RING_LEN)
-    let desc = planck.win.Texture2DDesc {
-        width,
-        height,
-        format: dxgi_fmt,
-        usage: planck.win.D3D11_USAGE_DEFAULT,
-        bind_flags: planck.win.D3D11_BIND_RENDER_TARGET | planck.win.D3D11_BIND_SHADER_RESOURCE,
-    }
-    for i in 0u64..SYNTH_RING_LEN {
-        if ten_bit {
-            planck.synth.rgb10a2(mut buf.slice_mut(0u64, w64 * h64 * 4u64), w64, h64, i * 8u64)
-        } else {
-            planck.synth.bgra(mut buf.slice_mut(0u64, w64 * h64 * 4u64), w64, h64, i * 8u64)
-        }
-        let tex_res = try planck.win.create_texture2d_init(dev.d3d, desc, buf.view_of(), width * 4u32)
-        match tex_res {
-            .Ok(t) => textures.push(t)
-            .Err(we) => {
-                release_d3d11_textures(textures)
-                dev.close()
-                fail err(.Capture, "session: D3D11 synth texture: ${we.detail}")
-            }
-        }
-    }
-    let chroma: planck.encode.Chroma = if ten_bit { .P010 } else { .Nv12 }
-    let enc_cfg = planck.encode.Config {
-        codec: .Hevc,
-        chroma,
-        source: .Some(src_fmt),
-        width,
-        height,
-        fps,
-        bitrate_kbps,
-        slices: slices.to_i32(),
-        adapter: dev.info.luid,
-        hdr10: false,
-    }
-    let enc_res = try planck.encode_amf.Encoder.open(dev.d3d, dev.info, enc_cfg)
-    match move enc_res {
-        .Ok(enc) => .Amf {
-            dev: .Some(move dev),
-            enc: move enc,
-            synth_textures: move textures,
-            synth_fmt: src_fmt,
-            synth_w: width,
-            synth_h: height,
-            synth_luid: adapter.luid,
-            synth_idx: 0u64,
-        }
-        .Err(ee) => {
-            release_d3d11_textures(textures)
-            dev.close()
-            fail err_from_amf_enc(ee)
-        }
-    }
-}
-
 priv fn host_encoder_force_idr(
     mut slot: HostVideoEncoder,
-) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } {
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.win.Native } {
     let prev = std.mem.replace(mut slot, .Closed)
     match move prev {
         .Closed => {}
@@ -425,21 +256,28 @@ priv fn host_encoder_force_idr(
             vt.force_idr()
             put_back_host_encoder(mut slot, .VideoToolbox { enc: move vt, synth_pb: move synth_pb })
         }
-        .Amf { dev, enc: amf, synth_textures, synth_fmt, synth_w, synth_h, synth_luid, synth_idx } => {
-            amf.force_idr()
-            put_back_host_encoder(
-                mut slot,
-                .Amf {
-                    dev: move dev,
-                    enc: move amf,
-                    synth_textures: move synth_textures,
-                    synth_fmt,
-                    synth_w,
-                    synth_h,
-                    synth_luid,
-                    synth_idx,
-                },
-            )
+        .Windows(w) => {
+            w.force_idr()
+            put_back_host_encoder(mut slot, .Windows(move w))
+        }
+    }
+}
+
+/// Stops prediction from the picture `pts` numbers, `false` where only a
+/// keyframe recovers.
+priv fn host_encoder_invalidate(
+    mut slot: HostVideoEncoder,
+    pts: i64,
+) -> bool needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.win.Native } {
+    match move (std.mem.replace(mut slot, .Closed)) {
+        .Windows(w) => {
+            let ok = w.invalidate(pts)
+            put_back_host_encoder(mut slot, .Windows(move w))
+            ok
+        }
+        other => {
+            put_back_host_encoder(mut slot, move other)
+            false
         }
     }
 }
@@ -447,7 +285,7 @@ priv fn host_encoder_force_idr(
 priv fn host_encoder_set_bitrate(
     mut slot: HostVideoEncoder,
     kbps: u32,
-) -> bool needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } {
+) -> bool needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.win.Native } {
     let prev = std.mem.replace(mut slot, .Closed)
     match move prev {
         .Closed => false
@@ -461,21 +299,9 @@ priv fn host_encoder_set_bitrate(
             put_back_host_encoder(mut slot, .VideoToolbox { enc: move vt, synth_pb: move synth_pb })
             ok
         }
-        .Amf { dev, enc: amf, synth_textures, synth_fmt, synth_w, synth_h, synth_luid, synth_idx } => {
-            let ok = (try amf.set_bitrate(kbps)) is .Ok(())
-            put_back_host_encoder(
-                mut slot,
-                .Amf {
-                    dev: move dev,
-                    enc: move amf,
-                    synth_textures: move synth_textures,
-                    synth_fmt,
-                    synth_w,
-                    synth_h,
-                    synth_luid,
-                    synth_idx,
-                },
-            )
+        .Windows(w) => {
+            let ok = w.set_bitrate(kbps)
+            put_back_host_encoder(mut slot, .Windows(move w))
             ok
         }
     }
@@ -487,7 +313,7 @@ priv fn host_encoder_encode_linux(
     dmabuf: planck.capture.DmaBuf,
     force_key: bool,
     mut out: std.bytes.Bytes,
-) -> HostEncodedMeta needs { planck.capture_linux.Native, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } fails { SessionError } {
+) -> HostEncodedMeta needs { planck.capture_linux.Native, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.win.Native } fails { SessionError } {
     // The caller releases the image after this synchronous upload, even on failure.
     let size = std.ffi.CSize.from_u64(0u64)
     let pixels = if dmabuf.has_fds() {
@@ -515,20 +341,8 @@ priv fn host_encoder_encode_linux(
             put_back_host_encoder(mut slot, .VideoToolbox { enc: move vt, synth_pb: move synth_pb })
             fail err(.Unsupported, "session: Linux capture requires Linux VA-API encoder")
         }
-        .Amf { dev, enc: amf, synth_textures, synth_fmt, synth_w, synth_h, synth_luid, synth_idx } => {
-            put_back_host_encoder(
-                mut slot,
-                .Amf {
-                    dev: move dev,
-                    enc: move amf,
-                    synth_textures: move synth_textures,
-                    synth_fmt,
-                    synth_w,
-                    synth_h,
-                    synth_luid,
-                    synth_idx,
-                },
-            )
+        .Windows(w) => {
+            put_back_host_encoder(mut slot, .Windows(move w))
             fail err(.Unsupported, "session: DMA-BUF input requires Linux VA-API encoder")
         }
         .Closed => fail err(.Closed, "session: host video encoder is closed")
@@ -540,7 +354,7 @@ priv fn host_encoder_encode_pixel_buffer(
     pixel_buffer: u64,
     force_key: bool,
     mut out: std.bytes.Bytes,
-) -> HostEncodedMeta needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } fails { SessionError } {
+) -> HostEncodedMeta needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.win.Native } fails { SessionError } {
     let prev = std.mem.replace(mut slot, .Closed)
     match move prev {
         .VideoToolbox { enc: vt, synth_pb } => {
@@ -560,66 +374,9 @@ priv fn host_encoder_encode_pixel_buffer(
             put_back_host_encoder(mut slot, .Vaapi(move v))
             fail err(.Unsupported, "session: CVPixelBuffer input requires macOS VideoToolbox encoder")
         }
-        .Amf { dev, enc: amf, synth_textures, synth_fmt, synth_w, synth_h, synth_luid, synth_idx } => {
-            put_back_host_encoder(
-                mut slot,
-                .Amf {
-                    dev: move dev,
-                    enc: move amf,
-                    synth_textures: move synth_textures,
-                    synth_fmt,
-                    synth_w,
-                    synth_h,
-                    synth_luid,
-                    synth_idx,
-                },
-            )
+        .Windows(w) => {
+            put_back_host_encoder(mut slot, .Windows(move w))
             fail err(.Unsupported, "session: CVPixelBuffer input requires macOS VideoToolbox encoder")
-        }
-        .Closed => fail err(.Closed, "session: host video encoder is closed")
-    }
-}
-
-priv fn host_encoder_encode_d3d11(
-    mut slot: HostVideoEncoder,
-    frame: planck.capture.Frame,
-    force_key: bool,
-    mut out: std.bytes.Bytes,
-) -> HostEncodedMeta needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } fails { SessionError } {
-    let prev = std.mem.replace(mut slot, .Closed)
-    match move prev {
-        .Amf { dev, enc: amf, synth_textures, synth_fmt, synth_w, synth_h, synth_luid, synth_idx } => {
-            let res = try amf.encode_into(frame, force_key, mut out)
-            put_back_host_encoder(
-                mut slot,
-                .Amf {
-                    dev: move dev,
-                    enc: move amf,
-                    synth_textures: move synth_textures,
-                    synth_fmt,
-                    synth_w,
-                    synth_h,
-                    synth_luid,
-                    synth_idx,
-                },
-            )
-            match res {
-                .Ok(m) => HostEncodedMeta { bytes_written: m.bytes_written, keyframe: m.keyframe }
-                .Err(ee) => {
-                    if ee.kind is .NoOutput {
-                        return HostEncodedMeta { bytes_written: 0u64, keyframe: false }
-                    }
-                    fail err_from_amf_enc(ee)
-                }
-            }
-        }
-        .Vaapi(v) => {
-            put_back_host_encoder(mut slot, .Vaapi(move v))
-            fail err(.Unsupported, "session: D3D11 input requires Windows AMF encoder")
-        }
-        .VideoToolbox { enc: vt, synth_pb } => {
-            put_back_host_encoder(mut slot, .VideoToolbox { enc: move vt, synth_pb: move synth_pb })
-            fail err(.Unsupported, "session: D3D11 input requires Windows AMF encoder")
         }
         .Closed => fail err(.Closed, "session: host video encoder is closed")
     }
@@ -633,7 +390,7 @@ priv fn host_encoder_encode_synth(
     ten_bit: bool,
     force_key: bool,
     mut out: std.bytes.Bytes,
-) -> HostEncodedMeta needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_amf.Native, planck.win.Native } fails { SessionError } {
+) -> HostEncodedMeta needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.win.Native } fails { SessionError } {
     let y_bytes = width.to_u64() * height.to_u64()
     let prev = std.mem.replace(mut slot, .Closed)
     match move prev {
@@ -711,59 +468,13 @@ priv fn host_encoder_encode_synth(
                 }
             }
         }
-        .Amf { dev, enc: amf, synth_textures, synth_fmt, synth_w, synth_h, synth_luid, synth_idx } => {
-            if synth_textures.is_empty() {
-                put_back_host_encoder(
-                    mut slot,
-                    .Amf {
-                        dev: move dev,
-                        enc: move amf,
-                        synth_textures: move synth_textures,
-                        synth_fmt,
-                        synth_w,
-                        synth_h,
-                        synth_luid,
-                        synth_idx,
-                    },
-                )
-                fail err(.Encode, "session: AMF synth D3D11 textures missing")
+        .Windows(w) => {
+            let res: Result<HostEncodedMeta, SessionError> = match try w.generated() {
+                .Ok(frame) => try w.encode(frame, force_key, mut out)
+                .Err(e) => .Err(e.clone())
             }
-            let tidx = synth_idx % synth_textures.len()
-            let tex = synth_textures[tidx]
-            let frame = planck.capture.Frame {
-                surface: tex,
-                adapter: synth_luid,
-                format: synth_fmt,
-                width: synth_w,
-                height: synth_h,
-                hdr: false,
-                presented_ns: 0u64,
-                acquired_ns: 0u64,
-                dirty: [],
-            }
-            let res = try amf.encode_into(frame, force_key, mut out)
-            put_back_host_encoder(
-                mut slot,
-                .Amf {
-                    dev: move dev,
-                    enc: move amf,
-                    synth_textures: move synth_textures,
-                    synth_fmt,
-                    synth_w,
-                    synth_h,
-                    synth_luid,
-                    synth_idx: synth_idx + 1u64,
-                },
-            )
-            match res {
-                .Ok(m) => HostEncodedMeta { bytes_written: m.bytes_written, keyframe: m.keyframe }
-                .Err(ee) => {
-                    if ee.kind is .NoOutput {
-                        return HostEncodedMeta { bytes_written: 0u64, keyframe: false }
-                    }
-                    fail err_from_amf_enc(ee)
-                }
-            }
+            put_back_host_encoder(mut slot, .Windows(move w))
+            res?
         }
         .Closed => fail err(.Closed, "session: host video encoder is closed")
     }

@@ -1,7 +1,7 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 
-/// Windows hardware capability probing: DXGI GPU/display enumeration, AMD AMF
-/// and Intel oneVPL hardware encoder probing, SudoVDA virtual display
+/// Windows hardware capability probing: DXGI GPU/display enumeration, NVIDIA
+/// NVENC, AMD AMF and Intel oneVPL hardware encoder probing, SudoVDA virtual display
 /// discovery/filtering, D3D11 Media Foundation hardware decoder enumeration,
 /// and Win32 IP Helper link classification.
 /// Port of Go `internal/session/caps_windows.go`.
@@ -65,8 +65,8 @@ pub fn probe_win_vdd() -> planck.defaults.VDDCap needs { planck.vdd.Native } {
     }
 }
 
-/// Filters AMF probe results down to codecs supported by `open_amf_live_encoder`
-/// and `open_amf_synth_encoder` (currently HEVC only).
+/// Filters AMF probe results down to the codecs `open_win_encoder` opens
+/// (currently HEVC only).
 pub fn filter_win_amf_codecs(caps: [planck.encode_amf.CodecCaps]) -> Vec<planck.defaults.CodecCap> {
     let codecs: Vec<planck.defaults.CodecCap> = []
     for c in caps {
@@ -84,32 +84,64 @@ pub fn filter_win_amf_codecs(caps: [planck.encode_amf.CodecCaps]) -> Vec<planck.
     codecs
 }
 
-priv fn probe_win_amf_adapter(
-    a: planck.gpu.Adapter,
-    drives: bool,
-) -> Option<planck.defaults.EncoderCap> needs {
-    planck.win.Native,
-    planck.encode_amf.Native,
+/// NVENC's codecs with what each can carry here: H.264 stays at 8-bit 4:2:0, and
+/// AV1 4:4:4 needs a profile NVENC lacks.
+fn win_nvenc_codecs(c: planck.encode_nvenc.Caps) -> Vec<planck.defaults.CodecCap> {
+    let out: Vec<planck.defaults.CodecCap> = []
+    // The resolver expects them in codec order. The driver lists its own.
+    for codec in [planck.encode_nvenc.Codec.H264, planck.encode_nvenc.Codec.Hevc, planck.encode_nvenc.Codec.Av1] {
+        if !c.codecs.contains(codec) { continue }
+        let chroma = match codec {
+            .H264 => c.h264_chroma.view_of()
+            .Hevc => c.hevc_chroma.view_of()
+            .Av1 => c.av1_chroma.view_of()
+        }
+        let cap = planck.defaults.CodecCap {
+            codec: match codec {
+                .H264 => .H264
+                .Hevc => .HEVC
+                .Av1 => .AV1
+            },
+            max_width: c.max_width.to_i64(),
+            max_height: c.max_height.to_i64(),
+        }
+        for ch in chroma {
+            if ch is .P010 && !(codec is .H264) { cap.ten_bit = true }
+            if ch is .Yuv444 && codec is .Hevc { cap.chroma444 = true }
+        }
+        out.push(move cap)
+    }
+    out
+}
+
+/// What one GPU's encoder offers, `.None` when there is none to open.
+priv fn probe_win_adapter(a: planck.gpu.Adapter, drives: bool) -> Option<planck.defaults.EncoderCap> needs {
+    planck.win.Native, planck.encode_amf.Native, planck.encode_nvenc.Native,
 } {
+    let .Some(backend) = win_backend(a.vendor) else { return .None }
     let dev = match try planck.capture_win.open_device(a.luid) {
         .Ok(d) => d,
         .Err(_) => return .None,
     }
-    let probe_res = try planck.encode_amf.probe(dev.d3d)
-    dev.close()
-    let .Ok(caps) = probe_res else { return .None }
-    let codecs = filter_win_amf_codecs(caps.view_of())
-    if codecs.is_empty() {
-        return .None
+    defer dev.close()
+    let cap = planck.defaults.EncoderCap {
+        adapter: defaults_adapter_from_gpu(a), engines: 1i64, drives_display: drives,
     }
-    .Some(planck.defaults.EncoderCap {
-        adapter: defaults_adapter_from_gpu(a),
-        api: planck.defaults.API_AMF,
-        codecs: move codecs,
-        engines: 1i64,
-        sub_frame: false,
-        drives_display: drives,
-    })
+    match backend {
+        .Nvenc => {
+            let .Ok(c) = (try planck.encode_nvenc.probe_d3d11(dev.d3d, a)) else { return .None }
+            cap.api = planck.defaults.API_NVENC
+            cap.engines = std.num.max(c.engines, 1u32).to_i64()
+            cap.sub_frame = c.sub_frame
+            cap.codecs = win_nvenc_codecs(c)
+        }
+        .Amf => {
+            let .Ok(c) = (try planck.encode_amf.probe(dev.d3d)) else { return .None }
+            cap.api = planck.defaults.API_AMF
+            cap.codecs = filter_win_amf_codecs(c.view_of())
+        }
+    }
+    if cap.codecs.is_empty() { .None } else { .Some(move cap) }
 }
 
 /// Reports whether the Intel oneVPL runtime DLL is present (diagnostic helper;
@@ -120,11 +152,12 @@ pub fn win_vpl_runtime_available() -> bool needs { planck.encode_vpl.Native } {
 }
 
 /// Probes Windows hardware video encoders per DXGI adapter that `HostVideoPipeline`
-/// can actually open (currently AMD AMF HEVC).
+/// can actually open: NVIDIA NVENC and AMD AMF HEVC.
 pub fn probe_win_encoders(adapter_match: str) -> Vec<planck.defaults.EncoderCap> needs {
     planck.win.Native,
     planck.capture_win.Native,
     planck.vdd.Native,
+    planck.encode_nvenc.Native,
     planck.encode_amf.Native,
     planck.encode_vpl.Native,
 } {
@@ -144,11 +177,11 @@ pub fn probe_win_encoders(adapter_match: str) -> Vec<planck.defaults.EncoderCap>
     let out: Vec<planck.defaults.EncoderCap> = []
     let params = HostVideoParams { adapter_match: adapter_match.clone() }
     for a in ads {
-        if !win_amf_capture_matches(a, params) || win_encoder_listed(out.view_of(), a.luid.raw) {
+        if !win_encodes_on(a, params) || win_encoder_listed(out.view_of(), a.luid.raw) {
             continue
         }
         let drives = adapter_drives_physical_display(displays.view_of(), virtual, a.luid)
-        if probe_win_amf_adapter(a, drives) is .Some(ec) {
+        if probe_win_adapter(a, drives) is .Some(ec) {
             out.push(move ec)
         }
     }
@@ -172,7 +205,7 @@ pub fn probe_win_displays(
         let luid: u64 = 0u64
         if (try planck.capture_win.adapters()) is .Ok(ads) {
             for a in ads {
-                if win_amf_capture_matches(a, HostVideoParams { adapter_match: adapter_match.clone() }) {
+                if win_encodes_on(a, HostVideoParams { adapter_match: adapter_match.clone() }) {
                     luid = a.luid.raw
                     break
                 }
