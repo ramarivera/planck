@@ -1,14 +1,39 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.session
 
-/// A disk that takes as long over its flush as `hold` is 1. `flushing` counts those begun.
-layer HeldDisk(hold: std.sync.Shared<std.sync.Atomic<u64>>, flushing: std.sync.Shared<std.sync.Atomic<u64>>): FileDisk needs {
+/// Where a disk hangs: in the last flush, before it gives a file its name, or after.
+@derive(Copy, Eq, Show)
+enum HangsAt { Flush, Name, Named }
+
+/// A disk that hangs in one step while `hold` is 1, for three seconds at most, so that a test
+/// of somebody who waits for it ends. `reached` counts how often it came there.
+layer HeldDisk(at: HangsAt, hold: std.sync.Shared<std.sync.Atomic<u64>>, reached: std.sync.Shared<std.sync.Atomic<u64>>): FileDisk needs {
     FileStorageNative, std.sys.Clock,
 } {
     fn settle(file: StagedFile) -> bool {
-        let _ = flushing.with { n => n.fetch_add(1u64, .AcqRel) }
-        while (hold.with { h => h.load(.Acquire) }) == 1u64 { std.sys.Clock.sleep(std.time.millis(2i64)) }
+        if at is .Flush { hang(hold, reached) }
         file.flush()
+    }
+    fn name(file: StagedFile) -> bool {
+        if at is .Name { hang(hold, reached) }
+        let named = file.publish()
+        if at is .Named { hang(hold, reached) }
+        named
+    }
+}
+
+fn hang(hold: std.sync.Shared<std.sync.Atomic<u64>>, reached: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Clock } {
+    let _ = reached.with { n => n.fetch_add(1u64, .AcqRel) }
+    for _ in 0u64..1_500u64 {
+        if (hold.with { h => h.load(.Acquire) }) != 1u64 { return }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+}
+
+fn wait_for(reached: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Clock } {
+    for _ in 0u64..2_500u64 {
+        if (reached.with { n => n.load(.Acquire) }) > 0u64 { return }
+        std.sys.Clock.sleep(std.time.millis(2i64))
     }
 }
 
@@ -42,50 +67,111 @@ fn heard(mut store: FileStore) -> StoreState needs { planck.transport_core.Nativ
     }
 }
 
-test "a slow disk keeps its own thread, and a file called off meanwhile never appears" {
+test "a disk that hangs keeps its own thread, and a file called off meanwhile is gone after it" {
     provide { std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, FileStorageNative } {
-        let dir = std.r#test.TempDir.with_prefix("planck-slow-disk-")?
+        for (at, ends) in [
+            (HangsAt.Flush, false), (HangsAt.Name, false), (HangsAt.Named, false),
+            // Here the whole stream ends instead.
+            (HangsAt.Name, true), (HangsAt.Named, true),
+        ] {
+            let dir = std.r#test.TempDir.with_prefix("planck-slow-disk-")?
+            defer { let _ = try dir.close() }
+            let path = dir.path().clone()
+            let notes = std.path.join(path, "notes")
+            let hold = std.sync.Shared.new_atomic(1u64)
+            defer std.sync.Shared.release_atomic(move hold)
+            let reached = std.sync.Shared.new_atomic(0u64)
+            defer std.sync.Shared.release_atomic(move reached)
+            let (store, seat) = FileStore.open()
+            let own = std.sync.Channel.new<FileSeat>(1u64)
+            match own.send(move seat) { .Ok(()) => {}, .Err(e) => match move e { .Closed { item } => item.close(), .Full { item } => item.close() } }
+            own.close()
+            let (took_ns, busy, second) = provide { HeldDisk(at, hold, reached) } { scope {
+                let writer = fork {
+                    if move (try own.recv()) is .Ok(s) { store_files(s); s.close() }
+                }
+                hand_new(mut store, path, 1u64)
+                wait_for(reached)
+                // The disk is at it. Neither asking nor calling the file off waits for it.
+                let began = planck.transport_core.mono_ns()
+                let busy = store.hear(began) is .Writing
+                store.drop_file()
+                let took_ns = planck.transport_core.mono_ns() - began
+                let second: StoreState = .Failed
+                if !ends {
+                    hold.with { h => h.store(0u64, .Release) }
+                    // The next file is stored as if nothing had been, under the same header.
+                    hand_new(mut store, path, 1u64)
+                    second = heard(mut store)
+                    store.want(.None)
+                    store.close()
+                } else {
+                    let closing = planck.transport_core.mono_ns()
+                    store.close()
+                    took_ns += planck.transport_core.mono_ns() - closing
+                    hold.with { h => h.store(0u64, .Release) }
+                }
+                writer.join_ok()
+                (took_ns, busy, second)
+            } }
+            own.close_drain { move s => s.close() }
+            assert busy && took_ns < 500_000_000u64
+            // The first left nothing, whether it had its name already or not.
+            let left = std.sys.Fs.list(path)?
+            if ends { assert left.is_empty() } else {
+                assert second is .Saved && left.len() == 1u64 && left[0u64].name == "notes"
+                assert std.sys.Fs.read_text(notes)? == "new"
+            }
+        }
+    }
+}
+
+test "files called off and offered again don't pile up before a disk that hangs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, FileStorageNative } {
+        let dir = std.r#test.TempDir.with_prefix("planck-pile-")?
         defer { let _ = try dir.close() }
         let path = dir.path().clone()
-        let notes = std.path.join(path, "notes")
         let hold = std.sync.Shared.new_atomic(1u64)
         defer std.sync.Shared.release_atomic(move hold)
-        let flushing = std.sync.Shared.new_atomic(0u64)
-        defer std.sync.Shared.release_atomic(move flushing)
+        let reached = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move reached)
         let (store, seat) = FileStore.open()
         let own = std.sync.Channel.new<FileSeat>(1u64)
         match own.send(move seat) { .Ok(()) => {}, .Err(e) => match move e { .Closed { item } => item.close(), .Full { item } => item.close() } }
         own.close()
-        let (asked_ns, busy, early, second, left) = provide { HeldDisk(hold, flushing) } { scope {
+        let (rounds, still_full, last, room) = provide { HeldDisk(HangsAt.Flush, hold, reached) } { scope {
             let writer = fork {
                 if move (try own.recv()) is .Ok(s) { store_files(s); s.close() }
             }
             hand_new(mut store, path, 1u64)
-            let until = planck.transport_core.mono_ns() + 5_000_000_000u64
-            while (flushing.with { n => n.load(.Acquire) }) == 0u64 && planck.transport_core.mono_ns() < until {
-                std.sys.Clock.sleep(std.time.millis(2i64))
+            wait_for(reached)
+            // Each has two pieces and the same header. The first piece of the first is done.
+            let rounds = 1u64
+            while rounds < 100u64 && !store.is_full() {
+                let _ = store.hear(planck.transport_core.mono_ns())
+                store.drop_file()
+                hand_new(mut store, path, 1u64)
+                rounds += 1u64
             }
-            // The disk is at it, and asking what became of it takes no time.
-            let began = planck.transport_core.mono_ns()
-            let busy = store.hear(began) is .Writing
-            let asked_ns = planck.transport_core.mono_ns() - began
-            let early = std.sys.Fs.exists(notes) ?? true
             store.drop_file()
+            let _ = store.hear(planck.transport_core.mono_ns())
+            let still_full = store.is_full()
             hold.with { h => h.store(0u64, .Release) }
-            // The next file is stored as if nothing had been, and the first left nothing.
-            hand_new(mut store, path, 2u64)
-            let second = heard(mut store)
+            // What the disk says of the old ones counts for the room, and for nothing else.
+            while store.is_full() { let _ = store.hear(planck.transport_core.mono_ns()); std.sys.Clock.sleep(std.time.millis(2i64)) }
+            hand_new(mut store, path, 1u64)
+            let last = heard(mut store)
+            let room = store.queued
             store.want(.None)
-            let left = std.sys.Fs.list(path) ?? []
             store.close()
             writer.join_ok()
-            (asked_ns, busy, early, second, left)
+            (rounds, still_full, last, room)
         } }
         own.close_drain { move s => s.close() }
-        assert busy && asked_ns < 50_000_000u64 && !early
-        assert second is .Saved
+        assert rounds <= FILE_PIECES_QUEUED / 2u64 + 1u64 && still_full
+        assert last is .Saved && room == 0u64
+        let left = std.sys.Fs.list(path)?
         assert left.len() == 1u64 && left[0u64].name == "notes"
-        assert std.sys.Fs.read_text(notes)? == "new"
     }
 }
 

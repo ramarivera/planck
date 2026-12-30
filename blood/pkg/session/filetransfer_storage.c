@@ -134,10 +134,12 @@ static int publish(Dir d, Output h, const char *tmp, const char *dest) {
     return -1;
 }
 
-static void finish(Dir d, Output h, const char *tmp, int saved) {
+static void finish(Dir d, Output h, const char *tmp, const char *named, int saved) {
     (void)d;
     (void)tmp;
+    (void)named;
     FILE_DISPOSITION_INFO discard = {TRUE};
+    /* The handle is the file, whichever name it has. */
     if (!saved) SetFileInformationByHandle(h, FileDispositionInfo, &discard, sizeof(discard));
     CloseHandle(h);
 }
@@ -170,8 +172,8 @@ static int same(Dir d, Output file, const char *tmp) {
            now.st_dev == file->info.st_dev && now.st_ino == file->info.st_ino;
 }
 
-static void finish(Dir d, Output file, const char *tmp, int saved) {
-    (void)saved;
+static void finish(Dir d, Output file, const char *tmp, const char *named, int saved) {
+    if (!saved && *named && same(d, file, named)) unlinkat(d, named, 0);
     if (same(d, file, tmp)) unlinkat(d, tmp, 0);
     close(file->fd);
     free(file);
@@ -255,7 +257,7 @@ static int descend(Dir *d, const char *part) {
     return 1;
 }
 
-static int publish_unique(Dir d, Output file, const char *tmp, const char *path) {
+static int publish_unique(Dir d, Output file, const char *tmp, const char *path, char named[272]) {
     const char *ext = strrchr(path, '.');
     if (!ext || ext == path) ext = path + strlen(path);
     for (int i = 0; i < 10000; ++i) {
@@ -267,6 +269,7 @@ static int publish_unique(Dir d, Output file, const char *tmp, const char *path)
         }
         int result = publish(d, file, tmp, i ? sibling : path);
         if (result < 0) continue;
+        if (result) strcpy(named, i ? sibling : path);
         return result;
     }
     return 0;
@@ -363,7 +366,7 @@ static int user_context(HANDLE *user) {
 typedef struct {
     Dir dir;
     Output file;
-    char tmp[64], leaf[256];
+    char tmp[64], leaf[256], named[272]; /* named: the final name it has by now */
 #ifdef _WIN32
     HANDLE user;
 #endif
@@ -424,14 +427,28 @@ int32_t planck_file_flush(void *ptr) {
     return seal(out->file);
 }
 
+/* Gives the file its final name. planck_file_finish can still take it back. */
+int32_t planck_file_publish(void *ptr) {
+    Staging *out = ptr;
+    if (*out->named) return 1;
+#ifdef _WIN32
+    if (out->user && !ImpersonateLoggedOnUser(out->user)) return 0;
+#endif
+    int saved = publish_unique(out->dir, out->file, out->tmp, out->leaf, out->named);
+#ifdef _WIN32
+    if (out->user && !RevertToSelf()) abort();
+#endif
+    return saved;
+}
+
+/* Without commit neither the part nor a name that it was given stays. */
 int32_t planck_file_finish(void *ptr, int32_t commit) {
     Staging *out = ptr;
+    int saved = commit && planck_file_publish(ptr);
 #ifdef _WIN32
     int impersonated = out->user && ImpersonateLoggedOnUser(out->user);
-    if (out->user && !impersonated) commit = 0;
 #endif
-    int saved = commit && publish_unique(out->dir, out->file, out->tmp, out->leaf);
-    finish(out->dir, out->file, out->tmp, saved);
+    finish(out->dir, out->file, out->tmp, out->named, saved);
     drop(out->dir);
 #ifdef _WIN32
     if (impersonated && !RevertToSelf()) abort();

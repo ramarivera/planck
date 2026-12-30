@@ -9,18 +9,21 @@ priv const FILE_PIECES_QUEUED: u64 = 16u64
 /// How long the disk may take over what it was given before the transfer fails.
 priv const FILE_DISK_TIMEOUT_NS: u64 = 120_000_000_000u64
 
-/// The one step that can take a disk long. Tests stand in for a disk that hangs.
+/// The two steps that can take a disk longest: the last flush, and the final name, for which
+/// many others may have to be tried. Tests stand in for a disk that hangs.
 shareable service FileDisk {
     fn settle(file: StagedFile) -> bool;
+    fn name(file: StagedFile) -> bool;
 }
 
 layer FileDisk.System: FileDisk needs { FileStorageNative } {
     fn settle(file: StagedFile) -> bool { file.flush() }
+    fn name(file: StagedFile) -> bool { file.publish() }
 }
 
 enum StoreJob {
-    Begin { dir: str, path: str, header: planck.wire.FileHeader },
-    Piece { bytes: std.bytes.Bytes, fin: bool },
+    Begin { turn: u64, dir: str, path: str, header: planck.wire.FileHeader },
+    Piece { turn: u64, bytes: std.bytes.Bytes, fin: bool },
     /// The transfer is over before its file was whole.
     Drop,
 }
@@ -28,11 +31,17 @@ enum StoreJob {
 @derive(Copy, Eq, Show)
 enum StoreState { Writing, Saved, Failed }
 
-struct StoreNews { header: planck.wire.FileHeader, written: u64, state: StoreState }
+/// About one file, by its turn: a client may use a header again. Each piece is answered with
+/// one of these, also one that nobody wants any more.
+struct StoreNews { turn: u64, piece: bool, written: u64, state: StoreState }
 
-/// The file that may still get its final name. A transfer that is called off takes that back,
-/// and no file appears after it.
-struct FileGate { wanted: Option<planck.wire.FileHeader> = .None }
+/// The turn of the file that is still wanted. The session's thread takes the lock too, so
+/// nobody does anything else under it.
+struct FileGate { wanted: Option<u64> = .None }
+
+priv fn still_wanted(gate: std.sync.Shared<std.sync.Mutex<FileGate>>, turn: u64) -> bool {
+    std.sync.Shared.with_mutex(gate) { mut g => g.wanted == .Some(turn) }
+}
 
 /// The thread's end. It owns all it uses.
 linear struct FileSeat {
@@ -53,8 +62,10 @@ linear struct FileStore {
     priv jobs: std.sync.Sink<StoreJob>,
     priv news: std.sync.Channel<StoreNews>,
     priv gate: std.sync.Shared<std.sync.Mutex<FileGate>>,
-    /// Pieces handed over and not yet heard of.
+    /// Pieces handed over and not yet heard of, those of files given up since included.
     priv queued: u64 = 0u64,
+    /// Files begun so far. Each has its own turn.
+    priv turn: u64 = 0u64,
     /// The file being stored, and whether the disk has all of it.
     priv at: Option<planck.wire.FileHeader> = .None,
     priv whole: bool = false,
@@ -83,12 +94,16 @@ fn FileStore.close(move s: FileStore) {
 }
 
 fn FileStore.want(mut s: FileStore, at: Option<planck.wire.FileHeader>) {
-    std.sync.Shared.with_mutex(s.gate) { mut g => g.wanted = at }
+    if at.is_some() { s.turn += 1u64 }
+    let wanted: Option<u64> = if at.is_some() { .Some(s.turn) } else { .None }
+    std.sync.Shared.with_mutex(s.gate) { mut g => g.wanted = wanted }
     s.at = at
     s.whole = false
     s.written = 0u64
-    s.queued = 0u64
 }
+
+/// No more pieces until the disk took some.
+fn FileStore.is_full(s: FileStore) -> bool { s.queued >= FILE_PIECES_QUEUED }
 
 fn FileStore.drop_file(mut s: FileStore) {
     if s.at.is_none() { return }
@@ -100,11 +115,11 @@ fn FileStore.drop_file(mut s: FileStore) {
 fn FileStore.hear(mut s: FileStore, now: u64) -> StoreState {
     loop {
         let .Ok(n) = s.news.try_recv() else { return .Writing }
-        // A late word about a file that was given up.
-        if s.at != .Some(n.header) { continue }
         s.heard_ns = now
+        if n.piece { s.queued -= 1u64 }
+        // A late word about a file that was given up.
+        if s.at.is_none() || s.turn != n.turn { continue }
         s.written = n.written
-        if s.queued > 0u64 { s.queued -= 1u64 }
         if !(n.state is .Writing) { return n.state }
     }
 }
@@ -114,12 +129,12 @@ fn FileStore.hand_over(mut s: FileStore, st: IncomingFileState, header: planck.w
         let .Some(offer) = st.active_offer else { return }
         s.want(.Some(header))
         s.reported_ns = now
-        let _ = s.jobs.send(.Begin { dir: st.dest_dir.clone(), path: offer.files[header.file_index.to_u64()].path.clone(), header })
+        let _ = s.jobs.send(.Begin { turn: s.turn, dir: st.dest_dir.clone(), path: offer.files[header.file_index.to_u64()].path.clone(), header })
     }
     if s.queued == 0u64 { s.heard_ns = now }
     s.queued += 1u64
     s.whole = fin
-    let _ = s.jobs.send(.Piece { bytes: bytes.clone(), fin })
+    let _ = s.jobs.send(.Piece { turn: s.turn, bytes: bytes.clone(), fin })
 }
 
 /// Runs until the session's end closes. The last flush, which can take long, and all the
@@ -128,7 +143,7 @@ fn store_files(seat: FileSeat) needs { FileStorageNative, FileDisk } {
     let file = StagedFile {}
     defer file.close()
     let body = FileBody {}
-    let at: Option<planck.wire.FileHeader> = .None
+    let at: Option<(u64, planck.wire.FileHeader)> = .None
     loop {
         let .Ok(job) = (try seat.jobs.recv()) else { return }
         match job {
@@ -136,34 +151,37 @@ fn store_files(seat: FileSeat) needs { FileStorageNative, FileDisk } {
                 let _ = file.finish(false)
                 at = .None
             }
-            .Begin { dir, path, header } => {
+            .Begin { turn, dir, path, header } => {
                 let _ = file.finish(false)
                 body = FileBody {}
-                at = .Some(header)
-                if !file.begin_at(dir, path, header) {
-                    at = .None
-                    let _ = seat.news.send(StoreNews { header, written: 0u64, state: .Failed })
+                at = .None
+                // A slow disk need not make what was given up meanwhile.
+                if !still_wanted(seat.gate, turn) { continue }
+                if file.begin_at(dir, path, header) { at = .Some((turn, header)) } else {
+                    let _ = seat.news.send(StoreNews { turn, piece: false, written: 0u64, state: .Failed })
                 }
             }
-            .Piece { bytes, fin } => {
-                let .Some(header) = at else { continue }
+            .Piece { turn, bytes, fin } => {
                 let state: StoreState = .Failed
-                if body.consume(file, bytes.view_of(), header.declared_size, fin) {
-                    state = if !fin { .Writing } else if FileDisk.settle(file) && publish_wanted(mut file, seat.gate, header) { .Saved } else { .Failed }
+                if at is .Some((mine, header)) && mine == turn && still_wanted(seat.gate, turn)
+                    && body.consume(file, bytes.view_of(), header.declared_size, fin) {
+                    state = if !fin { .Writing } else if publish_wanted(mut file, seat.gate, turn) { .Saved } else { .Failed }
                 }
                 if !(state is .Writing) {
                     let _ = file.finish(false)
                     at = .None
                 }
-                let _ = seat.news.send(StoreNews { header, written: body.written, state })
+                let _ = seat.news.send(StoreNews { turn, piece: true, written: body.written, state })
             }
         }
     }
 }
 
-/// The name is given while the gate is held, so a transfer called off before gets none.
+/// A file called off before or while it gets its name loses it again. The lock is not held
+/// meanwhile, since a disk may take long over either. Called off later is too late.
 priv fn publish_wanted(
-    mut file: StagedFile, gate: std.sync.Shared<std.sync.Mutex<FileGate>>, header: planck.wire.FileHeader,
-) -> bool needs { FileStorageNative } {
-    std.sync.Shared.with_mutex(gate) { mut g => g.wanted == .Some(header) && file.finish(true) }
+    mut file: StagedFile, gate: std.sync.Shared<std.sync.Mutex<FileGate>>, turn: u64,
+) -> bool needs { FileStorageNative, FileDisk } {
+    if !FileDisk.settle(file) || !still_wanted(gate, turn) || !FileDisk.name(file) { return false }
+    still_wanted(gate, turn) && file.finish(true)
 }
