@@ -63,6 +63,10 @@ Source: "{#SourceDir}\..\service-setup.exe"; DestDir: "{app}"; Flags: ignorevers
 Source: "{#SourceDir}\planck-client.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\planck-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef LicensesDir
+; Only the Blood build has these.
+Source: "{#SourceDir}\{#LicensesDir}\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
+#endif
 Source: "{#SourceDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: ConfigureService
 
 [Icons]

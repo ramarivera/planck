@@ -1,0 +1,83 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// NVENC on a CUDA device, from pictures in memory. Every test returns early
+/// where there is no NVIDIA driver (port of `nvenc_linux_test.go`).
+namespace planck.encode_nvenc
+
+priv const W: u32 = 1280u32
+priv const H: u32 = 720u32
+
+priv fn cuda_config() -> Config {
+    Config { codec: .Hevc, chroma: .Nv12, source: .Bgra8, width: W, height: H, fps: 60u32, bitrate_kbps: 20_000u32 }
+}
+
+priv fn cuda_encoder(cfg: Config) -> Option<Encoder> needs {
+    std.sys.Fs, planck.gpu.Native, Native,
+} fails { Error } {
+    let .Ok(list) = (try adapters()) else { return .None }
+    .Some(Encoder.open(list[0u64], cfg, Options {})?)
+}
+
+test "CUDA keyframes carry their parameter sets from BGRA and NV12 memory" {
+    provide { std.sys.Host, planck.gpu.Native, Native } {
+        for (nv12, chroma) in [(false, Chroma.Nv12), (false, Chroma.P010), (true, Chroma.Nv12)] {
+            let cfg = Config { chroma, source: if nv12 { .Nv12 } else { .Bgra8 }, ..cuda_config() }
+            let opened = cuda_encoder(cfg)?
+            let .Some(e) = opened else { return }
+            defer e.close()
+            let out = std.bytes.Bytes.new()
+            for i in 0u64..4u64 {
+                let m = if nv12 {
+                    let px = planck.synth.make_nv12(W.to_u64(), H.to_u64(), i * 8u64)
+                    let luma = W.to_u64() * H.to_u64()
+                    e.encode_nv12_into(px.view_range(0u64, luma), px.view_range(luma, px.len()), W, W, W, H, i == 0u64, mut out)?
+                } else {
+                    let px = planck.synth.make_bgra(W.to_u64(), H.to_u64(), i * 8u64)
+                    e.encode_bgra_into(px.view_of(), W * 4u32, W, H, i == 0u64, mut out)?
+                }
+                assert m.keyframe == (i == 0u64) && m.pts == i.to_i64() && !out.is_empty()
+                if i > 0u64 { continue }
+                let types: Vec<u8> = []
+                for n in planck.codec_hevc.nal_spans(out.view_of()) {
+                    types.push(planck.codec_hevc.nal_type(out.view_range(n.start, n.end)))
+                }
+                assert types.contains(32u8) && types.contains(33u8) && types.contains(34u8)
+                assert types.contains(19u8) || types.contains(20u8)
+            }
+        }
+    }
+}
+
+test "CUDA pictures hand on slices, change bitrate and take references back" {
+    provide { std.sys.Host, planck.gpu.Native, Native } {
+        let opened = cuda_encoder(Config { slices: 4u32, sub_frame: true, ..cuda_config() })?
+        let .Some(e) = opened else { return }
+        defer e.close()
+        let px = planck.synth.make_bgra(W.to_u64(), H.to_u64(), 0u64)
+        let out = std.bytes.Bytes.new()
+        let early = 0u64
+        for i in 0u64..12u64 {
+            if i == 4u64 { e.set_bitrate(8_000u32)? }
+            if i == 8u64 { for lost in 6i64..8i64 { e.invalidate_refs(lost)? } }
+            e.submit_bgra(px.view_of(), W * 4u32, W, H, i == 0u64)?
+            out.clear()
+            let partial = false
+            while !e.advance(mut out)? {
+                if !e.slice_ends().is_empty() { partial = true }
+            }
+            if partial { early += 1u64 }
+            let ends = e.slice_ends()
+            assert ends.len() == 4u64 && ends[3u64] == out.len()
+            for k in 1u64..4u64 { assert ends[k] > ends[k - 1u64] }
+            assert e.keyframe() == (i == 0u64) && e.first_slice_ns() > 0u64
+        }
+        assert early > 6u64
+        // The next picture may not start on top of one that failed.
+        assert (try e.submit_bgra(px.view_of()[0u64..0u64], W * 4u32, W, H, false)) is .Err(_)
+        e.submit_bgra(px.view_of(), W * 4u32, W, H, false)?
+        out.clear()
+        while !e.advance(mut out)? {}
+        assert !out.is_empty()
+    }
+}

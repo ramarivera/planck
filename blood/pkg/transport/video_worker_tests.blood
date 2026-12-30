@@ -2,7 +2,7 @@
 
 namespace planck.transport
 
-// Keep this consumer alive through Session.close. Receiving the second frame
+// Keep this consumer alive through Session.close. Receiving the last frame
 // proves that shutdown drained the paced socket before joining the task.
 priv fn receive_worker_frames(
     move client: Session,
@@ -13,13 +13,15 @@ priv fn receive_worker_frames(
     defer client.close(.Normal, "receiver done")
     let received = new_recorded_handler()
     let deadline = planck.transport_core.mono_ns() + 6_000_000_000u64
-    while received.frames.len() < 2u64 && planck.transport_core.mono_ns() < deadline {
+    while received.frames.len() < 3u64 && planck.transport_core.mono_ns() < deadline {
         if client.poll_media(mut received)? == 0u64 { client.wait_media_readable(1u64) }
     }
-    received.frames.len() == 2u64 && received.frame_ids[0u64] == 1u32 &&
+    received.frames.len() == 3u64 && received.frame_ids[0u64] == 1u32 &&
         received.frame_ids[1u64] == 2u32 &&
         received.frames[0u64].view_of().eq(make_pattern(100_000u64, 15u8).view_of()) &&
         received.frames[1u64].view_of().eq(make_pattern(70_000u64, 29u8).view_of()) &&
+        received.frame_ids[2u64] == 3u32 &&
+        received.frames[2u64].view_of().eq(make_pattern(90_000u64, 41u8).view_of()) &&
         client.stats().packets_bad_aead == 0u64
 }
 
@@ -49,11 +51,29 @@ priv fn send_worker_frames(
     let second = make_pattern(70_000u64, 29u8)
     host.submit_video_frame(planck.wire.VideoInfo { frame_id: 2u32, slice_count: 3u8 }, second.view_of())?
     second.clear()
-    host.video_pending()
+    if !host.video_pending() { return false }
+
+    // A picture whose slices finish one, two and one at a time.
+    let sent = host.stats().frames_sent
+    let third = make_pattern(90_000u64, 41u8)
+    let info = planck.wire.VideoInfo { frame_id: 3u32, slice_count: 4u8 }
+    let ends: Vec<u64> = [20_000u64, 45_000u64, 70_000u64, 90_000u64]
+    if (try host.submit_video_slices(info, 1u64, third.view_of(), ends.view_of()[0u64..1u64])).is_ok()
+        || (try host.submit_video_slices(info, 0u64, third.view_of()[0u64..10u64], ends.view_of())).is_ok() { return false }
+    host.submit_video_slices(info, 0u64, third.view_of(), ends.view_of()[0u64..1u64])?
+    while !host.video_idle()? { std.sys.Clock.sleep(std.time.millis(1)) }
+    // The second frame is out, the third only began.
+    let begun = host.last_send_trace()
+    if host.stats().frames_sent != sent + 1u64 || begun.frame_id != 3u32 || begun.slice_index != 0u8 { return false }
+    host.submit_video_slices(info, 1u64, third.view_of(), ends.view_of()[0u64..3u64])?
+    host.submit_video_slices(info, 3u64, third.view_of(), ends.view_of())?
+    third.clear()
+    // Leave the last slice to close.
+    host.video_pending() && host.last_send_trace().slice_index == 2u8 && host.stats().frames_sent == sent + 1u64
 }
 
-test "Linux sender keeps frame order across ping and drains final slices on close" {
-    if !(std.os.target() is .Linux) { return }
+test "sender keeps frame order across ping, slices as they finish and close" {
+    if !(std.os.target() is .Linux) && !std.os.windows() { return }
     provide {
         planck.quic_mtls.Native, planck.transport_core.Native,
         std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live,

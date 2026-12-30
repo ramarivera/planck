@@ -22,8 +22,6 @@ enum {
     PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM = -100,
 };
 
-#ifdef _WIN32
-
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
 #endif
@@ -73,9 +71,6 @@ enum {
     AMF_VARIANT_SIZE = 5,
     AMF_VARIANT_RATE = 7,
 
-    AMF_PICTURE_IDR = 2,
-    AMF_OUTPUT_DATA_IDR = 0,
-    AMF_OUTPUT_DATA_I = 1,
 };
 
 typedef struct amf_iface {
@@ -95,6 +90,30 @@ typedef struct amf_variant {
         uint8_t raw[16];
     } value;
 } amf_variant;
+
+// What each codec calls the properties set after Init, by codec_id.
+typedef struct amf_codec_names {
+    const wchar_t *component;
+    const wchar_t *target_bitrate;
+    const wchar_t *peak_bitrate;
+    const wchar_t *vbv_size;
+    const wchar_t *force_type;
+    int64_t force_key;
+    // Set with a forced keyframe, where the picture type alone brings no
+    // parameter sets.
+    const wchar_t *insert_headers[2];
+    const wchar_t *output_type;
+} amf_codec_names;
+
+static const amf_codec_names CODEC_NAMES[4] = {
+    {0},
+    {L"AMFVideoEncoderVCE_AVC", L"TargetBitrate", L"PeakBitrate", L"VBVBufferSize",
+     L"ForcePictureType", 2, {L"InsertSPS", L"InsertPPS"}, L"OutputDataType"},
+    {L"AMFVideoEncoderHW_HEVC", L"HevcTargetBitrate", L"HevcPeakBitrate", L"HevcVBVBufferSize",
+     L"HevcForcePictureType", 2, {NULL, NULL}, L"HevcOutputDataType"},
+    {L"AMFVideoEncoderHW_AV1", L"Av1TargetBitrate", L"Av1PeakBitrate", L"Av1VBVBufferSize",
+     L"Av1ForceFrameType", 1, {L"Av1ForceInsertSequenceHeader", NULL}, L"Av1OutputFrameType"},
+};
 
 typedef struct amf_guid {
     uint32_t data1;
@@ -229,6 +248,7 @@ typedef struct amf_encoder_state {
     amf_iface *factory;
     amf_iface *ctx;
     amf_iface *comp;
+    const amf_codec_names *names;
     uint8_t *last_coded;
     size_t last_coded_len;
     size_t last_coded_cap;
@@ -337,11 +357,8 @@ int32_t planck_amf_probe_codec(
         write_err(err_buf, err_len, "amf: null ID3D11Device");
         return PLANCK_AMF_ERR_INVALID_ARG;
     }
-    const wchar_t *comp_name = NULL;
-    if (codec_id == 1u) comp_name = L"AMFVideoEncoderVCE_AVC";
-    else if (codec_id == 2u) comp_name = L"AMFVideoEncoderHW_HEVC";
-    else if (codec_id == 3u) comp_name = L"AMFVideoEncoderHW_AV1";
-    else {
+    const wchar_t *comp_name = codec_id >= 1u && codec_id <= 3u ? CODEC_NAMES[codec_id].component : NULL;
+    if (!comp_name) {
         write_err(err_buf, err_len, "amf: unsupported codec id");
         return PLANCK_AMF_ERR_UNSUPPORTED;
     }
@@ -427,17 +444,51 @@ int32_t planck_amf_probe_codec(
     return PLANCK_AMF_OK;
 }
 
+// Sets the plan's properties: '\n' between names, and for each its variant kind
+// and value (a pair holds its second half in the high word).
+static int32_t set_plan(
+    amf_iface *comp, const char *names, size_t names_len, const uint32_t *kinds, const int64_t *values, size_t count,
+    int32_t *status_out, uint8_t *err_buf, size_t err_len
+) {
+    size_t at = 0;
+    for (size_t i = 0; i < count; i++) {
+        char name[64];
+        wchar_t wide[64];
+        size_t n = 0;
+        while (at < names_len && names[at] != '\n' && n + 1 < sizeof(name)) {
+            name[n] = names[at];
+            wide[n++] = (wchar_t)(unsigned char)names[at++];
+        }
+        name[n] = 0;
+        wide[n] = 0;
+        at++;
+        amf_variant v = var_i64(values[i]);
+        if (kinds[i] == AMF_VARIANT_BOOL) {
+            v = var_bool(values[i] != 0);
+        } else if (kinds[i] != AMF_VARIANT_INT64) {
+            v = var_pair((int32_t)kinds[i], (uint32_t)values[i], (uint32_t)((uint64_t)values[i] >> 32));
+        }
+        int32_t r = amf_set_prop(comp, wide, &v);
+        if (r != AMF_OK) {
+            char what[96];
+            (void)snprintf(what, sizeof(what), "SetProperty %s", name);
+            if (status_out) *status_out = r;
+            write_amf_err(err_buf, err_len, what, r);
+            return PLANCK_AMF_ERR_AMF;
+        }
+    }
+    return PLANCK_AMF_OK;
+}
+
 int32_t planck_amf_open(
     uint64_t d3d11_device,
+    uint32_t codec_id,
     int32_t surface_format,
     uint32_t width,
     uint32_t height,
-    uint32_t fps,
-    uint32_t bitrate_kbps,
-    uint32_t ten_bit,
-    uint32_t slices,
-    uint32_t hdr10,
-    uint32_t full_range,
+    const uint8_t *names, size_t names_len,
+    const uint32_t *kinds, size_t kinds_len,
+    const int64_t *values, size_t values_len,
     uint64_t *handle_out,
     int32_t *status_out,
     uint8_t *err_buf,
@@ -445,7 +496,7 @@ int32_t planck_amf_open(
 ) {
     if (handle_out) *handle_out = 0;
     if (status_out) *status_out = 0;
-    if (d3d11_device == 0 || width == 0 || height == 0 || fps == 0 || bitrate_kbps == 0) {
+    if (d3d11_device == 0 || codec_id < 1u || codec_id > 3u || width == 0 || height == 0 || kinds_len != values_len) {
         write_err(err_buf, err_len, "amf: invalid encoder open argument");
         return PLANCK_AMF_ERR_INVALID_ARG;
     }
@@ -455,73 +506,21 @@ int32_t planck_amf_open(
     int32_t rc = open_amf_context(d3d11_device, &factory, &ctx, status_out, err_buf, err_len);
     if (rc != PLANCK_AMF_OK) return rc;
 
+    const amf_codec_names *codec = &CODEC_NAMES[codec_id];
     amf_iface *comp = NULL;
     typedef int32_t (WINAPI *pfn_create_comp)(amf_iface *, amf_iface *, const wchar_t *, amf_iface **);
-    int32_t r = ((pfn_create_comp)factory->vtbl[VT_FACTORY_CREATE_COMPONENT])(
-        factory, ctx, L"AMFVideoEncoderHW_HEVC", &comp);
+    int32_t r = ((pfn_create_comp)factory->vtbl[VT_FACTORY_CREATE_COMPONENT])(factory, ctx, codec->component, &comp);
     if (r != AMF_OK || !comp) {
         close_amf_context(ctx);
         if (status_out) *status_out = r;
-        write_amf_err(err_buf, err_len, "CreateComponent AMFVideoEncoderHW_HEVC", r);
+        write_amf_err(err_buf, err_len, "CreateComponent", r);
         return PLANCK_AMF_ERR_AMF;
     }
-
-    int64_t bitrate = (int64_t)bitrate_kbps * 1000LL;
-    int64_t vbv = bitrate / (int64_t)fps;
-    if (vbv <= 0) vbv = 1;
-    int64_t profile = ten_bit ? 2 : 1;
-    int64_t depth = ten_bit ? 10 : 8;
-
-    typedef struct amf_prop_entry {
-        const wchar_t *name;
-        amf_variant val;
-    } amf_prop_entry;
-
-    amf_prop_entry props[32];
-    size_t nprops = 0;
-
-    props[nprops++] = (amf_prop_entry){L"HevcUsage", var_i64(1)};
-    props[nprops++] = (amf_prop_entry){L"HevcFrameSize", var_pair(AMF_VARIANT_SIZE, width, height)};
-    props[nprops++] = (amf_prop_entry){L"HevcFrameRate", var_pair(AMF_VARIANT_RATE, fps, 1u)};
-    props[nprops++] = (amf_prop_entry){L"HevcProfile", var_i64(profile)};
-    props[nprops++] = (amf_prop_entry){L"HevcColorBitDepth", var_i64(depth)};
-    props[nprops++] = (amf_prop_entry){L"HevcRateControlMethod", var_i64(3)};
-    props[nprops++] = (amf_prop_entry){L"HevcTargetBitrate", var_i64(bitrate)};
-    props[nprops++] = (amf_prop_entry){L"HevcPeakBitrate", var_i64(bitrate)};
-    props[nprops++] = (amf_prop_entry){L"HevcVBVBufferSize", var_i64(vbv)};
-    props[nprops++] = (amf_prop_entry){L"HevcGOPSize", var_i64(0)};
-    props[nprops++] = (amf_prop_entry){L"HevcGOPSPerIDR", var_i64(0)};
-    props[nprops++] = (amf_prop_entry){L"HevcHeaderInsertionMode", var_i64(2)};
-    props[nprops++] = (amf_prop_entry){L"HevcMaxNumRefFrames", var_i64(1)};
-    props[nprops++] = (amf_prop_entry){L"HevcQueryTimeout", var_i64(50)};
-    props[nprops++] = (amf_prop_entry){L"HevcInputQueueSize", var_i64(1)};
-    props[nprops++] = (amf_prop_entry){L"LowLatencyInternal", var_bool(1)};
-    props[nprops++] = (amf_prop_entry){L"HevcQualityPreset", var_i64(10)};
-    if (slices > 1u) {
-        props[nprops++] = (amf_prop_entry){L"HevcSlicesPerFrame", var_i64((int64_t)slices)};
-    }
-    if (hdr10) {
-        int64_t prof2020 = full_range ? 5 : 2;
-        props[nprops++] = (amf_prop_entry){L"HevcInColorProfile", var_i64(prof2020)};
-        props[nprops++] = (amf_prop_entry){L"HevcInColorTransferChar", var_i64(16)};
-        props[nprops++] = (amf_prop_entry){L"HevcInColorPrimaries", var_i64(9)};
-        props[nprops++] = (amf_prop_entry){L"HevcOutColorProfile", var_i64(prof2020)};
-        props[nprops++] = (amf_prop_entry){L"HevcOutColorTransferChar", var_i64(16)};
-        props[nprops++] = (amf_prop_entry){L"HevcOutColorPrimaries", var_i64(9)};
-    }
-    if (full_range) {
-        props[nprops++] = (amf_prop_entry){L"HevcNominalRange", var_i64(1)};
-    }
-
-    for (size_t i = 0; i < nprops; i++) {
-        r = amf_set_prop(comp, props[i].name, &props[i].val);
-        if (r != AMF_OK) {
-            amf_release(comp);
-            close_amf_context(ctx);
-            if (status_out) *status_out = r;
-            write_amf_err(err_buf, err_len, "SetProperty", r);
-            return PLANCK_AMF_ERR_AMF;
-        }
+    rc = set_plan(comp, (const char *)names, names_len, kinds, values, kinds_len, status_out, err_buf, err_len);
+    if (rc != PLANCK_AMF_OK) {
+        amf_release(comp);
+        close_amf_context(ctx);
+        return rc;
     }
 
     typedef int32_t (WINAPI *pfn_comp_init)(amf_iface *, int32_t, int32_t, int32_t);
@@ -546,6 +545,7 @@ int32_t planck_amf_open(
     st->factory = factory;
     st->ctx = ctx;
     st->comp = comp;
+    st->names = codec;
     if (handle_out) *handle_out = (uint64_t)(uintptr_t)st;
     return PLANCK_AMF_OK;
 }
@@ -555,7 +555,7 @@ int32_t planck_amf_encode_surface(
     uint64_t d3d11_texture,
     int64_t pts,
     uint32_t force_key,
-    uint32_t *keyframe_out,
+    int64_t *output_type_out,
     int64_t *out_pts_out,
     int64_t *submit_ns_out,
     int64_t *query_ns_out,
@@ -590,12 +590,16 @@ int32_t planck_amf_encode_surface(
     ((pfn_set_pts)surface->vtbl[VT_DATA_SET_PTS])(surface, pts);
 
     if (force_key) {
-        amf_variant idr = var_i64(AMF_PICTURE_IDR);
-        r = amf_set_prop(surface, L"HevcForcePictureType", &idr);
+        amf_variant key = var_i64(st->names->force_key);
+        amf_variant yes = var_bool(1);
+        r = amf_set_prop(surface, st->names->force_type, &key);
+        for (int i = 0; i < 2 && r == AMF_OK && st->names->insert_headers[i]; i++) {
+            r = amf_set_prop(surface, st->names->insert_headers[i], &yes);
+        }
         if (r != AMF_OK) {
             amf_release(surface);
             if (status_out) *status_out = r;
-            write_amf_err(err_buf, err_len, "SetProperty HevcForcePictureType", r);
+            write_amf_err(err_buf, err_len, "force a keyframe", r);
             return PLANCK_AMF_ERR_AMF;
         }
     }
@@ -668,13 +672,8 @@ int32_t planck_amf_encode_surface(
     if (out_pts_out) *out_pts_out = ((pfn_get_pts)data->vtbl[VT_DATA_GET_PTS])(data);
 
     int64_t out_type = -1;
-    uint32_t is_key = 0;
-    if (amf_get_int(data, L"HevcOutputDataType", &out_type)) {
-        if (out_type == AMF_OUTPUT_DATA_IDR || out_type == AMF_OUTPUT_DATA_I) {
-            is_key = 1u;
-        }
-    }
-    if (keyframe_out) *keyframe_out = is_key;
+    (void)amf_get_int(data, st->names->output_type, &out_type);
+    if (output_type_out) *output_type_out = out_type;
 
     amf_release(buffer);
     amf_release(data);
@@ -718,9 +717,9 @@ int32_t planck_amf_set_bitrate(
 
     amf_variant v_b = var_i64(b);
     amf_variant v_vbv = var_i64(vbv);
-    int32_t r = amf_set_prop(st->comp, L"HevcTargetBitrate", &v_b);
-    if (r == AMF_OK) r = amf_set_prop(st->comp, L"HevcPeakBitrate", &v_b);
-    if (r == AMF_OK) r = amf_set_prop(st->comp, L"HevcVBVBufferSize", &v_vbv);
+    int32_t r = amf_set_prop(st->comp, st->names->target_bitrate, &v_b);
+    if (r == AMF_OK) r = amf_set_prop(st->comp, st->names->peak_bitrate, &v_b);
+    if (r == AMF_OK) r = amf_set_prop(st->comp, st->names->vbv_size, &v_vbv);
     if (r != AMF_OK) {
         if (status_out) *status_out = r;
         write_amf_err(err_buf, err_len, "SetBitrate", r);
@@ -745,65 +744,3 @@ void planck_amf_close(uint64_t handle) {
     free(st->last_coded);
     free(st);
 }
-
-#else
-
-int32_t planck_amf_is_windows(void) { return 0; }
-int32_t planck_amf_query_version(uint64_t *v, int32_t *s, uint8_t *e, size_t n) {
-    if (v) { *v = 0; }
-    if (s) { *s = 0; }
-    if (e && n > 0) { e[0] = 0; }
-    return PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_amf_probe_codec(
-    uint64_t d, uint32_t c, int32_t *a, int64_t *mb, int64_t *mp, int64_t *st,
-    int64_t *hw, int64_t *mt, uint32_t *sl, int32_t *mnw, int32_t *mxw,
-    int32_t *mnh, int32_t *mxh, int32_t *f, size_t fc, uint32_t *fl,
-    int32_t *s, uint8_t *e, size_t n
-) {
-    (void)d; (void)c; (void)a; (void)mb; (void)mp; (void)st; (void)hw; (void)mt;
-    (void)sl; (void)mnw; (void)mxw; (void)mnh; (void)mxh; (void)f; (void)fc;
-    if (fl) { *fl = 0; }
-    if (s) { *s = 0; }
-    if (e && n > 0) { e[0] = 0; }
-    return PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_amf_open(
-    uint64_t d, int32_t sf, uint32_t w, uint32_t h, uint32_t fps, uint32_t br,
-    uint32_t tb, uint32_t sl, uint32_t hdr, uint32_t fr, uint64_t *ho, int32_t *s,
-    uint8_t *e, size_t n
-) {
-    (void)d; (void)sf; (void)w; (void)h; (void)fps; (void)br; (void)tb; (void)sl; (void)hdr; (void)fr;
-    if (ho) { *ho = 0; }
-    if (s) { *s = 0; }
-    if (e && n > 0) { e[0] = 0; }
-    return PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_amf_encode_surface(
-    uint64_t h, uint64_t t, int64_t pts, uint32_t fk, uint32_t *kf, int64_t *op,
-    int64_t *sn, int64_t *qn, uint32_t *tr, size_t *cl, int32_t *s, uint8_t *e, size_t n
-) {
-    (void)h; (void)t; (void)pts; (void)fk;
-    if (kf) { *kf = 0; }
-    if (op) { *op = 0; }
-    if (sn) { *sn = 0; }
-    if (qn) { *qn = 0; }
-    if (tr) { *tr = 0; }
-    if (cl) { *cl = 0; }
-    if (s) { *s = 0; }
-    if (e && n > 0) { e[0] = 0; }
-    return PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_amf_copy_output(uint64_t h, uint8_t *d, size_t n) {
-    (void)h; (void)d; (void)n;
-    return PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_amf_set_bitrate(uint64_t h, uint32_t br, uint32_t fps, int32_t *s, uint8_t *e, size_t n) {
-    (void)h; (void)br; (void)fps;
-    if (s) { *s = 0; }
-    if (e && n > 0) { e[0] = 0; }
-    return PLANCK_AMF_ERR_UNSUPPORTED_PLATFORM;
-}
-void planck_amf_close(uint64_t h) { (void)h; }
-
-#endif

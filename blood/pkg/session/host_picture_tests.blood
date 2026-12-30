@@ -1,0 +1,133 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+// Frames 1 to `last`, numbered from 100 by the encoder.
+priv fn sent_through(last: u32) -> SentPictures {
+    let s = SentPictures {}
+    for id in 1u32..=last { s.sent(id, 100i64 + id.to_i64()) }
+    s
+}
+
+test "a lost frame invalidates itself and every picture sent since" {
+    let s = sent_through(10u32)
+    assert !s.has_losses() && s.lose(8u32) && s.has_losses()
+    let told: Vec<i64> = []
+    assert s.repair(11u32) { pts => told.push(pts); true } is .Recovery
+    assert told.len() == 3u64 && told[0u64] == 108i64 && told[2u64] == 110i64
+    // The report is spent, and one about a frame not sent yet says nothing.
+    assert !s.has_losses() && s.repair(11u32) { _ => false } is .Nothing
+    assert s.lose(11u32)
+    assert s.repair(11u32) { _ => false } is .Nothing
+}
+
+test "only a keyframe repairs what the encoder no longer holds" {
+    let s = sent_through(300u32)
+    // Four frames back is the last that still leaves a reference.
+    assert s.lose(297u32) && s.repair(301u32) { _ => true } is .Recovery
+    assert s.lose(296u32) && s.repair(301u32) { _ => true } is .Keyframe
+    // An encoder without invalidation, and one that refuses it.
+    assert s.lose(300u32) && s.repair(301u32) { _ => false } is .Keyframe
+    // A picture of an encoder that closed since.
+    s.clear()
+    assert s.lose(300u32) && s.repair(301u32) { _ => true } is .Keyframe
+    // One hopeless report among repairable ones decides.
+    let two = sent_through(20u32)
+    assert two.lose(20u32) && two.lose(3u32)
+    assert two.repair(21u32) { _ => true } is .Keyframe
+    assert !two.has_losses()
+}
+
+test "invalidation follows frame IDs across their wrap past zero" {
+    let s = SentPictures {}
+    for (id, pts) in [(std.u32.MAX - 1u32, 7i64), (std.u32.MAX, 8i64), (1u32, 9i64)] { s.sent(id, pts) }
+    assert s.lose(std.u32.MAX)
+    let told: Vec<i64> = []
+    assert s.repair(2u32) { pts => told.push(pts); true } is .Recovery
+    assert told.len() == 2u64 && told[0u64] == 8i64 && told[1u64] == 9i64
+}
+
+test "a flood of loss reports asks for one keyframe" {
+    let s = sent_through(4u32)
+    for _ in 0u64..16u64 { assert s.lose(4u32) }
+    assert !s.lose(4u32)
+}
+
+test "a loss report reaches the pipeline as a loss and not as a keyframe request" {
+    let ev = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    planck.transport.SessionHandler.on_ref_invalidate(mut ev, planck.wire.RefInvalidate { frame_id: 9u32, through: 12u32 })
+    assert !ev.keyframe_requested && ev.lost_frames.len() == 1u64 && ev.lost_frames[0u64] == 9u32
+}
+
+test "the profile's slices, sub-frame output, split and chroma reach the encoder" {
+    let wire = planck.wire.SessionConfig { codec: .Hevc, slices: 4u8, sub_frame: true, width: 1920u16, height: 1080u16, fps: 120u16 }
+    let p = planck.defaults.ResolvedProfile {
+        codec: .HEVC, bit_depth: 10i64, chroma444: true, slices: 4i64, sub_frame: true, split: false,
+    }
+    let v = resolve_video_params(HostConfig {}, wire, .Some(p.clone()), true)
+    assert v.slices == 4u32 && v.sub_frame && v.split is .Off && v.chroma is .Yuv444P10
+    p.split = true
+    p.sub_frame = false
+    v = resolve_video_params(HostConfig {}, wire, .Some(p), true)
+    assert !v.sub_frame && v.split is .On
+    // A client without a profile gets the host's own policy, and one slice is no sub-frame stream.
+    let cfg = HostConfig { policy: planck.defaults.UserOverrides { nvenc_2engine_split: "off" } }
+    let legacy = resolve_video_params(cfg, wire, .None, true)
+    assert legacy.sub_frame && legacy.split is .Off
+    wire.slices = 1u8
+    legacy = resolve_video_params(HostConfig {}, wire, .None, true)
+    assert !legacy.sub_frame && legacy.split is .Auto
+
+    assert coded_chroma(.Hevc, .Yuv444P10, true) is .Yuv444P10
+    assert coded_chroma(.Hevc, .Yuv444, false) is .Nv12
+    assert coded_chroma(.Hevc, .Yuv444P10, false) is .P010
+    assert coded_chroma(.H264, .Yuv444P10, true) is .Nv12
+    assert coded_chroma(.H264, .P010, true) is .Nv12
+}
+
+test "NVENC is advertised in codec order with only what the host opens" {
+    let c = planck.encode_nvenc.Caps {
+        adapter: planck.gpu.Adapter.empty(),
+        codecs: [.Av1, .Hevc, .H264],
+        h264_chroma: [.Nv12, .P010, .Yuv444], hevc_chroma: [.Nv12, .P010, .Yuv444, .Yuv444P10],
+        av1_chroma: [.Nv12, .P010, .Yuv444],
+        max_width: 8192u32, max_height: 8192u32,
+        intra_refresh: true, sub_frame: true, ref_invalidation: true, engines: 2u32,
+    }
+    let codecs = win_nvenc_codecs(c)
+    assert codecs.len() == 3u64
+    assert codecs[0u64].codec is .H264 && !codecs[0u64].ten_bit && !codecs[0u64].chroma444
+    assert codecs[1u64].codec is .HEVC && codecs[1u64].ten_bit && codecs[1u64].chroma444 && codecs[1u64].max_width == 8192i64
+    assert codecs[2u64].codec is .AV1 && codecs[2u64].ten_bit && !codecs[2u64].chroma444
+}
+
+test "a Windows GPU encodes only with a backend, the asked name and the negotiated device" {
+    assert win_backend(planck.gpu.Vendor.nvidia()) == .Some(.Nvenc)
+    assert win_backend(planck.gpu.Vendor.amd()) == .Some(.Amf)
+    assert win_backend(planck.gpu.Vendor.intel()).is_none()
+    let a = planck.gpu.Adapter.empty()
+    a.vendor = planck.gpu.Vendor.nvidia()
+    a.name = "NVIDIA GeForce RTX 4090 Laptop GPU"
+    a.luid = planck.gpu.Luid.new(7u64)
+    a.software = false
+    assert win_encodes_on(a, HostVideoParams {}) && win_encodes_on(a, HostVideoParams { adapter_match: "4090", encoder_luid: 7u64 })
+    assert !win_encodes_on(a, HostVideoParams { adapter_match: "Radeon" })
+    assert !win_encodes_on(a, HostVideoParams { encoder_luid: 8u64 })
+}
+
+test "a CUDA GPU without an encoder leaves the session to the next one" {
+    let gpus: Vec<planck.gpu.Adapter> = []
+    for (name, luid) in [("NVIDIA A100", 1u64), ("NVIDIA RTX", 2u64)] {
+        let a = planck.gpu.Adapter.empty()
+        a.name = name.clone()
+        a.luid = planck.gpu.Luid.new(luid)
+        gpus.push(move a)
+    }
+    let rtx = select_cuda_adapter(gpus.view_of(), "", 0u64) { a => a.name.contains("RTX") }
+    let .Some(chosen) = rtx else { std.test.fail_msg("no GPU chosen"); return }
+    assert chosen.luid.raw == 2u64
+    // None of them encodes: VA-API serves the session.
+    assert select_cuda_adapter(gpus.view_of(), "", 0u64) { _ => false } is .None
+    assert select_cuda_adapter(gpus.view_of(), "A100", 0u64) { a => a.name.contains("RTX") } is .None
+    // The client was promised this one, so its own error is the answer.
+    assert select_cuda_adapter(gpus.view_of(), "", 1u64) { _ => false } is .Some(_)
+}
