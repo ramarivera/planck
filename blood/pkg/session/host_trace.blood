@@ -16,6 +16,8 @@ pub struct HostTrace {
     forced: bool = false,
     /// The streaming client traces its own input.
     asked: bool = false,
+    /// The stream that asked.
+    asked_by: u64 = 0u64,
     /// `asked` changed and the file has not followed yet.
     changed: bool = false,
     flushed_ns: u64 = 0u64,
@@ -50,7 +52,7 @@ fn HostTrace.sync(mut t: HostTrace, mut feed: TraceFeed) -> bool needs { std.sys
             t.tracer.emit_json("trace_dropped", "{\"dropped\":${feed.dropped},\"total\":${feed.dropped}}")
             feed.dropped = 0u64
         }
-        for line in feed.lines { t.tracer.emit_json(line.kind, line.fields) }
+        for line in feed.lines { t.tracer.emit_json_at(line.wall, line.mono_ns, line.kind, line.fields) }
         feed.lines.clear()
     }
     // After the records above, so that a stop keeps what came before it.
@@ -58,6 +60,7 @@ fn HostTrace.sync(mut t: HostTrace, mut feed: TraceFeed) -> bool needs { std.sys
     if feed.ask.take() is .Some(on) {
         again = on && !t.asked && t.tracer.on()
         t.asked = on
+        t.asked_by = feed.stream
         t.changed = true
     }
     let began = feed.set_epoch(if t.tracer.on() { t.tracer.epoch() } else { 0u32 })
@@ -77,40 +80,53 @@ fn HostTrace.tend(mut t: HostTrace, config_dir: str, now: u64) needs { std.sys.F
     }
 }
 
-/// Go's writer goroutine: owns the file for as long as a stream runs, so that a slow disk
-/// holds up the trace and not the stream. The stream's end takes the client's request back.
+/// Go's writer goroutine: owns the file for as long as the host runs. A slow disk then holds
+/// up the trace alone, neither a stream nor the client that comes after it. `live` is the
+/// stream running now, 0 without one. A request ends with the stream that made it.
 fn run_host_trace(
-    trace: std.sync.Shared<std.sync.Mutex<HostTrace>>, turn: std.sync.Shared<std.sync.Mutex<StreamTurn>>, config_dir: str,
-) needs { std.sys.Fs, std.sys.Clock, SessionObserver } {
+    trace: std.sync.Shared<std.sync.Mutex<HostTrace>>, trust: std.sync.Shared<std.sync.Mutex<HostTrust>>,
+    live: std.sync.Shared<std.sync.Atomic<u64>>, config_dir: str,
+) needs { std.sys.Fs, std.sys.Clock } {
     loop {
-        let over = std.sync.Shared.with_mutex(turn) { mut t => t.gone }
-        let note = std.sync.Shared.with_mutex(trace) { mut t =>
-            if over && t.asked {
+        let stop = std.sync.Shared.with_mutex(trust) { mut t => t.board.stop }
+        let stream = live.with { n => n.load(.Acquire) }
+        std.sync.Shared.with_mutex(trace) { mut t =>
+            if t.asked && t.asked_by != stream {
                 t.asked = false
                 t.changed = true
             }
             t.tend(config_dir, std.sys.Clock.now())
-            std.mem.replace(mut t.note, "")
         }
-        if !note.is_empty() { SessionObserver.on_note(note) }
-        if over { return }
+        if stop { return }
         std.sys.Clock.sleep(std.time.millis(10i64))
     }
 }
 
 /// Hands the feed over unless the file is being written. The next tick tries again.
+/// `.None` when it was busy.
+fn HostSessionEvents.try_hand_over(
+    mut e: HostSessionEvents, trace: std.sync.Shared<std.sync.Mutex<HostTrace>>,
+) -> Option<(bool, str)> needs { std.sys.Clock } {
+    std.sync.Shared.try_with_mutex(trace) { mut t => (t.sync(mut e.trace), std.mem.replace(mut t.note, "")) }
+}
+
 fn HostSessionEvents.hand_over_trace(
     mut e: HostSessionEvents, trace: std.sync.Shared<std.sync.Mutex<HostTrace>>,
-) -> bool needs { std.sys.Clock } {
-    std.sync.Shared.try_with_mutex(trace) { mut t => t.sync(mut e.trace) } ?? false
+) -> bool needs { std.sys.Clock, SessionObserver } {
+    let .Some((describe, note)) = e.try_hand_over(trace) else { return false }
+    if !note.is_empty() { SessionObserver.on_note(note) }
+    describe
 }
 
 /// The stream is over, so a short wait for the file's writer costs no frame.
 fn HostSessionEvents.finish_trace(
     mut e: HostSessionEvents, trace: std.sync.Shared<std.sync.Mutex<HostTrace>>,
-) needs { std.sys.Clock } {
+) needs { std.sys.Clock, SessionObserver } {
     for _ in 0u64..50u64 {
-        if std.sync.Shared.try_with_mutex(trace, { mut t => t.sync(mut e.trace) }).is_some() { return }
+        if e.try_hand_over(trace) is .Some((_, note)) {
+            if !note.is_empty() { SessionObserver.on_note(note) }
+            return
+        }
         std.sys.Clock.sleep(std.time.millis(1i64))
     }
 }
@@ -141,7 +157,8 @@ priv fn moved(a: TracePoint, b: TracePoint) -> bool {
     dx > JUMP_PIXELS || dx < -JUMP_PIXELS || dy > JUMP_PIXELS || dy < -JUMP_PIXELS
 }
 
-struct TraceLine { kind: str, fields: str }
+/// Stamped when it happens. The file may be busy for a while before it takes the record.
+struct TraceLine { wall: std.time.Timestamp, mono_ns: i64, kind: str, fields: str }
 
 /// A poll of the cursor, what the client hears of it, and what became of the report.
 struct TracedPoll {
@@ -163,6 +180,8 @@ struct TraceFeed {
     dropped: u64 = 0u64,
     /// The client's latest request, on its way to the host's trace.
     ask: Option<bool> = .None,
+    /// Which stream of the host's this is.
+    stream: u64 = 0u64,
     // Places in pending_input that came from the client, with their wire sequence.
     seqs: Vec<(u64, u32)> = [],
     tracker: planck.capture_linux.CursorTracker = planck.capture_linux.CursorTracker.new(),
@@ -193,12 +212,14 @@ fn TraceFeed.set_epoch(mut f: TraceFeed, epoch: u32) -> bool {
 }
 
 /// No more than the recorder's own queue holds, however long the file takes.
-fn TraceFeed.add(mut f: TraceFeed, kind: str, move fields: str) {
+fn TraceFeed.add(mut f: TraceFeed, kind: str, move fields: str) needs { std.sys.Clock } {
     if f.lines.len() >= planck.inputtrace.QUEUE_LEN {
         f.dropped += 1u64
         return
     }
-    f.lines.push(TraceLine { kind: kind.clone(), fields: move fields })
+    f.lines.push(TraceLine {
+        wall: std.sys.Clock.wall(), mono_ns: std.sys.Clock.now().to_i64(), kind: kind.clone(), fields: move fields,
+    })
 }
 
 fn TraceFeed.on(f: TraceFeed) -> bool { f.epoch != 0u32 }
@@ -241,7 +262,7 @@ fn TraceFeed.begin(mut f: TraceFeed, index: u64, ev: planck.input.Event) -> Opti
 
 fn TraceFeed.end(
     mut f: TraceFeed, traced: Option<TracedInput>, injected: bool, error: str, sent: [planck.input.SentMouse],
-) needs { planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native } {
+) needs { std.sys.Clock, planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native } {
     let .Some(t) = traced else { return }
     let after = f.point()
     if f.after is .Some(prev) && t.before is .Some(before) && moved(prev, before) {
@@ -313,7 +334,7 @@ impl std.Json for TraceSent {
     }
 }
 
-priv fn TraceFeed.jump(mut f: TraceFeed, source: str, from: TracePoint, to: TracePoint) {
+priv fn TraceFeed.jump(mut f: TraceFeed, source: str, from: TracePoint, to: TracePoint) needs { std.sys.Clock } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("source", source)
@@ -327,7 +348,7 @@ priv fn TraceFeed.jump(mut f: TraceFeed, source: str, from: TracePoint, to: Trac
 
 /// Traces a poll of the cursor when it changed or the report did something, and a
 /// jump where the cursor moved with no injection since the last poll.
-fn TraceFeed.poll(mut f: TraceFeed) needs { planck.capture_win.Native } {
+fn TraceFeed.poll(mut f: TraceFeed) needs { std.sys.Clock, planck.capture_win.Native } {
     let .Some(p) = f.seen.take() else { return }
     if !f.on() { return }
     let s = p.state
@@ -378,6 +399,7 @@ fn TraceFeed.poll(mut f: TraceFeed) needs { planck.capture_win.Native } {
 /// Writes what the host's coordinates mean: the display captured and the desktop
 /// absolute moves cover, with the system's own view.
 fn TraceFeed.describe(mut f: TraceFeed, video: HostVideoPipeline, path: str) needs {
+    std.sys.Clock,
     planck.capture_linux.Native, planck.capture_win.Native, planck.capture_darwin.Native, planck.win.Native,
 } {
     if !f.on() { return }
