@@ -77,7 +77,7 @@ With both set, `signtool` signs `planck-client.exe`, `planck-host.exe`, the embe
 gh secret set PLANCK_TELEMETRY_APP_ID --repo planckdotgg/planck --body <app id>
 ```
 
-It is a secret, not a repository variable. Each build job passes it to its bundle script as `PLANCK_TELEMETRY_APP_ID`, which sets `internal/telemetry.DefaultAppID` with `-ldflags -X`. Unset, the release files send no telemetry. A run that publishes also sets `PLANCK_OFFICIAL_BUILD=1` (`internal/version.OfficialBuild`), so its files send release signals. A dry run's files send test signals, which TelemetryDeck shows only in test mode. The README's Privacy section says what the signals hold.
+It is a secret, not a repository variable. Each build job passes it to its bundle script as `PLANCK_TELEMETRY_APP_ID`, which sets `internal/telemetry.DefaultAppID` with `-ldflags -X`. The Blood scripts (`scripts/bundle-blood-*`) write it into their copy of `blood/pkg/telemetry/stamp.blood` instead, and the official mark into `blood/pkg/version/stamp.blood`. Unset, the release files send no telemetry. A run that publishes also sets `PLANCK_OFFICIAL_BUILD=1` (`internal/version.OfficialBuild`), so its files send release signals. A dry run's files send test signals, which TelemetryDeck shows only in test mode. The README's Privacy section says what the signals hold.
 
 ## Dry run
 
