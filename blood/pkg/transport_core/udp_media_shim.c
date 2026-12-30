@@ -41,14 +41,12 @@ static int pu_to_sock(uint64_t fd, pu_socket_t *out) {
 #else
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
-#if defined(__linux__)
-#include <fcntl.h>
 #include <unistd.h>
-#endif
 
 typedef socklen_t pu_socklen_t;
 typedef int pu_socket_t;
@@ -75,7 +73,7 @@ int32_t planck_udp_send_train(
 #endif
 
 int32_t planck_udp_dup_sender(uint64_t fd, uint64_t *out) {
-#if defined(__linux__)
+#if !defined(_WIN32)
     pu_socket_t s;
     if (!out || pu_to_sock(fd, &s) != 0) return PU_ERR_INVALID_ARG;
     int copy;
@@ -85,7 +83,7 @@ int32_t planck_udp_dup_sender(uint64_t fd, uint64_t *out) {
     if (copy < 0) return PU_ERR_IO;
     *out = (uint64_t)copy;
     return PU_OK;
-#elif defined(_WIN32)
+#else
     pu_socket_t s;
     if (!out || pu_to_sock(fd, &s) != 0) return PU_ERR_INVALID_ARG;
     WSAPROTOCOL_INFOW info;
@@ -95,23 +93,17 @@ int32_t planck_udp_dup_sender(uint64_t fd, uint64_t *out) {
     if (copy == INVALID_SOCKET) return PU_ERR_IO;
     *out = (uint64_t)copy;
     return PU_OK;
-#else
-    (void)fd;
-    (void)out;
-    return PU_ERR_UNSUPPORTED;
 #endif
 }
 
 void planck_udp_close_sender(uint64_t fd) {
-#if defined(__linux__)
+#if !defined(_WIN32)
     pu_socket_t s;
-    /* Never retry close on Linux, even on EINTR. */
+    /* Never retry close, even on EINTR. */
     if (pu_to_sock(fd, &s) == 0) (void)close(s);
-#elif defined(_WIN32)
+#else
     pu_socket_t s;
     if (pu_to_sock(fd, &s) == 0) (void)closesocket(s);
-#else
-    (void)fd;
 #endif
 }
 
