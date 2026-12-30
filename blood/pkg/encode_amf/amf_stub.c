@@ -165,3 +165,10 @@ int32_t planck_amf_set_bitrate(
 void planck_amf_close(uint64_t handle) {
     (void)handle;
 }
+
+int32_t planck_amf_pause_opening(void) {
+    return 1;
+}
+
+void planck_amf_resume_opening(void) {
+}

@@ -14,6 +14,10 @@ priv const LAUNCHER_REDRAW_NS: u64 = 250_000_000u64
 /// made ready. The first is made as soon as the launcher shows.
 priv const SPARE_AFTER_NS: u64 = 700_000_000u64
 
+/// How long the window of a stream the user asked for waits while AMD's encoder opens, which takes
+/// 20 ms. A driver that never answers must not keep streams from opening.
+priv const ENCODER_WAIT_NS: u64 = 3_000_000_000u64
+
 /// The window the loop isn't in, and what it needs to change places with the one it is in.
 /// `AppState.stream_window.pane` says which is which.
 struct TwoWindows {
@@ -35,6 +39,8 @@ struct TwoWindows {
     spare: ui.Window,
     spare_due_ns: u64 = 0u64,
     ready: bool = false,
+    /// Since when a stream's window waits for AMD's encoder to open, 0 if it doesn't.
+    refused_ns: u64 = 0u64,
     /// A window for streams was made before, ready or not.
     began: bool = false,
 }
@@ -54,15 +60,14 @@ fn TwoWindows.new() -> TwoWindows needs { planck.encode_vt.Native, planck.win_io
 
 /// Whether the stream's window was asked for and is still to be made. Whatever else this pass
 /// of the loop would do, such as draw the launcher or wait for a message, only delays it.
-fn TwoWindows.due(t: TwoWindows, app: LiveApp, hardware: HardwareCache, now_ns: u64) -> bool {
-    app.ui.stream_window.split && app.ui.stream_window.open && !t.exists() && !t.held_back(hardware, now_ns)
+fn TwoWindows.due(t: TwoWindows, app: LiveApp) -> bool {
+    app.ui.stream_window.split && app.ui.stream_window.open && !t.exists() && t.refused_ns == 0u64
 }
 
-/// Whether the window a stream asked for can't be made yet. On Windows AMD's driver can crash the
-/// program if one is made while the graphics check runs. It waits only so long, and not at all if
-/// one is ready.
-fn TwoWindows.held_back(t: TwoWindows, hardware: HardwareCache, now_ns: u64) -> bool {
-    hardware.busy(now_ns) && t.input.windows && !(t.ready && t.spare.is_open())
+/// Whether a stream's window has waited long enough for AMD's encoder. The first call starts the wait.
+fn TwoWindows.waited(mut t: TwoWindows, now_ns: u64) -> bool {
+    if t.refused_ns == 0u64 { t.refused_ns = now_ns }
+    now_ns - t.refused_ns >= ENCODER_WAIT_NS
 }
 
 /// Whether the graphics check has to wait for the first window, which takes a tenth of its time.
@@ -80,9 +85,10 @@ fn TwoWindows.wants_spare(mut t: TwoWindows, app: LiveApp, hardware: HardwareCac
 
 /// Makes the next stream's window ready, out of sight.
 fn TwoWindows.prepare(mut t: TwoWindows, app: LiveApp, hardware: HardwareCache, now_ns: u64) needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Stdio, ProgramFiles,
+    ui.WindowHost, planck.encode_amf.Native, std.sys.Fs, std.sys.Stdio, ProgramFiles,
 } {
-    if !t.wants_spare(app, hardware, now_ns) { return }
+    if !t.wants_spare(app, hardware, now_ns) || !planck.encode_amf.pause_opening() { return }
+    defer planck.encode_amf.resume_opening()
     t.began = true
     t.spare = open_window(STREAM_WIDTH, STREAM_HEIGHT, "Planck", app_theme(app), ui.SurfaceMode.Standard { start_hidden: true })
     // Refused, it is made when it is needed, as elsewhere. Asking again would not help.
@@ -147,13 +153,12 @@ priv fn stream_host(app: LiveApp) -> str {
 /// Opens, raises or closes the stream's window as asked. The turn must be the launcher's.
 /// `video` says a session still draws into it.
 fn TwoWindows.manage(
-    mut t: TwoWindows, launcher: ui.Window, mut app: LiveApp, mut drops: DropTarget, video: bool,
-    hardware: HardwareCache, now_ns: u64,
+    mut t: TwoWindows, launcher: ui.Window, mut app: LiveApp, mut drops: DropTarget, video: bool, now_ns: u64,
 ) needs {
-    ui.WindowHost, NativeWindows, NativeVideoWindow, NativePointer, planck.encode_vt.Native, planck.win_io.Native,
+    ui.WindowHost, planck.encode_amf.Native, NativeWindows, NativeVideoWindow, NativePointer, planck.encode_vt.Native, planck.win_io.Native,
     std.sys.Fs, std.sys.Stdio, ProgramFiles,
 } {
-    if !t.exists() && t.held_back(hardware, now_ns) { t.report(mut app, now_ns); return }
+    if !app.ui.stream_window.open { t.refused_ns = 0u64 }
     let host = t.sh.host_handle()
     let now = StreamWindowNow { video }
     // Asking an X server costs a round trip, so only while the answer matters.
@@ -163,7 +168,16 @@ fn TwoWindows.manage(
     }
     match t.plan.next(app.ui.stream_window, stream_host(app), now, now_ns) {
         .None => {}
-        .Create => t.create(launcher, mut app, now_ns)
+        .Create => {
+            // Showing the one that is ready disturbs no driver.
+            let made = t.ready && t.spare.is_open()
+            let held = !made && planck.encode_amf.pause_opening()
+            if made || held || t.waited(now_ns) {
+                t.refused_ns = 0u64
+                t.create(launcher, mut app, now_ns)
+            }
+            if held { planck.encode_amf.resume_opening() }
+        }
         .Title => { let _ = t.sh.set_title(t.plan.title) }
         .Raise => {
             let _ = t.sh.set_title(t.plan.title)

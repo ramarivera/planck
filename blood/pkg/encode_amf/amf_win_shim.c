@@ -134,6 +134,11 @@ static pfn_amf_init g_amf_init = NULL;
 static pfn_amf_query_version g_amf_query_version = NULL;
 static INIT_ONCE g_amf_once = INIT_ONCE_STATIC_INIT;
 
+// Held while AMF opens or closes an encoder, and by a thread that makes a window meanwhile. AMD's
+// driver (amfrtdrv64.dll) hooks the making of a swap chain, and calls address 0 if one is made
+// while AMF opens.
+static SRWLOCK g_amf_opening = SRWLOCK_INIT;
+
 static void write_err(uint8_t *buf, size_t cap, const char *msg) {
     if (!buf || cap == 0 || !msg) return;
     size_t n = strlen(msg);
@@ -332,7 +337,7 @@ int32_t planck_amf_query_version(
     return PLANCK_AMF_OK;
 }
 
-int32_t planck_amf_probe_codec(
+static int32_t amf_probe_codec_unlocked(
     uint64_t d3d11_device,
     uint32_t codec_id,
     int32_t *accel_out,
@@ -444,6 +449,37 @@ int32_t planck_amf_probe_codec(
     return PLANCK_AMF_OK;
 }
 
+int32_t planck_amf_probe_codec(
+    uint64_t d3d11_device,
+    uint32_t codec_id,
+    int32_t *accel_out,
+    int64_t *max_bitrate_out,
+    int64_t *max_profile_out,
+    int64_t *streams_out,
+    int64_t *hw_instances_out,
+    int64_t *max_throughput_out,
+    uint32_t *slice_output_out,
+    int32_t *min_w_out,
+    int32_t *max_w_out,
+    int32_t *min_h_out,
+    int32_t *max_h_out,
+    int32_t *formats_out,
+    size_t formats_cap,
+    uint32_t *formats_len_out,
+    int32_t *status_out,
+    uint8_t *err_buf,
+    size_t err_len
+) {
+    AcquireSRWLockExclusive(&g_amf_opening);
+    int32_t rc = amf_probe_codec_unlocked(
+        d3d11_device, codec_id, accel_out, max_bitrate_out, max_profile_out, streams_out, hw_instances_out,
+        max_throughput_out, slice_output_out, min_w_out, max_w_out, min_h_out, max_h_out, formats_out,
+        formats_cap, formats_len_out, status_out, err_buf, err_len
+    );
+    ReleaseSRWLockExclusive(&g_amf_opening);
+    return rc;
+}
+
 // Sets the plan's properties: '\n' between names, and for each its variant kind
 // and value (a pair holds its second half in the high word).
 static int32_t set_plan(
@@ -480,7 +516,7 @@ static int32_t set_plan(
     return PLANCK_AMF_OK;
 }
 
-int32_t planck_amf_open(
+static int32_t amf_open_unlocked(
     uint64_t d3d11_device,
     uint32_t codec_id,
     int32_t surface_format,
@@ -548,6 +584,29 @@ int32_t planck_amf_open(
     st->names = codec;
     if (handle_out) *handle_out = (uint64_t)(uintptr_t)st;
     return PLANCK_AMF_OK;
+}
+
+int32_t planck_amf_open(
+    uint64_t d3d11_device,
+    uint32_t codec_id,
+    int32_t surface_format,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *names, size_t names_len,
+    const uint32_t *kinds, size_t kinds_len,
+    const int64_t *values, size_t values_len,
+    uint64_t *handle_out,
+    int32_t *status_out,
+    uint8_t *err_buf,
+    size_t err_len
+) {
+    AcquireSRWLockExclusive(&g_amf_opening);
+    int32_t rc = amf_open_unlocked(
+        d3d11_device, codec_id, surface_format, width, height, names, names_len, kinds, kinds_len, values,
+        values_len, handle_out, status_out, err_buf, err_len
+    );
+    ReleaseSRWLockExclusive(&g_amf_opening);
+    return rc;
 }
 
 int32_t planck_amf_encode_surface(
@@ -731,6 +790,7 @@ int32_t planck_amf_set_bitrate(
 void planck_amf_close(uint64_t handle) {
     amf_encoder_state *st = (amf_encoder_state *)(uintptr_t)handle;
     if (!st) return;
+    AcquireSRWLockExclusive(&g_amf_opening);
     if (st->comp) {
         typedef int32_t (WINAPI *pfn_term)(amf_iface *);
         (void)((pfn_term)st->comp->vtbl[VT_COMP_TERMINATE])(st->comp);
@@ -741,6 +801,15 @@ void planck_amf_close(uint64_t handle) {
         close_amf_context(st->ctx);
         st->ctx = NULL;
     }
+    ReleaseSRWLockExclusive(&g_amf_opening);
     free(st->last_coded);
     free(st);
+}
+
+int32_t planck_amf_pause_opening(void) {
+    return TryAcquireSRWLockExclusive(&g_amf_opening) ? 1 : 0;
+}
+
+void planck_amf_resume_opening(void) {
+    ReleaseSRWLockExclusive(&g_amf_opening);
 }
