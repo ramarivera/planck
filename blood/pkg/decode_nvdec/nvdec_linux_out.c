@@ -9,7 +9,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "nvdec_state.h"
@@ -17,6 +16,7 @@
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
 #endif
+extern int memfd_create(const char *name, unsigned flags);
 
 void nvdec_say(uint8_t *buf, size_t cap, const char *fmt, ...) {
     if (!buf || cap == 0) {
@@ -29,15 +29,7 @@ void nvdec_say(uint8_t *buf, size_t cap, const char *fmt, ...) {
     buf[cap - 1] = '\0';
 }
 
-int nvdec_memfd(const char *name) {
-#if defined(SYS_memfd_create)
-    return (int)syscall(SYS_memfd_create, name, (unsigned int)MFD_CLOEXEC);
-#else
-    (void)name;
-    errno = ENOSYS;
-    return -1;
-#endif
-}
+int nvdec_memfd(const char *name) { return memfd_create(name, MFD_CLOEXEC); }
 
 void nvdec_rgb_close(RgbSlot *s) {
     if (!s->mem) return;
