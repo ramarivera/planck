@@ -1,0 +1,107 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// What the session's thread does for a stream besides its pictures: it receives,
+/// answers pings and injects input, and serves audio, files, the clipboard and the
+/// cursor. It never waits for a display, an encoder or a picture being sent.
+namespace planck.session
+
+/// Why a stream ends. No error when it was asked to.
+struct StreamEnd {
+    reason: str,
+    error: Option<SessionError> = .None,
+}
+
+linear struct PacketWork {
+    file: StagedFile,
+    pads: HostPadDevices,
+    receiver: MicReceiver,
+    audio: Option<AudioSender> = .None,
+    audio_error: str = "",
+    speakers: SpeakerMute = .Disabled,
+    idle: InputIdle,
+    cursor_enabled: bool,
+    mode: CalibrationMode,
+}
+
+fn PacketWork.close(move w: PacketWork, mut events: HostSessionEvents) needs {
+    FileStorageNative, planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.gamepad.PadBus, planck.gamepad.EvdevSys,
+} {
+    let PacketWork { file, pads, receiver, audio, audio_error: _, speakers, idle: _, cursor_enabled: _, mode: _ } = move w
+    let _ = try speakers.restore()
+    close_sender(move audio)
+    receiver.close()
+    pads.close(mut events)
+    file.close()
+}
+
+/// One turn: takes in what arrived and acts on it, or waits up to `wait_ns` for more.
+/// Another thread that has something for this one ends the wait.
+fn Host.serve_packets(
+    mut h: Host, mut sess: planck.transport.Session, mut events: HostSessionEvents, mut input: DesktopInput,
+    mut work: PacketWork, cursor: std.sync.Shared<std.sync.Mutex<CursorExchange>>, wait_ns: u64,
+) -> Option<StreamEnd> needs {
+    planck.audio.Native, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.encode_vt.Native, planck.capture_linux.Native, planck.capture_win.Native,
+    planck.win.Native, FileStorageNative, planck.darwin_io.Native, planck.win_io.Native, planck.gamepad.EvdevSys, planck.gamepad.PadBus,
+    planck.input.XTestSys, planck.input.PortalSys, StopFlag, KickFlag, SessionObserver,
+} {
+    let pumped = try sess.pump_until(mut events, planck.transport_core.mono_ns() + wait_ns)
+    if pumped is .Err(te) {
+        if te.is_closed() { return .Some(StreamEnd { reason: "session finished" }) }
+        return .Some(StreamEnd { reason: "pump error", error: .Some(err_from_transport(te)) })
+    }
+    let pumped_ns = planck.transport_core.mono_ns()
+    if sess.is_closed() || events.peer_closed || StopFlag.is_stopped() || KickFlag.is_kicked() {
+        return .Some(StreamEnd { reason: "session finished" })
+    }
+    if h.take_settings() {
+        events.allow_files(h.cfg.permits_files(work.mode, h.trusts(sess.peer_fingerprint),
+            sess.local_features & sess.peer_features))
+        work.speakers.follow(work.mode is .None && h.cfg.mute_speakers)
+    }
+    work.pads.flush(mut events, mut sess, h.gamepad_slots)
+    events.input_tracer.injected(PAD_PLACE)
+    input.flush(mut events, .Received)
+    events.input_tracer.settle(sess, pumped_ns)
+    input.release_silent_keys(mut events, sess, planck.transport_core.mono_ns())
+    h.follow_trace_switch()
+    events.receive_file(mut sess, mut work.file, planck.transport_core.mono_ns())
+    h.clipboard.exchange(mut sess, events.peer_state, mut events.pending_clip, events.mic)
+    // The transport sent the probe train and its ProbeDone already.
+    events.pending_probe = .None
+    if (try events.flush_controls(mut sess)) is .Err(e) { return .Some(StreamEnd.failed(e)) }
+
+    let now = planck.transport_core.mono_ns()
+    if work.cursor_enabled {
+        let queued = std.sync.Shared.with_mutex(cursor) { mut c =>
+            try events.flush_cursor(mut c) { batch => try sess.try_queue_control(batch) }
+        }
+        events.trace.poll()
+        if queued is .Err(e) { return .Some(StreamEnd { reason: "session finished", error: .Some(err_from_transport(e)) }) }
+    }
+    if work.idle.expired(now, events.input_events, h.idle_timeout_ns) {
+        events.goodbye_reason = "Idle disconnect timeout"
+        return .Some(StreamEnd { reason: events.goodbye_reason.clone() })
+    }
+    work.receiver.pump(mut events.mic_queue, mut events.mic, now)
+    match work.audio.take() {
+        .Some(sender) => {
+            match try sender.pump(mut sess, mut events.audio_packets) {
+                .Ok(()) => close_sender(std.mem.replace(mut work.audio, .Some(move sender)))
+                .Err(e) => {
+                    sender.close()
+                    if e.kind is .Closed { return .Some(StreamEnd { reason: "session finished" }) }
+                    work.audio_error = e.detail.clone()
+                }
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+/// The connection's own end isn't an error of the stream.
+fn StreamEnd.failed(e: SessionError) -> StreamEnd {
+    if e.kind is .Closed { return StreamEnd { reason: "session finished" } }
+    StreamEnd { reason: e.detail.clone(), error: .Some(e.clone()) }
+}

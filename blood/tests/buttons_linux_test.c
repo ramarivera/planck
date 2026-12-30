@@ -126,6 +126,48 @@ static void test_x11(void) {
     assert(planck_gui_keys_enable(host, 1) == 1);
 }
 
+static void pointer_at(int16_t x, int16_t y) {
+    xcb_query_pointer_reply_t *at = xcb_query_pointer_reply(other, xcb_query_pointer(other, shell.xwin), NULL);
+    assert(at && at->win_x == x && at->win_y == y);
+    free(at);
+}
+
+// A held pointer stays on its spot while its motion goes on, and moves only when it is put elsewhere.
+static void test_x11_hold(void) {
+    double dx = 0, dy = 0;
+    fake(XCB_MOTION_NOTIFY, 0, 20, 30);
+    pump();
+    assert(planck_gui_pointer(host, 1, &dx, &dy) == 0);
+    shell.focused = true;
+    assert(planck_gui_pointer(host, 1, &dx, &dy) == 1 && dx == 0 && dy == 0);
+    for (int i = 0; i < 100; i++) fake(XCB_MOTION_NOTIFY, 1, -25, 3);
+    pump();
+    pointer_at(20, 30);
+    assert(planck_gui_pointer(host, 1, &dx, &dy) == 1 && dx == -2500 && dy == 300);
+    // Ending a confinement that isn't there leaves the hold alone.
+    assert(planck_gui_confine(host, 0, 0, 0, 0, 0, 0, 0) == 0);
+    assert(planck_gui_pointer_place(host, 64, 64, 40, 64) == 1);
+    pump();
+    pointer_at(40, 63);
+    fake(XCB_MOTION_NOTIFY, 1, 7, -7);
+    pump();
+    pointer_at(40, 63);
+    assert(planck_gui_pointer(host, 1, &dx, &dy) == 1 && dx == 7 && dy == -7);
+    // Let go, the cursor starts from there. Confined, it keeps to the picture.
+    assert(planck_gui_pointer(host, 0, &dx, &dy) == 0);
+    fake(XCB_MOTION_NOTIFY, 1, -2, -3);
+    pointer_at(38, 60);
+    assert(planck_gui_pointer_place(host, 64, 64, 65, 1) == 0);
+    assert(planck_gui_confine(host, 1, 64, 64, 8, 8, 32, 32) == 1);
+    assert(planck_gui_pointer(host, 0, &dx, &dy) == 0);
+    fake(XCB_MOTION_NOTIFY, 1, -100, -100);
+    pointer_at(8, 8);
+    assert(planck_gui_pointer(host, 1, &dx, &dy) == 1 && planck_gui_pointer(host, 0, &dx, &dy) == 0);
+    fake(XCB_MOTION_NOTIFY, 0, 20, 30);
+    pointer_at(20, 30);
+    shell.focused = false;
+}
+
 static void test_wayland(void) {
     struct wl_surface *surface = (struct wl_surface *)&shell;
     int32_t x, y;
@@ -196,6 +238,8 @@ int main(void) {
     sync_x(shell.xcb);
     assert(planck_gui_keys_enable(host, 1) == 1);
     test_x11();
+    test_x11_hold();
+    puts("Xvfb pointer passed: held still, motion, moved, let go, confined");
     puts("Xvfb buttons passed: all five, wheel, release outside, held state, off, another window");
     xcb_connection_t *ours = shell.xcb;
     test_wayland();
