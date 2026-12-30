@@ -103,7 +103,16 @@ make install-no-launch    # same, without launching
 
 On Linux, `make install` uses `~/.local`. To install elsewhere, run `make install PREFIX=/path/to/planck`. Blood and Go use the same installed names, so installing one over the other replaces it.
 
-On macOS the app is built and signed by `scripts/bundle-blood-macos.sh` into a temporary folder, verified, then swapped into place. A running copy in the destination is stopped first. Pick the signing identity with `--identity "Developer ID Application: …"`, `PLANCK_SIGN_IDENTITY`, or a git-ignored `.env.local` in the repo root containing `PLANCK_SIGN_IDENTITY="…"`; `--adhoc` signs ad hoc. With none of these, a single Developer ID Application identity in your keychain is used, several are an error, and none means an ad hoc signature. `scripts/install-blood-macos.sh --help` lists the options.
+On macOS, the installer verifies the new app before stopping the running copy. For a Developer ID installation, it checks that both the app and the host keep their signing team and designated requirements. This lets macOS recognize the same programs after an update. Use `--identity`, `PLANCK_SIGN_IDENTITY` or a git-ignored `.env.local` to choose a signing identity. With no override, the installer uses the only Developer ID Application identity in your keychain. If there are several, choose one explicitly. If there are none, an ad hoc build can go into a separate destination. See `scripts/install-blood-macos.sh --help`.
+
+For repeated tests on the project's Mac mini, run these tasks in the signed-in user's session.
+
+```nu
+mise run mac-mini:install
+mise run mac-mini:launch
+```
+
+The first task installs the Blood build at `/Applications/Planck.app` without launching it. The second verifies that exact app and opens it with Tailscale disabled. Both require the project's Developer ID team for `gg.planck.app` and `gg.planck.app.host`. Use the installed app for privacy permissions. Keep isolated builds in their own directories.
 
 On Windows, choose one of these PowerShell commands.
 

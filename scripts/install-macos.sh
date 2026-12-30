@@ -16,7 +16,9 @@
 #   PLANCK_SIGN_IDENTITY                 the same, from the environment
 #   PLANCK_SIGN_IDENTITY in .env.local   the same, from a git-ignored file in the repo root
 # With none of these, a single "Developer ID Application" identity in the
-# keychain is used. Several is an error, and none means an ad hoc signature.
+# keychain is used. Several is an error. Without one, ad hoc signing is
+# allowed only when no team is required. PLANCK_INSTALL_TEAM pins the team
+# for both programs. An existing Developer ID install keeps its identity.
 set -euo pipefail
 # scripts/install-blood-macos.sh points this at the Blood build.
 bundle=${PLANCK_BUNDLE_SCRIPT:-scripts/bundle-macos.sh}
@@ -77,6 +79,21 @@ env_local_identity() {
   printf '%s' "$value"
 }
 
+team=${PLANCK_INSTALL_TEAM:-}
+previous=""
+if [[ -e "$dest" ]]; then
+  # The ordinary install commands must also preserve the mini's approval.
+  # An explicitly ad hoc development copy has no stable team to preserve.
+  info=$(codesign -dv "$dest" 2>&1) || die "cannot read the signature of $dest"
+  if ! grep -qx 'Signature=adhoc' <<< "$info"; then
+    installed_team=$(sed -n 's/^TeamIdentifier=//p' <<< "$info")
+    [[ -n "$installed_team" ]] || die "cannot determine the team of $dest"
+    [[ -z "$team" || "$team" == "$installed_team" ]] || die "$dest belongs to another team"
+    team=$installed_team
+    previous=$dest
+  fi
+fi
+
 if [[ "$adhoc" == 1 ]]; then
   identity="-"
   echo "==> signing ad hoc (--adhoc)"
@@ -107,8 +124,12 @@ else
   fi
 fi
 
+if [[ "$identity" == "-" && -n "$team" ]]; then
+  die "a Developer ID Application identity for team $team is required. Use --dest for isolated ad hoc builds."
+fi
+
 stage=$(mktemp -d "${TMPDIR:-/tmp}/planck-install.XXXXXX")
-new="$dest_dir/.Planck.app.new.$$"
+new="$dest_dir/.Planck.new.$$.app"
 old="$dest_dir/.Planck.app.old.$$"
 cleanup() { rm -rf "$stage" "$new"; }
 trap cleanup EXIT
@@ -117,6 +138,9 @@ PLANCK_SIGN_IDENTITY="$identity" PLANCK_DIST_DIR="$stage" "$bundle" --arch "$arc
 built="$stage/macos-$arch/Planck.app"
 echo "==> verify staged bundle"
 codesign --verify --deep --strict "$built"
+mkdir -p "$dest_dir"
+ditto "$built" "$new"
+scripts/verify-macos-signature.sh "$new" "$team" "$previous"
 
 # Only processes whose executable is inside --dest are stopped.
 running_pids() {
@@ -137,11 +161,6 @@ if [[ -n "$pids" ]]; then
 fi
 
 echo "==> install $dest"
-mkdir -p "$dest_dir"
-dest_dir=$(cd "$dest_dir" && pwd -P)
-new="$dest_dir/.Planck.app.new.$$"
-old="$dest_dir/.Planck.app.old.$$"
-ditto "$built" "$new"
 had_old=0
 if [[ -e "$dest" ]]; then
   mv "$dest" "$old"
@@ -152,7 +171,7 @@ if ! mv "$new" "$dest"; then
   die "could not move the new app to $dest; the previous app was restored"
 fi
 
-if ! codesign --verify --deep --strict "$dest"; then
+if ! scripts/verify-macos-signature.sh "$dest" "$team"; then
   rm -rf "$dest"
   if [[ "$had_old" == 1 ]]; then
     mv "$old" "$dest"
