@@ -28,6 +28,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: on Windows a stream keeps playing while its window or the main window is dragged to another size, and both windows keep drawing. Until now the picture froze until the mouse button was up. On Linux with X11, sound and input no longer wait for the window either.
 - Blood port: on macOS and Linux with Wayland a stream keeps playing while its window is moved, resized or held, too. On a Mac, entering and leaving full screen no longer stops the picture for up to 0.6 seconds.
 - Blood port: the app takes 10-bit HEVC and AV1 streams on Windows.
+- Blood port: on Windows, coloured edges in a stream look the same on every GPU. Some drivers moved the colour by up to a row of pixels.
 - Blood port: hosts with an NVIDIA GPU stream the desktop's colours as they are. Saturated ones used to come out slightly off, as with the Go build.
 - Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
 - Blood port: a host takes in mouse, keyboard and gamepad input at once, also while it waits for the display or encodes a picture. On Windows that wait was about 8 ms on a still desktop.
@@ -50,8 +51,10 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a host's own video settings say what Auto follows and which values are its own, and Settings names the codec that streams now and every route Auto-tune has tuned.
 - Blood port: the pairing panel takes the code in its six cells, says by which route it reaches the host and what a different fingerprint means, and a host shows its whole fingerprint to compare.
 - Blood port: where the system asks for less motion, the stream button and messages neither slide nor fade. Dropping files says where they go, or that a transfer is still running.
+- Blood port: a Linux host no longer encodes more pictures a second than its X11 display shows when an older client asks for more, so each picture gets its full share of the bitrate.
 - Blood port: a viewer whose decoder can't keep up skips pictures instead of falling seconds behind.
 - Blood port: a lost picture no longer costs the viewer's host a keyframe where it can do without, and the figures of lost and dropped pictures start again when the stream or its route changes.
+- Blood port: Auto-tune shows the percentage and marks where a run stopped. Statistics shows the capture display and encoder while hosting and the display phase and refresh rate while streaming.
 - Blood port: a host sends its last picture again until the viewer has it. Before, one lost just as the desktop came to rest stayed missing until something moved.
 - Blood port: a viewer whose first keyframe is lost asks for another even if nothing else comes. Before, it could stay black until something moved.
 
