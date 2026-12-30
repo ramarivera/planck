@@ -33,6 +33,12 @@ int32_t planck_gui_window_moving(uint64_t host) {
     return 0;
 }
 
+// Any message ends the wait. It does nothing else.
+int32_t planck_gui_window_wake(uint64_t host) {
+    HWND w = (HWND)ui_win_hwnd_for_host(host);
+    return w && PostMessageW(w, WM_NULL, 0, 0);
+}
+
 int32_t planck_gui_window_unshown(uint64_t host) {
     (void)host;
     return 0;
