@@ -1,0 +1,119 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.transport
+
+test "the last picture goes out again after a round trip, ever more rarely, and not without end" {
+    let ms = 1_000_000u64
+    let u = Unconfirmed { frame_id: 7u32, sent_ns: 1000u64 * ms }
+    let trip = (10u64 * ms).to_i64()
+    assert !u.due(6u32, trip, 1039u64 * ms) && u.due(6u32, trip, 1040u64 * ms)
+    // Its receiver has it, or it isn't out whole.
+    assert !u.due(7u32, trip, 9000u64 * ms) && !(Unconfirmed { sent_ns: 1u64 }).due(0u32, trip, 9000u64 * ms)
+    let at = 1000u64
+    let went: Vec<u64> = []
+    for t in 1000u64..20_000u64 {
+        if !u.due(6u32, trip, t * ms) { continue }
+        went.push(t - at)
+        at = t
+        u.tries += 1u64
+        u.sent_ns = t * ms
+    }
+    assert went == [40u64, 80u64, 160u64, 320u64, 640u64]
+}
+
+@derive(Copy, Eq, Show)
+priv struct Resent {
+    /// How often the host sent the picture again, and how often after its viewer had it.
+    times: u64 = 0u64,
+    after: u64 = 0u64,
+}
+
+/// Sends one picture in three slices as they finish, and then nothing new, like a host whose desktop
+/// has come to rest.
+priv fn rest_after_one(move host: Session, picture: std.bytes.Bytes, watch_ms: u64) -> Resent needs {
+    planck.transport_core.Native, planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} fails { Error } {
+    defer host.close(.Normal, "done")
+    let r = Resent {}
+    let quiet = NoopHandler {}
+    let info = planck.wire.VideoInfo { frame_id: 1u32, keyframe: true, slice_count: 3u8 }
+    let ends: Vec<u64> = [30_000u64, 60_000u64, picture.len()]
+    for i in 0u64..3u64 { host.submit_video_slices(info, i, picture.view_of(), ends.view_of()[0u64..i + 1u64])? }
+    let frames = host.stats().frames_sent
+    let end = planck.transport_core.mono_ns() + watch_ms * 1_000_000u64
+    while planck.transport_core.mono_ns() < end {
+        let _ = host.pump(mut quiet, 2u64)?
+        let had = host.confirmed_frame == 1u32
+        if host.resend_unconfirmed(planck.transport_core.mono_ns())? {
+            r.times += 1u64
+            if had { r.after += 1u64 }
+        }
+    }
+    host.finish_video_send()?
+    if host.stats().frames_sent != frames + 1u64 { r.after += 100u64 }
+    r
+}
+
+/// Loses all that comes for `deaf_ms`, then listens. Says how often the picture arrived.
+priv fn listen_late(move client: Session, picture: std.bytes.Bytes, deaf_ms: u64, listen_ms: u64) -> u64 needs {
+    planck.transport_core.Native, planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} fails { Error } {
+    defer client.close(.Normal, "done")
+    let start = planck.transport_core.mono_ns()
+    while planck.transport_core.mono_ns() - start < deaf_ms * 1_000_000u64 {
+        let _ = client.media_sock.recv_batch(mut client.rx_batch) catch { e => fail map_udp_err(move e) }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    let got = new_recorded_handler()
+    while planck.transport_core.mono_ns() - start < (deaf_ms + listen_ms) * 1_000_000u64 { let _ = client.pump(mut got, 2u64)? }
+    if !got.frames.is_empty() && !got.frames[0u64].view_of().eq(picture.view_of()) { return 100u64 }
+    got.frames.len()
+}
+
+test "a last picture that got lost arrives after all, once, and a silent viewer gets five more at most" {
+    provide {
+        planck.quic_mtls.Native, planck.transport_core.Native,
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let picture = make_pattern(90_000u64, 41u8)
+        // The viewer misses the picture and hears the second or third try, hears it at once, or never.
+        for (deaf_ms, listen_ms) in [(70u64, 900u64), (0u64, 900u64), (2_000u64, 0u64)] {
+            let host_id = planck.quic_mtls.Identity.generate("rest-host")?
+            let client_id = planck.quic_mtls.Identity.generate("rest-client")?
+            let host_fp = host_id.fingerprint()
+            let server = listen(std.sys.SocketAddr.localhost(0u16), ServerConfig {
+                identity: host_id, trusted_fingerprints: [client_id.fingerprint()],
+                lan_path: false, handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+            })?
+            defer server.close()
+            let addr = server.local_addr()
+            let (sent, got) = scope {
+                let viewer = fork {
+                    let sess = try dial(addr, ClientConfig {
+                        identity: client_id.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                        lan_path: false, handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+                    })
+                    match move sess { .Ok(s) => try listen_late(move s, picture, deaf_ms, listen_ms), .Err(e) => .Err(move e) }
+                }
+                errdefer { let _ = viewer.join_ok() }
+                let host = server.accept(5_000u64)?
+                let started = host.video_worker()
+                let .Some(worker) = move started else { host.close(.Normal, "no sender"); assert false; return }
+                let start = worker.transfer()
+                let sent = scope {
+                    let task = fork { run_video_sender(start) }
+                    let r = try rest_after_one(move host, picture, 1_700u64)
+                    let _ = task.join_ok()
+                    move r
+                }
+                for left in move start.into_vec() { left.close() }
+                (move sent, viewer.join_ok())
+            }
+            let sent = sent?
+            assert sent.after == 0u64
+            if listen_ms == 0u64 { assert sent.times == RESENDS } else { assert got is .Ok(n) && n == 1u64 }
+            if deaf_ms == 0u64 { assert sent.times == 0u64 }
+            if deaf_ms == 70u64 { assert sent.times >= 1u64 && sent.times <= 4u64 }
+        }
+    }
+}

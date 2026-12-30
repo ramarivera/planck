@@ -11,6 +11,8 @@ struct VideoJob {
     remote: std.sys.SocketAddr,
     pacer: planck.transport_core.Pacer,
     info: VideoSendCompletion,
+    /// The first datagram to send. The ones before it went out with earlier slices.
+    from: VideoCursor = VideoCursor {},
     accepted: u64 = 0u64,
     error: Option<Error> = .None,
 }
@@ -74,7 +76,7 @@ priv fn VideoWorker.run(worker: VideoWorker) needs { planck.transport_core.Nativ
     let wire = std.bytes.Bytes.new()
     loop {
         let .Ok(job) = (try worker.jobs.recv()) else { return }
-        let sent = try job.packets.flush(worker.sealer, mut wire, worker.socket, job.remote, mut job.pacer, mut job.accepted)
+        let sent = try job.packets.flush(worker.sealer, mut wire, worker.socket, job.remote, mut job.pacer, mut job.accepted, job.from)
         match move sent {
             .Ok(()) => job.info.send_end_ns = planck.transport_core.mono_ns()
             .Err(e) => job.error = .Some(move e)
@@ -107,11 +109,11 @@ pub fn Session.video_worker(mut s: Session) -> Option<VideoWorker> needs {
 }
 
 fn Session.dispatch_video(
-    mut s: Session, remote: std.sys.SocketAddr, info: VideoSendCompletion,
+    mut s: Session, remote: std.sys.SocketAddr, info: VideoSendCompletion, from: VideoCursor = VideoCursor {},
 ) fails { Error } {
     let .Some(tx) = s.video_tx else { fail Error.Io { detail: "video sender unavailable" } }
     let packets = std.mem.replace(mut s.video_packets, VideoPackets.empty())
-    let job = VideoJob { packets: move packets, remote, pacer: s.video_pacer.packets, info }
+    let job = VideoJob { packets: move packets, remote, pacer: s.video_pacer.packets, info, from }
     if tx.jobs.send(move job) is .Err(_) {
         s.video_failed = true
         fail Error.Io { detail: "video sender stopped" }
@@ -162,5 +164,51 @@ priv fn Session.accept_video_job(mut s: Session, move job: VideoJob) fails { Err
         s.video_failed = true
         fail move err
     }
+    if info.again {
+        s.unconfirmed.sent_ns = info.send_end_ns
+        // Its way there is measured from here, or it would pass for a slow route.
+        let idx = info.frame_id.to_u64() % SENT_FRAME_RING
+        if s.sent_frames[idx].frame_id == info.frame_id { s.sent_frames[idx].send_ts = info.send_end_ns.to_i64() }
+        return
+    }
+    let whole = !info.sliced || info.slice_index + 1u64 == info.slice_count.to_u64()
+    s.unconfirmed = Unconfirmed { frame_id: if whole { info.frame_id } else { 0u32 }, sent_ns: info.send_end_ns }
     let _ = s.apply_video_send_completion(info)
+}
+
+/// How often a picture goes out again. A viewer that has gone silent gets no more than that, in a
+/// little over a second.
+const RESENDS: u64 = 5u64
+/// What a viewer gets to put a picture together and answer, beside the round trip.
+const RESEND_GRACE_NS: u64 = 30_000_000u64
+
+/// The newest picture that is out whole. Frame IDs start at 1.
+@derive(Copy, Eq, Show)
+struct Unconfirmed {
+    frame_id: u32 = 0u32,
+    sent_ns: u64 = 0u64,
+    tries: u64 = 0u64,
+}
+
+fn Unconfirmed.due(u: Unconfirmed, confirmed: u32, rtt_ns: i64, now_ns: u64) -> bool {
+    if u.frame_id == 0u32 || u.frame_id == confirmed || u.tries >= RESENDS { return false }
+    let wait = (std.num.max(rtt_ns, 0i64).to_u64() + RESEND_GRACE_NS) << u.tries
+    now_ns >= u.sent_ns + wait
+}
+
+/// Sends the last picture once more when its receiver hasn't said that it came whole. A viewer
+/// notices a lost picture by the next one, and on a still desktop there is none. While pictures
+/// follow each other this finds nothing to do. Call it often. True when one went out.
+pub fn Session.resend_unconfirmed(mut s: Session, now_ns: u64) -> bool fails { Error } {
+    if s.closed || s.video_tx.is_none() || !s.unconfirmed.due(s.confirmed_frame, s.clock.rtt_ns(), now_ns) { return false }
+    if !s.video_idle()? { return false }
+    let .Some(remote) = s.remote_media else { return false }
+    s.unconfirmed.tries += 1u64
+    let bytes = s.video_packets.end().offset
+    s.dispatch_video(remote, VideoSendCompletion {
+        frame_id: s.unconfirmed.frame_id, slice_index: 0u64, slice_count: 1u8, sliced: false, encode_end_ns: now_ns,
+        send_end_ns: 0u64, packets: 0u64, wire_bytes: bytes, frame_bytes: 0u64, again: true,
+    })?
+    s.bytes_sent += bytes
+    true
 }
