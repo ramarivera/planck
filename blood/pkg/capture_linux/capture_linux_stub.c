@@ -133,6 +133,8 @@ int32_t planck_portal_random_bytes(uint8_t *out, size_t len) {
     return 0;
 }
 
+int32_t planck_portal_less_motion(uint32_t timeout_ms) { (void)timeout_ms; return -1; }
+
 int32_t planck_portal_available(uint32_t timeout_ms, uint8_t *err_out, size_t err_cap) {
     (void)timeout_ms;
     cap_set_err(err_out, err_cap, "xdg portal capture is Linux-only");

@@ -73,7 +73,7 @@ pub fn resolve_video_params(
     }
 }
 
-fn display_target(
+priv fn display_target(
     caps: planck.defaults.HostCapabilities, live: HostVideoParams, id: str,
 ) -> planck.defaults.HostDisplay fails { SessionError } {
     let current = match live.source {
@@ -96,23 +96,28 @@ fn display_target(
             || d.width % 2 != 0 || d.height % 2 != 0 {
             fail err(.Unsupported, "ambiguous output or invalid capture dimensions")
         }
+        if caps.os == "windows" && live.encoder_luid != 0u64 && d.adapter != live.encoder_luid {
+            fail err(.Unsupported, "output is on another encoder GPU")
+        }
+        if live.hdr10 && !d.hdr { fail err(.Unsupported, "output cannot maintain HDR") }
         target = .Some(d.clone())
     }
     let .Some(d) = move target else { fail err(.Unsupported, "output was not advertised") }
     d
 }
 
-/// The codec, the GPU and HDR may all differ from the running stream's. As in Go, the client
-/// follows the new stream. Windows encodes a display on the GPU that drives it, nowhere else.
 priv fn check_display_profile(
-    os: str, d: planck.defaults.HostDisplay, p: planck.defaults.ResolvedProfile,
+    d: planck.defaults.HostDisplay, live: HostVideoParams, p: planck.defaults.ResolvedProfile,
 ) fails { SessionError } {
     if p.virtual_display || p.capture_display != d.id || p.width != d.width || p.height != d.height
-        || p.fps < 1 || p.fps > 65535 {
-        fail err(.Unsupported, "output cannot be captured at its size")
+        || p.fps < 1 || p.fps > 65535 || p.encode_adapter.luid != live.encoder_luid
+        || p.codec != codec_to_defaults(live.codec) || stream_chroma(p) != live.chroma || p.hdr10 != live.hdr10 {
+        fail err(.Unsupported, "output cannot maintain the negotiated capture format")
     }
-    if os == "windows" && p.encode_adapter.luid != d.adapter {
-        fail err(.Unsupported, "no encoder on the GPU that drives this output")
+    for decision in p.decisions {
+        if decision.knob == "codec" && decision.source is .Fallback {
+            fail err(.Unsupported, "negotiated codec unavailable at output size")
+        }
     }
 }
 
@@ -161,23 +166,14 @@ fn display_profile(
         fail err(.Unsupported, "host pins another output")
     }
     let host = stream_host(cfg, caps, current)
-    let env = stream_offer(sess, current, client_display)?
     if host.os == "linux" && planck.capture_linux.backend() != planck.capture_linux.BACKEND_X11 {
         fail err(.Unsupported, "capture backend cannot select an output")
     }
-    settle_display(host, env, d)?
-}
-
-/// The stream settled anew for another display, from what both ends can do.
-fn settle_display(
-    host: planck.defaults.HostCapabilities, env: ClientCapsEnvelope, d: planck.defaults.HostDisplay,
-) -> planck.defaults.ResolvedProfile fails { SessionError } {
-    let user = env.overrides.clone()
-    user.display = d.id.clone()
-    let p = planck.defaults.resolve(host, env.client, env.route, user)
-    check_display_profile(host.os, d, p)?
-    // The resolver answers HEVC where the two ends have no codec in common at this size.
-    if !codec_fits(env.client.decoders.view_of(), p) { fail err(.Unsupported, "the viewer can't decode this output's size") }
+    let env = stream_offer(sess, current, client_display)?
+    env.overrides.display = id.clone()
+    env.overrides.codec = codec_to_defaults(live.codec).as_str()
+    let p = planck.defaults.resolve(host, env.client, env.route, env.overrides)
+    check_display_profile(d, live, p)?
     for decision in p.decisions {
         if decision.source is .Fallback
             && ((decision.knob == "resolution" && !planck.defaults.is_auto(host.forced.resolution))
@@ -220,8 +216,8 @@ priv fn plan_switch(
     }
     let wire = planck.transport.session_config_from_profile(p, sess.config)
     let json = std.bytes.of_str(std.json.encode(p))
-    if json.len() > planck.wire.MAX_CAPS_JSON {
-        decline_display(mut sess, active, "the stream's profile is too long")?
+    if wire.codec != sess.config.codec || json.len() > planck.wire.MAX_CAPS_JSON {
+        decline_display(mut sess, active, "incompatible stream profile")?
         return .None
     }
     let params = resolve_video_params(cfg, wire, .Some(p.clone()), false).framed_for(sess)
@@ -276,8 +272,6 @@ struct StreamChange {
     params: HostVideoParams,
     /// A new size for the display made for the client, instead of another display.
     resize: bool,
-    /// That display made anew, where a new size alone doesn't do.
-    remake: Option<WantedDisplay> = .None,
     /// The client follows a new stream. An older one takes the new size alone.
     epoch: bool,
     /// Without it the session has no picture at all, and ends.

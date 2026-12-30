@@ -225,6 +225,12 @@ fn Host.run_accepted_session(
         let jobs: view std.sync.Channel<PictureJob> = pictures.jobs
         let done: view std.sync.Channel<PictureJob> = pictures.done
         let batch: view std.sync.Shared<std.sync.Mutex<SliceBatch>> = pictures.feed.slices
+        let sound = std.sync.Shared.new_mutex(SoundExchange {})
+        defer std.sync.Shared.release_mutex(move sound)
+        let sounding = !h.cfg.no_audio && sess.config.audio_channels == 2u8
+        let offers_mic = mode is .None && sess.negotiated_feature(planck.wire.FEATURE_PEER_STATE)
+        let sound_cfg = h.cfg.clone()
+        let mic_setting = h.cfg.mic_device.clone()
         // The environment itself can't be read from two threads.
         let env = std.sys.Env.snapshot()
         let result = scope {
@@ -236,11 +242,16 @@ fn Host.run_accepted_session(
                 planck.transport.run_video_sender(starts)
                 raised.restore()
             }
+            let listener = fork { if sounding { run_sound(sound_cfg, sound) } }
+            let searcher = fork { if offers_mic { run_mic_search(mic_setting, sound) } }
             let painter = fork { provide { std.sys.Env.Fixed(env.clone()) } { run_pictures(jobs, done, batch, wake) } }
-            let result = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, mut display, cursor, cursor_enabled, pictures)
+            let result = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, mut display, cursor, cursor_enabled, pictures, sound)
             pictures.jobs.close()
             std.sync.Shared.with_mutex(cursor) { mut c => c.stop = true }
+            std.sync.Shared.with_mutex(sound) { mut x => x.stop = true }
             painter.join_ok()
+            listener.join_ok()
+            searcher.join_ok()
             sender.join_ok()
             tracker.join_ok()
             move result
@@ -270,7 +281,7 @@ priv fn Host.stream_video(
     mode: CalibrationMode,
     resolved_profile: Option<planck.defaults.ResolvedProfile>,
     mut display: SessionDisplay, cursor: std.sync.Shared<std.sync.Mutex<CursorExchange>>, cursor_enabled: bool,
-    pictures: PictureThread,
+    pictures: PictureThread, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>,
 ) -> HostStats needs {
     planck.audio.Native, std.sys.Fs, std.sys.Random, std.sys.Env, planck.gpu.Native, planck.vdd.Native,
     std.sys.Net,
@@ -301,17 +312,10 @@ priv fn Host.stream_video(
     let active_profile = resolved_profile.clone()
     h.gamepad_slots.set_session_active(events.gamepads.settings.allow)
     defer h.gamepad_slots.set_session_active(false)
-    let advertise_mic = mode is .None && sess.negotiated_feature(planck.wire.FEATURE_PEER_STATE)
     let work = PacketWork {
         file: StagedFile {}, pads: HostPadDevices.new(),
-        receiver: MicReceiver.new(host_mic_device(advertise_mic, h.cfg.mic_device, mut events.mic)),
+        sound: std.sync.Shared.share(sound), receiver: MicReceiver.new(planck.audio.VirtualMic {}),
         idle: InputIdle { last_ns: start_ns }, cursor_enabled, mode,
-    }
-    if !h.cfg.no_audio && sess.config.audio_channels == 2u8 {
-        match try AudioSender.open(h.cfg) {
-            .Ok(sender) => close_sender(std.mem.replace(mut work.audio, .Some(move sender)))
-            .Err(e) => work.audio_error = e.detail.clone()
-        }
     }
     let last_stats_sent_ns = start_ns
     let close_reason = "session finished"
@@ -372,7 +376,7 @@ priv fn Host.stream_video(
         let first = video.loss.first
         let making: Option<WantedDisplay> = if change.is_none() { display.wanted.take() } else { .None }
         let task: PictureWork = if making is .Some(want) { .Make(want.clone()) } else if change is .Some(c) {
-            if c.remake is .Some(want) { .Remake { want: want.clone(), params: c.params.clone() } } else if c.resize { .Resize(c.params.clone()) } else { .Switch(c.params.clone()) }
+            if c.resize { .Resize(c.params.clone()) } else { .Switch(c.params.clone()) }
         } else if video.loss.due(now_ns) && display.opening(mut video, now_ns) is .Some(how) {
             .Open(how)
         } else { .Take }
@@ -385,10 +389,6 @@ priv fn Host.stream_video(
             // A change works on the display too. Nothing here looks at it meanwhile.
             let lends = change.is_some() || making.is_some()
             let lent = if lends { std.mem.replace(mut display, SessionDisplay {}) } else { SessionDisplay {} }
-            if change is .Some(c) && c.remake.is_some() {
-                events.set_input_aside(mut input)
-                if cursor_enabled { events.retarget_cursor(cursor, .None) }
-            }
             pictures.start(PictureJob { video: move video, work: task, display: lent })
             loop {
                 let served = h.serve_packets(mut sess, mut events, mut input, mut work, cursor, TURN_NS)
@@ -456,10 +456,8 @@ priv fn Host.stream_video(
             continue
         }
         if change.take() is .Some(c) && outcome.take() is .Some(o) {
-            // Input was set aside meanwhile, and goes back also where nothing changed.
-            let aside = c.remake.is_some()
             match try events.finish_change(move c, o, mut active_profile, mut video, mut sess) {
-                .Ok(moved) => if moved || aside { video.loss.moved = true }
+                .Ok(moved) => if moved { video.loss.moved = true }
                 .Err(e) => {
                     let end = StreamEnd.failed(e)
                     close_reason = end.reason

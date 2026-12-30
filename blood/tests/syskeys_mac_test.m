@@ -12,6 +12,8 @@
 
 float blood_ui_ui_scale(uint64_t host) { (void)host; return 1; }
 void *blood_mac_nswindow(uint64_t host) { (void)host; return NULL; }
+static atomic_int woken;
+int32_t planck_gui_window_wake(uint64_t host) { (void)host; atomic_fetch_add(&woken, 1); return 1; }
 
 // Whether the system gets the event.
 static bool press(CGEventType type, CGKeyCode code, CGEventFlags flags, int64_t marker) {

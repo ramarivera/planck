@@ -1,8 +1,7 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.session
 
-/// Whether one of `caps` takes the stream in its codec, format and size.
-fn codec_fits(caps: [planck.defaults.CodecCap], p: planck.defaults.ResolvedProfile) -> bool {
+priv fn resize_fits(caps: [planck.defaults.CodecCap], p: planck.defaults.ResolvedProfile) -> bool {
     for c in caps {
         if c.codec == p.codec && (!p.chroma444 || c.chroma444) && (p.bit_depth <= 8 || c.ten_bit)
             && (c.max_width == 0 || p.width <= c.max_width) && (c.max_height == 0 || p.height <= c.max_height) {
@@ -15,7 +14,7 @@ fn codec_fits(caps: [planck.defaults.CodecCap], p: planck.defaults.ResolvedProfi
 priv fn resize_target(
     host: planck.defaults.HostCapabilities, peer: ClientCapsEnvelope,
     current: planck.defaults.ResolvedProfile, video: HostVideoParams, r: planck.wire.Resize,
-    switches: bool, rescaled: bool,
+    switches: bool,
 ) -> Option<planck.defaults.ResolvedProfile> {
     if !current.virtual_display || host.os != "windows" || !host.vdd.available
         || video.source is .Synth || !host.pinned_display.is_empty()
@@ -30,9 +29,7 @@ priv fn resize_target(
     client.display.view_width_px = r.width.to_i64()
     client.display.view_height_px = r.height.to_i64()
     let resolved = planck.defaults.resolve(host, client, peer.route, peer.overrides)
-    if !resolved.virtual_display { return .None }
-    let other = needs_new_display(resolved, video) || rescaled
-    if resolved.width == video.width.to_i64() && resolved.height == video.height.to_i64() && !(switches && other) {
+    if !resolved.virtual_display || (resolved.width == video.width.to_i64() && resolved.height == video.height.to_i64()) {
         return .None
     }
     // A legacy decoder follows a size-only Profile and keeps its format.
@@ -48,31 +45,21 @@ priv fn resize_target(
             }
         }
     }
-    // An older client can't follow to a display made anew.
-    if (!switches && needs_new_display(p, video)) || p.fps < 1 || p.fps > 65535
+    // The existing virtual output can change size in place. A different
+    // adapter or refresh needs a different display, outside this operation.
+    if p.encode_adapter.luid != video.encoder_luid || p.fps != video.fps.to_i64()
         || p.width < 2 || p.height < 2 || p.width > 65535 || p.height > 65535
-        || p.width % 2 != 0 || p.height % 2 != 0 || !codec_fits(client.decoders, p) {
+        || p.width % 2 != 0 || p.height % 2 != 0 || !resize_fits(client.decoders, p) {
         return .None
     }
     for enc in host.encoders {
         if enc.api == p.encoder_api && enc.adapter.luid == p.encode_adapter.luid
             && (enc.max_pixel_rate == 0 || p.width * p.height * p.fps <= enc.max_pixel_rate)
-            && codec_fits(enc.codecs, p) {
+            && resize_fits(enc.codecs, p) {
             return .Some(move p)
         }
     }
     .None
-}
-
-/// The screen the client's window is on now, with what a virtual display can't change in place
-/// taken from the one it began on.
-priv fn keep_screen(now: planck.defaults.ClientDisplay, first: planck.defaults.ClientDisplay) -> planck.defaults.ClientDisplay {
-    planck.defaults.ClientDisplay { scale: first.scale, max_hz: first.max_hz, min_hz: first.min_hz, ..now }
-}
-
-/// A virtual display changes its size in place. For another rate or GPU it is made anew.
-priv fn needs_new_display(p: planck.defaults.ResolvedProfile, video: HostVideoParams) -> bool {
-    p.encode_adapter.luid != video.encoder_luid || p.fps != video.fps.to_i64()
 }
 
 /// The plan for a new size of the display made for the client. `.None` where it stays.
@@ -88,26 +75,12 @@ fn plan_resize(
         return .None
     }
     let .Ok(peer) = (try stream_offer(sess, current, client_display)) else { return .None }
-    // Between two displays the computer's own screens would show the desktop for a moment, so
-    // privacy mode keeps the one it has, at the scale and rate the client began with.
-    if display.isolation.is_some() {
-        let .Ok(first) = (try stream_offer(sess, current, .None)) else { return .None }
-        peer.client.display = keep_screen(peer.client.display, first.client.display)
-    }
     let host = stream_host(cfg, caps, current)
     let epoch = sess.negotiated_feature(planck.wire.FEATURE_STREAM_SWITCH)
-    // The window may be on a screen with another scale now, and text there needs another size.
-    let scale = virtual_scale(peer.client.display.scale)
-    let rescaled = if display.output is .Some(o) { o.spec.scale_pct != scale } else { false }
-    let .Some(p) = resize_target(host, peer, current, video.params, r, epoch, rescaled) else { return .None }
+    let .Some(p) = resize_target(host, peer, current, video.params, r, epoch) else { return .None }
     let json = std.bytes.of_str(std.json.encode(p))
     if json.len() > planck.wire.MAX_CAPS_JSON { return .None }
     let wire = planck.transport.session_config_from_profile(p, sess.config)
     let params = resolve_video_params(cfg, wire, .Some(p.clone()), false).framed_for(sess)
-    let remake: Option<WantedDisplay> = if epoch && (rescaled || needs_new_display(p, video.params)) {
-        if display.isolation.is_some() { return .None }
-        let .Ok(spec) = (try virtual_spec(params, sess.peer_fingerprint, peer.client.display.scale, cfg.vdd_primary)) else { return .None }
-        .Some(WantedDisplay { spec, isolate: false })
-    } else { .None }
-    .Some(StreamChange { profile: move p, wire, json: move json, params, resize: true, remake, epoch })
+    .Some(StreamChange { profile: move p, wire, json: move json, params, resize: true, epoch })
 }

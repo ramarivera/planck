@@ -30,6 +30,14 @@ fn measure_unseen(move job: StageJob, mut asked: Vec<(bool, bool)>) -> StageRepl
     StageReply { revision, result: move result }
 }
 
+/// Lets sessions that are gone go, with their pictures.
+priv fn forget_streams(mut pool: StreamPool) needs { planck.darwin_io.Native, planck.win_io.Native, planck.decode_vaapi.Native } {
+    while pool.next_done() is .Some(gone) {
+        let StreamDone { picture, .. } = move gone
+        drop_held(move picture)
+    }
+}
+
 /// Runs one queued calibration as the desktop does: the worker on its own thread,
 /// the display phase here. A headless window has no GPU to take the pictures, so
 /// with `unseen` the phase is measured without one. Returns the progress events.
@@ -41,7 +49,7 @@ fn calibrate_in_window(
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
     planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native,
-    ui.WindowHost, NativeVideoWindow, std.tasks.Tasks,
+    ui.WindowHost, NativeVideoWindow, WindowWake, std.tasks.Tasks,
 } {
     let jobs = std.sync.Channel.unbounded<CalibrationJob>()
     defer jobs.release()
@@ -59,6 +67,12 @@ fn calibrate_in_window(
     defer stage_replies.release()
     let stage = Stage {}
     defer stage.close()
+    let streams = std.sync.Channel.unbounded<StreamJob>()
+    let pool = StreamPool.new(streams)
+    let streamed_out = pool.done.sink()
+    defer streams.close_drain { move job => job.close() }
+    defer pool.close()
+    defer streamed_out.release()
     let env = std.sys.Env.snapshot()
     let steps = 0u64
     let late: Vec<WorkerEvent> = []
@@ -69,6 +83,7 @@ fn calibrate_in_window(
         let worker = fork {
             provide { std.sys.Env.Fixed(env.clone()) } { calibration_worker(jobs, stage_jobs, stage_replies, generation, events) }
         }
+        let streaming = fork { stream_worker(streams, streamed_out) }
         while app.ui.calibration.running() && planck.transport_core.mono_ns() < deadline {
             while events.try_recv() is .Ok(ev) {
                 if ev is .Progress { .. } { steps += 1u64 }
@@ -81,7 +96,8 @@ fn calibrate_in_window(
             }
             if stage.lent { for ev in std.mem.replace(mut late, []) { let _ = apply_event(mut app, ev.clone()) } }
             if !unseen {
-                let _ = stage.tick(mut win, mut app, stage_jobs, stage_replies)
+                forget_streams(mut pool)
+                let _ = stage.tick(mut win, mut app, stage_jobs, stage_replies, mut pool)
                 if stage.lent { paced.insert(app.ui.calibration.showing.clone(), app.backend.pacing) }
             } else if stage_jobs.try_recv() is .Ok(job) {
                 let _ = stage_replies.try_send(measure_unseen(move job, mut asked))
@@ -90,10 +106,18 @@ fn calibrate_in_window(
         }
         if app.ui.calibration.running() { generation.store(std.u64.MAX, .Release) }
         let _ = worker.join_ok()
+        stage.end()
+        while !pool.idle() && planck.transport_core.mono_ns() < deadline + 5_000_000_000u64 {
+            forget_streams(mut pool)
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        assert pool.idle()
+        pool.stop()
+        let _ = streaming.join_ok()
     }
     assert !app.ui.calibration.running()
     let .Some(r) = app.ui.calibration.result.clone() else { return steps }
-    let _ = stage.tick(mut win, mut app, stage_jobs, stage_replies)
+    let _ = stage.tick(mut win, mut app, stage_jobs, stage_replies, mut pool)
     // Without a codec this machine can stream there is nothing to show.
     let streamed = false
     for c in r.candidates { if c.best { streamed = true } }
