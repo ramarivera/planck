@@ -10,6 +10,14 @@ priv fn press(mut app: DesktopApp, move msg: Msg) {
 priv fn show(mut w: ui.Scene<Msg>, mut app: DesktopApp, mut sh: ui.FakeShell, move msg: Msg) {
     press(mut app, move msg)
     w.invalidate()
+    settle(mut w, mut app, mut sh)
+}
+
+/// Draws as the window does: what the frame measured can move the menu, which takes another.
+priv fn settle(mut w: ui.Scene<Msg>, mut app: DesktopApp, mut sh: ui.FakeShell) {
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.0 }, desktop_draw)
+    if !stream_menu_layout(mut app.ui, w) { return }
+    w.invalidate()
     let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.0 }, desktop_draw)
 }
 
@@ -20,7 +28,7 @@ priv fn click(mut w: ui.Scene<Msg>, mut app: DesktopApp, mut sh: ui.FakeShell, i
     let clicks: [ui.Input; 3] = [.Move { x, y }, .Down { x, y }, .Up { x, y }]
     for ev in clicks {
         w.input_with(mut app, ev, desktop_draw, desktop_on)
-        let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.0 }, desktop_draw)
+        settle(mut w, mut app, mut sh)
     }
 }
 
@@ -61,6 +69,113 @@ test "the stream menu sets volume, the shared clipboard, the virtual display and
     assert !app.ui.client_settings.clipboard_send && !app.ui.client_settings.clipboard_recv
 }
 
+test "the menu shows what Auto became, and why 4:4:4 isn't there" {
+    let app = DesktopApp.demo()
+    press(mut app, .ConnectHost("host-studio"))
+    let id = app.ui.telemetry.host_id.clone()
+    app.ui.client_settings.host_overrides.insert(id.clone(), planck.defaults.UserOverrides {})
+    app.ui.client_settings.defaults = planck.defaults.UserOverrides {}
+    app.ui.telemetry.width = 2560
+    app.ui.telemetry.height = 1440
+    assert knob_shown(app.ui, .Resolution, "2560×1440") == "Auto · 2560×1440" && knob_shown(app.ui, .Codec, "") == "Auto"
+    app.ui.telemetry.bit_depth = 10
+    app.ui.telemetry.chroma = "420"
+    assert color_in_force(app.ui) == ("10", "420") && color_name("10", "444") == "10-bit 4:4:4"
+    // Both halves of a pick go together, and win over what the stream has.
+    press(mut app, .SetStreamColor { bit_depth: "8", chroma: "420" })
+    assert app.ui.client_settings.host_overrides.lookup(id) is .Some(o) && o.bit_depth == "8" && o.chroma == "420"
+    assert color_in_force(app.ui) == ("8", "420")
+    press(mut app, .SetVideoKnob { knob: .Resolution, value: "custom" })
+    assert knob_shown(app.ui, .Resolution, "") == "2560×1440"
+    press(mut app, .BitrateChanged(995.0))
+    assert app.ui.client_settings.host_overrides.lookup(id) is .Some(b) && b.bitrate_mbps == 995
+}
+
+test "scene: a refused 4:4:4 can't be clicked, a lone display has no row, and a press beside the menu closes it" {
+    let sh = ui.FakeShell {}
+    let app = DesktopApp.demo()
+    app.ui.viewport_h = 1200.0
+    let w = ui.Scene.open<Msg>(2048u64, 1280.0, 1200.0)
+    show(mut w, mut app, mut sh, .ConnectHost("host-studio"))
+    app.ui.client_settings.defaults = planck.defaults.UserOverrides {}
+    let id = app.ui.telemetry.host_id.clone()
+    app.ui.client_settings.host_overrides.insert(id.clone(), planck.defaults.UserOverrides {})
+    app.backend.telemetry.chroma = "420"
+    app.backend.telemetry.no_444 = "This host is encoding on AMF."
+    show(mut w, mut app, mut sh, .ToggleStreamMenu)
+    let rows = stream_menu_rows_id()
+    assert w.rect_of(rows.child("sub_disp")) is .Some(_)
+    show(mut w, mut app, mut sh, .SetStreamMenuSub(.Color))
+    let list = stream_flyout_rows_id()
+    assert w.rect_of(list.child("col_10").child("action")) is .Some(_) && w.rect_of(list.child("why")) is .Some(_)
+    assert w.rect_of(list.child("col_444")) is .Some(_) && w.rect_of(list.child("col_444").child("action")) is .None
+    app.backend.telemetry.no_444 = ""
+    show(mut w, mut app, mut sh, .Noop)
+    assert w.rect_of(list.child("col_444").child("action")) is .Some(_) && w.rect_of(list.child("why")) is .None
+
+    while app.ui.stream_displays.len() > 1u64 { let _ = app.ui.stream_displays.pop()? }
+    app.ui.active_display_id = app.ui.stream_displays[0u64].id.clone()
+    show(mut w, mut app, mut sh, .Noop)
+    assert w.rect_of(rows.child("sub_disp")) is .None
+    w.input_with(mut app, .Down { x: 1200.0, y: 1100.0 }, desktop_draw, desktop_on)
+    w.input_with(mut app, .Up { x: 1200.0, y: 1100.0 }, desktop_draw, desktop_on)
+    assert !app.ui.stream_menu_open && app.ui.stream_menu_sub == .Main
+}
+
+test "scene: every flyout stays inside a small window, and a dozen displays scroll to the last" {
+    let sh = ui.FakeShell {}
+    let app = DesktopApp.demo()
+    app.ui.viewport_w = 640.0
+    app.ui.viewport_h = 360.0
+    let w = ui.Scene.open<Msg>(2048u64, 640.0, 360.0)
+    show(mut w, mut app, mut sh, .ConnectHost("host-studio"))
+    let first = app.ui.stream_displays[0u64].clone()
+    app.backend.displays = []
+    for i in 0u64..12u64 {
+        let d = first.clone()
+        d.id = "disp-$i"
+        d.name = "Display $i"
+        app.backend.displays.push(move d)
+    }
+    app.ui.stream_displays = app.backend.displays.clone()
+    app.ui.active_display_id = "disp-0"
+    show(mut w, mut app, mut sh, .ToggleStreamMenu)
+    let subs: [StreamMenuSub; 9] = [.Resolution, .Codec, .Color, .Fps, .Bitrate, .VirtualDisplay, .Vsync, .Sound, .Displays]
+    for sub in subs {
+        show(mut w, mut app, mut sh, .SetStreamMenuSub(sub))
+        let (.Some(panel), .Some(rows)) = (w.rect_of(stream_flyout_id()), w.rect_of(stream_flyout_rows_id())) else { assert false; return }
+        assert panel.x >= 8.0 && panel.x + panel.w <= 632.0 && panel.y >= 8.0 && panel.y + panel.h <= 352.0
+        // As high as what it lists, unless that is more than the window has.
+        assert rows.y == panel.y && rows.h > 0.0
+        assert if sub is .Displays { rows.h > panel.h && panel.h == 344.0 } else { rows.h == panel.h }
+    }
+    let last = stream_flyout_rows_id().child("sd_disp-11")
+    let (.Some(panel), .Some(below)) = (w.rect_of(stream_flyout_id()), w.rect_of(last)) else { assert false; return }
+    assert below.y + below.h > panel.y + panel.h
+    w.input_with(mut app, .Wheel { x: panel.x + 40.0, y: panel.y + 100.0, dy: 2000.0 }, desktop_draw, desktop_on)
+    settle(mut w, mut app, mut sh)
+    let .Some(r) = w.rect_of(last) else { assert false; return }
+    assert r.y >= panel.y && r.y + r.h <= panel.y + panel.h
+    click(mut w, mut app, mut sh, last)
+    assert app.backend.active_display_id == "disp-11" && !app.ui.stream_menu_open
+}
+
+test "scene: the card about a file leaves the stream menu's Disconnect free on either side" {
+    let sh = ui.FakeShell {}
+    let app = DesktopApp.demo()
+    let w = ui.Scene.open<Msg>(2048u64, 1280.0, 800.0)
+    show(mut w, mut app, mut sh, .ConnectHost("host-studio"))
+    let card = ui.key("planck_root").child("ft_pill_layer").child("ft_pill")
+    for edge in [DockEdge.None, DockEdge.Left, DockEdge.Right, DockEdge.Top, DockEdge.Bottom] {
+        app.ui.client_settings.overlay.dock_edge = edge
+        app.ui.client_settings.overlay.dock_frac = if edge.is_side() { 0.5 } else { 0.9 }
+        app.ui.stream_menu_open = true
+        show(mut w, mut app, mut sh, .ReceiveFileOffer { file_name: "notes.txt", bytes_total: 10 })
+        let (.Some(c), .Some(d)) = (w.rect_of(card), w.rect_of(stream_menu_id().child("sm_disc"))) else { assert false; return }
+        assert c.x + c.w <= d.x || d.x + d.w <= c.x || c.y + c.h <= d.y || d.y + d.h <= c.y
+    }
+}
+
 test "ago reads as Go's paired devices do" {
     let now = 1_000_000u64
     assert ago(0u64, now) == "never" && ago(now, now) == "just now" && ago(now + 90u64, now) == "just now"
@@ -78,17 +193,22 @@ test "scene: the menu's new rows open their lists and each choice acts" {
     show(mut w, mut app, mut sh, .ToggleStreamMenu)
     let menu = stream_menu_id()
     let main = menu.child("sm_main_scroll").child("sm_body")
-    let list = menu.child("sm_choices_scroll").child("sm_body")
+    let list = stream_flyout_rows_id()
     let id = app.ui.telemetry.host_id.clone()
 
     click(mut w, mut app, mut sh, main.child("sub_vdd"))
     click(mut w, mut app, mut sh, list.child("vdd_on"))
     assert app.ui.client_settings.host_overrides.lookup(id) is .Some(a) && a.virtual_display == "on"
-    click(mut w, mut app, mut sh, list.child("sub_hdr").child("back"))
+    // It restarts the stream, so the menu makes way for the picture.
+    assert !app.ui.stream_menu_open
+    show(mut w, mut app, mut sh, .ToggleStreamMenu)
     click(mut w, mut app, mut sh, main.child("sub_vsync"))
     click(mut w, mut app, mut sh, list.child("vs_off"))
     assert app.ui.client_settings.host_overrides.lookup(id) is .Some(b) && b.vsync_mode == "off"
-    click(mut w, mut app, mut sh, list.child("sub_hdr").child("back"))
+    // VSync doesn't, so the list stays. The row that opened it closes it.
+    assert app.ui.stream_menu_sub == .Vsync
+    click(mut w, mut app, mut sh, main.child("sub_vsync"))
+    assert app.ui.stream_menu_sub == .Main && w.rect_of(list) is .None
     let was = app.ui.client_settings.clipboard_send
     click(mut w, mut app, mut sh, main.child("tog_clip"))
     assert app.ui.client_settings.clipboard_send != was && app.ui.client_settings.clipboard_recv != was
