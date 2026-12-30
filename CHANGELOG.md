@@ -36,6 +36,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: the mouse and keyboard no longer stall while a host switches to another display, changes the size of a virtual one or makes it.
 - Blood port: Settings lists the encoder GPUs with what each measured, tells displays apart by number, size and refresh rate, can follow the primary display again, and puts the device that paired last first.
 - Blood port: a host's own video settings say what Auto follows and which values are its own, and Settings names the codec that streams now and every route Auto-tune has tuned.
+- Blood port: the pairing panel takes the code in its six cells, says by which route it reaches the host and what a different fingerprint means, and a host shows its whole fingerprint to compare.
 
 ## [0.2.1]
 
