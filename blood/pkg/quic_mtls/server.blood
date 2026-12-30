@@ -60,6 +60,8 @@ pub linear struct Server {
     priv rx_batch_lens: Vec<u32>,
     priv rx_batch_addrs: Vec<RawAddr>,
     priv poll_events: Vec<std.sys.PollEvent>,
+    /// The socket stopped working and `reopen` has not brought back its port.
+    lost: bool,
 }
 
 linear struct ServerSocket {
@@ -84,8 +86,13 @@ fn ServerSocket.bind(local: std.sys.SocketAddr) -> ServerSocket needs { Native, 
 /// Its keys and connections stay. It may be tried again when it fails.
 pub fn Server.reopen(mut s: Server) needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
     // The old socket must be gone before its port can be had again, and `s` always has one.
+    // Nobody is on the one in between, so driving it fails.
+    s.lost = true
     s.swap_socket(ServerSocket.bind(std.sys.SocketAddr.localhost(0u16))?)
     s.swap_socket(ServerSocket.bind(s.local)?)
+    s.lost = false
+    // What the old one could not take goes out on this one.
+    for i in 0..s.peers.len() { s.peers[i].tx_dirty = true }
 }
 
 fn Server.swap_socket(mut s: Server, move next: ServerSocket) needs { std.sys.Net, std.sys.Poll } {
@@ -149,6 +156,7 @@ pub fn Server.bind(
         rx_batch_lens: move rx_batch_lens,
         rx_batch_addrs: move rx_batch_addrs,
         poll_events: Vec.with_capacity(8),
+        lost: false,
     }
 }
 
@@ -392,7 +400,8 @@ fn Server.slot_for(s: Server, conn_id: u64) -> u64 fails { Error } {
     fail Error.InvalidState { detail: "unknown server connection id ($conn_id)" }
 }
 
-/// Flushes pending outgoing packets across all active server connections.
+/// Flushes pending outgoing packets across all active server connections. One that can't
+/// be sent to is closed.
 pub fn Server.flush_all(mut s: Server) needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
     let now = std.sys.Clock.now()
     let i: u64 = 0
@@ -411,10 +420,9 @@ pub fn Server.flush_all(mut s: Server) needs { Native, std.sys.Net, std.sys.Cloc
         s.drain_peer_events(i)
         match r {
             .Ok(()) => i += 1,
-            .Err(e) => {
-                if e is .IoError { .. } { fail e }
-                s.remove_slot(i, true)
-            }
+            // A failed send concerns this peer alone, whose network may be gone. As in quic-go
+            // it costs that connection. A socket that died fails to receive too.
+            .Err(_) => s.remove_slot(i, true),
         }
     }
 }

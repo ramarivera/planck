@@ -27,6 +27,11 @@ test "the log says who left and why, and what the clipboard kept back" {
     assert left_note("Laptop", .Ok(HostStats { last_error: "Idle disconnect timeout" })) == "Laptop left: Idle disconnect timeout"
     assert left_note("Laptop", .Err(err(.Encode, "driver reset"))) == "Laptop left: driver reset"
 
+    // A name or a reason that a client sent can't start a line of its own.
+    assert one_line(" Laptop\n12:00 planck-host:\tpairing \u{1b}[2KPIN\u{202e} ", 80u64) == "Laptop 12:00 planck-host: pairing [2KPIN"
+    assert one_line(std.text.repeat("ü", 100u64), 80u64) == std.text.repeat("ü", 80u64) && one_line("\r\n", 80u64).is_empty()
+    assert left_note("Laptop", .Ok(HostStats { last_error: "bye\nLaptop connected" })) == "Laptop left: bye Laptop connected"
+
     let clip = ClipboardPump.new(planck.clipboard.ClipboardConfig { send: true, receive: true })
     defer clip.close()
     assert clip.take_note() is .None
@@ -80,6 +85,51 @@ test "a control port whose socket died is opened again, with its keys and its cl
                 served && reached
             }
             assert met
+        }
+    }
+}
+
+test "a control port that dies beside a stream is opened again while the stream runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.linkinfo.RouteSys, planck.darwin_io.Native, planck.win_io.Native, SessionObserver.None } {
+        let dead = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move dead)
+        let id = planck.quic_mtls.Identity.generate("host")?
+        let fp = id.fingerprint()
+        let viewer = planck.quic_mtls.Identity.generate("viewer")?
+        let trust = std.sync.Shared.new_mutex(HostTrust {
+            identity: "host", allow_all: true, fixed_pin: false, pin: "", pairing: PairingStore.in_memory(),
+        })
+        defer std.sync.Shared.release_mutex(move trust)
+        // It would take the running stream over, which has let go already.
+        let turn = std.sync.Shared.new_mutex(StreamTurn { idle: true })
+        defer std.sync.Shared.release_mutex(move turn)
+        let next = std.sync.Channel.new<HostArrival>(1u64)
+        defer next.close_drain { move a => a.close("") }
+        let hooks = HostServerHooks {
+            host_caps: planck.defaults.HostCapabilities {}, forced_codec: .Hevc, forced_chroma: .Nv12, forced_width: 0u32,
+            forced_height: 0u32, forced_fps: 0u32, forced_bitrate_kbps: 0u32, forced_slices: 1u32,
+        }
+        provide { DyingNet(dead) } {
+            let listening = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig {
+                identity: id, trusted_fingerprints: [viewer.fingerprint()], lan_path: false,
+            })?
+            let addr = listening.local_addr()
+            let server = std.sync.Shared.new_mutex(move listening)
+            defer std.sync.Shared.release_mutex_with(move server) { move s => s.close() }
+            dead.with { n => n.store(1u64, .Release) }
+            let reached = scope {
+                let beside = fork { accept_beside(server, addr, trust, turn, hooks.duplicate(), next) }
+                let dialing = fork {
+                    match move (try planck.transport.dial(addr, planck.transport.ClientConfig {
+                        identity: viewer.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(fp), lan_path: false,
+                    })) { .Ok(s) => { s.close(.Normal, ""); true }, .Err(_) => false }
+                }
+                let reached = dialing.join_ok()
+                std.sync.Shared.with_mutex(turn) { mut t => t.gone = true }
+                beside.join_ok()
+                reached
+            }
+            assert reached && next.len() == 1u64 && dead.with { n => n.load(.Acquire) } == 0u64
         }
     }
 }

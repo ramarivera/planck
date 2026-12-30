@@ -57,7 +57,10 @@ priv fn Host.accept_idle(
     match move accepted {
         .Ok(sess) => HostArrival { sess: move sess, hooks: move hooks }
         .Err(e) => {
-            if e is .Quic(.IoError { .. }) { h.relisten(err_from_transport(e).detail)? }
+            if e is .Quic(.IoError { .. }) {
+                relisten(h.server, h.addr, turn, err_from_transport(e).detail)?
+                fail err(.Timeout, "session: listening again")
+            }
             fail err_from_transport(e)
         }
     }
@@ -68,33 +71,39 @@ priv fn Host.accept_idle(
 priv const RELISTEN_TRIES: u64 = 5u64
 priv const RELISTEN_WAIT_MS: i64 = 100i64
 
-/// Opens the control port again. It stays the same, as discovery advertises it. The caller
-/// waits for a client again after a `Timeout`.
-priv fn Host.relisten(h: Host, cause: str) needs {
+/// Opens the control port again. It stays the same, as discovery advertises it. Beside a
+/// stream only while that runs: the accept after it goes on trying.
+priv fn relisten(
+    server: std.sync.Shared<std.sync.Mutex<planck.transport.Server>>, addr: std.sys.SocketAddr,
+    turn: std.sync.Shared<std.sync.Mutex<StreamTurn>>, cause: str,
+) needs {
     planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, SessionObserver,
 } fails { SessionError } {
-    SessionObserver.on_problem("control listener on ${h.addr} stopped: $cause; listening again")
+    SessionObserver.on_problem("control listener on $addr stopped: $cause; listening again")
     let wait = RELISTEN_WAIT_MS
     let last = cause.clone()
     for _ in 0u64..RELISTEN_TRIES {
         std.sys.Clock.sleep(std.time.millis(wait))
-        let opened = std.sync.Shared.with_mutex(h.server) { mut s => try s.reopen() }
+        if (std.sync.Shared.with_mutex(turn) { mut t => t.gone }) { return }
+        let opened = std.sync.Shared.with_mutex(server) { mut s => try s.reopen() }
         match move opened {
             .Ok(()) => {
-                SessionObserver.on_note("listening again on ${h.addr}")
-                fail err(.Timeout, "session: listening again")
+                SessionObserver.on_note("listening again on $addr")
+                return
             }
             .Err(e) => last = err_from_transport(e).detail
         }
         wait *= 2i64
     }
-    fail err(.ListenerLost, "control listener on ${h.addr}: $last; stopping the host")
+    fail err(.ListenerLost, "control listener on $addr: $last; stopping the host")
 }
 
-/// Runs beside a stream until that stream ends or gives way to a new client.
+/// Runs beside a stream until that stream ends or gives way to a new client. It opens a
+/// control port that stopped working again, as Go does: nobody could connect otherwise.
 /// Handshakes still in progress then carry on in the next accept.
-priv fn accept_beside(
+fn accept_beside(
     server: std.sync.Shared<std.sync.Mutex<planck.transport.Server>>,
+    addr: std.sys.SocketAddr,
     trust: std.sync.Shared<std.sync.Mutex<HostTrust>>,
     turn: std.sync.Shared<std.sync.Mutex<StreamTurn>>,
     move hooks: HostServerHooks,
@@ -113,16 +122,22 @@ priv fn accept_beside(
                 try { .Ok(s.accept_beside_session(mut hooks)?) } catch { e => .Err(move e) }
             }
         }
-        if move accepted is .Ok(sess) {
-            // The channel is new, holds one item and closes after this task ends.
-            match next.try_send(HostArrival { sess: move sess, hooks: move hooks }) {
-                .Ok(()) => {}
-                .Err(e) => match move e {
-                    .Closed { item } => item.close("")
-                    .Full { item } => item.close("")
+        match move accepted {
+            .Ok(sess) => {
+                // The channel is new, holds one item and closes after this task ends.
+                match next.try_send(HostArrival { sess: move sess, hooks: move hooks }) {
+                    .Ok(()) => {}
+                    .Err(e) => match move e {
+                        .Closed { item } => item.close("")
+                        .Full { item } => item.close("")
+                    }
                 }
+                return
             }
-            return
+            .Err(e) => if e is .Quic(.IoError { .. }) {
+                if (try relisten(server, addr, turn, err_from_transport(e).detail)) is .Err(_) { return }
+                continue
+            }
         }
         let again = std.sync.Shared.with_mutex(turn) { mut t => std.mem.replace(mut t.stale, false) && !t.gone }
         if !again { return }
@@ -182,8 +197,9 @@ fn Host.serve_next(
     h.live.with { n => n.store(h.sessions_served, .Release) }
     let offer = h.make_hooks()
     let next = std.sync.Channel.new<HostArrival>(1u64)
+    let addr = h.addr
     let served = scope {
-        let acceptor = fork { accept_beside(server, trust, turn, offer.duplicate(), next) }
+        let acceptor = fork { accept_beside(server, addr, trust, turn, offer.duplicate(), next) }
         let served = provide { KickFlag.Turn(turn) } { try h.serve_arrival(move arrival, synth) }
         // Takes the client's trace request back without waiting for the file.
         h.live.with { n => n.store(0u64, .Release) }
@@ -201,10 +217,10 @@ fn Host.serve_next(
     }
 }
 
-/// Who left and why, for the log.
+/// Who left and why, for the log. The client may have sent the reason.
 fn left_note(client: str, res: Result<HostStats, SessionError>) -> str {
     let why = match res { .Ok(st) => st.last_error.clone(), .Err(e) => e.detail.clone() }
-    if why.is_empty() { "$client left" } else { "$client left: $why" }
+    if why.is_empty() { "$client left" } else { "$client left: ${one_line(why, 300u64)}" }
 }
 
 priv fn Host.serve_arrival(
@@ -239,7 +255,8 @@ priv fn Host.serve_arrival(
     if hooks.calibrate_mode is .None && !h.cfg.allow_all && sess.negotiated_feature(planck.wire.FEATURE_CLIPBOARD) { h.clipboard.connected(sess.peer_fingerprint) }
 
     let client_fp = planck.quic_mtls.fingerprint_hex(sess.peer_fingerprint)
-    let client_name = if sess.peer_name.is_empty() { client_fp.clone() } else { sess.peer_name.clone() }
+    let shown = one_line(sess.peer_name, 80u64)
+    let client_name = if shown.is_empty() { client_fp.clone() } else { shown }
     let client_addr = "${sess.remote_control_addr}"
     SessionObserver.on_session_start(client_name, client_fp, client_addr, sess.local_media_addr().port())
     SessionObserver.on_note("$client_name connected from $client_addr (${route_name(discovery_path_str(sess.path))})")
@@ -273,7 +290,7 @@ priv fn Host.serve_arrival(
             sess.close(.ProtocolError, e.detail)
             h.clipboard.disconnected()
             SessionObserver.on_session_end(client_name, client_fp, true)
-            SessionObserver.on_note("$client_name left: ${e.detail}")
+            SessionObserver.on_note(left_note(client_name, .Err(e.clone())))
             if removed is .Err(cleanup) { fail cleanup.clone() }
             fail move e
         }

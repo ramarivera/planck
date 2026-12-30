@@ -138,7 +138,7 @@ int32_t planck_quic_udp_send_batch(
     }
     ssize_t n = sendmsg_x(fd, hdrs, (unsigned int)count, 0);
     if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR || errno == EMSGSIZE) {
             return PQ_OK;
         }
         return PQ_ERR_INTERNAL;
@@ -161,7 +161,7 @@ int32_t planck_quic_udp_send_batch(
     }
     int n = sendmmsg(fd, hdrs, (unsigned int)count, MSG_DONTWAIT);
     if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR || errno == EMSGSIZE) {
             return PQ_OK;
         }
         return PQ_ERR_INTERNAL;
@@ -178,9 +178,9 @@ int32_t planck_quic_udp_send_batch(
         if (n < 0) {
 #ifdef _WIN32
             int err = WSAGetLastError();
-            if (err == WSAEWOULDBLOCK || err == WSAENOBUFS || err == WSAEINTR) break;
+            if (err == WSAEWOULDBLOCK || err == WSAENOBUFS || err == WSAEINTR || err == WSAEMSGSIZE) break;
 #else
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) break;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR || errno == EMSGSIZE) break;
 #endif
             return PQ_ERR_INTERNAL;
         }
