@@ -48,6 +48,62 @@ fn RouteTarget.of_kind(t: RouteTarget, keep: planck.discovery.PathKind -> bool) 
     out
 }
 
+/// The routes the route setting allows (Go `routeAllowed`): "lan",
+/// "tailscale", or any other value for all of them.
+pub fn RouteTarget.allowed(t: RouteTarget, policy: str) -> RouteTarget fails { SessionError } {
+    if policy != "lan" && policy != "tailscale" { return t.clone() }
+    let lan = policy == "lan"
+    let out = RouteTarget { host_id: t.host_id.clone(), addr: t.addr }
+    out.candidates = t.of_kind(|kind| -> bool { (kind is .LanDirect) == lan })
+    if t.addr is .Some(a) && (kind_of(a.ip()) is .LanDirect) != lan { out.addr = .None }
+    if out.candidates.is_empty() && out.addr.is_none() {
+        fail err(.InvalidArgument, "the route setting is $policy, and the host has no ${if lan { "LAN" } else { "Tailscale" }} route")
+    }
+    out
+}
+
+// How long a host gets to free its media port after a dial without media: 2 s.
+priv const MEDIA_PAUSE_MS: i64 = 250i64
+priv const MEDIA_RETRIES: u64 = 8u64
+
+/// Whether another route may do better. A route can carry the handshake and
+/// still lose the media. A refusal by the host would be the same on each.
+fn SessionError.of_the_route(e: SessionError) -> bool { e.kind is .Unanswered || e.kind is .Timeout }
+
+/// Races the routes and dials the winner. A route that answered discovery
+/// but not the dial gives way to the next one.
+pub fn RouteTarget.dial(t: RouteTarget, cfg: ClientConfig, cancel: std.tasks.CancelSource) -> ClientRoute needs {
+    std.tasks.Tasks, std.sys.Unix, planck.tailscale.LocalApiNative,
+    planck.linkinfo.RouteSys, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+    planck.darwin_io.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+} fails { SessionError } {
+    let tried: Vec<ResolvedRoute> = []
+    let again = 0u64
+    let r = t.resolve(cancel)?
+    loop {
+        match try ClientRoute.dial(r.addr, cfg.on_route(r), cancel) {
+            .Ok(route) => return move route
+            .Err(e) => {
+                // The host may still be letting go of the attempt whose media failed.
+                if again > 0u64 && (e.kind is .Transport || e.kind is .Closed) && !cancel.is_cancelled() {
+                    again -= 1u64
+                    std.sys.Clock.sleep(std.time.millis(MEDIA_PAUSE_MS))
+                    continue
+                }
+                if !e.of_the_route() { fail move e }
+                again = if e.kind is .Timeout { MEDIA_RETRIES } else { 0u64 }
+                tried.push(r)
+                let .Some(rest) = t.without(tried.clone()) else { fail move e }
+                let .Ok(next) = (try rest.resolve(cancel)) else { fail move e }
+                for old in tried { if old.addr == next.addr && old.probed == next.probed { fail move e } }
+                r = next
+            }
+        }
+    }
+}
+
 // Only the daemon knows whether a tailnet peer is reached through a relay,
 // and the probe that just answered may have opened a direct path.
 priv fn checked_kind(addr: std.sys.SocketAddr, kind: planck.discovery.PathKind) -> planck.discovery.PathKind needs {
