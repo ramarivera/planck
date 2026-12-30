@@ -316,6 +316,10 @@ void *planck_darwin_present_open(
         ctx.hidden = [NSMutableArray array];
         (void)composite;
         if (win) {
+            // The stream worker has no AppKit run loop to commit the layer's
+            // initial transaction. Flushing on the window thread only commits
+            // that thread's changes, leaving every drawable unpresented.
+            if (!NSThread.isMainThread) [CATransaction flush];
             on_window_thread(^{ place(ctx); });
         } else {
             ctx.width = 1920;
