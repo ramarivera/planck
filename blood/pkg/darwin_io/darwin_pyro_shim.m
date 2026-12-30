@@ -15,7 +15,9 @@
 _Static_assert(sizeof(planck_darwin_pyro_params_t) == 80, "MetalPyroParams must match decode.metal struct Params (80 bytes)");
 _Static_assert(sizeof(planck_darwin_pyro_rec_t) == 16, "CPyroRec must be 16 bytes (uint4)");
 
-#define PLANCK_PYRO_POOL 3u
+// Two pictures may wait for their refresh and one for a drawable, while one is decoded.
+// The fifth is the one on screen, drawn again when the window changes.
+#define PLANCK_PYRO_POOL 5u
 
 static void pyro_set_err(uint8_t *err_ptr, size_t err_len, const char *msg) {
     if (!err_ptr || err_len == 0) return;
@@ -185,6 +187,24 @@ void *planck_darwin_pyro_open(
     }
 }
 
+int32_t planck_darwin_pyro_aim(void *raw_ctx, uint64_t mtl_queue, uint32_t busy, uint64_t *texture_out) {
+    @autoreleasepool {
+        if (!raw_ctx || !mtl_queue || !texture_out) return PLANCK_DARWIN_ERR_INVALID;
+        PlanckPyroCtx *ctx = (__bridge PlanckPyroCtx *)raw_ctx;
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)(void *)(uintptr_t)mtl_queue;
+        if (queue.device != ctx.device) return PLANCK_DARWIN_ERR_INVALID;
+        if (queue != ctx.queue) {
+            // The slots share buffers, and only one queue keeps their order.
+            for (PlanckPyroSlot *s in ctx.slots) [s.cb waitUntilCompleted];
+            ctx.queue = queue;
+        }
+        for (uint32_t i = 0; i < PLANCK_PYRO_POOL && (busy >> ctx.nextSlot & 1u); i++)
+            ctx.nextSlot = (ctx.nextSlot + 1u) % PLANCK_PYRO_POOL;
+        *texture_out = (uint64_t)(uintptr_t)(__bridge void *)ctx.slots[ctx.nextSlot].tex;
+        return PLANCK_DARWIN_OK;
+    }
+}
+
 int32_t planck_darwin_pyro_decode(
     void *raw_ctx, const uint8_t *up_ptr, size_t up_len,
     const planck_darwin_pyro_rec_t *recs_ptr, size_t recs_len,
@@ -263,6 +283,34 @@ int32_t planck_darwin_pyro_wait(
             secs = (double)(s.cb.GPUEndTime - s.cb.GPUStartTime);
         }
         if (gpu_secs_out) *gpu_secs_out = secs;
+        return PLANCK_DARWIN_OK;
+    }
+}
+
+int32_t planck_darwin_pyro_read(void *raw_ctx, uint32_t slot, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        if (!raw_ctx) return PLANCK_DARWIN_ERR_CLOSED;
+        PlanckPyroCtx *ctx = (__bridge PlanckPyroCtx *)raw_ctx;
+        if (slot >= PLANCK_PYRO_POOL || !out) return PLANCK_DARWIN_ERR_INVALID;
+        PlanckPyroSlot *s = ctx.slots[slot];
+        if (!s.cb) return PLANCK_DARWIN_ERR_INVALID;
+        [s.cb waitUntilCompleted];
+        if (s.cb.status != MTLCommandBufferStatusCompleted) return PLANCK_DARWIN_ERR_BACKEND;
+        size_t w = IOSurfaceGetWidth(s.surface), h = IOSurfaceGetHeight(s.surface);
+        if (cap / 4u / h < w) return PLANCK_DARWIN_ERR_TOO_LARGE;
+        if (IOSurfaceLock(s.surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return PLANCK_DARWIN_ERR_BACKEND;
+        const uint8_t *base = IOSurfaceGetBaseAddress(s.surface);
+        size_t stride = IOSurfaceGetBytesPerRow(s.surface);
+        for (size_t y = 0; y < h; y++) {
+            const uint8_t *px = base + stride * y;
+            for (size_t x = 0; x < w; x++, px += 4, out += 4) {
+                out[0] = px[2];
+                out[1] = px[1];
+                out[2] = px[0];
+                out[3] = 255;
+            }
+        }
+        IOSurfaceUnlock(s.surface, kIOSurfaceLockReadOnly, NULL);
         return PLANCK_DARWIN_OK;
     }
 }

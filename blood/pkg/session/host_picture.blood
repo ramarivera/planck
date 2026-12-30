@@ -102,18 +102,13 @@ struct SliceRun {
     sent: u64 = 0u64,
 }
 
-/// Queues the slices from `sent` to `ends`, stamped alike: `encode_ts` is when
-/// the first one was ready. While the picture is still encoding (`last` false)
-/// this never waits for a send, so that the encoder is watched without a gap.
-/// Slices that find the sender busy go together once it is free.
+/// Hands over the slices from `sent` to `ends`, stamped alike: `encode_ts` is when
+/// the first one was ready. This never waits, so that the encoder is watched without a gap.
 fn HostVideoPipeline.send_slices(
-    mut p: HostVideoPipeline, mut sess: planck.transport.Session,
-    ends: [u64], key: bool, present: i64, last: bool,
-) needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { SessionError } {
+    mut p: HostVideoPipeline, feed: PictureFeed, ends: [u64], key: bool, present: i64,
+) needs { planck.transport_core.Native } {
     if ends.len() <= p.slices.sent { return }
-    if !last && !(sess.video_idle() catch { te => fail err_from_transport(te) }) { return }
     if !p.slices.begun {
-        p.finish_frame(mut sess)?
         p.slices.begun = true
         p.slices.info = planck.wire.VideoInfo {
             frame_id: next_transmitted_frame_id(p.frame_id),
@@ -122,12 +117,9 @@ fn HostVideoPipeline.send_slices(
             encode_ts: planck.transport_core.mono_ns().to_i64(),
             slice_count: p.params.slices.to_u8(),
             recovery: p.recovery_next && !key,
-            epoch: sess.stream_epoch,
         }
     }
-    sess.submit_video_slices(p.slices.info, p.slices.sent, p.enc_buf.view_of(), ends) catch {
-        te => fail err_from_transport(te)
-    }
+    feed.offer(p.slices.info, p.enc_buf.view_of(), ends)
     p.slices.sent = ends.len()
 }
 
@@ -139,15 +131,15 @@ fn HostVideoPipeline.keep_begun_frame(mut p: HostVideoPipeline) {
 /// Encodes a texture on the Windows encoder, `.None` for its next generated
 /// picture, and sends slices as they finish when it has sub-frame output.
 fn HostVideoPipeline.encode_texture(
-    mut p: HostVideoPipeline, mut sess: planck.transport.Session,
+    mut p: HostVideoPipeline, feed: PictureFeed,
     picture: Option<planck.capture.Frame>, force_key: bool, present: i64, mut enc_end: i64,
 ) -> HostEncodedMeta needs {
     planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
-    planck.win.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock,
+    planck.win.Native, planck.transport_core.Native, std.sys.Clock,
 } fails { SessionError } {
     match move (std.mem.replace(mut p.encoder, .Closed)) {
         .Windows(w) => {
-            let res = try p.run_picture(mut w, mut sess, picture, force_key, present, mut enc_end)
+            let res = try p.run_picture(mut w, feed, picture, force_key, present, mut enc_end)
             put_back_host_encoder(mut p.encoder, .Windows(move w))
             if res.is_err() { p.keep_begun_frame() }
             res?
@@ -160,10 +152,10 @@ fn HostVideoPipeline.encode_texture(
 }
 
 priv fn HostVideoPipeline.run_picture(
-    mut p: HostVideoPipeline, mut w: WinEncoder, mut sess: planck.transport.Session,
+    mut p: HostVideoPipeline, mut w: WinEncoder, feed: PictureFeed,
     picture: Option<planck.capture.Frame>, force_key: bool, present: i64, mut enc_end: i64,
 ) -> HostEncodedMeta needs {
-    planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock,
+    planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.transport_core.Native, std.sys.Clock,
 } fails { SessionError } {
     let meta = match picture {
         .Some(frame) => w.submit(frame, force_key, mut p.enc_buf)?
@@ -172,17 +164,11 @@ priv fn HostVideoPipeline.run_picture(
             w.submit(frame, force_key, mut p.enc_buf)?
         }
     }
-    if meta.is_none() { return p.follow_nvenc(mut w.nvenc, mut sess, present, mut enc_end)? }
+    if meta.is_none() { return p.follow_nvenc(mut w.nvenc, feed, present, mut enc_end)? }
     p.chunks = w.chunks.take()
     let .Some(m) = meta else { fail err(.Encode, "session: the encoder returned no picture") }
     enc_end = planck.transport_core.mono_ns().to_i64()
     m
-}
-
-/// Whether sends belong on their own thread: live capture, and an encoder whose
-/// slices can leave while it works on the rest.
-fn HostVideoPipeline.overlaps_sends(p: HostVideoPipeline) -> bool {
-    p.params.source is .LiveDisplay { .. } || p.encoder is .Windows(_) | .Nvenc(_)
 }
 
 /// Use the actual final-write timestamp even if the owner observed it a
@@ -193,8 +179,12 @@ fn HostVideoPipeline.finish_frame(
     let .Some(row) = p.pending_row.take() else { return }
     sess.finish_video_send() catch { te => fail err_from_transport(te) }
     row.send_end = sess.last_send_trace().send_end_ns.to_i64()
+    p.count_sent(row)
+}
+
+fn HostVideoPipeline.count_sent(mut p: HostVideoPipeline, row: HostTraceRow) {
     p.rate.add(row.send_end, row.bytes)
-    if p.tracer.enabled() { let _ = p.tracer.add(move row) }
+    if p.tracer.enabled() { let _ = p.tracer.add(row.clone()) }
 }
 
 /// VA-API and NVENC expose no separate submission duration. Keep the complete host
