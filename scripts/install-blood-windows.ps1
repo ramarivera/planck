@@ -8,21 +8,6 @@
 # same places, so one build replaces the other. -Uninstall builds nothing.
 $ErrorActionPreference = 'Stop'
 $install = Join-Path $PSScriptRoot 'install-windows.ps1'
-$dist = $null
-$saved = $env:PLANCK_DIST_DIR
-try {
-    if ($args -notcontains '-Uninstall') {
-        $dist = Join-Path ([IO.Path]::GetTempPath()) ('planck-blood-' + [guid]::NewGuid().ToString('N'))
-        $env:PLANCK_DIST_DIR = $dist
-        & (Join-Path $PSScriptRoot 'bundle-blood-windows.ps1')
-        $env:PLANCK_APP_DIR = Join-Path $dist 'windows-x64\Planck'
-    }
-    # Another process, so that -Name value pairs reach the script as typed.
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $install @args
-    $code = $LASTEXITCODE
-} finally {
-    $env:PLANCK_DIST_DIR = $saved
-    $env:PLANCK_APP_DIR = $null
-    if ($dist) { Remove-Item -LiteralPath $dist -Recurse -Force -ErrorAction SilentlyContinue }
-}
-exit $code
+# Forward native -Name value pairs without reinterpreting switches.
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $install @args
+exit $LASTEXITCODE
