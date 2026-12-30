@@ -33,7 +33,8 @@
 #   -Uninstall            remove the service, the task, the exes and the shortcut; builds nothing
 #   -PurgeConfig          with -Uninstall, also delete -ServiceConfig (never %APPDATA%\planck)
 #   -LaunchClient         start planck-client.exe afterwards
-#   -RegenerateResources  run `go run .\scripts\winres generate` even if the .syso files exist
+#   -GoBuild              build the Go reference instead of Blood
+#   -RegenerateResources  with -GoBuild, run `go run .\scripts\winres generate` even if the .syso files exist
 #   -SignCert, -SignPassword  sign both exes with signtool (a .pfx file and its password)
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\Planck'),
@@ -51,12 +52,11 @@ param(
     [switch]$PurgeConfig,
     [switch]$LaunchClient,
     [switch]$RegenerateResources,
+    [switch]$GoBuild,
     [string]$SignCert = $env:PLANCK_SIGN_CERT,
     [string]$SignPassword = $env:PLANCK_SIGN_PASSWORD
 )
-# scripts\install-blood-windows.ps1 names the app folder it built here; then
-# nothing is built and the programs come from there.
-$prebuilt = $env:PLANCK_APP_DIR
+$prebuilt = if (!$GoBuild) { $env:PLANCK_APP_DIR }
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -259,7 +259,7 @@ $env:CGO_ENABLED = '0'
 $env:GOOS = 'windows'
 $env:GOARCH = 'amd64'
 
-if (-not $prebuilt) {
+if ($GoBuild) {
     $syso = @('cmd\planck-client\rsrc_windows_amd64.syso', 'cmd\planck-host\rsrc_windows_amd64.syso')
     if ($RegenerateResources -or ($syso | Where-Object { -not (Test-Path $_) })) {
         Invoke-Checked 'icon and version resources' { go run .\scripts\winres generate }
@@ -279,6 +279,17 @@ if ($SignCert) {
 $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("planck-install-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $stage | Out-Null
 try {
+    if (-not $GoBuild -and -not $prebuilt) {
+        # The install signs both programs below. Don't sign the staging zip too.
+        $savedDist = $env:PLANCK_DIST_DIR
+        try {
+            $env:PLANCK_DIST_DIR = Join-Path $stage 'blood'
+            & (Join-Path $PSScriptRoot 'bundle-blood-windows.ps1') -SignCert '' -SignPassword ''
+            $prebuilt = Join-Path $env:PLANCK_DIST_DIR 'windows-x64\Planck'
+        } finally {
+            $env:PLANCK_DIST_DIR = $savedDist
+        }
+    }
     $client = Join-Path $stage 'planck-client.exe'
     $hostExe = Join-Path $stage 'planck-host.exe'
     if ($prebuilt) {

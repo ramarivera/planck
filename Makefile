@@ -4,19 +4,19 @@ ifeq ($(OS),Windows_NT)
 PS = powershell -NoProfile -ExecutionPolicy Bypass -File
 BUILD = $(PS) scripts/bundle-blood-windows.ps1
 TEST = $(PS) scripts/test-blood-windows.ps1
-INSTALL = $(PS) scripts/install-blood-windows.ps1
-GO_INSTALL = $(PS) scripts/install-windows.ps1
+INSTALL = $(PS) scripts/install-windows.ps1
+GO_INSTALL = $(PS) scripts/install-windows.ps1 -GoBuild
 else ifeq ($(shell uname -s),Darwin)
 BUILD = ./scripts/bundle-blood-macos.sh
 TEST = ./scripts/test-blood-unix.sh
-INSTALL = ./scripts/install-blood-macos.sh
-GO_INSTALL = ./scripts/install-macos.sh
+INSTALL = ./scripts/install-macos.sh
+GO_INSTALL = PLANCK_BUNDLE_SCRIPT=scripts/bundle-macos.sh ./scripts/install-macos.sh
 NO_LAUNCH = --no-launch
 else ifeq ($(shell uname -s),Linux)
 BUILD = ./scripts/bundle-blood-linux.sh --native
 TEST = ./scripts/test-blood-unix.sh
-INSTALL = ./scripts/install-blood-linux.sh
-GO_INSTALL = ./scripts/install-linux.sh
+INSTALL = ./scripts/install-linux.sh
+GO_INSTALL = ./scripts/install-go-linux.sh
 ifdef PREFIX
 INSTALL_PREFIX = --prefix "$(PREFIX)"
 endif
