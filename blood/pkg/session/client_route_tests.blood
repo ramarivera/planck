@@ -1,0 +1,197 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+priv const MS: u64 = 1_000_000u64
+
+test "pure: a silent route is shown after a second, stalls at 2.5 s and recovers when heard" {
+    let opts = RouteOptions {}
+    let h = RouteHealth.new(.TailscaleDirect, 0u64)
+    assert h.observe(1u64, opts, 100u64 * MS) == RouteState.Alive
+    assert h.observe(1u64, opts, 1_000u64 * MS) == RouteState.Alive
+    assert h.observe(1u64, opts, 1_100u64 * MS) == RouteState.Quiet
+    assert h.observe(1u64, opts, 2_599u64 * MS) == RouteState.Quiet
+    let late = h
+    assert late.observe(1u64, opts, 2_600u64 * MS) == RouteState.Stalled
+    // The verdict on a failed reroute looks at what this pump just brought.
+    assert late.still_silent(1u64) && !late.still_silent(2u64)
+    // A window that was busy hears the packets that waited for it first.
+    assert h.observe(9u64, opts, 60_000u64 * MS) == RouteState.Alive
+    assert h.observe(9u64, opts, 60_900u64 * MS) == RouteState.Alive
+}
+
+test "pure: only a tailnet route probes the LAN, and two answers in a row move the stream" {
+    let opts = RouteOptions {}
+    let h = RouteHealth.new(.TailscaleDirect, 0u64)
+    assert !h.probe_due(opts, 3_999u64 * MS)
+    assert h.probe_due(opts, 4_000u64 * MS) && !h.probe_due(opts, 4_001u64 * MS)
+    assert !h.lan_answered(true) && !h.lan_answered(false) && !h.lan_answered(true)
+    assert h.lan_answered(true)
+    let stay = opts
+    stay.prefer_lan = false
+    assert !h.probe_due(stay, 60_000u64 * MS)
+    let lan = RouteHealth.new(.LanDirect, 0u64)
+    assert !lan.probe_due(opts, 60_000u64 * MS)
+}
+
+test "pure: a dead route leaves the others, and a moved stream keeps its decoder's format" {
+    let lan = std.sys.SocketAddr.parse("192.168.1.9:41000")?
+    let tail = std.sys.SocketAddr.parse("100.64.0.9:41000")?
+    let plain = std.sys.SocketAddr.parse("192.168.1.9:41001")?
+    assert kind_of(lan.ip()) is .LanDirect && kind_of(tail.ip()) is .TailscaleDirect
+    let t = RouteTarget { addr: .Some(plain), host_id: "h", candidates: [
+        planck.discovery.Candidate { host_id: "h", kind: .LanDirect, addr: lan },
+        planck.discovery.Candidate { host_id: "h", kind: .TailscaleDirect, addr: tail },
+    ] }
+    let first = ResolvedRoute { addr: plain, kind: .LanDirect, probed: .Some(lan) }
+    let .Some(rest) = t.without([first.clone()]) else { assert false; return }
+    assert rest.candidates.len() == 1u64 && rest.candidates[0].addr == tail && rest.addr is .None
+    assert t.without([first.clone(), ResolvedRoute { addr: tail, kind: .TailscaleDirect, probed: .Some(tail) }]) is .None
+
+    let p = planck.defaults.ResolvedProfile { codec: .HEVC, bit_depth: 10i64, capture_display: "DP-1" }
+    let o = decoder_format(p)
+    assert o.codec == "hevc" && o.chroma == "420" && o.bit_depth == "10" && o.display == "DP-1"
+    p.virtual_display = true
+    p.chroma444 = true
+    assert decoder_format(p).display.is_empty() && decoder_format(p).chroma == "444"
+}
+
+test "pure: a route that failed sits out until every route had its turn" {
+    let lan = std.sys.SocketAddr.parse("192.168.1.9:41000")?
+    let tail = std.sys.SocketAddr.parse("100.64.0.9:41000")?
+    let t = RouteTarget { host_id: "h", candidates: [
+        planck.discovery.Candidate { host_id: "h", kind: .LanDirect, addr: lan },
+        planck.discovery.Candidate { host_id: "h", kind: .TailscaleDirect, addr: tail },
+    ] }
+    let failed: Vec<ResolvedRoute> = [ResolvedRoute { addr: lan, kind: .LanDirect, probed: .Some(lan) }]
+    let second = next_pass(t, mut failed)
+    assert second.candidates.len() == 1u64 && second.candidates[0].addr == tail && failed.len() == 1u64
+    failed.push(ResolvedRoute { addr: tail, kind: .TailscaleDirect, probed: .Some(tail) })
+    let again = next_pass(t, mut failed)
+    assert again.candidates.len() == 2u64 && failed.is_empty()
+}
+
+// Serves two sessions in turn on one port, like a host whose first route goes
+// dark: the first stays open but silent once `quiet` fires, and the second
+// ends with a goodbye once `finish` does.
+priv fn two_routes(
+    host: planck.quic_mtls.Identity, port: std.sync.Channel<u16>, quiet: std.tasks.CancelSource, finish: std.tasks.CancelSource,
+) -> u64 needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+} fails { planck.transport.Error } {
+    let server = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig {
+        identity: host.clone(), allow_all: true,
+    })?
+    defer server.close()
+    let _ = port.try_send(server.local_addr().port())
+    let noop = planck.transport.NoopHandler {}
+    let first = server.accept(5_000u64)?
+    while !quiet.is_cancelled() { let _ = try first.pump(mut noop, 2u64) }
+    let accepted = try server.accept(5_000u64)
+    first.close(.Normal, "")
+    let second = match move accepted { .Ok(s) => move s, .Err(e) => fail move e }
+    while !finish.is_cancelled() { let _ = try second.pump(mut noop, 2u64) }
+    second.close(.Normal, "host done")
+    2u64
+}
+
+@derive(Copy)
+priv struct Ride {
+    hidden: u64 = 0u64,
+    shown: u64 = 0u64,
+    moved_ns: u64 = 0u64,
+    went_on: bool = true,
+    ended: bool = false,
+}
+
+priv fn Client.ride_two_routes(
+    mut c: Client, quiet: std.tasks.CancelSource, finish: std.tasks.CancelSource,
+) -> Ride needs {
+    planck.gamepad.EvdevSys, std.sys.Fs, planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} fails { SessionError } {
+    let r = Ride {}
+    let start = planck.transport_core.mono_ns()
+    while planck.transport_core.mono_ns() - start < 300u64 * MS {
+        if !c.pump_once(2u64)? { r.went_on = false }
+        if c.reconnecting() { r.hidden += 1u64 }
+    }
+    quiet.cancel()
+    let dark = planck.transport_core.mono_ns()
+    while c.route_switches() == 0u64 && planck.transport_core.mono_ns() - dark < 5_000u64 * MS {
+        if !c.pump_once(2u64)? { r.went_on = false; break }
+        if c.reconnecting() {
+            r.shown += 1u64
+            // Letting go of the keys must not touch the silent route.
+            c.sync_input()?
+            if c.input_sync.due_ns != 1u64 { r.went_on = false }
+        }
+    }
+    r.moved_ns = planck.transport_core.mono_ns() - dark
+    // The new session is live: it hears the host for longer than a stall.
+    let live = planck.transport_core.mono_ns()
+    while planck.transport_core.mono_ns() - live < 500u64 * MS {
+        if !c.pump_once(2u64)? || c.reconnecting() || c.route_switches() != 1u64 { r.went_on = false }
+    }
+    finish.cancel()
+    let end = planck.transport_core.mono_ns()
+    while planck.transport_core.mono_ns() - end < 2_000u64 * MS {
+        if !c.pump_once(2u64)? { r.ended = true; break }
+    }
+    r
+}
+
+priv fn ride_routes(
+    routes: RouteWorker, addr: std.sys.SocketAddr, cfg: ClientConfig,
+    quiet: std.tasks.CancelSource, finish: std.tasks.CancelSource,
+) -> Ride needs {
+    planck.linkinfo.RouteSys, planck.gamepad.EvdevSys, std.sys.Fs, std.sys.Env, std.sys.Random,
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+    planck.win.Native, planck.capture_win.Native,
+} fails { SessionError } {
+    let client = Client.connect(addr, cfg)?
+    client.attach_routes(routes, RouteTarget { addr: .Some(addr) }, planck.defaults.UserOverrides {},
+        RouteOptions { stall_timeout_ns: 300u64 * MS })
+    let ride = try client.ride_two_routes(quiet, finish)
+    client.close()
+    ride?
+}
+
+test "a stream whose route goes silent moves to a new session, and ends when the host says so" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.linkinfo.RouteSys, planck.tailscale.LocalApiNative, planck.gpu.Native, planck.audio.Native,
+        planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+        planck.darwin_io.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+        planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live,
+    } {
+        let host = planck.quic_mtls.Identity.generate("route-host")?
+        let ports = std.sync.Channel.new<u16>(1u64)
+        defer ports.release()
+        let quiet = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move quiet)
+        let finish = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move finish)
+        let routes = RouteWorker.new()
+        defer routes.close()
+        let cfg = ClientConfig {
+            identity: .Some(planck.quic_mtls.Identity.generate("route-client")?),
+            host_policy: planck.quic_mtls.HostPolicy.pinned(host.fingerprint()),
+            calibrate: .Network, no_audio: true, handshake_timeout_ms: 5_000u64,
+        }
+        let (served, ride) = scope {
+            let serving = fork { try two_routes(host, ports, quiet, finish) }
+            errdefer { let _ = serving.join_ok() }
+            let addr = std.sys.SocketAddr.localhost(ports.recv()?)
+            let ride = routes.with_worker() { try ride_routes(routes, addr, cfg, quiet, finish) }
+            (serving.join_ok(), move ride)
+        }
+        assert served is .Ok(n) && n == 2u64
+        let ride = ride?
+        assert ride.hidden == 0u64 && ride.shown > 0u64 && ride.went_on
+        assert ride.moved_ns >= 250u64 * MS && ride.moved_ns < 4_000u64 * MS
+        assert ride.ended
+    }
+}
