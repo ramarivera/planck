@@ -164,10 +164,11 @@ int32_t planck_wayvideo_present(uint64_t handle, uint32_t fourcc, uint64_t modif
     (void)offsets; (void)offset_count; (void)pitches; (void)pitch_count; (void)serial; (void)tag;
     return 1;
 }
-int32_t planck_wayvideo_poll(uint64_t handle, int64_t *tag, int64_t *submitted, int64_t *presented) {
-    (void)handle; (void)tag; (void)submitted; (void)presented;
+int32_t planck_wayvideo_poll(uint64_t handle, int64_t *tag, int64_t *submitted, int64_t *presented, int64_t *refresh) {
+    (void)handle; (void)tag; (void)submitted; (void)presented; (void)refresh;
     return 0;
 }
 int32_t planck_wayvideo_busy(uint64_t handle, uint64_t serial) { (void)handle; (void)serial; return 0; }
 void planck_wayvideo_forget(uint64_t handle) { (void)handle; }
 void planck_wayvideo_read(uint64_t handle) { (void)handle; }
+void planck_wayvideo_join(uint64_t handle, int32_t on) { (void)handle; (void)on; }

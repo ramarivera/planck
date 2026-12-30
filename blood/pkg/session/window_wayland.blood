@@ -69,6 +69,7 @@ fn WindowVideo.forget_pictures(mut v: WindowVideo, mut slot: ClientHardwareDecod
         .Vaapi(d) => {
             for p in q.waiting { if p.frame is .Some(f) { d.release(f) } }
             for p in q.out { if p.frame is .Some(f) { d.release(f) } }
+            if q.next is .Some(p) && p.frame is .Some(f) { d.release(f) }
             put_back_client_decoder(mut slot, .Vaapi(move d))
         }
         other => put_back_client_decoder(mut slot, move other)
@@ -98,10 +99,10 @@ priv fn WindowVideo.hold(
     HeldPicture { buf, id: f.pts, target }
 }
 
-/// Shows a decoded picture, or queues it for its refresh. True when it took
-/// the frame; on false the caller still owns it and copies it.
+/// Takes a decoded picture for the window. True when it took the frame; on
+/// false the caller still owns it and copies it.
 fn WindowVideo.submit_vaapi(
-    mut v: WindowVideo, mut dec: planck.decode_vaapi.Decoder, f: planck.decode_vaapi.DecodedFrame, mut call: PresentCall,
+    mut v: WindowVideo, mut dec: planck.decode_vaapi.Decoder, f: planck.decode_vaapi.DecodedFrame,
 ) -> bool needs { planck.decode_vaapi.Native, planck.transport_core.Native } {
     let .Some(w) = v.wayland.take() else {
         v.path = .Copied
@@ -109,45 +110,66 @@ fn WindowVideo.submit_vaapi(
     }
     match try v.hold(mut dec, f, w) {
         .Ok(held) => {
-            let now = planck.transport_core.mono_ns().to_i64()
-            let next = v.wayland_state.queue.push(held, v.smooth, now)
-            let shown = match next { .Some(p) => v.show(w, p, mut call), .None => true }
-            if shown {
-                close_wayland(std.mem.replace(mut v.wayland, .Some(move w)))
-                if held.frame.is_none() { dec.release(f) }
-                v.pending = .Some((f.width, f.height))
-                return true
-            }
-            v.why = "the compositor refused the picture"
+            v.wayland_state.queue.push(held, v.smooth, planck.transport_core.mono_ns().to_i64())
+            close_wayland(std.mem.replace(mut v.wayland, .Some(move w)))
+            if held.frame.is_none() { dec.release(f) }
+            v.pending = .Some((f.width, f.height))
+            true
         }
-        .Err(e) => v.why = e.detail.clone()
+        .Err(e) => {
+            v.copy_from_now(move w, e.detail)
+            false
+        }
     }
-    // This window goes on through memory, until it is given a new stream.
+}
+
+// This window goes on through memory, until it is given a new stream.
+priv fn WindowVideo.copy_from_now(
+    mut v: WindowVideo, move w: planck.decode_vaapi.WaylandVideo, why: str,
+) needs { planck.decode_vaapi.Native } {
     w.close()
     v.path = .Copied
+    v.why = why.clone()
     v.pending = .None
     v.history.clear()
-    false
 }
 
-priv fn WindowVideo.show(
-    mut v: WindowVideo, w: planck.decode_vaapi.WaylandVideo, p: HeldPicture, mut call: PresentCall,
-) -> bool needs { planck.decode_vaapi.Native, planck.transport_core.Native } {
-    let tracked = v.history.ready(p.id)
-    let start = planck.transport_core.mono_ns().to_i64()
-    if !w.present(p.buf, if tracked { p.id } else { 0i64 }) { return false }
-    if tracked { call = PresentCall { id: p.id, start, end_ns: planck.transport_core.mono_ns().to_i64() } }
-    v.wayland_state.queue.out.push(p)
-    true
-}
-
-/// Hands over a picture whose refresh has come and takes in when the last
-/// ones were seen. Runs on every pump, so a held picture follows the window.
-fn ClientVideoDecoder.poll_wayland(mut v: ClientVideoDecoder) needs { planck.decode_vaapi.Native, planck.transport_core.Native } {
+/// Hands the next picture to the compositor. `joined` keeps it back until the
+/// window's own frame, which must follow, or `release_picture`.
+fn ClientVideoDecoder.show_next(mut v: ClientVideoDecoder, joined: bool) needs {
+    planck.decode_vaapi.Native, planck.transport_core.Native,
+} {
     let .Some(w) = v.window.wayland.take() else { return }
+    w.read()
+    if v.window.wayland_state.queue.take_next(|serial| w.busy(serial)) is .Some(p) {
+        let tracked = v.window.history.ready(p.id)
+        let start = planck.transport_core.mono_ns().to_i64()
+        if joined { w.join(true) }
+        if !w.present(p.buf, if tracked { p.id } else { 0i64 }) {
+            v.window.wayland_state.queue.give_back(p)
+            v.window.copy_from_now(move w, "the compositor refused the picture")
+            return
+        }
+        v.window.wayland_state.queue.out.push(p)
+        if tracked {
+            let call = PresentCall { id: p.id, start, end_ns: planck.transport_core.mono_ns().to_i64() }
+            v.window.history.presented(call, mut v.present_win, mut v.tracer)
+        }
+    }
+    close_wayland(std.mem.replace(mut v.window.wayland, .Some(move w)))
+}
+
+/// Picks the picture whose refresh has come and takes in when the last ones
+/// were seen. Runs on every pump, so a held picture follows the window.
+fn ClientVideoDecoder.poll_wayland(mut v: ClientVideoDecoder) needs { planck.decode_vaapi.Native, planck.transport_core.Native } {
+    let .Some(w) = v.window.wayland else { return }
     let now = planck.transport_core.mono_ns().to_i64()
     while w.poll() is .Some(s) {
         if s.presented <= 0i64 { continue }
+        // A stream slower than the display would pass for its refresh.
+        if s.refresh > 0i64 && s.refresh != v.window.wayland_state.queue.vsync.nominal {
+            v.window.wayland_state.queue.vsync.set_nominal(s.refresh)
+        }
         v.window.wayland_state.queue.vsync.observe(s.tag, s.presented)
         let (period, anchor, locked) = v.window.wayland_state.queue.vsync.grid()
         let grid = if locked { planck.phaselock.Grid { period, anchor } } else { planck.phaselock.Grid {} }
@@ -156,13 +178,5 @@ fn ClientVideoDecoder.poll_wayland(mut v: ClientVideoDecoder) needs { planck.dec
         v.window.history.refresh_on(s.tag.to_u64(), s.presented, std.num.max(now, s.presented),
             grid, mut v.tracer, mut v.phase)
     }
-    if v.window.wayland_state.queue.due(v.window.smooth, now) is .Some(p) {
-        let call = PresentCall {}
-        if v.window.show(w, p, mut call) {
-            v.window.history.presented(call, mut v.present_win, mut v.tracer)
-        } else {
-            v.window.wayland_state.queue.give_back(p)
-        }
-    }
-    close_wayland(std.mem.replace(mut v.window.wayland, .Some(move w)))
+    v.window.wayland_state.queue.due(v.window.smooth, now)
 }

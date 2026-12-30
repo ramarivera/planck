@@ -17,6 +17,8 @@ struct HeldPicture {
 /// queue in pkg/player/player.go, on the thread that decodes.
 struct PictureQueue {
     waiting: Vec<HeldPicture> = [],
+    /// The one to show, once the window has said whether it redraws too.
+    next: Option<HeldPicture> = .None,
     /// Newest last. The compositor may still read these.
     out: Vec<HeldPicture> = [],
     vsync: planck.player.VsyncState = planck.player.VsyncState.new(),
@@ -26,23 +28,28 @@ struct PictureQueue {
     refresh: i64 = 0i64,
 }
 
-// What the decoder keeps beside its references is one picture to decode into
-// and these.
-priv const HELD_PICTURES: u64 = 6u64
+/// Pictures the compositor may read at once. With two waiting, one next and
+/// one being decoded this is every surface beside the decoder's references.
+const BUSY_PICTURES: u64 = 4u64
 
-/// Takes a new picture, and with it returns the one to show now. Without a
-/// refresh to wait for that is always the new one.
-fn PictureQueue.push(mut q: PictureQueue, next: HeldPicture, smooth: bool, now: i64) -> Option<HeldPicture> {
+/// Takes a new picture. Without a refresh to wait for it is the next to show.
+fn PictureQueue.push(mut q: PictureQueue, picture: HeldPicture, smooth: bool, now: i64) {
     let (start, refresh, locked) = q.vsync.deadline(now)
     let room = if smooth && locked { planck.player.SMOOTH_QUEUE } else { 1u64 }
     while q.waiting.len() >= room { q.skip() }
     if smooth && locked {
         if q.waiting.is_empty() { q.start = start; q.refresh = refresh }
-        q.waiting.push(next)
-        return .None
+        q.waiting.push(picture)
+        return
     }
     q.backlog = 0i64
-    .Some(next)
+    q.make_next(picture)
+}
+
+// A picture still unshown is replaced by a newer one.
+priv fn PictureQueue.make_next(mut q: PictureQueue, picture: HeldPicture) {
+    if q.next.take() is .Some(old) { q.give_back(old) }
+    q.next = .Some(picture)
 }
 
 // A picture nobody will see goes back the way the shown ones do.
@@ -57,21 +64,22 @@ fn PictureQueue.give_back(mut q: PictureQueue, p: HeldPicture) {
     let _ = try q.out.insert(0u64, p)
 }
 
-/// The picture whose refresh is coming up. A backlog that lasts a second at
-/// 60 Hz drops one picture to win its delay back.
-fn PictureQueue.due(mut q: PictureQueue, smooth: bool, now: i64) -> Option<HeldPicture> {
-    if q.waiting.is_empty() { return .None }
+/// Makes the oldest waiting picture the next to show when its refresh is
+/// coming up. A backlog that lasts a second at 60 Hz drops one picture to win
+/// its delay back.
+fn PictureQueue.due(mut q: PictureQueue, smooth: bool, now: i64) {
+    if q.waiting.is_empty() { return }
     let (start, refresh, locked) = q.vsync.deadline(now)
     if smooth && locked {
-        if now < q.start { return .None }
+        if now < q.start { return }
         if now >= q.refresh {
             // The loop came round too late for that one.
             q.start = start
             q.refresh = refresh
-            if now < start { return .None }
+            if now < start { return }
         }
     }
-    let next = q.waiting.remove(0u64) catch { NotFound => return .None }
+    let picture = q.waiting.remove(0u64) catch { NotFound => return }
     if q.waiting.is_empty() {
         q.backlog = 0i64
     } else {
@@ -82,21 +90,20 @@ fn PictureQueue.due(mut q: PictureQueue, smooth: bool, now: i64) -> Option<HeldP
         }
     }
     if smooth && locked {
-        q.vsync.aim(next.id, q.refresh)
+        q.vsync.aim(picture.id, q.refresh)
         q.start = q.refresh + q.vsync.period - q.vsync.lead
         q.refresh += q.vsync.period
     }
-    .Some(next)
+    q.make_next(picture)
 }
 
-/// Forgets every picture handed over that `reading` says nobody reads, and
-/// returns them. The newest one is on screen and stays.
+/// Forgets every picture that `reading` says nobody reads, and returns them.
+/// One still being read is never taken back: its surface would be drawn over.
 fn PictureQueue.reap(mut q: PictureQueue, reading: |u64| -> bool) -> Vec<HeldPicture> {
     let done: Vec<HeldPicture> = []
     let i = 0u64
     while i < q.out.len() {
-        let over = q.waiting.len() + q.out.len() > HELD_PICTURES && i + 1u64 < q.out.len()
-        if reading(q.out[i].buf.serial) && !over {
+        if reading(q.out[i].buf.serial) {
             i += 1u64
         } else {
             done.push(q.out.remove(i) catch { NotFound => return move done })
@@ -105,12 +112,22 @@ fn PictureQueue.reap(mut q: PictureQueue, reading: |u64| -> bool) -> Vec<HeldPic
     move done
 }
 
+/// The next picture, unless the compositor holds as many as there are
+/// surfaces for. It then stays next, or a newer one takes its place.
+fn PictureQueue.take_next(mut q: PictureQueue, reading: |u64| -> bool) -> Option<HeldPicture> {
+    let busy = 0u64
+    for p in q.out { if reading(p.buf.serial) { busy += 1u64 } }
+    if busy >= BUSY_PICTURES { return .None }
+    q.next.take()
+}
+
 /// A converted surface no picture is in.
 fn PictureQueue.free_target(q: PictureQueue) -> Option<u32> {
     for t in 0u32..planck.decode_vaapi.RGB_SURFACES {
         let used = false
         for p in q.waiting { if p.frame.is_none() && p.target == t { used = true } }
         for p in q.out { if p.frame.is_none() && p.target == t { used = true } }
+        if q.next is .Some(p) && p.frame.is_none() && p.target == t { used = true }
         if !used { return .Some(t) }
     }
     .None

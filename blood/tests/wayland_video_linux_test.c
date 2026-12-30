@@ -22,7 +22,7 @@ static bool colours_offered = true, dmabuf_offered = true;
 
 // What the compositor saw. Read only between fences.
 static struct {
-    int surfaces, commits, buffers, buffers_gone, coefficients, planes;
+    int synced, commits_synced, surfaces, commits, buffers, buffers_gone, coefficients, planes;
     int32_t width, height, x, y;
     uint32_t fourcc;
     struct wl_resource *front, *view, *sub, *attached, *shown, *feedback[8];
@@ -44,6 +44,7 @@ static void s_commit(struct wl_client *c, struct wl_resource *r) {
     (void)c;
     if (r != seen.front) return;
     seen.commits++;
+    if (seen.synced == 2) seen.commits_synced++;
     if (seen.shown && seen.shown != seen.attached) wl_buffer_send_release(seen.shown);
     seen.shown = seen.attached;
 }
@@ -72,9 +73,10 @@ static void sub_position(struct wl_client *c, struct wl_resource *r, int32_t x, 
     if (r == seen.sub) { seen.x = x; seen.y = y; }
 }
 static void sub_order(struct wl_client *c, struct wl_resource *r, struct wl_resource *s) { (void)c; (void)r; (void)s; }
-static void sub_mode(struct wl_client *c, struct wl_resource *r) { (void)c; (void)r; }
+static void sub_sync(struct wl_client *c, struct wl_resource *r) { (void)c; (void)r; seen.synced++; }
+static void sub_desync(struct wl_client *c, struct wl_resource *r) { (void)c; (void)r; if (seen.synced) seen.synced--; }
 static const struct wl_subsurface_interface sub_impl = {.destroy = gone, .set_position = sub_position,
-    .place_above = sub_order, .place_below = sub_order, .set_sync = sub_mode, .set_desync = sub_mode};
+    .place_above = sub_order, .place_below = sub_order, .set_sync = sub_sync, .set_desync = sub_desync};
 static void sc_get(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *s, struct wl_resource *p) {
     (void)r; (void)s; (void)p;
     seen.sub = wl_resource_create(c, &wl_subsurface_interface, 1, id);
@@ -248,7 +250,7 @@ static int32_t show(uint64_t v, uint32_t fourcc, uint32_t w, uint32_t h, uint64_
 }
 
 static void seen_at(int i, int64_t at) {
-    wl_resource_post_event(seen.feedback[i], 1, 0u, (uint32_t)(at / 1000000000), (uint32_t)(at % 1000000000), 0u, 0u, 0u, 0u);
+    wl_resource_post_event(seen.feedback[i], 1, 0u, (uint32_t)(at / 1000000000), (uint32_t)(at % 1000000000), 16666667u, 0u, 0u, 0u);
     wl_resource_destroy(seen.feedback[i]);
 }
 
@@ -270,7 +272,7 @@ static void test_pictures(void) {
     // The next one frees the first. The same surface again needs no new buffer.
     assert(show(v, NV12, 1920, 1080, 8, 42) == 0);
     fence(&f);
-    int64_t tag, sent, at;
+    int64_t tag, sent, at, period;
     planck_wayvideo_read(v); // no poll needed: a burst reaps between pictures
     assert(!planck_wayvideo_busy(v, 7) && planck_wayvideo_busy(v, 8));
     assert(show(v, NV12, 1920, 1080, 7, 0) == 0);
@@ -288,14 +290,14 @@ static void test_pictures(void) {
     atomic_store(&stop, false);
     pthread_create(&f.thread, NULL, serve, NULL);
     fence(&f);
-    assert(planck_wayvideo_poll(v, &tag, &sent, &at) == 1 && tag == 41 && at == 0);
-    assert(planck_wayvideo_poll(v, &tag, &sent, &at) == 1 && tag == 42 && at == now && sent > 0 && sent <= now);
-    assert(planck_wayvideo_poll(v, &tag, &sent, &at) == 0);
+    assert(planck_wayvideo_poll(v, &tag, &sent, &at, &period) == 1 && tag == 41 && at == 0);
+    assert(planck_wayvideo_poll(v, &tag, &sent, &at, &period) == 1 && tag == 42 && at == now && period == 16666667 && sent > 0 && sent <= now);
+    assert(planck_wayvideo_poll(v, &tag, &sent, &at, &period) == 0);
 
     // A held picture follows the window without a new frame.
     window_w = 2560; window_h = 1080;
     int commits = seen.commits;
-    planck_wayvideo_poll(v, &tag, &sent, &at);
+    planck_wayvideo_poll(v, &tag, &sent, &at, &period);
     fence(&f);
     assert(seen.commits == commits + 1 && seen.width == 1920 && seen.height == 1080 && seen.x == 320 && seen.y == 0);
 
@@ -306,6 +308,16 @@ static void test_pictures(void) {
     assert(show(v, XRGB, 1280, 1080, 7, 0) == 0); // the same name, another surface
     fence(&f);
     assert(seen.buffers == 3 && seen.width == 1280 && seen.x == 640);
+
+    // Joined: the picture and its backdrop both wait for the window's frame.
+    planck_wayvideo_join(v, 1);
+    assert(show(v, XRGB, 1280, 1080, 8, 0) == 0);
+    planck_wayvideo_join(v, 0);
+    fence(&f);
+    assert(seen.commits_synced == 1 && seen.synced == 0);
+    assert(show(v, XRGB, 1280, 1080, 7, 0) == 0);
+    fence(&f);
+    assert(seen.commits_synced == 1);
 
     // Refused once, never asked again. The window lives on.
     atomic_store(&refuse, true);

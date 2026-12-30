@@ -30,6 +30,7 @@ typedef struct {
 
 typedef struct {
     int64_t tag, submitted, presented; // presented is 0 for a picture nobody saw
+    int64_t refresh; // the display's period then, 0 when it varies
 } Shown;
 
 typedef struct Feedback {
@@ -377,26 +378,26 @@ static Import *slot_for(Video *v, uint64_t serial) {
     return open;
 }
 
-static void told(Feedback *f, int64_t at) {
+static void told(Feedback *f, int64_t at, uint32_t refresh) {
     Video *v = f->video;
     for (Feedback **p = &v->waiting; *p; p = &(*p)->next) {
         if (*p == f) { *p = f->next; break; }
     }
     if (v->count == MAX_EVENTS) { v->first = (v->first + 1) % MAX_EVENTS; v->count--; }
-    v->events[(v->first + v->count++) % MAX_EVENTS] = (Shown){f->tag, f->submitted, at};
+    v->events[(v->first + v->count++) % MAX_EVENTS] = (Shown){f->tag, f->submitted, at, refresh};
     wl_proxy_destroy(f->proxy);
     free(f);
 }
 static void on_output(void *data, struct wl_proxy *p, struct wl_output *o) { (void)data; (void)p; (void)o; }
 static void on_presented(void *data, struct wl_proxy *p, uint32_t hi, uint32_t lo, uint32_t ns,
     uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags) {
-    (void)p; (void)refresh; (void)seq_hi; (void)seq_lo; (void)flags;
+    (void)p; (void)seq_hi; (void)seq_lo; (void)flags;
     Feedback *f = data;
     int64_t at = (int64_t)((uint64_t)hi << 32 | lo) * 1000000000 + ns;
     if (f->video->clock != CLOCK_MONOTONIC) at += clock_ns(CLOCK_MONOTONIC) - clock_ns(f->video->clock);
-    told(f, at);
+    told(f, at, refresh);
 }
-static void on_discarded(void *data, struct wl_proxy *p) { (void)p; told(data, 0); }
+static void on_discarded(void *data, struct wl_proxy *p) { (void)p; told(data, 0, 0); }
 static void (*const feedback_events[])(void) = {
     (void (*)(void))on_output, (void (*)(void))on_presented, (void (*)(void))on_discarded};
 
@@ -464,7 +465,7 @@ void planck_wayvideo_read(uint64_t handle) {
 
 // Takes in what the compositor said and follows the window's size, which a
 // held picture must do too. 1 with the next picture's fate, 0 with none.
-int32_t planck_wayvideo_poll(uint64_t handle, int64_t *tag, int64_t *submitted, int64_t *presented) {
+int32_t planck_wayvideo_poll(uint64_t handle, int64_t *tag, int64_t *submitted, int64_t *presented, int64_t *refresh) {
     Video *v = (Video *)(uintptr_t)handle;
     if (!v->count) {
         planck_wayvideo_read(handle);
@@ -481,7 +482,19 @@ int32_t planck_wayvideo_poll(uint64_t handle, int64_t *tag, int64_t *submitted, 
     *tag = s.tag;
     *submitted = s.submitted;
     *presented = s.presented;
+    *refresh = s.refresh;
     return 1;
+}
+
+// Joins the pictures that follow to the window's own next frame, or lets them
+// go. A window update of its own costs a compositor frame, and the picture
+// after it then waits a whole refresh.
+void planck_wayvideo_join(uint64_t handle, int32_t on) {
+    Video *v = (Video *)(uintptr_t)handle;
+    void (*const mode)(struct wl_subsurface *) = on ? wl_subsurface_set_sync : wl_subsurface_set_desync;
+    mode(v->back_sub);
+    mode(v->front_sub);
+    wl_display_flush(v->display);
 }
 
 // Whether the compositor may still read the picture with this serial.
