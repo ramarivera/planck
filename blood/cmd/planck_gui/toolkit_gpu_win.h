@@ -13,6 +13,8 @@ int32_t planck_ui_warm_hardware(int32_t begin) {
     bool kept = hardware && !g_current[0];
     if (kept) {
         s->generation = g_next_gen[0]++;
+        // The windows hold it from here on, and the last of them frees it.
+        s->ref_count = 0u;
         g_current[0] = s;
     }
     ReleaseSRWLockExclusive(&g_dev_lock);
@@ -31,8 +33,13 @@ bool planck_ui_gpu_to_hardware(UiGpu *g) {
     g->surf.prefer_warp = false;
     g->shared = hw;
     g->dev_gen = hw->generation;
-    // Failing here, the next frame tries again, as after a lost device.
-    g->device_lost = !create_gpu_objects(g);
     ui_text_mark_all_dirty(g->text);
-    return true;
+    if (create_gpu_objects(g)) return true;
+    // As in ui_gpu_recover_device_removed: nothing half made stays, and a later frame tries again.
+    release_gpu_objects(g, true);
+    shared_release(hw, false);
+    g->shared = NULL;
+    g->device_lost = true;
+    note_recover_failed(g);
+    return false;
 }
