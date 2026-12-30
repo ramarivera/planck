@@ -21,6 +21,7 @@
 #import <stdlib.h>
 #import <string.h>
 
+#import "darwin_drawable.h"
 #import "darwin_present_msl.h"
 
 _Static_assert(sizeof(planck_darwin_pyro_params_t) == 80, "MetalPyroParams must match decode.metal struct Params (80 bytes)");
@@ -121,6 +122,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) CAMetalLayer *layer;
+@property (nonatomic, strong) PlanckDrawables *drawables;
 @property (nonatomic, weak) NSWindow *window;
 @property (nonatomic, strong) id<MTLRenderPipelineState> rgbaPipe;
 @property (nonatomic, strong) id<MTLRenderPipelineState> ycbcrPipe;
@@ -315,6 +317,7 @@ void *planck_darwin_present_open(
         ctx.device = dev;
         ctx.queue = queue;
         ctx.layer = layer;
+        ctx.drawables = [PlanckDrawables new];
         ctx.window = win;
         ctx.rgbaPipe = rgbaPipe;
         ctx.ycbcrPipe = ycbcrPipe;
@@ -495,17 +498,15 @@ static int32_t present_textures(
     PlanckPresentCtx *ctx, id<MTLTexture> a, id<MTLTexture> b, BOOL ten, IOSurfaceRef surf, int64_t tag,
     int64_t *submitted_ns_out, int64_t *encoded_ns_out, uint8_t *err_ptr, size_t err_len) {
     int64_t submitted = mach_now_ns_internal();
-    // With both drawables out nextDrawable would block the window's thread,
-    // for up to a second. The caller tries again, with a newer picture. Out of
-    // sight they stay out, and another window of ours may be in front.
-    BOOL seen = (ctx.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
-    if (atomic_load(&ctx->flying) >= 2 && (!seen || submitted - ctx->lastPresent < 1000000000)) {
+    // With both drawables out there is none to be had, for up to a second.
+    // The caller tries again, with a newer picture.
+    if (atomic_load(&ctx->flying) >= 2 && submitted - ctx->lastPresent < 1000000000) {
         set_err(err_ptr, err_len, "both drawables are on their way");
         return PLANCK_DARWIN_ERR_BUSY;
     }
-    id<CAMetalDrawable> drawable = [ctx.layer nextDrawable];
+    id<CAMetalDrawable> drawable = [ctx.drawables next:ctx.layer];
     if (!drawable) {
-        set_err(err_ptr, err_len, "CAMetalLayer nextDrawable returned nil");
+        set_err(err_ptr, err_len, "the layer has no drawable yet");
         return PLANCK_DARWIN_ERR_BUSY;
     }
     id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];

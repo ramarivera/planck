@@ -41,7 +41,17 @@ int32_t planck_gui_window_moving(uint64_t host) {
 }
 
 // Metal hands out another drawable instead of waiting for the display.
+// A window out of sight, covered or on another Space, gets its drawables back only once it is
+// seen again, and until then drawing it can block this thread for a second. One that was never
+// in sight may be waiting for its first frame.
 int32_t planck_gui_window_unshown(uint64_t host) {
-    (void)host;
-    return 0;
+    static NSHashTable<NSWindow *> *seen;
+    if (!seen) seen = [NSHashTable weakObjectsHashTable];
+    NSWindow *w = window_of(host);
+    if (!w) return 0;
+    if (w.occlusionState & NSWindowOcclusionStateVisible) {
+        [seen addObject:w];
+        return 0;
+    }
+    return [seen containsObject:w];
 }
