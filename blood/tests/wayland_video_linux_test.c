@@ -271,7 +271,7 @@ static void test_pictures(void) {
     assert(show(v, NV12, 1920, 1080, 8, 42) == 0);
     fence(&f);
     int64_t tag, sent, at;
-    assert(planck_wayvideo_poll(v, &tag, &sent, &at) == 0);
+    planck_wayvideo_read(v); // no poll needed: a burst reaps between pictures
     assert(!planck_wayvideo_busy(v, 7) && planck_wayvideo_busy(v, 8));
     assert(show(v, NV12, 1920, 1080, 7, 0) == 0);
     fence(&f);

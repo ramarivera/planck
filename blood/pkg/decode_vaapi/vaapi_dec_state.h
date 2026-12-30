@@ -27,7 +27,7 @@
 
 #define MAX_DEC_SURFACES 32
 #define MAX_DEC_VA_BUFS 512
-#define MAX_RGB_SURFACES 6
+#define MAX_RGB_SURFACES 8
 
 typedef struct {
     VASurfaceID id;

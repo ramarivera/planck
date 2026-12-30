@@ -450,19 +450,24 @@ int32_t planck_wayvideo_present(uint64_t handle, uint32_t fourcc, uint64_t modif
     return 0;
 }
 
+// Takes in what the compositor sent, without waiting. The window's own reads
+// fill this queue too, but not between the pictures of one burst.
+void planck_wayvideo_read(uint64_t handle) {
+    Video *v = (Video *)(uintptr_t)handle;
+    if (wl_display_prepare_read_queue(v->display, v->queue) == 0) {
+        struct pollfd fd = {.fd = wl_display_get_fd(v->display), .events = POLLIN};
+        if (poll(&fd, 1, 0) > 0) wl_display_read_events(v->display);
+        else wl_display_cancel_read(v->display);
+    }
+    wl_display_dispatch_queue_pending(v->display, v->queue);
+}
+
 // Takes in what the compositor said and follows the window's size, which a
 // held picture must do too. 1 with the next picture's fate, 0 with none.
 int32_t planck_wayvideo_poll(uint64_t handle, int64_t *tag, int64_t *submitted, int64_t *presented) {
     Video *v = (Video *)(uintptr_t)handle;
     if (!v->count) {
-        // The window's own reads fill this queue. Read here too, for a pump
-        // that runs several times between two of its polls.
-        if (wl_display_prepare_read_queue(v->display, v->queue) == 0) {
-            struct pollfd fd = {.fd = wl_display_get_fd(v->display), .events = POLLIN};
-            if (poll(&fd, 1, 0) > 0) wl_display_read_events(v->display);
-            else wl_display_cancel_read(v->display);
-        }
-        wl_display_dispatch_queue_pending(v->display, v->queue);
+        planck_wayvideo_read(handle);
         if (v->current && layout(v)) {
             wl_surface_commit(v->front);
             wl_surface_commit(v->back);

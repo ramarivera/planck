@@ -170,3 +170,4 @@ int32_t planck_wayvideo_poll(uint64_t handle, int64_t *tag, int64_t *submitted, 
 }
 int32_t planck_wayvideo_busy(uint64_t handle, uint64_t serial) { (void)handle; (void)serial; return 0; }
 void planck_wayvideo_forget(uint64_t handle) { (void)handle; }
+void planck_wayvideo_read(uint64_t handle) { (void)handle; }
