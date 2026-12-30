@@ -175,6 +175,10 @@ linear struct AudioReceiver {
     priv device_id: str,
     priv next_ns: u64,
     priv retry_ns: u64,
+    /// The last wait before another try, 0 while the sound works.
+    priv delay_ns: u64,
+    /// For the log: the first failure of a row, and the end of it.
+    news: Option<str>,
     last_error: str,
     queued_ns: u64,
     decoded: u64,
@@ -185,7 +189,7 @@ linear struct AudioReceiver {
 fn AudioReceiver.new() -> AudioReceiver {
     AudioReceiver {
         decoder: .None, sink: .None, device_id: "", playout: planck.audio.Playout.new(),
-        next_ns: 0u64, retry_ns: 0u64, last_error: "", queued_ns: 0u64, decoded: 0u64, errors: 0u64, peak: 0i32,
+        next_ns: 0u64, retry_ns: 0u64, delay_ns: 0u64, news: .None, last_error: "", queued_ns: 0u64, decoded: 0u64, errors: 0u64, peak: 0i32,
     }
 }
 
@@ -203,6 +207,16 @@ fn AudioReceiver.close(move a: AudioReceiver) needs { planck.audio.Native, planc
     match move sink { .Some(p) => close_sink(move p), .None => {} }
 }
 
+/// Notes a failure, and says how long to wait before the next try: 250 ms, then twice as long each
+/// time up to 2 s, as in Go.
+fn AudioReceiver.failed(mut a: AudioReceiver, stage: str, why: str) -> u64 {
+    a.last_error = why.clone()
+    a.errors += 1u64
+    if a.delay_ns == 0u64 { a.news = .Some("audio $stage unavailable: $why; retrying") }
+    a.delay_ns = std.num.clamp(a.delay_ns * 2u64, 250_000_000u64, 2_000_000_000u64)
+    a.delay_ns
+}
+
 fn AudioReceiver.pump(
     mut a: AudioReceiver, mut queue: planck.audio.JitterBuffer, now: u64, cfg: ClientConfig,
 ) needs { planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.decode_vt.Native } {
@@ -211,6 +225,7 @@ fn AudioReceiver.pump(
         close_output(a.sink.take())
         a.device_id = cfg.audio_device.clone()
         a.retry_ns = 0u64
+        a.delay_ns = 0u64
     }
     if now < a.next_ns { return }
     if a.next_ns == 0u64 { a.next_ns = now }
@@ -228,7 +243,7 @@ fn AudioReceiver.pump(
     }
     if a.decoder.is_none() {
         let dec = planck.audio.OpusDecoder.open(AUDIO_STEP_NS) catch {
-            e => { a.last_error = "$e"; a.errors += 1u64; a.next_ns = now + 1_000_000_000u64; return }
+            e => { a.next_ns = now + a.failed("decoder", "$e"); return }
         }
         close_decoder(std.mem.replace(mut a.decoder, .Some(move dec)))
     }
@@ -250,7 +265,7 @@ fn AudioReceiver.pump(
         if cfg.silent_audio || now < a.retry_ns { continue }
         if a.sink.is_none() {
             let out = open_sink(cfg.audio_device) catch {
-                e => { a.last_error = e.detail.clone(); a.errors += 1u64; a.retry_ns = now + 1_000_000_000u64; continue }
+                e => { a.retry_ns = now + a.failed("output", e.detail); continue }
             }
             close_output(std.mem.replace(mut a.sink, .Some(move out)))
         }
@@ -276,11 +291,12 @@ fn AudioReceiver.pump(
             }
         }
         if !ok {
-            a.last_error = "Audio playback failed"
             a.queued_ns = 0u64
             match a.sink.take() { .Some(old) => close_sink(move old), .None => {} }
-            a.errors += 1u64
-            a.retry_ns = now + 1_000_000_000u64
+            a.retry_ns = now + a.failed("output", "Audio playback failed")
+        } else if a.delay_ns != 0u64 {
+            a.delay_ns = 0u64
+            a.news = .Some("audio recovered")
         }
     }
 }
