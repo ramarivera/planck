@@ -18,8 +18,12 @@ struct ClipExchange {
     stop: bool = false,
     /// The log heard why there is no clipboard.
     told: bool = false,
-    /// The peer was sent away, so nothing waits for it to come back.
-    ended: bool = false,
+    /// When the peer left, by the clock that the worker has too.
+    left_ns: Option<u64> = .None,
+    /// Counts what ends all that was copied for a peer: another peer, one that was sent away or
+    /// away for too long, and a change of what is shared. The clipboard's thread may be busy
+    /// through all of it, and through the next connection, and still has to notice.
+    era: u64 = 0,
     /// The item on its way to the peer, and one that a connection ended before it got there.
     sending: Option<planck.wire.Clip> = .None,
     unsent: Option<planck.wire.Clip> = .None,
@@ -81,13 +85,24 @@ priv fn ClipExchange.restart(mut s: ClipExchange) {
     if waiting.is_some() { s.unsent = move waiting } else if sending.is_some() { s.unsent = move sending }
 }
 
-fn ClipboardPump.connected(p: ClipboardPump, fp: [u8; 32]) {
+priv fn ClipExchange.forget(mut s: ClipExchange) {
+    s.era += 1
+    s.unsent = .None
+}
+
+/// Whether the peer is away and too late to get what waits for it.
+fn ClipExchange.is_late(s: ClipExchange, now: u64) -> bool {
+    s.left_ns is .Some(left) && now >= left + planck.clipboard.RECONNECT_GRACE_NS
+}
+
+fn ClipboardPump.connected(p: ClipboardPump, fp: [u8; 32]) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
     std.sync.Shared.with_mutex(p.state) { mut s =>
         s.restart()
-        if s.peer != .Some(fp) && s.last != .Some(fp) { s.unsent = .None }
+        if s.last != .Some(fp) || s.is_late(now) { s.forget() }
         s.peer = .Some(fp)
         s.last = .Some(fp)
-        s.ended = false
+        s.left_ns = .None
         s.advertised = .None
         s.stats = planck.clipboard.ClipboardStats {}
     }
@@ -103,12 +118,13 @@ fn ClipboardPump.rerouted(p: ClipboardPump) {
 
 /// The connection is over. As in Go, a copy made just before or after waits ten seconds for
 /// the same peer, unless it was sent away `for_good`.
-fn ClipboardPump.disconnected(p: ClipboardPump, for_good: bool) {
+fn ClipboardPump.disconnected(p: ClipboardPump, for_good: bool) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
     std.sync.Shared.with_mutex(p.state) { mut s =>
         s.restart()
         s.peer = .None
-        s.ended = for_good
-        if for_good { s.unsent = .None }
+        if s.left_ns.is_none() { s.left_ns = .Some(now) }
+        if for_good { s.forget() }
     }
 }
 
@@ -122,7 +138,7 @@ fn ClipboardPump.configure(p: ClipboardPump, cfg: planck.clipboard.ClipboardConf
         if s.requested != cfg {
             s.restart()
             s.requested = cfg
-            s.unsent = .None
+            s.forget()
         }
     }
 }
@@ -132,7 +148,7 @@ pub fn Client.clipboard_worker(c: Client) -> ClipboardPump { c.clipboard.share()
 
 /// The GUI task outlives each client. Give each new connection a fresh
 /// revision so results from the previous peer can't cross a reconnect.
-pub fn Client.attach_clipboard(mut c: Client, worker: ClipboardPump) {
+pub fn Client.attach_clipboard(mut c: Client, worker: ClipboardPump) needs { std.sys.Clock } {
     let old = std.mem.replace(mut c.clipboard, worker.share())
     old.close()
     c.set_clipboard(c.cfg.clipboard.send, c.cfg.clipboard.receive)

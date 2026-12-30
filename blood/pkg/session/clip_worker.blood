@@ -112,10 +112,10 @@ priv fn ChangeWatcher.poll(mut w: ChangeWatcher, board: NativeBoard) -> Option<p
     .None
 }
 
-/// Serves the peer of revision `rev`, and its later connections while it comes back in time.
-/// The last revision that was served.
+/// Serves the peer of revision `rev`, and its later connections in the same `era`. The last
+/// revision that was served.
 priv fn ClipboardPump.serve(
-    p: ClipboardPump, tools: Result<planck.clipboard.ToolChoice, str>, rev: u64, fp: [u8; 32], cfg: planck.clipboard.ClipboardConfig,
+    p: ClipboardPump, tools: Result<planck.clipboard.ToolChoice, str>, rev: u64, era: u64, fp: [u8; 32], cfg: planck.clipboard.ClipboardConfig,
 ) -> u64 needs {
     std.sys.Clock, std.sys.Random, planck.encode_vt.Native,
     planck.win_io.Native, planck.darwin_io.Native, planck.clipboard.CmdRunner,
@@ -138,18 +138,16 @@ priv fn ClipboardPump.serve(
     let watch = ChangeWatcher {}
     std.sync.Shared.with_mutex(p.state) { mut s =>
         if s.revision == rev { s.available = local }
-        s.unsent = .None
     }
     let live = rev
-    // Set while the peer is gone and may come back.
-    let until: Option<u64> = .None
+    // The peer is gone and may come back.
+    let away = false
     loop {
         let now = std.sys.Clock.now()
         let (done, back, gone, allowed, incoming) = std.sync.Shared.with_mutex(p.state) { mut s =>
             let back = false
             let other = s.revision != live
-            let done = s.stop || s.ended || s.requested != cfg || (s.peer is .Some(now_fp) && now_fp != fp)
-                || (until is .Some(end) && now >= end)
+            let done = s.stop || s.era != era || s.is_late(now)
             if !done && other && s.peer.is_some() {
                 // The same peer on another connection, which gets what the last one did not.
                 live = s.revision
@@ -157,16 +155,15 @@ priv fn ClipboardPump.serve(
                 s.available = local
                 s.outgoing = s.unsent.take()
             }
-            if done { s.unsent = .None }
             let incoming: Option<planck.wire.Clip> = if done || s.revision != live { .None } else { s.incoming.take() }
             (done, back, s.peer.is_none(), if s.revision == live { s.allowed } else { planck.clipboard.ClipboardConfig {} }, move incoming)
         }
         if done { return live }
         if back {
-            until = .None
+            away = false
             sync.connected(fp)
-        } else if gone && until.is_none() {
-            until = .Some(now + planck.clipboard.RECONNECT_GRACE_NS)
+        } else if gone && !away {
+            away = true
             sync.disconnected(true, now)
         }
         if incoming is .Some(clip) && allowed.receive {
@@ -192,14 +189,13 @@ priv fn ClipboardPump.serve(
             let next = sync.take_outgoing(fp, allowed.send)
             if copied || next.is_some() {
                 std.sync.Shared.with_mutex(p.state) { mut s =>
-                    // What was cut short before it is out of date now.
-                    if copied { s.unsent = .None }
-                    if next.is_some() {
-                        if s.revision == live {
-                            if s.incoming.is_none() { s.outgoing = move next }
-                        } else if s.peer.is_none() || s.peer == .Some(fp) {
-                            // The connection ended just now, and this waits for the next one.
-                            s.unsent = move next
+                    // Reading it may have taken long. It is nobody's any more if this era is over.
+                    if s.era == era {
+                        // What was cut short before it is out of date now.
+                        if copied { s.unsent = .None }
+                        if next.is_some() {
+                            // If the connection ended just now, this waits for the next one.
+                            if s.revision != live { s.unsent = move next } else if s.incoming.is_none() { s.outgoing = move next }
                         }
                     }
                     if oversize is .Some(size) { s.too_large(size) }
@@ -218,13 +214,13 @@ priv fn ClipboardPump.run(p: ClipboardPump, tools: Result<planck.clipboard.ToolC
 } {
     let last = 0u64
     loop {
-        let (stop, rev, peer, cfg) = std.sync.Shared.with_mutex(p.state) { mut s =>
-            (s.stop, s.revision, s.peer, s.requested)
+        let (stop, rev, era, peer, cfg) = std.sync.Shared.with_mutex(p.state) { mut s =>
+            (s.stop, s.revision, s.era, s.peer, s.requested)
         }
         if stop { break }
         if rev != last && peer is .Some(fp) && cfg.any() {
             // A connection that came just too late for it is served next.
-            last = p.serve(tools, rev, fp, cfg)
+            last = p.serve(tools, rev, era, fp, cfg)
         } else {
             std.sys.Clock.sleep(std.time.millis(30))
         }
