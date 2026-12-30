@@ -15,6 +15,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: Windows hosts stream PyroWave from any Direct3D 11 GPU.
 - Blood port: Windows hosts and viewers no longer handle most pictures up to 14 ms late, and a host's stats line no longer holds up a picture every two seconds.
 - Blood port: Windows hosts stream every change of the display, as the Go build does, and no longer slow the desktop down by copying each picture.
+- Blood port: the stream follows when a Windows host's desktop goes into HDR or out of it.
 - Blood port: Enter works in Quick Connect, when renaming a host and in the PIN field, and every settings page opens at its top.
 - Blood port: a computer can stop answering LAN discovery while it hosts (Settings, Network), metrics can start compact or full, and shortcuts on a Mac show as ⌃⌥O.
 - Blood port: the Audio page says where a client's microphone plays on this computer, and the General page where the input trace is written.
@@ -38,6 +39,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: on Windows, a mouse that reports places instead of motion turns a game's camera too, as in a virtual machine, over a remote desktop or on some pen tablets, and by as many pixels as it moved.
 - Blood port: `planck-client -calibrate` prints the same report as the Go build: the receive queue, a table of every candidate, the display settings it tried and the routes a reset covered. `-json` prints one value a line.
 - Blood port: the mouse and keyboard no longer stall while a host switches to another display, changes the size of a virtual one or makes it.
+- Blood port: any display of the host can be picked while streaming, also one that needs another codec, sits on another GPU or has no HDR. A virtual display follows the viewer's window to a screen with another refresh rate or scale.
 - Blood port: Settings lists the encoder GPUs with what each measured, tells displays apart by number, size and refresh rate, can follow the primary display again, and puts the device that paired last first.
 - Blood port: a host's own video settings say what Auto follows and which values are its own, and Settings names the codec that streams now and every route Auto-tune has tuned.
 - Blood port: the pairing panel takes the code in its six cells, says by which route it reaches the host and what a different fingerprint means, and a host shows its whole fingerprint to compare.
