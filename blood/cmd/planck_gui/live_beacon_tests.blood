@@ -78,14 +78,97 @@ test "hosts are probed again every 10 s on the port the viewer was given" {
 }
 
 test "this app's host is announced only on the discovery port it was set to" {
-    provide { std.sys.Host } {
-        let b = LiveBackend { discovery_port: 45000u16 }
-        b.host.name = "Desk"
-        for case in [(true, 45000u16, true), (true, 0u16, false), (true, 41000u16, false), (false, 45000u16, false)] {
-            b.hosting = planck.ui_app.HostingState {
-                running: case.0, bound_ports: planck.ui_app.HostPorts { control: 41001u16, media: 41002u16, discovery: case.1 },
-            }
-            assert b.own_beacon().is_some() == case.2
+    let b = LiveBackend {
+        discovery_port: 45000u16, announced: .Some(planck.discovery.Beacon { host_id: "me", control_port: 41001u16 }),
+    }
+    for case in [(true, 45000u16, true), (true, 0u16, false), (true, 41000u16, false), (false, 45000u16, false)] {
+        b.hosting = planck.ui_app.HostingState {
+            running: case.0, bound_ports: planck.ui_app.HostPorts { control: 41001u16, media: 41002u16, discovery: case.1 },
         }
+        assert b.own_beacon().is_some() == case.2
+    }
+    // Started anew on another port, the last beacon no longer holds.
+    b.hosting = planck.ui_app.HostingState {
+        running: true, bound_ports: planck.ui_app.HostPorts { control: 41005u16, media: 0u16, discovery: 45000u16 },
+    }
+    assert b.own_beacon().is_none()
+}
+
+test "two hosts behind one address and port are both listed, and each leaves by itself" {
+    provide { std.sys.MemFs } {
+        let b = LiveBackend { now_ns: 100u64 * SEC }
+        let s = planck.ui_app.AppState {}
+        let one = beacon_from("attic", "192.168.1.20:41000", 0u64)
+        let two = beacon_from("cellar", "192.168.1.20:41000", 0u64)
+        two.beacon.control_port = 41101u16
+        two.beacon.cert_fingerprint = "ff"
+        assert b.hear(mut s, one) && b.hear(mut s, two) && s.hosts.len() == 2u64
+        assert !b.hear(mut s, one) && !b.hear(mut s, two)
+        // A scan that heard only one of them keeps the other for its 15 s.
+        b.now_ns += 10u64 * SEC
+        b.discovery.running = .Some(b.discovery.revision)
+        b.finish_discovery(mut s, DiscoveryResult { revision: b.discovery.revision, replies: [two.clone()] })
+        assert s.hosts.len() == 2u64
+        b.now_ns += 5u64 * SEC
+        assert b.expire_hosts(mut s) && s.hosts.len() == 1u64 && s.hosts[0].id == "cellar"
+        b.now_ns += 10u64 * SEC
+        assert b.expire_hosts(mut s) && s.hosts.is_empty()
+    }
+}
+
+test "native: a first start announces the ID the host saved, not the one made up before" {
+    provide {
+        planck.input.XTestFFI, planck.input.PortalFFI, planck.win.Native, planck.capture_win.Native, planck.encode_amf.Native,
+        planck.encode_vpl.Native, planck.vdd.Native, planck.audio.Native, std.sys.Host, std.tasks.PoolTasks,
+        planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.darwin_io.Native,
+        planck.discovery.DiscSys, planck.encode_vt.Native, planck.encode_vaapi.Native, planck.encode_nvenc.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+        planck.power.PowerFFI, planck.power.PowerSys.Live, planck.session.FileStorageNative, planck.session.PeerWhois.Nobody,
+        planck.clipboard.OwnerNative, planck.clipboard.LiveCmdRunner, planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live,
+        planck.decode_d3d11.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native,
+        planck.tailscale.LocalApiNative,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("planck-first-start-")?
+        defer { let _ = try dir.close() }
+        let app = LiveApp.from_backend(LiveBackend.open(dir.path())?)
+        let fd = planck.discovery.open_udp(std.sys.SocketAddr.localhost(0u16), planck.discovery.UdpOptions {})?
+        let udp = std.sys.Net.local_port(fd) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+        std.sys.Net.close_quiet(move fd)
+        app.backend.discovery_port = udp
+        let config = host_options(app.backend)
+        config.listen_addr = std.sys.SocketAddr.localhost(0u16)
+        config.media_port = 0u16
+        config.name = "studio"
+        config.synth = true
+        config.clipboard = planck.clipboard.ClipboardConfig {}
+        let jobs = std.sync.Channel.unbounded<HostJob>()
+        defer jobs.release()
+        let events = std.sync.Channel.unbounded<WorkerEvent>()
+        defer events.release()
+        let rev = app.backend.host_revision
+        let running = std.sync.Atomic.new(rev)
+        let kicks = std.sync.Atomic.new(0u64)
+        let _ = jobs.try_send(HostJob { revision: rev, cfg: move config, discovery_port: udp, lock_on_disconnect: false })
+        jobs.close()
+        let env = std.sys.Env.snapshot()
+        scope {
+            let server = fork {
+                provide { std.sys.Env.Fixed(env.clone()) } {
+                    let slots = planck.session.HostGamepadSlots.new()
+                    defer slots.close()
+                    host_worker(jobs, running, kicks, events, slots)
+                }
+            }
+            for _ in 0u64..4u64 {
+                if app.backend.own_beacon().is_some() { break }
+                if events.recv_timeout(10_000_000_000u64) is .Ok(event) { let _ = apply_event(mut app, move event) }
+            }
+            running.store(std.u64.MAX, .Release)
+            let _ = server.join_ok()
+        }
+        let saved = planck.config.load_host_config(dir.path())?
+        assert !saved.host_id.is_empty() && saved.host_id != app.backend.host.host_id
+        assert app.backend.own_beacon() is .Some(b) && b.host_id == saved.host_id && b.name == "studio"
+        assert app.backend.is_self(saved.host_id, "")
     }
 }
