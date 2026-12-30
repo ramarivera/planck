@@ -84,6 +84,29 @@ static int pump(void) {
     return seen;
 }
 
+// The jump of a warp comes with the next event at its target. The mouse's own motion stays.
+static void test_warped_motion(void) {
+    CGPoint to = {500, 300}, away = {120, 80};
+    unwarp.by = CGPointMake(400, -50);
+    unwarp.to = to;
+    unwarp.at = 10;
+    unwarp.queued = YES;
+    motion_x = motion_y = 0;
+    take_motion(3, 4, YES, to, 9.99);
+    CHECK(motion_x == 3 && motion_y == 4 && unwarp.queued);
+    take_motion(1, 1, YES, away, 10.004);
+    CHECK(motion_x == 4 && motion_y == 5 && unwarp.queued);
+    take_motion(402, -49, YES, to, 10.008);
+    CHECK(motion_x == 6 && motion_y == 6 && !unwarp.queued);
+    take_motion(5, 0, YES, to, 10.01);
+    CHECK(motion_x == 11 && motion_y == 6);
+    unwarp.queued = YES;
+    take_motion(1, 0, YES, to, 10.2);
+    CHECK(motion_x == 12 && !unwarp.queued);
+    motion_x = motion_y = 0;
+    puts("macOS warped motion passed: queued before, elsewhere, carried, late");
+}
+
 static void test_recording(void) {
     Quitter *quitter = [Quitter new];
     NSMenu *bar = [NSMenu new], *menu = [NSMenu new];
@@ -179,6 +202,7 @@ int main(void) {
         mouse(NSEventTypeRightMouseDown, 1, 10, 20);
         CHECK(!next());
         double dx, dy;
+        CHECK(planck_gui_pointer_place(9, 200, 100, 1, 1) == 0);
         CHECK(planck_gui_pointer(9, 1, &dx, &dy) == 0 && planck_gui_cursor(9, 1, 1, 0, 0, 0, 0, NULL, 0) == 0);
         in_front = nil;
         CHECK(planck_gui_keys_enable(9, 1) == 1);
@@ -188,6 +212,7 @@ int main(void) {
         CHECK(!next());
         CHECK((planck_gui_buttons_down(9) & ~0x3e) == 0);
         test_recording();
+        test_warped_motion();
         puts("macOS buttons passed: pairs, drags, scale, other windows, real event, off");
     }
     return 0;
