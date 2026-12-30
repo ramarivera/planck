@@ -8,22 +8,19 @@
 #include <stdint.h>
 #include <string.h>
 
+extern void *ui_win_hwnd_for_host(uint64_t host);
+
 static HWND owner;
 static double x, y;
 
-// host_handle is opaque. Use the same focused Blood window as the key hook.
-static HWND cursor_window(void) {
-    HWND hwnd = GetFocus();
-    WCHAR name[64];
-    if (!hwnd || GetAncestor(hwnd, GA_ROOT) != GetForegroundWindow() ||
-        !GetClassNameW(hwnd, name, 64) || lstrcmpW(name, L"BloodUiWindowClass") != 0)
-        return NULL;
-    return hwnd;
+// The window while the user is in it. The launcher or the stream's can have the keyboard.
+static HWND front_window(uint64_t host) {
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
+    return hwnd && hwnd == GetFocus() && GetAncestor(hwnd, GA_ROOT) == GetForegroundWindow() ? hwnd : NULL;
 }
 
 uint32_t planck_gui_cursor_dpi(uint64_t host) {
-    (void)host;
-    HWND hwnd = cursor_window();
+    HWND hwnd = front_window(host);
     UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 0;
     return dpi ? dpi : 96;
 }
@@ -117,7 +114,6 @@ static LRESULT CALLBACK cursor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
 int32_t planck_gui_cursor(uint64_t host, int32_t mode, uint64_t revision,
                           uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y,
                           const uint8_t *bgra, uint64_t count) {
-    (void)host;
     if (!mode) {
         release_cursor();
         return 1;
@@ -135,7 +131,7 @@ int32_t planck_gui_cursor(uint64_t host, int32_t mode, uint64_t revision,
         return 1;
     }
 
-    HWND hwnd = cursor_owner ? cursor_owner : cursor_window();
+    HWND hwnd = cursor_owner ? cursor_owner : front_window(host);
     if (!hwnd || !in_client(hwnd)) goto fail;
     HCURSOR next = NULL;
     if (mode == 2) {
@@ -196,9 +192,8 @@ static LRESULT CALLBACK pointer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
 }
 
 int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy) {
-    (void)host;
-    HWND hwnd = GetFocus();
-    if (!enable || !hwnd || GetAncestor(hwnd, GA_ROOT) != GetForegroundWindow()) {
+    HWND hwnd = enable ? front_window(host) : NULL;
+    if (!hwnd) {
         release_mouse();
         return 0;
     }
@@ -235,7 +230,6 @@ static uint64_t edge_time_ns(void) {
     return t / f * 1000000000ULL + t % f * 1000000000ULL / f;
 }
 
-extern void *ui_win_hwnd_for_host(uint64_t host);
 extern float blood_ui_ui_scale(uint64_t host);
 
 static HWND key_owner;
