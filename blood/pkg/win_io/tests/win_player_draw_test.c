@@ -33,8 +33,8 @@ static void exact(double k, double y, double u, double v, double rgb[3]) {
 typedef struct picture { int y, u[2], v[2]; char edge; } picture;
 static int side(const picture *p, int x, int y) { return p->edge == 'x' ? x >= W / 4 : p->edge == 'y' ? y >= SHOWN / 4 : 0; }
 
-/* Through a staging texture, as a program fills one. UpdateSubresource on an array of decoder
- * textures corrupts memory in the Radeon driver. */
+/* Through a staging texture. UpdateSubresource on an array of decoder textures writes wrong pictures and
+ * breaks the heap in AMD's driver 32.0.32031.5009. The player never fills a texture itself. */
 static void fill(ID3D11Texture2D *t, UINT slice, BOOL ten, const picture *p) {
     D3D11_TEXTURE2D_DESC d;
     ID3D11Texture2D_GetDesc(t, &d);

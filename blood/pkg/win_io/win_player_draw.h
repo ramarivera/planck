@@ -5,9 +5,10 @@
 #include "win_player_blit.h"
 #include <d3dcompiler.h>
 
-/* Draws a picture with a shader, as Go does. The views of a decoder's pictures are kept, so nothing
- * is made per picture. The video processor makes two views for each, and takes 0.1 ms longer at the
- * median and 0.2 ms at the 95th percentile (Radeon 780M). It still shows what the shader can't. */
+/* Draws a picture with a shader, as Go does: BT.709, limited range, each chroma sample in the middle of
+ * its four pixels, where AMF puts it. A driver's video processor moves the chroma by up to a row,
+ * differently from GPU to GPU, and needs two new views for each picture. The shader keeps its views. The
+ * video processor still shows what the shader can't. */
 static const char player_hlsl[] =
     "struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "cbuffer Crop : register(b0) { float2 visible; };\n"
