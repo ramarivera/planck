@@ -143,6 +143,11 @@ static void test_hdr10(void) {
         double l = (502 - 64) / 876.0, cb = (400 - 512) / 896.0, cr = (600 - 512) / 896.0;
         CHECK(is10(t, 40, 40, (int)lround((l + 1.4746 * cr) * 1023), (int)lround((l - 0.16455 * cb - 0.57135 * cr) * 1023), (int)lround((l + 1.8814 * cb) * 1023)));
         CHECK(is10(t, 8, 8, 594, 594, 594));
+        // Out of HDR10 and back: the shapes change their colours with the layer.
+        CHECK(planck_darwin_present_set_hdr10(ctx, 0, 0, 0, 0, 0, why, sizeof(why)) == PLANCK_DARWIN_OK);
+        CHECK(show(s, 2) == PLANCK_DARWIN_OK && is10(land(2), 8, 8, 1023, 1023, 1023));
+        CHECK(planck_darwin_present_set_hdr10(ctx, 1, 0, 0, 0, 0, why, sizeof(why)) == PLANCK_DARWIN_OK);
+        CHECK(show(s, 3) == PLANCK_DARWIN_OK && is10(land(3), 8, 8, 594, 594, 594));
         CFRelease(s);
         c = nil;
         [layer.made removeAllObjects];

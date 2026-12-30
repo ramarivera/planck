@@ -125,6 +125,8 @@ typedef struct {
 @property (nonatomic, strong) id<MTLRenderPipelineState> rgbaPipe;
 @property (nonatomic, strong) id<MTLRenderPipelineState> ycbcrPipe;
 @property (nonatomic, strong) id<MTLRenderPipelineState> overlayPipe;
+// Draws the same shapes among HDR10's colours. Only 10-bit drawables have it.
+@property (nonatomic, strong) id<MTLRenderPipelineState> overlayPqPipe;
 @property (nonatomic, strong) id<MTLTexture> atlasTex;
 @property (nonatomic, strong) id<MTLBuffer> overlayBuf;
 @property (nonatomic, assign) NSUInteger overlayCount;
@@ -256,9 +258,10 @@ void *planck_darwin_present_open(
         MTLPixelFormat fmt = drawable_10bit ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm;
         id<MTLRenderPipelineState> rgbaPipe = build_present_pipe(dev, lib, @"planck_quad_vs", @"planck_rgba_fs", fmt, NO, &err);
         id<MTLRenderPipelineState> ycbcrPipe = build_present_pipe(dev, lib, @"planck_quad_vs", @"planck_ycbcr_fs", fmt, NO, &err);
-        NSString *overlayFs = hdr10 ? @"planck_overlay_pq_fs" : @"planck_overlay_fs";
-        id<MTLRenderPipelineState> overlayPipe = build_present_pipe(dev, lib, @"planck_overlay_vs", overlayFs, fmt, YES, &err);
-        if (!rgbaPipe || !ycbcrPipe || !overlayPipe) {
+        id<MTLRenderPipelineState> overlayPipe = build_present_pipe(dev, lib, @"planck_overlay_vs", @"planck_overlay_fs", fmt, YES, &err);
+        id<MTLRenderPipelineState> overlayPqPipe = drawable_10bit
+            ? build_present_pipe(dev, lib, @"planck_overlay_vs", @"planck_overlay_pq_fs", fmt, YES, &err) : nil;
+        if (!rgbaPipe || !ycbcrPipe || !overlayPipe || (drawable_10bit && !overlayPqPipe)) {
             if (err_code_out) *err_code_out = PLANCK_DARWIN_ERR_BACKEND;
             set_err(err_ptr, err_len, err ? err.localizedDescription.UTF8String : "present pipeline build failed");
             return NULL;
@@ -316,6 +319,7 @@ void *planck_darwin_present_open(
         ctx.rgbaPipe = rgbaPipe;
         ctx.ycbcrPipe = ycbcrPipe;
         ctx.overlayPipe = overlayPipe;
+        ctx.overlayPqPipe = overlayPqPipe;
         ctx.drawable10Bit = drawable_10bit != 0;
         ctx.hdr10 = hdr10 != 0;
         ctx.direct = NO;
@@ -525,7 +529,7 @@ static int32_t present_textures(
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     if (ctx.overlayBuf && ctx.overlayCount > 0) {
         float viewport[2] = { (float)dw, (float)dh };
-        [enc setRenderPipelineState:ctx.overlayPipe];
+        [enc setRenderPipelineState:ctx.hdr10 ? ctx.overlayPqPipe : ctx.overlayPipe];
         [enc setVertexBuffer:ctx.overlayBuf offset:0 atIndex:0];
         [enc setVertexBytes:viewport length:sizeof(viewport) atIndex:1];
         if (ctx.atlasTex) [enc setFragmentTexture:ctx.atlasTex atIndex:0];
