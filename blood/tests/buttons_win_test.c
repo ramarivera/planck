@@ -73,11 +73,27 @@ static LRESULT toolkit(UINT msg) {
 #define SetCursor(c) ((HCURSOR)NULL)
 #define GetClientRect(h, r) (*(r) = (RECT){0, 0, 1200, 800}, TRUE)
 #define ClientToScreen(h, p) ((p)->x += client_x, (p)->y += client_y, TRUE)
+static UINT raw_input(RAWINPUT *to);
+#define GetRawInputData(h, c, d, n, s) ((void)(n), raw_input(d))
 #define RegisterRawInputDevices(d, n, s) (raw_on = !((d)->dwFlags & RIDEV_REMOVE), TRUE)
 #include "../cmd/planck_gui/pointer_win.c"
 
 static LRESULT post(UINT msg, WPARAM wp, int px, int py) {
     return key_proc(viewer, msg, wp, MAKELPARAM(px, py), 2, 0);
+}
+
+static RAWINPUT report;
+static UINT raw_input(RAWINPUT *to) { *to = report; return sizeof(report); }
+
+// One report of the mouse, and the motion that comes of it.
+static int moved(USHORT flags, LONG rx, LONG ry, double want_x, double want_y) {
+    double dx = 0, dy = 0;
+    report.header.dwType = RIM_TYPEMOUSE;
+    report.data.mouse.usFlags = flags;
+    report.data.mouse.lLastX = rx;
+    report.data.mouse.lLastY = ry;
+    pointer_proc(viewer, WM_INPUT, RIM_INPUT, 0, 1, 0);
+    return planck_gui_pointer(9, 1, &dx, &dy) == 1 && dx == want_x && dy == want_y;
 }
 
 static int32_t at_x, at_y;
@@ -110,6 +126,19 @@ int main(void) {
     CHECK(planck_gui_pointer_place(9, 600, 400, 601, 0) == 0);
     CHECK(planck_gui_pointer(9, 0, &dx, &dy) == 0 && !clipped && !raw_on && subclasses == 0 && mouse.x == 1299);
     CHECK(planck_gui_pointer_place(9, 600, 400, 0, 0) == 1 && mouse.x == 100 && mouse.y == 50 && !clipped);
+    // A mouse that reports places turns a camera by what lies between them, anew at each hold.
+    CHECK(planck_gui_pointer(9, 1, &dx, &dy) == 1 && dx == 0 && dy == 0);
+    CHECK(moved(MOUSE_MOVE_RELATIVE, 3, -4, 3, -4));
+    CHECK(moved(MOUSE_MOVE_ABSOLUTE, 30000, 20000, 0, 0) && moved(MOUSE_MOVE_ABSOLUTE, 30005, 19998, 5, -2));
+    // A remote desktop's places are of the whole desktop. A click repeats the last one.
+    CHECK(moved(MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP, 30005, 19998, 0, 0));
+    // A report without motion, as of a button, forgets nothing. Another mouse's motion does.
+    CHECK(moved(MOUSE_MOVE_RELATIVE, 0, 0, 0, 0) && moved(MOUSE_MOVE_ABSOLUTE, 30000, 20000, -5, 2));
+    CHECK(moved(MOUSE_MOVE_RELATIVE, 7, 0, 7, 0) && moved(MOUSE_MOVE_ABSOLUTE, 100, 100, 0, 0));
+    CHECK(planck_gui_pointer(9, 0, &dx, &dy) == 0 && planck_gui_pointer(9, 1, &dx, &dy) == 1);
+    CHECK(moved(MOUSE_MOVE_ABSOLUTE, 60000, 60000, 0, 0) && moved(MOUSE_MOVE_ABSOLUTE, 60001, 60000, 1, 0));
+    CHECK(planck_gui_pointer(9, 0, &dx, &dy) == 0 && subclasses == 0);
+    mouse = (POINT){100, 50};
     CHECK(planck_gui_keys_enable(9, 1) == 1 && subclasses == 1);
     CHECK(planck_gui_keys_enable(9, 1) == 1 && subclasses == 1);
     for (int i = 0; i < 4; i++) {
