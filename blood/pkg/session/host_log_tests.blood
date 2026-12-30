@@ -1,0 +1,135 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+test "a port that another program has is named" {
+    provide { std.sys.Host, planck.quic_mtls.Native, planck.transport_core.Native, planck.discovery.DiscSys } {
+        let cfg = planck.transport.ServerConfig { identity: planck.quic_mtls.Identity.generate("first")? }
+        let first = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), cfg)?
+        defer first.close()
+        let port = first.local_addr().port()
+        match move (try planck.transport.listen(first.local_addr(), cfg)) {
+            .Ok(second) => { second.close(); assert false }
+            .Err(e) => assert err_from_transport(e) == err(.Io, "Another app is using UDP port $port.")
+        }
+        // Discovery shares its port with viewers here, but not with a program that keeps it alone.
+        if !std.os.windows() {
+            match move (try HostDiscovery.open(first.local_addr().ip(), port)) {
+                .Ok(d) => { d.close(); assert false }
+                .Err(e) => assert e == err(.Io, "Another app is using UDP port $port.")
+            }
+        }
+    }
+    assert port_taken_msg(41001u16, true) == "Windows will not let Planck use UDP port 41001: another app holds it, or Windows reserved it."
+}
+
+test "the log says who left and why, and what the clipboard kept back" {
+    assert left_note("Laptop", .Ok(HostStats {})) == "Laptop left"
+    assert left_note("Laptop", .Ok(HostStats { last_error: "Idle disconnect timeout" })) == "Laptop left: Idle disconnect timeout"
+    assert left_note("Laptop", .Err(err(.Encode, "driver reset"))) == "Laptop left: driver reset"
+
+    // A name or a reason that a client sent can't start a line of its own.
+    assert one_line(" Laptop\n12:00 planck-host:\tpairing \u{1b}[2KPIN\u{202e} ", 80u64) == "Laptop 12:00 planck-host: pairing [2KPIN"
+    assert one_line(std.text.repeat("ü", 100u64), 80u64) == std.text.repeat("ü", 80u64) && one_line("\r\n", 80u64).is_empty()
+    assert left_note("Laptop", .Ok(HostStats { last_error: "bye\nLaptop connected" })) == "Laptop left: bye Laptop connected"
+
+    let clip = ClipboardPump.new(planck.clipboard.ClipboardConfig { send: true, receive: true })
+    defer clip.close()
+    assert clip.take_note() is .None
+    std.sync.Shared.with_mutex(clip.state) { mut s => s.too_large(40u64 * 1024u64 * 1024u64 + 5u64) }
+    assert clip.stats().skipped == 1u64
+    // Told once, by its size alone.
+    assert clip.take_note() == .Some("clipboard item of 40 MiB not shared (the limit is 16 MiB)")
+    assert clip.take_note() is .None
+}
+
+/// A control socket that stops receiving, for as many looks as `dead` says.
+priv layer DyingNet(dead: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_from(fd: std.os.Fd, mut out: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let left = dead.with { n => n.load(.Acquire) }
+        if left > 0u64 {
+            dead.with { n => n.store(left - 1u64, .Release) }
+            fail std.sys.IoError { kind: .Other { code: 9i32 }, path: "" }
+        }
+        std.sys.Net.recv_from(fd, mut out, max)?
+    }
+    ..
+}
+
+test "a control port whose socket died is opened again, with its keys and its clients" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native } {
+        let dead = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move dead)
+        let id = planck.quic_mtls.Identity.generate("host")?
+        let fp = id.fingerprint()
+        let viewer = planck.quic_mtls.Identity.generate("viewer")?
+        provide { DyingNet(dead) } {
+            let server = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig {
+                identity: id, trusted_fingerprints: [viewer.fingerprint()], lan_path: false,
+            })?
+            defer server.close()
+            let addr = server.local_addr()
+            dead.with { n => n.store(1u64, .Release) }
+            let gone = match move (try server.accept(200u64)) { .Ok(s) => { s.close(.Normal, ""); false }, .Err(e) => e is .Quic(.IoError { .. }) }
+            assert gone
+            server.reopen()?
+            assert server.local_addr() == addr
+            let met = scope {
+                let dialing = fork {
+                    match move (try planck.transport.dial(addr, planck.transport.ClientConfig {
+                        identity: viewer.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(fp), lan_path: false,
+                    })) { .Ok(s) => { s.close(.Normal, ""); true }, .Err(_) => false }
+                }
+                let served = match move (try server.accept(5_000u64)) { .Ok(s) => { s.close(.Normal, ""); true }, .Err(_) => false }
+                let reached = dialing.join_ok()
+                served && reached
+            }
+            assert met
+        }
+    }
+}
+
+test "a control port that dies beside a stream is opened again while the stream runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.linkinfo.RouteSys, planck.darwin_io.Native, planck.win_io.Native, SessionObserver.None } {
+        let dead = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move dead)
+        let id = planck.quic_mtls.Identity.generate("host")?
+        let fp = id.fingerprint()
+        let viewer = planck.quic_mtls.Identity.generate("viewer")?
+        let trust = std.sync.Shared.new_mutex(HostTrust {
+            identity: "host", allow_all: true, fixed_pin: false, pin: "", pairing: PairingStore.in_memory(),
+        })
+        defer std.sync.Shared.release_mutex(move trust)
+        // It would take the running stream over, which has let go already.
+        let turn = std.sync.Shared.new_mutex(StreamTurn { idle: true })
+        defer std.sync.Shared.release_mutex(move turn)
+        let next = std.sync.Channel.new<HostArrival>(1u64)
+        defer next.close_drain { move a => a.close("") }
+        let hooks = HostServerHooks {
+            host_caps: planck.defaults.HostCapabilities {}, forced_codec: .Hevc, forced_chroma: .Nv12, forced_width: 0u32,
+            forced_height: 0u32, forced_fps: 0u32, forced_bitrate_kbps: 0u32, forced_slices: 1u32,
+        }
+        provide { DyingNet(dead) } {
+            let listening = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig {
+                identity: id, trusted_fingerprints: [viewer.fingerprint()], lan_path: false,
+            })?
+            let addr = listening.local_addr()
+            let server = std.sync.Shared.new_mutex(move listening)
+            defer std.sync.Shared.release_mutex_with(move server) { move s => s.close() }
+            dead.with { n => n.store(1u64, .Release) }
+            let reached = scope {
+                let beside = fork { accept_beside(server, addr, trust, turn, hooks.duplicate(), next) }
+                let dialing = fork {
+                    match move (try planck.transport.dial(addr, planck.transport.ClientConfig {
+                        identity: viewer.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(fp), lan_path: false,
+                    })) { .Ok(s) => { s.close(.Normal, ""); true }, .Err(_) => false }
+                }
+                let reached = dialing.join_ok()
+                std.sync.Shared.with_mutex(turn) { mut t => t.gone = true }
+                beside.join_ok()
+                reached
+            }
+            assert reached && next.len() == 1u64 && dead.with { n => n.load(.Acquire) } == 0u64
+        }
+    }
+}
