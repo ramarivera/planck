@@ -7,6 +7,7 @@ priv const REDIAL_SETTLE_NS: u64 = 300_000_000u64
 /// Native services live on this side of the pure UiBackend interface.
 pub struct LiveBackend {
     pub config_dir: str = "",
+    pub run: RunFlags = RunFlags {},
     pub client: planck.config.ClientConfig = planck.config.ClientConfig {},
     pub host: planck.config.HostConfig = planck.config.HostConfig {},
     /// gamepad.json as this backend last read or wrote it.
@@ -74,6 +75,7 @@ pub struct LiveBackend {
     attention_pending: bool = false,
     pad_settings_changed: bool = false,
     host_pads_changed: bool = false,
+    host_trace_stops: bool = false,
     pad_test: Option<str> = .None,
     next_pad_preview_ns: u64 = 0u64,
     mic_pending: Option<bool> = .None,
@@ -81,6 +83,8 @@ pub struct LiveBackend {
     /// The sample behind the HUD, kept for Copy diagnostics.
     stream_stats: Option<planck.session.ClientStats> = .None,
     pub host_revision: u64 = 0u64,
+    /// A new pairing PIN for the host that runs.
+    new_pin: Option<str> = .None,
     pub kick_revision: u64 = 0u64,
     pub worker_attached: bool = false,
     /// When the client streaming from this computer came, 0 until the window notes it.
@@ -162,10 +166,16 @@ fn LiveBackend.save_host(mut b: LiveBackend, s: planck.ui_app.HostSettings, rota
     std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, planck.discovery.DiscSys,
 } {
     let prev = host_settings(b.host)
+    let name = s.name.trim()
+    if name != prev.name && host_name_problem(name) is .Some(message) {
+        b.error = message.clone()
+        return .Some(b.error.clone())
+    }
     let h = planck.config.load_host_config_or(b.config_dir, b.host) catch {
         e => { b.error = e.format_message(); return .Some(b.error.clone()) }
     }
     patch_host_settings(mut h, prev, s)
+    if s.name != prev.name { h.name = name.clone() }
     if prev.ports != s.ports {
         // A different process may have acquired a port or changed host.json since Test.
         let ports = host_settings(h).ports
@@ -184,10 +194,23 @@ fn LiveBackend.save_host(mut b: LiveBackend, s: planck.ui_app.HostSettings, rota
         return .Some(b.error.clone())
     }
     b.host = move h
+    let hosting = b.hosting.running || b.hosting.starting
+    // The running host takes the rest from the window's exchange and keeps its client.
+    if hosting && !restarts_hosting(prev, s) {
+        b.rename_announced()
+        return .None
+    }
     b.hosting.fixed_pin = !b.host.fixed_pin.is_empty()
     b.hosting.pin = b.configured_pin()
-    if b.hosting.running || b.hosting.starting { b.restart_host() }
+    if hosting { b.restart_host() }
     .None
+}
+
+/// The viewer answers discovery for this app's own host, so it needs the new name too.
+fn LiveBackend.rename_announced(mut b: LiveBackend) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(mine) = b.announced.clone() else { return }
+    mine.name = live_host_settings(b.host).name
+    b.announced = .Some(move mine)
 }
 
 fn LiveBackend.configured_pin(b: LiveBackend) -> str {
@@ -404,9 +427,9 @@ fn LiveBackend.dispatch(mut b: LiveBackend, mut s: planck.ui_app.AppState) needs
         .SaveClient(settings) => {
             let prev = b.settings()
             let streaming = b.streaming_host()
-            let before = b.client.overrides_for(streaming).normalize()
-            let err = b.save_settings(prev, settings)
-            let after = b.client.overrides_for(streaming).normalize()
+            let before = b.overrides_for(streaming).normalize()
+            let _ = b.save_settings(prev, settings)
+            let after = b.overrides_for(streaming).normalize()
             if after.display != before.display || after.virtual_display != before.virtual_display {
                 b.display_picked = false
             }
@@ -414,10 +437,9 @@ fn LiveBackend.dispatch(mut b: LiveBackend, mut s: planck.ui_app.AppState) needs
             if !streaming.is_empty() && after != before {
                 b.redial_ns = planck.transport_core.mono_ns() + REDIAL_SETTLE_NS
             }
-            if err.is_some() && prev.device_name != settings.device_name { s.device_name_draft = .None }
             s.client_settings = b.settings()
             if prev.lan_discovery != s.client_settings.lan_discovery { b.discovery.request() }
-            s.input_trace.enabled = b.client.input_trace
+            s.input_trace.enabled = b.traces_input()
         }
         .SaveHost(settings) => {
             let saving_ports = settings.ports != host_settings(b.host).ports
@@ -463,8 +485,11 @@ fn LiveBackend.dispatch(mut b: LiveBackend, mut s: planck.ui_app.AppState) needs
         .Rotate => {
             match try planck.session.generate_pin() {
                 .Ok(pin) => {
-                    let settings = host_settings(b.host)
-                    let _ = b.save_host(settings, .Some(pin), mut s.port_status)
+                    let hosting = b.hosting.running || b.hosting.starting
+                    // A fixed PIN stays one, so the next start needs it too.
+                    let saved = (hosting && b.host.fixed_pin.is_empty())
+                        || b.save_host(host_settings(b.host), .Some(pin.clone()), mut s.port_status).is_none()
+                    if hosting && saved { b.new_pin = .Some(pin) }
                     s.host_settings = host_settings(b.host)
                 }
                 .Err(e) => b.error = e.detail
@@ -507,7 +532,7 @@ fn LiveBackend.dispatch(mut b: LiveBackend, mut s: planck.ui_app.AppState) needs
     if !b.error.is_empty() {
         s.toast = planck.ui_app.ToastState { visible: true, is_error: true, message: b.error.clone() }
         s.client_settings = b.settings()
-        s.input_trace.enabled = b.client.input_trace
+        s.input_trace.enabled = b.traces_input()
         s.host_settings = host_settings(b.host)
         b.error = ""
     }

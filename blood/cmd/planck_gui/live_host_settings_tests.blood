@@ -1,0 +1,267 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv fn edit_restarts(edit: (mut planck.ui_app.HostSettings) -> ()) -> bool {
+    let was = planck.ui_app.HostSettings {}
+    let s = was.clone()
+    edit(mut s)
+    s != was && restarts_hosting(was, s)
+}
+
+test "pure: only the settings Go restarts hosting for restart it" {
+    assert !edit_restarts() { mut s => s.name = "Attic" }
+    assert !edit_restarts() { mut s => s.adapter = "Radeon" }
+    assert !edit_restarts() { mut s => s.file_transfer = !s.file_transfer }
+    assert !edit_restarts() { mut s => s.clipboard = "off" }
+    assert !edit_restarts() { mut s => s.stay_awake = !s.stay_awake }
+    assert !edit_restarts() { mut s => s.lock_on_disconnect = !s.lock_on_disconnect }
+    assert !edit_restarts() { mut s => s.mute_speakers = !s.mute_speakers }
+    assert !edit_restarts() { mut s => s.privacy_mode = !s.privacy_mode }
+    assert !edit_restarts() { mut s => s.idle_timeout_minutes = 15 }
+    // An unset knob and Auto are the same policy.
+    assert !edit_restarts() { mut s => s.policy = s.policy.normalize() }
+
+    assert edit_restarts() { mut s => s.display = "2" }
+    assert edit_restarts() { mut s => s.vdd_primary = !s.vdd_primary }
+    assert edit_restarts() { mut s => s.policy.fps = "120" }
+    assert edit_restarts() { mut s => s.ports.control = 42001u16 }
+    assert edit_restarts() { mut s => s.ports.media = 42002u16 }
+    assert edit_restarts() { mut s => s.ports.discovery = 42003u16 }
+    assert edit_restarts() { mut s => s.fixed_pin = "123456" }
+    assert edit_restarts() { mut s => s.require_pin_for_lan = !s.require_pin_for_lan }
+    assert edit_restarts() { mut s => s.allow_tailscale_same_user = !s.allow_tailscale_same_user }
+    assert edit_restarts() { mut s => s.allow_input = !s.allow_input }
+    assert edit_restarts() { mut s => s.audio_device = "speakers" }
+    assert edit_restarts() { mut s => s.exclude_apps = ["Discord"] }
+    assert edit_restarts() { mut s => s.virtual_mic = "off" }
+}
+
+/// Counts what holds the computer awake, and never asks the real desktop.
+priv layer CountedPower(held: std.sync.Shared<std.sync.Atomic<u64>>): planck.power.PowerSys {
+    fn screensaver_inhibit(_app: str, _reason: str, mut out_conn: u64, mut out_cookie: u32) -> i32 {
+        out_conn = 1u64
+        out_cookie = 1u32
+        let _ = held.with { n => n.fetch_add(1u64, .AcqRel) }
+        0i32
+    }
+    fn screensaver_uninhibit(_conn: u64, _cookie: u32) -> i32 {
+        let _ = held.with { n => n.fetch_sub(1u64, .AcqRel) }
+        0i32
+    }
+    fn logind_inhibit(_what: str, _who: str, _why: str, _mode: str, mut _conn: u64, mut _fd: i32) -> i32 { -1i32 }
+    fn logind_uninhibit(_conn: u64, _fd: i32) -> i32 { 0i32 }
+    fn logind_lock_session() -> i32 { -1i32 }
+}
+
+/// The job the window would queue, on loopback and with generated pictures.
+priv fn loopback_job(mut app: LiveApp, client: [u8; 32]) -> HostJob needs {
+    std.sys.Fs, std.sys.Env, std.sys.Random,
+} fails { planck.config.ConfigError } {
+    let job = take_host_job(mut app.backend)?
+    job.cfg.listen_addr = std.sys.SocketAddr.localhost(0u16)
+    job.cfg.media_port = 0u16
+    job.cfg.synth = true
+    job.cfg.width = 640u32
+    job.cfg.height = 360u32
+    job.cfg.fps = 60u32
+    job.cfg.inject_input = false
+    job.cfg.no_audio = true
+    job.cfg.trusted_fingerprints = [client]
+    job
+}
+
+/// Saves as the window does, and hands the result to the running host.
+priv fn save_host_edit(
+    mut app: LiveApp, window: planck.session.HostSettingsExchange, edit: (mut planck.ui_app.HostSettings) -> (),
+) needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix, planck.tailscale.LocalApiNative,
+    planck.discovery.DiscSys, planck.encode_vt.Native,
+} {
+    let s = app.ui.host_settings.clone()
+    edit(mut s)
+    app.backend.pending = .SaveHost(move s)
+    app.run_pending()
+    app.backend.tell_host(window)
+}
+
+/// Shows the host's events until `done`, for ten seconds at most.
+priv fn hear_host(mut app: LiveApp, events: std.sync.Channel<WorkerEvent>, done: (LiveApp) -> bool) -> bool needs { std.sys.Fs } {
+    for _ in 0u64..100u64 {
+        if done(app) { return true }
+        if events.recv_timeout(100_000_000u64) is .Ok(event) { let _ = apply_event(mut app, move event) }
+    }
+    done(app)
+}
+
+/// Decodes ten more pictures, or finds the stream over.
+priv fn sees_pictures(mut c: planck.session.Client) -> bool needs {
+    planck.gamepad.EvdevSys, std.sys.Fs, planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    let want = c.stats().frames_decoded + 10u64
+    let end = planck.transport_core.mono_ns() + 3_000_000_000u64
+    while planck.transport_core.mono_ns() < end {
+        if !((try c.pump_once(5u64)) is .Ok(true)) { return false }
+        if c.stats().frames_decoded >= want { return true }
+    }
+    false
+}
+
+priv fn count_is(n: std.sync.Shared<std.sync.Atomic<u64>>, want: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..200u64 {
+        if n.with({ v => v.load(.Acquire) }) == want { return true }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+test "native: a viewer stays connected through live host settings and is let go by one that restarts" {
+    let held = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move held)
+    provide {
+        planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys,
+        planck.win_io.Native, planck.encode_amf.Native, planck.encode_vpl.Native, planck.pyrowave_d3d11.Native, planck.vdd.Native, planck.audio.Native,
+        planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live, std.sys.Host, std.tasks.PoolTasks,
+        planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+        planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native, planck.tailscale.LocalApiNative,
+        planck.discovery.DiscSys, planck.encode_vt.Native, planck.encode_vaapi.Native, planck.encode_nvenc.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native, planck.input.XTestFFI, planck.input.PortalFFI,
+        planck.session.FileStorageNative, planck.session.PeerWhois.Nobody, planck.clipboard.OwnerNative,
+        planck.clipboard.LiveCmdRunner, CountedPower(held),
+    } {
+        if planck.session.probe_linux_encoders("").is_empty() && planck.session.probe_darwin_encoders().is_empty()
+            && planck.session.probe_win_encoders("").is_empty() { return }
+        let dir = std.r#test.TempDir.with_prefix("planck-host-live-")?
+        defer { let _ = try dir.close() }
+        let app = LiveApp.from_backend(LiveBackend.open(dir.path())?)
+        app.backend.worker_attached = true
+        let window = planck.session.HostSettingsExchange.new()
+        defer window.close()
+        window.set(live_host_settings(app.backend.host))
+        let shared = window.worker_state()
+        defer std.sync.Shared.release_mutex(move shared)
+        let fd = planck.discovery.open_udp(std.sys.SocketAddr.localhost(0u16), planck.discovery.UdpOptions {})?
+        let udp = std.sys.Net.local_port(fd) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+        std.sys.Net.close_quiet(move fd)
+        let me = planck.quic_mtls.Identity.generate("viewer")?
+        send_live(mut app, .ToggleHosting)
+        let rev = app.backend.host_revision
+        let jobs = std.sync.Channel.unbounded<HostJob>()
+        defer jobs.release()
+        let events = std.sync.Channel.unbounded<WorkerEvent>()
+        defer events.release()
+        let running = std.sync.Atomic.new(rev)
+        let kicks = std.sync.Atomic.new(0u64)
+        let locks = std.sync.Atomic.new(0u64)
+        let job = loopback_job(mut app, me.fingerprint())?
+        job.discovery_port = udp
+        let _ = jobs.try_send(move job)
+        let env = std.sys.Env.snapshot()
+        scope {
+            let server = fork {
+                provide { std.sys.Env.Fixed(env.clone()) } {
+                    let slots = planck.session.HostGamepadSlots.new()
+                    defer slots.close()
+                    let settings = planck.session.HostSettingsExchange.from_worker(shared)
+                    defer settings.close()
+                    host_worker_with_lock(jobs, running, kicks, true, locks, events, slots, settings)
+                }
+            }
+            errdefer {
+                jobs.close()
+                running.store(std.u64.MAX, .Release)
+                let _ = server.join_ok()
+            }
+            assert hear_host(mut app, events) { a => a.backend.hosting.running && a.backend.announced.is_some() }
+            let pin = app.ui.hosting.pin.clone()
+            let fp = app.ui.hosting.fingerprint.clone()
+            let cfg = planck.session.ClientConfig {
+                name: "viewer", identity: .Some(me.clone()), no_audio: true,
+                overrides: planck.defaults.UserOverrides { codec: "hevc", fps: "60" },
+                host_policy: planck.quic_mtls.HostPolicy.pinned(planck.quic_mtls.parse_fingerprint_hex(fp)?),
+            }
+            let viewer = planck.session.Client.connect(std.sys.SocketAddr.parse(app.ui.hosting.address)?, cfg)?
+            defer viewer.close()
+            assert sees_pictures(mut viewer)
+            assert hear_host(mut app, events) { a => a.backend.hosting.connected_client == "viewer" }
+
+            // Each letter of a new name.
+            for name in ["A", "At", "Attic", "Attic "] { save_host_edit(mut app, window) { mut s => s.name = name.clone() } }
+            let never = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move never)
+            let (heard, _) = planck.discovery.probe(std.sys.SocketAddr.localhost(udp), 2_000_000_000u64, never)?
+            assert heard.name == "Attic" && app.backend.announced is .Some(b) && b.name == "Attic"
+            assert planck.config.load_host_config(dir.path())?.name == "Attic"
+            let linux = std.os.target() is .Linux
+            save_host_edit(mut app, window) { mut s => s.stay_awake = true }
+            assert !linux || count_is(held, 1u64)
+            save_host_edit(mut app, window) { mut s => s.stay_awake = false }
+            assert !linux || count_is(held, 0u64)
+            save_host_edit(mut app, window) { mut s => s.stay_awake = true; s.lock_on_disconnect = true; s.idle_timeout_minutes = 15 }
+            assert !linux || count_is(held, 1u64)
+            // Go's app keeps another encoder GPU for the next start.
+            save_host_edit(mut app, window) { mut s => s.adapter = "Next GPU" }
+            assert planck.config.load_host_config(dir.path())?.adapter == "Next GPU"
+            save_host_edit(mut app, window) { mut s => s.adapter = "" }
+            save_host_edit(mut app, window) { mut s => s.name = std.text.repeat("n", 65u64) }
+            assert app.ui.toast.message == "a host name is at most 64 bytes" && app.ui.host_settings.name == "Attic"
+
+            assert app.backend.host_revision == rev && app.ui.hosting.running && app.ui.hosting.pin == pin
+            assert app.ui.hosting.connected_client == "viewer"
+            let _ = tick_readings(mut app)
+            let since = app.backend.client_since_ns
+            if linux {
+                // Without a virtual display this can't work. The card says so beside the same client.
+                save_host_edit(mut app, window) { mut s => s.privacy_mode = true }
+                assert since != 0u64 && sees_pictures(mut viewer)
+                assert hear_host(mut app, events) { a => a.ui.hosting.error.contains("privacy mode") }
+                save_host_edit(mut app, window) { mut s => s.privacy_mode = false }
+            }
+            // A new code for the next device.
+            app.backend.pending = .Rotate
+            app.run_pending()
+            assert app.ui.hosting.pin == pin
+            app.backend.tell_host(window)
+            assert hear_host(mut app, events) { a => a.ui.hosting.pin.len() == 6u64 && a.ui.hosting.pin != pin }
+            assert app.ui.hosting.running && app.backend.host_revision == rev
+            assert app.ui.hosting.connected_client == "viewer"
+                && app.ui.hosting.connected_fingerprint == planck.quic_mtls.fingerprint_hex(me.fingerprint())
+            let _ = tick_readings(mut app)
+            assert app.backend.client_since_ns == since
+            assert planck.config.load_host_config(dir.path())?.next_pin.is_empty()
+            assert sees_pictures(mut viewer) && locks.load(.Acquire) == 0u64
+
+            // What clients must use is fixed for as long as a host runs, so this one starts again.
+            save_host_edit(mut app, window) { mut s => s.policy.bitrate_mbps = 12 }
+            assert app.backend.host_revision == rev + 1u64 && app.ui.hosting.starting && !app.ui.hosting.running
+            running.store(app.backend.host_revision, .Release)
+            let next = loopback_job(mut app, me.fingerprint())?
+            next.discovery_port = udp
+            let _ = jobs.try_send(move next)
+            jobs.close()
+            assert !sees_pictures(mut viewer)
+            assert hear_host(mut app, events) { a => a.backend.hosting.running }
+            // The host's own user ended that stream, so the computer stays unlocked.
+            assert locks.load(.Acquire) == 0u64 && app.ui.hosting.fingerprint == fp
+            assert !linux || count_is(held, 1u64)
+            let again = planck.session.Client.connect(std.sys.SocketAddr.parse(app.ui.hosting.address)?, cfg)?
+            let forced = sees_pictures(mut again) && again.stats().host_policy.bitrate_mbps == 12 && again.stats().host_name == "Attic"
+            again.close()
+            assert forced
+            // This time the viewer left, and the lock setting came while it was hosting.
+            for _ in 0u64..200u64 {
+                if locks.load(.Acquire) == 1u64 { break }
+                std.sys.Clock.sleep(std.time.millis(10i64))
+            }
+            assert locks.load(.Acquire) == 1u64
+            running.store(std.u64.MAX, .Release)
+            let _ = server.join_ok()
+        }
+        assert !(std.os.target() is .Linux) || count_is(held, 0u64)
+    }
+}

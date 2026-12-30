@@ -43,6 +43,8 @@ pub shareable service SessionObserver default SessionObserver.None {
     fn on_stats(_st: HostStats) {}
     /// Something the host's log should say.
     fn on_note(_text: str) {}
+    /// A setting the host could not carry out. It goes on without it.
+    fn on_problem(_text: str) {}
     /// Called from the task that accepts clients, possibly during a stream.
     fn on_pin_change(_pin: str) {}
 }
@@ -76,6 +78,7 @@ fn Host.run_network_calibration_session(
     planck.transport_core.Native,
     StopFlag,
     KickFlag,
+    SessionObserver,
 } fails { SessionError } {
     sess.use_file_reader()
     let events = HostSessionEvents.new(
@@ -93,6 +96,7 @@ fn Host.run_network_calibration_session(
         if StopFlag.is_stopped() || KickFlag.is_kicked() || sess.is_closed() || events.peer_closed {
             break
         }
+        let _ = h.take_settings()
         let now_ns = planck.transport_core.mono_ns()
         if h.cfg.max_duration_ms > 0u64 && now_ns - start_ns >= h.cfg.max_duration_ms * 1_000_000u64 {
             break
@@ -300,6 +304,8 @@ priv fn Host.stream_video(
     events.trace.x11 = std.os.target() is .Linux && planck.capture_linux.backend() == planck.capture_linux.BACKEND_X11
     events.trace.stream = h.sessions_served
     if events.hand_over_trace(h.itrace) { events.trace.describe(video, trace_path) }
+    let speakers: SpeakerMute = .Disabled
+    speakers.follow(mode is .None && h.cfg.mute_speakers)
 
     loop {
         if StopFlag.is_stopped() || KickFlag.is_kicked() || sess.is_closed() || events.peer_closed {
@@ -337,10 +343,19 @@ priv fn Host.stream_video(
             break
         }
 
+        let pumped_ns = planck.transport_core.mono_ns()
         if sess.is_closed() || events.peer_closed || StopFlag.is_stopped() || KickFlag.is_kicked() { break }
+        if h.take_settings() {
+            events.allow_files(h.cfg.permits_files(mode, h.trusts(sess.peer_fingerprint),
+                sess.local_features & sess.peer_features))
+            speakers.follow(mode is .None && h.cfg.mute_speakers)
+        }
         pads.flush(mut events, mut sess, h.gamepad_slots)
+        events.input_tracer.injected(PAD_PLACE)
         input.flush(mut events, .Received)
+        events.input_tracer.settle(sess, pumped_ns)
         input.release_silent_keys(mut events, sess, planck.transport_core.mono_ns())
+        h.follow_trace_switch()
         if events.hand_over_trace(h.itrace) { events.trace.describe(video, trace_path) }
         events.receive_file(mut sess, mut file, planck.transport_core.mono_ns())
         let flush_res = try flush_host_events(mut events, mut video, mut sess, h.clipboard)
@@ -376,7 +391,7 @@ priv fn Host.stream_video(
                 break
             }
         }
-        if idle.expired(step_now, events.input_events, h.cfg.idle_timeout_minutes) {
+        if idle.expired(step_now, events.input_events, h.idle_timeout_ns) {
             close_reason = "Idle disconnect timeout"
             events.goodbye_reason = close_reason.clone()
             break
@@ -434,6 +449,10 @@ priv fn Host.stream_video(
     }
 
     events.finish_trace(h.itrace)
+    events.input_tracer.settle(sess, planck.transport_core.mono_ns())
+    if (try events.input_tracer.flush()) is .Err(e) { SessionObserver.on_note("trace: ${e.detail}") }
+    speakers.follow(false)
+    let _ = try speakers.restore()
     // Every exit drains the last frame before closing its trace. Preserve
     // the original cause if the send and a later capture both failed.
     if (try video.finish_frame(mut sess)) is .Err(e) {
@@ -473,10 +492,12 @@ struct InputIdle {
     count: u64 = 0u64,
 }
 
-fn InputIdle.expired(mut timer: InputIdle, now_ns: u64, count: u64, minutes: u64) -> bool {
+fn InputIdle.expired(mut timer: InputIdle, now_ns: u64, count: u64, limit_ns: u64) -> bool {
     if count != timer.count {
         timer.count = count
         timer.last_ns = now_ns
     }
-    minutes > 0u64 && (now_ns - timer.last_ns) / 60_000_000_000u64 >= minutes
+    limit_ns > 0u64 && now_ns - timer.last_ns >= limit_ns
 }
+
+pub fn idle_minutes_ns(minutes: u64) -> u64 { minutes * 60_000_000_000u64 }
