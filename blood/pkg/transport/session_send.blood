@@ -43,7 +43,7 @@ priv fn session_prepare_datagram(
     let .Some(remote) = s.remote_media else {
         fail Error.Protocol { detail: "media peer address unknown" }
     }
-    s.finish_video_send()?
+    if s.video_failed { fail Error.Io { detail: "video sender failed" } }
     session_flush_train(mut s)?
     remote
 }
@@ -64,7 +64,8 @@ priv fn session_send_datagram_ready(
 ) needs { planck.transport_core.Native, std.sys.Net } fails { Error } {
     let need = plain.len() + planck.transport_core.AEAD_OVERHEAD
     if need <= 96u64 {
-        let n = s.sealer.seal_into(plain, mut s.small_wire) catch { e => fail map_aead_err(move e) }
+        let sealed = std.sync.Shared.with_mutex(s.sealer) { mut k => try k.seal_into(plain, mut s.small_wire) }
+        let n = match move sealed { .Ok(n) => n, .Err(e) => fail map_aead_err(move e) }
         s.bytes_sent += n
         if s.impairer.is_active() {
             let now = planck.transport_core.mono_ns()
@@ -85,7 +86,8 @@ priv fn session_send_datagram_ready(
             s.packets_sent += 1u64
         }
     } else {
-        let n = s.send_train.seal_append(mut s.sealer, plain)?
+        let sealed = std.sync.Shared.with_mutex(s.sealer) { mut k => try s.send_train.seal_append(mut k, plain) }
+        let n = sealed?
         s.bytes_sent += n
         session_flush_train(mut s)?
     }
@@ -243,7 +245,7 @@ priv fn emit_paced_shard_parts(
     media_sock: planck.transport_core.MediaUdpSocket,
     remote: std.sys.SocketAddr,
     mut send_train: SendTrain,
-    mut sealer: planck.transport_core.Sealer,
+    sealer: std.sync.Shared<std.sync.Mutex<planck.transport_core.Sealer>>,
     mut pacer: planck.transport_core.Pacer,
     mut impairer: Impairer,
     mut packets_sent: u64,
@@ -262,7 +264,8 @@ priv fn emit_paced_shard_parts(
     if send_train.is_full() {
         flush_train_parts(media_sock, remote, mut send_train, mut impairer, mut packets_sent, mut bytes_sent)?
     }
-    let written = send_train.seal_append(mut sealer, plain)?
+    let sealed = std.sync.Shared.with_mutex(sealer) { mut k => try send_train.seal_append(mut k, plain) }
+    let written = sealed?
     bytes_sent += written
     written
 }
@@ -279,7 +282,7 @@ priv fn Session.emit_paced_shard(
         s.media_sock,
         remote,
         mut s.send_train,
-        mut s.sealer,
+        s.sealer,
         mut s.video_pacer.packets,
         mut s.impairer,
         mut s.packets_sent,
@@ -354,7 +357,7 @@ priv fn Session.transmit_video_frame<P: planck.fec.ParityPolicy>(
         .Ok(enc.encode_frame(fec_info, frame, policy) { mut pkt =>
             if emit_err is .None {
                 let result = if dispatch {
-                    try s.video_packets.seal_append(mut s.sealer, pkt)
+                    try s.video_packets.append(pkt)
                 } else {
                     try s.emit_paced_shard(pkt, paced)
                 }
@@ -515,13 +518,9 @@ priv fn Session.submit_slices(
         fail Error.Protocol { detail: "invalid video slice range" }
     }
     let start = if first == 0u64 { 0u64 } else { ends[first - 1u64] }
-    // On Windows the sender's thread took 3.5 ms longer for a quarter of the large
-    // pictures framed in chunks. They go out from here.
-    if critical.is_some() || s.video_tx.is_none() || s.impairer.is_active() {
+    if s.video_tx.is_none() || s.impairer.is_active() {
         let info = info
         if critical.is_some() {
-            // It hands the pacer back.
-            s.finish_video_send()?
             if info.epoch == 0u8 { info.epoch = s.stream_epoch }
             // Its first slice says nothing about the size of the rest.
             let _ = s.configure_frame_pacer(info, data.len(), false)
@@ -540,8 +539,15 @@ priv fn Session.submit_slices(
     }
     let encode_end = planck.transport_core.mono_ns()
     let begin = start
-    // Of a picture still encoding only the first slice's size is known.
-    let _ = s.configure_frame_pacer(info, ends[first] - start, true)
+    let info = info
+    if critical.is_some() {
+        if info.epoch == 0u8 { info.epoch = s.stream_epoch }
+        // Its first slice says nothing about the size of the rest.
+        let _ = s.configure_frame_pacer(info, data.len(), false)
+    } else {
+        // Of a picture still encoding only the first slice's size is known.
+        let _ = s.configure_frame_pacer(info, ends[first] - start, true)
+    }
     s.next_frame_id = info.frame_id
     s.video_packets.reset()
     let fec_info = wire_to_fec_video_info(info)
@@ -554,7 +560,7 @@ priv fn Session.submit_slices(
         let policy = s.slice_policy(info, i, critical)
         let res = try enc.encode_slice(fec_info, i, data[start..ends[i]], policy) { mut pkt =>
             if emit_err is .None {
-                match try s.video_packets.seal_append(mut s.sealer, pkt) {
+                match try s.video_packets.append(pkt) {
                     .Ok(w) => { wire_bytes += w }
                     .Err(e) => { emit_err = .Some(move e) }
                 }

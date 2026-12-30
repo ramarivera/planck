@@ -13,6 +13,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: Windows hosts stream PyroWave from any Direct3D 11 GPU.
 - Blood port: Windows hosts and viewers no longer handle most pictures up to 14 ms late, and a host's stats line no longer holds up a picture every two seconds.
 - Blood port: Windows hosts stream every change of the display, as the Go build does, and no longer slow the desktop down by copying each picture.
+- Blood port: a host takes in mouse, keyboard and gamepad input at once, also while it waits for the display or encodes a picture. On Windows that wait was about 8 ms on a still desktop.
 - Blood port: changing the host name, file transfers, the clipboard, stay awake, lock, mute, privacy mode or the idle limit while hosting, or rotating the PIN, no longer disconnects the device that is streaming.
 
 ## [0.2.1]

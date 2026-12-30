@@ -15,7 +15,7 @@ test "video batches own variable packets across a full train and reuse storage" 
     let v = VideoPackets.new(planck.wire.MAX_DATAGRAM)?
     let p = planck.transport_core.Pacer.new(0.0)
     let c = VideoCursor {}
-    let cap = planck.transport_core.UDP_BATCH_MAX
+    let cap = VIDEO_BATCH
     let scratch: [u8; 41] = [0u8; 41]
     for i in 0u64..cap {
         scratch[0] = i.to_u8()
@@ -91,4 +91,45 @@ test "video rejects invalid lengths and frame overflow before growing" {
     v.count = VIDEO_PACKET_LIMIT
     assert (try v.append_sealed(pkt[0..40])) is .Err(_)
     assert v.len() == VIDEO_PACKET_LIMIT && v.used == 0u64
+}
+
+/// Seals `n` small packets `at_once` at a time and returns their sequence numbers.
+priv fn seal_many(
+    sealer: std.sync.Shared<std.sync.Mutex<planck.transport_core.Sealer>>, n: u64, at_once: u64,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let wire: [u8; 64] = [0u8; 64]
+    while out.len() < n {
+        std.sync.Shared.with_mutex(sealer) { mut k =>
+            for _ in 0u64..at_once {
+                if (try k.seal_into(b"planck", mut wire)).is_err() { continue }
+                let seq = 0u64
+                for i in 1u64..9u64 { seq = seq * 256u64 + wire[i].to_u64() }
+                out.push(seq)
+            }
+        }
+    }
+    out
+}
+
+// The nonce is the sequence number, so using one twice would break the encryption.
+test "threads that share a sealer never use a sequence number twice" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let key = planck.transport_core.DirectionKey { suite: .Aes128Gcm, key: [7u8; 32], key_len: 16u64, iv: [9u8; 12] }
+        let sealer = std.sync.Shared.new_mutex(planck.transport_core.Sealer.new(key)?)
+        defer std.sync.Shared.release_mutex(move sealer)
+        let all: Vec<u64> = scope {
+            // A picture's batches, and pongs, audio and rumble beside them.
+            let video = fork { seal_many(sealer, 9_600u64, VIDEO_BATCH) }
+            let pongs = fork { seal_many(sealer, 5_000u64, 1u64) }
+            let audio = fork { seal_many(sealer, 5_000u64, 1u64) }
+            let got = video.join_ok()
+            for n in pongs.join_ok() { got.push(n) }
+            for n in audio.join_ok() { got.push(n) }
+            got
+        }
+        all.sort()
+        assert all.len() == 19_600u64
+        for i in 0u64..all.len() { assert all[i] == i + 1u64 }
+    }
 }

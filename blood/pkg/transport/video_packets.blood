@@ -5,7 +5,12 @@ namespace planck.transport
 const VIDEO_PACKET_LIMIT: u64 =
     planck.fec.MAX_SLICES * planck.fec.MAX_BLOCKS * planck.fec.MAX_SHARDS
 
-/// One frame of already sealed datagrams. Only the used prefixes are live.
+/// The most datagrams sealed before they are sent. A pong or audio sealed meanwhile
+/// overtakes them, and the receiver takes nothing older than 64 datagrams.
+const VIDEO_BATCH: u64 = 48u64
+
+/// One frame of datagrams, each in a slot as long as it will be sealed. Only the
+/// used prefixes are live.
 struct VideoPackets {
     priv buf: std.bytes.Bytes,
     priv lens: Vec<u32>,
@@ -34,17 +39,31 @@ fn VideoPackets.reset(mut v: VideoPackets) {
     v.used = 0u64
 }
 
-/// Seal directly into the frame's owned storage. Only the session owns the sealer.
-fn VideoPackets.seal_append(
-    mut v: VideoPackets, mut sealer: planck.transport_core.Sealer, plain: [u8],
-) -> u64 fails { Error } {
+/// Keeps one datagram to seal. Returns its length on the wire.
+fn VideoPackets.append(mut v: VideoPackets, plain: [u8]) -> u64 fails { Error } {
     let n = plain.len() + planck.transport_core.AEAD_OVERHEAD
     v.reserve(n)?
-    let written = sealer.seal_into(plain, mut v.buf.slice_mut(v.used, v.used + n)) catch {
-        e => fail map_aead_err(move e)
+    v.buf.copy_from_slice(v.used, plain, 0u64, plain.len())
+    v.commit(n)
+    n
+}
+
+/// Seals the packets from `first` to `end` into `wire`. The slots start at `offset`.
+fn VideoPackets.seal(
+    v: VideoPackets, mut sealer: planck.transport_core.Sealer, first: u64, end: u64, offset: u64,
+    mut wire: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    let from = offset
+    let to = 0u64
+    for i in first..end {
+        let n = v.lens[i].to_u64()
+        if to + n > wire.len() { wire.resize(to + n, 0u8) }
+        let plain = v.buf.view_of()[from..from + n - planck.transport_core.AEAD_OVERHEAD]
+        let _ = sealer.seal_into(plain, mut wire.slice_mut(to, to + n)) catch { e => fail map_aead_err(move e) }
+        from += n
+        to += n
     }
-    v.commit(written)
-    written
+    to
 }
 
 fn VideoPackets.reserve(mut v: VideoPackets, n: u64) fails { Error } {
@@ -93,7 +112,7 @@ fn video_batch(
         let n = v.lens[c.index].to_u64()
         if !c.reserved {
             let until = pacer.reserve_at(n, now())
-            if until > 0u64 || c.index - first == planck.transport_core.UDP_BATCH_MAX {
+            if until > 0u64 || c.index - first == VIDEO_BATCH {
                 c.reserved = true
                 return until
             }
@@ -109,6 +128,8 @@ fn video_batch(
 /// on error since a prefix may already have gone out.
 fn VideoPackets.flush(
     v: VideoPackets,
+    sealer: std.sync.Shared<std.sync.Mutex<planck.transport_core.Sealer>>,
+    mut wire: std.bytes.Bytes,
     sock: planck.transport_core.MediaUdpSender,
     remote: std.sys.SocketAddr,
     mut pacer: planck.transport_core.Pacer,
@@ -120,9 +141,11 @@ fn VideoPackets.flush(
         let start = c.offset
         let until = video_batch(v, mut c, mut pacer) { => planck.transport_core.mono_ns() }
         if first < c.index {
+            let sealed = std.sync.Shared.with_mutex(sealer) { mut k => try v.seal(mut k, first, c.index, start, mut wire) }
+            let bytes = sealed?
             let sent = sock.send_batch(
                 remote,
-                v.buf.view_of()[start..c.offset],
+                wire.view_of()[0u64..bytes],
                 v.lens.view_of()[first..c.index],
             ) catch { e => fail map_udp_err(move e) }
             // The socket returns only the accepted prefix on backpressure.
