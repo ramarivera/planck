@@ -61,6 +61,16 @@ int32_t planck_nvenc_submit_host(
     return SHIM_NOT_AVAILABLE;
 }
 
+int32_t planck_nvenc_submit_pixels(
+    uint64_t handle, uint32_t drm_fourcc, const uint8_t *pixels, size_t size, uint32_t pitch,
+    uint32_t w, uint32_t h, uint32_t force_key,
+    uint8_t *err_buf, size_t err_cap
+) {
+    (void)handle; (void)drm_fourcc; (void)pixels; (void)size; (void)pitch; (void)w; (void)h; (void)force_key;
+    write_err(err_buf, err_cap, "nvenc: CUDA input needs Linux");
+    return SHIM_NOT_AVAILABLE;
+}
+
 int32_t planck_nvenc_submit_dmabuf(
     uint64_t handle, uint32_t drm_fourcc, uint64_t modifier,
     uint32_t w, uint32_t h, uint32_t num_planes,

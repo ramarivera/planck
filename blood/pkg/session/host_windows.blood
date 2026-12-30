@@ -62,78 +62,20 @@ priv fn release_pictures(pictures: [planck.capture.Frame]) needs { planck.win.Na
     for p in pictures { let _ = try planck.win.com_release(p.surface) }
 }
 
-priv fn err_from_nvenc(e: planck.encode_nvenc.Error) -> SessionError {
-    let kind: ErrorKind = match e.kind {
-        .InvalidConfig => .InvalidArgument,
-        .Unsupported | .NotAvailable => .Unsupported,
-        .Nvenc | .Cuda | .Io => .Encode,
-    }
-    SessionError { kind, detail: e.detail.clone() }
-}
-
-/// What the encoder is asked for, for one format and size of its input.
-@derive(Copy)
-struct WinEncoderConfig {
-    codec: planck.encode.Codec,
-    chroma: planck.encode.Chroma,
-    source: planck.capture.Format,
-    width: u32,
-    height: u32,
-    fps: u32,
-    bitrate_kbps: u32,
-    slices: u32,
-    sub_frame: bool,
-    split: planck.encode.Split,
-    hdr10: bool,
-}
-
-fn WinEncoderConfig.new(
-    p: HostVideoParams, source: planck.capture.Format, width: u32, height: u32, bitrate_kbps: u32, hdr10: bool,
-) -> WinEncoderConfig {
-    WinEncoderConfig {
-        codec: p.codec, chroma: p.chroma, source, width, height, fps: p.fps, bitrate_kbps,
-        slices: p.slices, sub_frame: p.sub_frame, split: p.split, hdr10,
-    }
-}
-
 priv fn open_win_backend(
-    device: u64, adapter: planck.gpu.Adapter, c: WinEncoderConfig,
+    device: u64, adapter: planck.gpu.Adapter, c: HostEncoderConfig,
 ) -> WinEncoder needs { planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
     match win_backend(adapter.vendor) {
         .Some(.Nvenc) => {
-            let cfg = planck.encode_nvenc.Config {
-                codec: match c.codec {
-                    .H264 => .H264
-                    .Hevc => .Hevc
-                    .Av1 => .Av1
-                    .PyroWave => fail err(.Unsupported, "session: NVENC does not encode PyroWave")
-                },
-                chroma: match c.chroma {
-                    .Nv12 => .Nv12
-                    .P010 => .P010
-                    .Yuv444 => .Yuv444
-                    .Yuv444P10 => .Yuv444P10
-                },
-                source: c.source, width: c.width, height: c.height, fps: c.fps, bitrate_kbps: c.bitrate_kbps,
-                slices: c.slices, sub_frame: c.sub_frame,
-                split: match c.split {
-                    .Auto => .Auto
-                    .On => .On
-                    .Off => .Off
-                },
-                hdr10: c.hdr10,
-            }
+            let cfg = c.nvenc()?
             let enc = planck.encode_nvenc.Encoder.open_d3d11(
                 device, adapter, cfg, planck.encode_nvenc.Options {},
             ) catch { e => fail err_from_nvenc(e) }
             WinEncoder { nvenc: move enc }
         }
         .Some(.Amf) => {
-            if !(c.codec is .Hevc) {
-                fail err(.Unsupported, "session: Windows AMF host encoder currently supports HEVC")
-            }
             let enc = planck.encode_amf.Encoder.open(device, adapter, planck.encode.Config {
-                codec: .Hevc, chroma: c.chroma, source: .Some(c.source), width: c.width, height: c.height,
+                codec: c.codec, chroma: c.chroma, source: .Some(c.source), width: c.width, height: c.height,
                 fps: c.fps, bitrate_kbps: c.bitrate_kbps, slices: c.slices.to_i32(), sub_frame: c.sub_frame,
                 adapter: adapter.luid, hdr10: c.hdr10,
             }) catch { e => fail err_from_amf_enc(e) }
@@ -143,17 +85,16 @@ priv fn open_win_backend(
     }
 }
 
-/// Transport slices do not depend on codec slices, so an encoder without them
-/// encodes whole pictures instead.
+/// Opens the encoder of `adapter`, whole pictures where it has no slices.
 fn open_win_encoder(
-    device: u64, adapter: planck.gpu.Adapter, c: WinEncoderConfig,
+    device: u64, adapter: planck.gpu.Adapter, c: HostEncoderConfig,
 ) -> WinEncoder needs { planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
-    let first = try open_win_backend(device, adapter, c)
-    match move first {
+    match move (try open_win_backend(device, adapter, c)) {
         .Ok(w) => move w
         .Err(e) => {
-            if !(e.kind is .Unsupported) || (c.slices <= 1u32 && !c.sub_frame) { fail move e }
-            open_win_backend(device, adapter, WinEncoderConfig { slices: 0u32, sub_frame: false, ..c })?
+            if !(e.kind is .Unsupported) { fail move e }
+            let .Some(whole) = c.whole_pictures() else { fail move e }
+            open_win_backend(device, adapter, whole)?
         }
     }
 }
@@ -200,7 +141,7 @@ fn open_win_synth_encoder(
             hdr: false, presented_ns: 0u64, acquired_ns: 0u64, dirty: [],
         })
     }
-    let cfg = WinEncoderConfig.new(params, source, params.width, params.height, params.bitrate_kbps, false)
+    let cfg = HostEncoderConfig.new(params, source, params.width, params.height, params.bitrate_kbps, false)
     let opened = try open_win_encoder(dev.d3d, dev.info, cfg)
     match move opened {
         .Ok(w) => {
@@ -280,11 +221,7 @@ fn WinEncoder.advance(
     mut w: WinEncoder, mut out: std.bytes.Bytes,
 ) -> Option<HostEncodedMeta> needs { planck.encode_nvenc.Native } fails { SessionError } {
     let done = w.nvenc.advance(mut out) catch { e => fail err_from_nvenc(e) }
-    if !done { return .None }
-    .Some(HostEncodedMeta {
-        bytes_written: out.len(), keyframe: w.nvenc.keyframe(), pts: w.nvenc.pts(),
-        first_slice_ns: w.nvenc.first_slice_ns().to_i64(), unstaged: true,
-    })
+    if done { .Some(nvenc_meta(w.nvenc, out.len())) } else { .None }
 }
 
 /// Encodes one whole picture, for a caller with nowhere to send its slices.

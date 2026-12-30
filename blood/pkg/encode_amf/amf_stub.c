@@ -85,30 +85,20 @@ int32_t planck_amf_probe_codec(
 
 int32_t planck_amf_open(
     uint64_t d3d11_device,
+    uint32_t codec_id,
     int32_t surface_format,
     uint32_t width,
     uint32_t height,
-    uint32_t fps,
-    uint32_t bitrate_kbps,
-    uint32_t ten_bit,
-    uint32_t slices,
-    uint32_t hdr10,
-    uint32_t full_range,
+    const uint8_t *names, size_t names_len,
+    const uint32_t *kinds, size_t kinds_len,
+    const int64_t *values, size_t values_len,
     uint64_t *handle_out,
     int32_t *status_out,
     uint8_t *err_buf,
     size_t err_len
 ) {
-    (void)d3d11_device;
-    (void)surface_format;
-    (void)width;
-    (void)height;
-    (void)fps;
-    (void)bitrate_kbps;
-    (void)ten_bit;
-    (void)slices;
-    (void)hdr10;
-    (void)full_range;
+    (void)d3d11_device; (void)codec_id; (void)surface_format; (void)width; (void)height;
+    (void)names; (void)names_len; (void)kinds; (void)kinds_len; (void)values; (void)values_len;
     if (handle_out) *handle_out = 0;
     if (status_out) *status_out = 0;
     write_unsupported(err_buf, err_len);
@@ -120,7 +110,7 @@ int32_t planck_amf_encode_surface(
     uint64_t d3d11_texture,
     int64_t pts,
     uint32_t force_key,
-    uint32_t *keyframe_out,
+    int64_t *output_type_out,
     int64_t *out_pts_out,
     int64_t *submit_ns_out,
     int64_t *query_ns_out,
@@ -134,7 +124,7 @@ int32_t planck_amf_encode_surface(
     (void)d3d11_texture;
     (void)pts;
     (void)force_key;
-    if (keyframe_out) *keyframe_out = 0;
+    if (output_type_out) *output_type_out = -1;
     if (out_pts_out) *out_pts_out = 0;
     if (submit_ns_out) *submit_ns_out = 0;
     if (query_ns_out) *query_ns_out = 0;
