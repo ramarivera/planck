@@ -35,6 +35,11 @@ pub layer KickFlag.Never: KickFlag {
 pub shareable service SessionObserver default SessionObserver.None {
     fn on_session_start(client_name: str, client_fingerprint: str, client_addr: str, media_port: u16);
     fn on_session_end(client_name: str, client_fingerprint: str, ended_by_host: bool);
+    /// Asked on every tick of a stream. `true` gets the stream's stats now.
+    fn wants_stats() -> bool { false }
+    fn on_stats(_st: HostStats) {}
+    /// Something the host's log should say.
+    fn on_note(_text: str) {}
     /// Called from the task that accepts clients, possibly during a stream.
     fn on_pin_change(_pin: str) {}
 }
@@ -155,6 +160,7 @@ fn Host.run_accepted_session(
     planck.win.Native, FileStorageNative,
     StopFlag,
     KickFlag,
+    SessionObserver,
 } fails { SessionError } {
     let trusted = h.trusts(sess.peer_fingerprint)
     let events = HostSessionEvents.new(
@@ -252,6 +258,7 @@ priv fn Host.stream_video(
     planck.input.XTestSys, planck.input.PortalSys,
     StopFlag,
     KickFlag,
+    SessionObserver,
 } fails { SessionError } {
     let start_ns = planck.transport_core.mono_ns()
     let boost = boost_win_thread()
@@ -282,8 +289,9 @@ priv fn Host.stream_video(
     let close_reason = "session finished"
     let stream_error: Option<SessionError> = .None
     let peer_name = sess.peer_name.clone()
-    let peer_addr = "${sess.remote_control_addr}"
-    let path_str = discovery_path_str(sess.path)
+    let trace_path = route_name(discovery_path_str(sess.path))
+    events.trace.x11 = std.os.target() is .Linux && planck.capture_linux.backend() == planck.capture_linux.BACKEND_X11
+    if h.itrace.sync(mut events.trace, start_ns) { events.trace.describe(video, trace_path) }
 
     loop {
         if StopFlag.is_stopped() || KickFlag.is_kicked() || sess.is_closed() || events.peer_closed {
@@ -319,6 +327,7 @@ priv fn Host.stream_video(
         if sess.is_closed() || events.peer_closed || StopFlag.is_stopped() || KickFlag.is_kicked() { break }
         pads.flush(mut events, mut sess, h.gamepad_slots)
         input.flush(mut events, .Received)
+        if h.itrace.sync(mut events.trace, now_ns) { events.trace.describe(video, trace_path) }
         events.receive_file(mut sess, mut file, planck.transport_core.mono_ns())
         let flush_res = try flush_host_events(mut events, mut video, mut sess, h.clipboard)
         if flush_res.is_ok() && mode is .None && (events.pending_display.is_some() || events.pending_resize.is_some()) {
@@ -326,6 +335,7 @@ priv fn Host.stream_video(
                 .Ok(true) => {
                     if video.params.source is .LiveDisplay { display_id: id } {
                         events.retarget_input(mut input, id)
+                        events.trace.describe(video, trace_path)
                         if cursor_enabled { events.retarget_cursor(cursor, video.cursor_area) }
                     }
                 }
@@ -346,6 +356,7 @@ priv fn Host.stream_video(
             let queued = std.sync.Shared.with_mutex(cursor) { mut c =>
                 try events.flush_cursor(mut c) { batch => try sess.try_queue_control(batch) }
             }
+            events.trace.poll()
             if queued is .Err(e) {
                 stream_error = .Some(err_from_transport(e))
                 break
@@ -379,6 +390,9 @@ priv fn Host.stream_video(
             break
         }
 
+        if SessionObserver.wants_stats() {
+            SessionObserver.on_stats(h.stream_stats(sess, mut video, events, peer_name, active_profile, display, audio_error))
+        }
         if step_now - last_stats_sent_ns >= HOST_STATS_INTERVAL_NS {
             last_stats_sent_ns = step_now
             match try sess.send_control(.HostStats(video.host_stats_msg())) {
@@ -392,6 +406,7 @@ priv fn Host.stream_video(
         }
     }
 
+    let _began = h.itrace.sync(mut events.trace, planck.transport_core.mono_ns())
     // Every exit drains the last frame before closing its trace. Preserve
     // the original cause if the send and a later capture both failed.
     if (try video.finish_frame(mut sess)) is .Err(e) {
@@ -414,39 +429,8 @@ priv fn Host.stream_video(
         h.clipboard.disconnected()
         fail move e
     }
-    let end_ns = planck.transport_core.mono_ns().to_i64()
-    let (fps, sent_kbps) = video.rate.per(end_ns)
-    let tstats = sess.stats()
-    let enc_summary = video.encode_ms.summary()
-    let final_stats = HostStats {
-        connected: false,
-        client: peer_name,
-        client_addr: peer_addr,
-        path: path_str,
-        codec: video.params.codec.label(),
-        chroma: video.params.chroma.label(),
-        width: video.params.width,
-        height: video.params.height,
-        fps,
-        sent_kbps,
-        target_kbps: tstats.target_kbps,
-        encode_ms: enc_summary,
-        rtt_ms: ns_to_ms(tstats.rtt_ns),
-        fec_loss_pct: tstats.fec_loss * 100.0,
-        frames: video.frames_encoded,
-        keyframes: video.keyframes,
-        dropped: video.dropped,
-        plis: events.plis,
-        audio_packets: events.audio_packets, audio_error,
-        mic: events.mic.clone(),
-        clipboard: h.clipboard.stats(),
-        input_events: events.input_events,
-        input_applied: events.input_applied,
-        report: events.last_report,
-        profile: active_profile,
-        sessions: h.sessions_served,
-        last_error: events.goodbye_reason.clone(),
-    }
+    let final_stats = h.stream_stats(sess, mut video, events, peer_name, active_profile, display, audio_error)
+    final_stats.connected = false
 
     video.close()
     sess.close(.Normal, close_reason)

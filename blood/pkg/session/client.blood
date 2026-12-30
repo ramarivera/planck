@@ -66,52 +66,6 @@ pub struct ClientRunResult {
     pub profile: Option<planck.defaults.ResolvedProfile>,
 }
 
-priv fn load_or_create_client_identity(
-    cfg: ClientConfig,
-) -> planck.quic_mtls.Identity needs { std.sys.Fs, planck.quic_mtls.Native } fails { SessionError } {
-    if cfg.identity is .Some(id) {
-        return id.clone()
-    }
-    if !cfg.config_dir.is_empty() {
-        planck.config.make_private_dir(cfg.config_dir) catch {
-            e => fail err_from_io(e, "session: client config dir")
-        }
-        let cert_path = std.path.join(cfg.config_dir, "client-cert.pem")
-        let key_path = std.path.join(cfg.config_dir, "client-key.pem")
-        return planck.quic_mtls.Identity.load_or_create(cert_path, key_path, cfg.name) catch {
-            e => fail err(.Config, "session: client identity: $e")
-        }
-    }
-    planck.quic_mtls.Identity.generate(cfg.name) catch {
-        e => fail err(.Config, "session: client identity generate: $e")
-    }
-}
-
-/// Probes a remote Planck host's advertised name and SHA-256 leaf certificate
-/// fingerprint via QUIC mTLS `Hello` without authenticating or persisting trust.
-pub fn probe_host_identity(
-    remote: std.sys.SocketAddr,
-    config_dir: str,
-    client_name: str,
-    timeout_ms: u64,
-) -> (str, str) needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Clock,
-    std.sys.Poll,
-    planck.quic_mtls.Native,
-    planck.transport_core.Native,
-} fails { SessionError } {
-    let id = load_or_create_client_identity(ClientConfig {
-        config_dir: config_dir.clone(),
-        name: client_name.clone(),
-    })?
-    let p = planck.transport.probe_peer(remote, id, client_name, timeout_ms) catch {
-        e => fail err_from_transport(e)
-    }
-    (p.host_name, planck.quic_mtls.fingerprint_hex(p.fingerprint))
-}
-
 /// Live Planck client connected to a host with a VA-API hardware decoder
 /// (or a null decoder for `CalibrationMode.Network` probe-only sessions).
 pub linear struct Client {
@@ -132,177 +86,6 @@ pub linear struct Client {
     priv audio: AudioReceiver,
     priv last_phase_ns: u64,
     priv last_report_ns: u64,
-}
-
-/// Dials `remote`, exchanges client/host capabilities, resolves the stream profile,
-/// and opens the matching hardware decoder (macOS VideoToolbox on Darwin, Linux
-/// VA-API otherwise, unless `cfg.calibrate` is `.Network`).
-pub fn Client.connect(
-    remote: std.sys.SocketAddr,
-    cfg: ClientConfig,
-) -> Client needs {
-    planck.linkinfo.RouteSys,
-    std.sys.Fs,
-    std.sys.Env,
-    std.sys.Net,
-    std.sys.Clock,
-    std.sys.Poll,
-    std.sys.Random,
-    planck.quic_mtls.Native,
-    planck.transport_core.Native,
-    planck.gpu.Native,
-    planck.decode_vaapi.Native,
-    planck.decode_nvdec.Native,
-    planck.decode_vt.Native,
-    planck.decode_d3d11.Native,
-    planck.darwin_io.Native,
-    planck.win.Native,
-    planck.capture_win.Native,
-    planck.win_io.Native,
-    planck.gamepad.EvdevSys,
-} fails { SessionError } {
-    let id = load_or_create_client_identity(cfg)?
-    let client_caps = match cfg.client_caps_override {
-        .Some(ov) => ov.clone(),
-        .None => if planck.decode_d3d11.is_windows() {
-            probe_win_client_for_adapter(cfg.adapter)
-        } else {
-            probe_client_capabilities()
-        },
-    }
-    client_caps.display = window_offer(client_caps.display, cfg.window)
-    let last_offer = normalized_offer(client_caps.display)
-    client_caps.link = provide { SessionPeerLink } {
-        client_link_for_peer(remote, client_caps.link)
-    }
-    let path = planck.ratectl.classify_addr(remote.ip())
-    if path is .TailscaleDirect && cfg.tailscale_relay { path = .TailscaleRelay }
-    let lan = cfg.lan_path && path is .LAN
-    let route = planck.defaults.RouteInfo { kind: route_kind_from_path(path), lan_datagram: lan }
-    let overrides = cfg.overrides.clone()
-    if cfg.calibrate is .None && cfg.saved_route is .Some(saved) {
-        route = saved.route(route)
-        overrides = saved.resolve_overrides(overrides)
-    }
-    let env = ClientCapsEnvelope {
-        v: CLIENT_CAPS_VERSION,
-        client: move client_caps,
-        route: move route,
-        overrides: move overrides,
-        calibrate: cfg.calibrate,
-    }
-    let caps_json = std.bytes.of_str(std.json.encode(env))
-
-    let audio_on = !cfg.no_audio && cfg.calibrate is .None
-    let req_cfg = planck.wire.SessionConfig {
-        codec: codec_to_wire(cfg.quality.codec),
-        chroma: chroma_to_wire(cfg.quality.chroma),
-        width: cfg.quality.width.to_u16(),
-        height: cfg.quality.height.to_u16(),
-        fps: cfg.quality.fps.to_u16(),
-        bitrate_kbps: cfg.quality.bitrate_kbps,
-        slices: cfg.quality.slices.to_u8(),
-        sub_frame: false,
-        audio_sample_rate: if audio_on { 48_000u32 } else { 0u32 },
-        audio_channels: if audio_on { 2u8 } else { 0u8 },
-    }
-
-    let tcfg = planck.transport.ClientConfig {
-        identity: move id,
-        host_policy: cfg.host_policy,
-        name: cfg.name.clone(),
-        pin: cfg.pin.clone(),
-        session_config: req_cfg,
-        capabilities_json: move caps_json,
-        calibration: !(cfg.calibrate is .None),
-        disable_files: cfg.disable_files,
-        lan_path: lan,
-        handshake_timeout_ms: cfg.handshake_timeout_ms,
-        transport: planck.quic_mtls.TransportConfig { handshake_timeout_ms: cfg.handshake_timeout_ms },
-        media_timeout_ms: cfg.media_timeout_ms,
-    }
-
-    let sess = planck.transport.dial(remote, tcfg) catch {
-        e => fail err_from_transport(e)
-    }
-    if path is .TailscaleRelay { sess.set_path(path) }
-    let connected = cfg.clone()
-    connected.pin = ""
-    if !cfg.remember_addr.is_empty() && !(cfg.calibrate is .Video) {
-        connected.host_key = remember_host(cfg, remote, path, sess.peer_name, sess.peer_fingerprint) catch {
-            e => {
-                sess.close(.ProtocolError, "could not save host pairing")
-                fail move e
-            }
-        }
-    }
-
-    let profile: Option<planck.defaults.ResolvedProfile> = match try parse_profile(sess.profile_json.view_of()) {
-        .Ok(p) => p,
-        .Err(_) => .None,
-    }
-
-    let dec_codec = codec_from_wire(sess.config.codec)
-    let dec_chroma: planck.encode.Chroma = if profile is .Some(prof) {
-        stream_chroma(prof)
-    } else {
-        cfg.quality.chroma
-    }
-    let dec_w = if sess.config.width > 0u16 { sess.config.width.to_u32() } else { cfg.quality.width }
-    let dec_h = if sess.config.height > 0u16 { sess.config.height.to_u32() } else { cfg.quality.height }
-    let dec_fps = if sess.config.fps > 0u16 { sess.config.fps.to_u32() } else { cfg.quality.fps }
-
-    let video: ClientVideoDecoder = if cfg.calibrate is .Network {
-        ClientVideoDecoder.open_null(dec_codec, dec_chroma, dec_w, dec_h, dec_fps)
-    } else {
-        let trace_path = if !(cfg.calibrate is .None) {
-            ""
-        } else if !cfg.trace_client_path.is_empty() {
-            cfg.trace_client_path.clone()
-        } else {
-            std.sys.Env.var(TRACE_CLIENT_ENV) ?? ""
-        }
-
-        ClientVideoDecoder.open(
-            dec_codec,
-            dec_chroma,
-            dec_w,
-            dec_h,
-            dec_fps,
-            cfg.adapter,
-            trace_path,
-        ) catch {
-            e => {
-                sess.close(.ProtocolError, e.detail)
-                fail move e
-            }
-        }
-    }
-
-    video.key_only = !sess.negotiated_feature(planck.wire.FEATURE_REF_INVALIDATE)
-    let clip = ClipboardPump.new(cfg.clipboard)
-    if cfg.calibrate is .None { clip.connected(sess.peer_fingerprint) }
-    let events = ClientSessionEvents.new()
-    events.accept_audio = audio_on && sess.config.audio_channels == 2u8 && sess.config.audio_sample_rate == 48_000u32
-    let connected_ns = planck.transport_core.mono_ns()
-
-    Client {
-        cfg: move connected,
-        remote_addr: remote,
-        profile: move profile,
-        last_offer,
-        input_sent: 0u64,
-        session: move sess,
-        video: move video,
-        pads: ClientPads.open(cfg.gamepad.enabled && cfg.permits_gamepads()),
-        events: move events,
-        files: FileSource.new(connected_ns),
-        mic: MicSender.new(cfg.mic_tone && cfg.calibrate is .None),
-        audio: AudioReceiver.new(),
-        clipboard: move clip,
-        last_phase_ns: connected_ns,
-        last_report_ns: connected_ns,
-    }
 }
 
 /// Returns the peer host's SHA-256 certificate fingerprint.
@@ -355,6 +138,7 @@ pub fn Client.probe(
 }
 
 /// Sends `n` media pings spaced by `every_ms` and returns the measured RTTs in nanoseconds.
+/// Lost pings are left out, so there can be fewer than `n`.
 pub fn Client.ping(
     mut c: Client,
     n: u64,
@@ -367,22 +151,7 @@ pub fn Client.ping(
     std.sys.Clock,
     std.sys.Poll,
 } fails { SessionError } {
-    let out: Vec<i64> = Vec.with_capacity(n)
-    let per_ping_timeout = if timeout_ms > 0u64 { timeout_ms } else { 1_000u64 }
-    for i in 0u64..n {
-        let t0 = planck.transport_core.mono_ns()
-        let rtt = c.session.ping(per_ping_timeout) catch { e => fail err_from_transport(e) }
-        out.push(rtt)
-        if every_ms > 0u64 && i + 1u64 < n {
-            let elapsed_ns = planck.transport_core.mono_ns() - t0
-            let target_ns = every_ms * 1_000_000u64
-            if elapsed_ns < target_ns {
-                let wait_ns = target_ns - elapsed_ns
-                std.sys.Clock.sleep(std.time.nanos(wait_ns))
-            }
-        }
-    }
-    out
+    c.session.pings(n, every_ms, if timeout_ms > 0u64 { timeout_ms } else { 1_000u64 }) catch { e => fail err_from_transport(e) }
 }
 
 /// Pumps one iteration of transport media/control and decodes any newly arrived frames.

@@ -1,0 +1,402 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Connecting off the window's thread. A dial can take Go's whole 10 seconds
+/// over a relay, so name lookups, certificate probes, pairing, handshakes and
+/// opening the decoder all run on workers. The window hands over one task at a
+/// time, and a newer task or Cancel abandons the one before it.
+namespace planck.gui_cli
+
+enum DialTask {
+    Resolve { address: str, id: str }
+    Pair { state: planck.ui_app.PairState, pin: str, trust: bool }
+    Stream(VideoDial)
+}
+
+linear struct DialJob {
+    revision: u64,
+    view: LiveBackend,
+    task: DialTask,
+    cancel: std.tasks.CancelSource,
+}
+
+fn DialJob.close(move job: DialJob) {
+    let DialJob { cancel, .. } = move job
+    std.tasks.CancelSource.close(move cancel)
+}
+
+linear enum DialResult {
+    Resolved(DialOutcome),
+    Paired(Result<planck.session.ClientStats, str>),
+    Connected(planck.session.Client),
+    Failed(str),
+}
+
+linear struct DialReply {
+    revision: u64,
+    result: DialResult,
+}
+
+fn DialResult.close(move r: DialResult) needs {
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    match move r {
+        .Connected(client) => client.close()
+        .Resolved(_) | .Paired(_) | .Failed(_) => {}
+    }
+}
+
+/// The window's end of the dial workers.
+linear struct Dialer {
+    jobs: std.sync.Sink<DialJob>,
+    replies: std.sync.Channel<DialReply>,
+    revision: u64 = 0u64,
+    current: std.tasks.CancelSource,
+}
+
+fn Dialer.new(jobs: std.sync.Channel<DialJob>) -> Dialer {
+    Dialer {
+        jobs: jobs.sink(), replies: std.sync.Channel.new<DialReply>(0u64),
+        current: std.tasks.CancelSource.new(),
+    }
+}
+
+/// Gives up on the running task. Its reply, if it still finishes, is stale.
+fn Dialer.abandon(mut d: Dialer) {
+    d.current.cancel()
+    d.revision += 1u64
+    let next = std.tasks.CancelSource.new()
+    std.tasks.CancelSource.close(std.mem.replace(mut d.current, move next))
+}
+
+fn Dialer.submit(mut d: Dialer, move view: LiveBackend, move task: DialTask) {
+    d.abandon()
+    let job = DialJob { revision: d.revision, view: move view, task: move task, cancel: d.current.share() }
+    match d.jobs.try_send(move job) {
+        .Ok(()) => {}
+        .Err(e) => match move e {
+            .Full { item } => item.close()
+            .Closed { item } => item.close()
+        }
+    }
+}
+
+/// The current task's result. Results of abandoned tasks are closed here.
+fn Dialer.poll(d: Dialer) -> Option<DialResult> needs {
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    loop {
+        let .Ok(reply) = d.replies.try_recv() else { return .None }
+        let DialReply { revision, result } = move reply
+        if revision == d.revision { return .Some(move result) }
+        result.close()
+    }
+}
+
+/// Stops the workers. Join them before `close`.
+fn Dialer.stop(mut d: Dialer) {
+    d.abandon()
+    d.current.cancel()
+    d.jobs.close()
+}
+
+fn Dialer.close(move d: Dialer) needs {
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    let Dialer { jobs, replies, current, .. } = move d
+    std.tasks.CancelSource.close(move current)
+    jobs.release()
+    for reply in move replies.into_vec() {
+        let DialReply { result, .. } = move reply
+        result.close()
+    }
+}
+
+fn run_dial(job: DialJob) -> DialResult needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix, planck.tailscale.LocalApiNative,
+} {
+    match job.task {
+        .Resolve { address, id } => .Resolved(check_connection(job.view, address, id, job.cancel))
+        .Pair { state, pin, trust } => .Paired(pair_session(job.view, state, pin, trust, job.cancel))
+        .Stream(dial) => {
+            let opened = try planck.session.Client.connect_until(dial.address, dial.cfg, job.cancel)
+            match move opened {
+                .Ok(client) => .Connected(move client)
+                .Err(e) => .Failed(e.detail.clone())
+            }
+        }
+    }
+}
+
+fn answer(replies: std.sync.Sink<DialReply>, move reply: DialReply) needs {
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    match replies.try_send(move reply) {
+        .Ok(()) => {}
+        .Err(e) => {
+            let unsent = match move e { .Full { item } => move item, .Closed { item } => move item }
+            let DialReply { result, .. } = move unsent
+            result.close()
+        }
+    }
+}
+
+/// Two of these share the queue, so a name lookup that ignores its
+/// cancellation cannot hold up the connect that replaced it.
+fn dial_worker(jobs: std.sync.Channel<DialJob>, replies: std.sync.Sink<DialReply>) needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix, planck.tailscale.LocalApiNative,
+} {
+    loop {
+        let .Ok(job) = (try jobs.recv()) else { return }
+        if !job.cancel.is_cancelled() {
+            answer(replies, DialReply { revision: job.revision, result: run_dial(job) })
+        }
+        job.close()
+    }
+}
+
+/// What a worker needs of the backend: the settings and hosts as they are now.
+fn LiveBackend.dial_view(b: LiveBackend) -> LiveBackend {
+    LiveBackend {
+        config_dir: b.config_dir.clone(), client: b.client.clone(), gamepad: b.gamepad.clone(),
+        hosts: b.hosts.clone(), status: b.status.clone(), worker_attached: true, handshake_ms: b.handshake_ms,
+    }
+}
+
+/// Gives up on a lookup or pairing, queued or running. A stream being dialed
+/// goes on: only Disconnect or another dial ends that.
+fn LiveBackend.drop_task(mut b: LiveBackend) {
+    b.dial_task = .None
+    b.cancel_dial = true
+}
+
+fn LiveBackend.start_dial(mut b: LiveBackend, mut s: planck.ui_app.AppState, address: str, id: str) needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix, planck.tailscale.LocalApiNative,
+} {
+    b.last_probe = .None
+    b.paired_now = false
+    // A late answer to an older request must not replace this one.
+    b.drop_task()
+    if b.worker_attached && needs_network(b, address, id) {
+        b.dial_task = .Some(.Resolve { address: address.clone(), id: id.clone() })
+        return
+    }
+    let never = std.tasks.CancelSource.new()
+    let outcome = check_connection(b, address, id, never)
+    std.tasks.CancelSource.close(move never)
+    b.finish_resolve(mut s, move outcome)
+}
+
+fn LiveBackend.finish_resolve(mut b: LiveBackend, mut s: planck.ui_app.AppState, move outcome: DialOutcome) {
+    match move outcome {
+        .Error(msg) => {
+            s.connect_error = move msg
+            // A typed address has no card to forget and pair again.
+            if b.find_host(s.connect_error_host_id) is .None { s.connect_error_host_id = "" }
+        }
+        .OpenPair(pair) => {
+            b.pairing = pair.clone()
+            s.pair = move pair
+            s.connect_error = ""
+            s.connect_error_host_id = ""
+        }
+        .Stream(dial) => {
+            if s.telemetry.connected && !b.disconnect_video && dial.host_id == b.video_host_id {
+                s.screen = .Stream
+                s.quick_connect = ""
+            } else if b.client.pinned_hosts.get_view(dial.host_id) is .Some(pin)
+                && std.text.eq_fold(pin.cert_fingerprint, dial_fingerprint(dial)) {
+                b.video_dial = .Some(move dial)
+            } else {
+                // Forgotten or paired anew while a worker looked it up.
+                s.connect_error = "This host's pairing changed. Connect again."
+                return
+            }
+            s.connect_error = ""
+            s.connect_error_host_id = ""
+            s.toast.visible = false
+        }
+        .Verified(stats) => {
+            b.last_probe = .Some(move stats)
+            s.connect_error = "Handshake verified and closed."
+            s.connect_error_host_id = ""
+        }
+    }
+}
+
+fn LiveBackend.start_pairing(mut b: LiveBackend, mut s: planck.ui_app.AppState, pin: str, trust: bool) needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix, planck.tailscale.LocalApiNative,
+} {
+    if !(b.pairing.status is .WaitingTrust || b.pairing.status is .WaitingPin) {
+        s.pair.status = .Failed
+        s.pair.error = "Start pairing first"
+        return
+    }
+    if b.worker_attached {
+        b.dial_task = .Some(.Pair { state: b.pairing.clone(), pin: pin.clone(), trust })
+        if !trust { s.pair.status = .Submitting }
+        s.pair.error = ""
+        return
+    }
+    let never = std.tasks.CancelSource.new()
+    let result = pair_session(b, b.pairing, pin, trust, never)
+    std.tasks.CancelSource.close(move never)
+    b.finish_pairing(mut s, move result)
+}
+
+/// Shows how the pairing went. With a window it goes on to stream, as the
+/// button said it would.
+fn LiveBackend.finish_pairing(
+    mut b: LiveBackend, mut s: planck.ui_app.AppState, move result: Result<planck.session.ClientStats, str>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let matched = s.pair.fingerprint_matched
+    s.pair = b.finish_pair(move result)
+    s.pair.fingerprint_matched = matched
+    if !(s.pair.status is .Succeeded) { return }
+    let paired = s.pair.clone()
+    // A scan started before the handshake cannot demote the verified host.
+    b.discovery.request()
+    s.pair = planck.ui_app.PairState {}
+    b.rebuild_hosts(mut s)
+    if b.last_probe is .Some(peer) {
+        for i in 0u64..b.hosts.len() {
+            if b.hosts[i].fingerprint == peer.identity && b.hosts[i].address == peer.addr {
+                b.hosts[i].online = true
+                b.hosts[i].path = route_path(peer.path)
+                s.hosts[i] = b.hosts[i].clone()
+            }
+        }
+    }
+    s.connect_error = ""
+    s.connect_error_host_id = ""
+    if !b.worker_attached {
+        s.toast = planck.ui_app.ToastState {
+            visible: true, message: "Paired. Select the host to start streaming.",
+        }
+        return
+    }
+    b.paired_now = true
+    if planck.session.socket_address(paired.address) is .Some(addr) {
+        match try dial_options(b, addr, paired.host_id, paired.fingerprint) {
+            .Ok(cfg) => {
+                cfg.disable_files = false
+                b.video_dial = .Some(VideoDial { host_id: paired.host_id.clone(), address: addr, cfg: move cfg })
+            }
+            .Err(e) => s.connect_error = e.message.clone()
+        }
+    }
+}
+
+/// Shows the connect under way in place of the stream, with its Cancel button.
+priv fn show_connecting(mut app: LiveApp, move name: str) {
+    app.ui.screen = .Stream
+    app.ui.connect_error = ""
+    app.ui.telemetry = planck.ui_app.Telemetry { connecting: true, host_name: move name }
+}
+
+priv fn dial_name(b: LiveBackend, dial: VideoDial) -> str {
+    if b.find_host(dial.host_id) is .Some(h) && !h.name.is_empty() { return h.name.clone() }
+    dial.address.text()
+}
+
+/// Hands the window's next connect, pairing or cancellation to the workers
+/// and takes in what they finished. True when the window must be drawn.
+fn tick_dial(
+    mut sh: ui.Window, mut app: LiveApp, mut dialer: Dialer, mut slot: Option<planck.session.Client>,
+    clipboard: planck.session.ClipboardPump, files: planck.session.FileWorker, viewport: ui.Size,
+) -> bool needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, ui.WindowHost,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.decode_vaapi.Native,
+    planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, planck.decode_d3d11.Native,
+    planck.win.Native, planck.win_io.Native, planck.gamepad.EvdevSys, NativeVideoWindow,
+} {
+    let changed = false
+    if app.backend.disconnect_video || (app.backend.cancel_dial && app.backend.dialing.is_none()) {
+        dialer.abandon()
+        app.backend.dialing = .None
+        changed = true
+    }
+    app.backend.cancel_dial = false
+    if app.backend.disconnect_video || app.backend.video_dial.is_some() {
+        close_video(slot.take())
+        prepare_video_change(mut sh, mut app)
+        changed = true
+        if app.backend.video_dial.take() is .Some(dial) {
+            dial.cfg.window = .Some(window_display(sh, viewport, app.ui.displays))
+            show_connecting(mut app, dial_name(app.backend, dial))
+            app.backend.dialing = .Some(dial.clone())
+            dialer.submit(app.backend.dial_view(), .Stream(move dial))
+        }
+    } else if app.backend.dial_task.take() is .Some(task) {
+        // The dial this one replaces will never answer.
+        if app.backend.dialing.take().is_some() { stop_picture(mut sh, mut app, "") }
+        // A stream stays up while an address is looked up. Without one the
+        // window shows the connect, so it can be cancelled.
+        if slot.is_none() && task is .Resolve { address, .. } {
+            show_connecting(mut app, address.clone())
+        }
+        dialer.submit(app.backend.dial_view(), move task)
+        changed = true
+    }
+    let .Some(result) = dialer.poll() else { return changed }
+    match move result {
+        .Resolved(outcome) => {
+            if slot.is_none() && !(outcome is .Stream(_)) { stop_picture(mut sh, mut app, "") }
+            app.backend.finish_resolve(mut app.ui, move outcome)
+        }
+        .Paired(paired) => app.backend.finish_pairing(mut app.ui, move paired)
+        .Failed(message) => {
+            app.backend.dialing = .None
+            let prefix = if app.backend.paired_now { "Paired, but the stream did not start: " } else { "" }
+            app.backend.paired_now = false
+            stop_picture(mut sh, mut app, "$prefix$message")
+        }
+        .Connected(client) => {
+            app.backend.paired_now = false
+            close_video(slot.take())
+            start_stream(sh, mut app, mut client, clipboard, files)
+            close_video(std.mem.replace(mut slot, .Some(move client)))
+        }
+    }
+    true
+}
+
+/// Gives a connected client the window. The picture follows from its first frame.
+priv fn start_stream(
+    sh: ui.Window, mut app: LiveApp, mut client: planck.session.Client,
+    clipboard: planck.session.ClipboardPump, files: planck.session.FileWorker,
+) needs { NativeVideoWindow, planck.win_io.Native, planck.transport_core.Native } {
+    begin_stream_fullscreen(mut app)
+    client.attach_clipboard(clipboard)
+    client.attach_files(files)
+    client.enable_window_picture(NativeVideoWindow.hwnd(sh.host_handle()))
+    install_displays(mut app, client.display_selection())
+    if app.backend.dialing.take() is .Some(dial) {
+        app.backend.video_host_id = dial.host_id.clone()
+        app.backend.video_fingerprint = dial_fingerprint(dial)
+    }
+    app.backend.video_started_ns = planck.transport_core.mono_ns()
+}

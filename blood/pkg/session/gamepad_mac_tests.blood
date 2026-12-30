@@ -1,0 +1,76 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+// The macOS controller path, from HID elements to calibrated states and rumble
+// reports. blood/tests/hid_mac_fake.m stands in for the HID manager and says how to
+// run this. Without it the test has nothing to read: it never opens real controllers.
+namespace planck.session
+
+/// A wired DualSense: two buttons, both sticks, both triggers and the hat.
+priv fn fake_dualsense(id: i32, a: str, lx: str, hat: str, lt: str = "255") -> str {
+    let e = "[2,9,1,0,1,$a],[2,9,2,0,1,0],[1,1,57,0,7,$hat],[1,1,48,0,255,$lx],[1,1,49,0,255,128],[1,1,50,0,255,128],[1,1,53,0,255,128],[1,1,51,0,255,$lt],[1,1,52,0,255,0]"
+    "{\"id\":$id,\"Product\":\"DualSense\",\"VendorID\":1356,\"ProductID\":3302,\"VersionNumber\":256,\"Transport\":\"USB\",\"BatteryPercent\":80,\"elements\":[$e]}"
+}
+
+test "macOS controllers give calibrated states, saved mappings, rumble and hot-plug" {
+    provide {
+        std.sys.Host, planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live, planck.win_io.Native,
+        planck.darwin_io.Native, planck.decode_vt.Native, planck.transport_core.Native,
+    } {
+        let path = std.sys.Env.var("PLANCK_HID_FAKE") ?? ""
+        if !planck.decode_vt.is_darwin() || path.is_empty() { return }
+        std.sys.write_text("${path}.reports", "")?
+        std.sys.write_text(path, "[${fake_dualsense(1i32, "1", "255", "2")}]")?
+        let pads = ClientPads.open(true)
+        defer pads.close()
+        let cfg = GamepadClientSettings { enabled: true }
+        let now = 1_000_000_000u64
+        assert pads.poll(cfg, now)
+        let (info, st) = pads.gamepads()[0].clone()
+        assert info.name == "DualSense" && info.connection is .Usb && info.battery_pct == 80i32
+        assert info.guid == planck.gamepad.hid_guid(.Usb, 0x054Cu16, 0x0CE6u16, 256u16)
+        // The triggers come from the Rx and Ry axes a Sony pad reports them on.
+        assert st.lx == 32767i16 && st.lt == 255u8 && st.rt == 0u8
+        assert st.buttons == planck.gamepad.BUTTON_A | planck.gamepad.BUTTON_DPAD_RIGHT
+
+        // An element without a value rests. It neither pushes a stick to one side nor pulls a trigger.
+        std.sys.write_text(path, "[${fake_dualsense(1i32, "null", "null", "null", "null")}]")?
+        now += 5_000_000u64
+        assert pads.poll(cfg, now)
+        let (_, rest) = pads.gamepads()[0].clone()
+        assert rest.buttons == 0u32 && rest.lt == 0u8 && rest.lx > -300i16 && rest.lx < 300i16
+
+        // A saved mapping moves the first button to B.
+        let mapping = pads.default_mapping(info)
+        mapping.unmap_input(.A)
+        mapping.map_input(.B, planck.gamepad.Binding { kind: .Button, index: 0u32 })
+        cfg.mappings = [mapping]
+        std.sys.write_text(path, "[${fake_dualsense(1i32, "1", "128", "8")}]")?
+        now += 5_000_000u64
+        assert pads.poll(cfg, now)
+        let (_, mapped) = pads.gamepads()[0].clone()
+        assert mapped.buttons == planck.gamepad.BUTTON_B
+
+        // Rumble at the saved strength reaches the device in Sony's report.
+        cfg.calibration.rumble_strength = 50i32
+        assert pads.test_rumble(cfg, "${info.id}")
+        let (large, small) = cfg.calibration.scale_rumble(0xFFFFu16, 0xFFFFu16)
+        let reports = std.sys.Fs.read_text("${path}.reports")?
+        let want = std.enc.hex_str(planck.gamepad.rumble_report(info, large, small) ?? [])
+        assert reports == "1 $want\n"
+
+        // A second controller joins. When the first leaves, it takes its slot and keeps its ID.
+        std.sys.write_text(path, "[${fake_dualsense(1i32, "0", "128", "8")},${fake_dualsense(2i32, "0", "0", "8")}]")?
+        now += planck.gamepad.EVDEV_SCAN_INTERVAL_NS
+        assert pads.poll(cfg, now)
+        let both = pads.gamepads()
+        assert both.len() == 2u64 && both[1].0.slot == 1i32 && both[1].1.lx < -32000i16
+        std.sys.write_text(path, "[${fake_dualsense(2i32, "0", "0", "8")}]")?
+        now += 5_000_000u64
+        // Reads fail at once, before the next scan.
+        assert pads.poll(cfg, now)
+        assert pads.ids[0] == -1i32 && pads.ids[1] == both[1].0.id
+        now += planck.gamepad.EVDEV_SCAN_INTERVAL_NS
+        assert pads.poll(cfg, now)
+        let left = pads.gamepads()
+        assert left.len() == 1u64 && left[0].0.id == both[1].0.id && left[0].0.slot == 0i32
+    }
+}

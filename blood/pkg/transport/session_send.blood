@@ -116,10 +116,12 @@ priv fn apply_video_send(
     let idx = frame_id.to_u64() % SENT_FRAME_RING
     let send_ts = done.send_end_ns.to_i64()
     let bytes = done.frame_bytes
+    let packets = done.packets
     if done.sliced && sent_frames[idx].valid && sent_frames[idx].frame_id == frame_id {
         bytes += sent_frames[idx].bytes
+        packets += sent_frames[idx].packets
     }
-    sent_frames[idx] = SentFrameRecord { valid: true, frame_id, send_ts, bytes }
+    sent_frames[idx] = SentFrameRecord { valid: true, frame_id, send_ts, bytes, packets, slices: done.slice_count }
     if !done.sliced || done.slice_index + 1u64 == done.slice_count.to_u64() {
         frames_sent += 1u64
     }
@@ -136,6 +138,25 @@ priv fn apply_video_send(
 
 fn Session.apply_video_send_completion(mut s: Session, done: VideoSendCompletion) -> u64 {
     apply_video_send(mut s.sent_frames, mut s.frames_sent, mut s.last_send_trace, done)
+}
+
+/// The parity among `packets`, as a percentage of the data packets that `bytes` in
+/// `slices` equal slices fill.
+priv fn parity_pct(bytes: u64, slices: u64, packets: u64, shard: u64) -> f64 {
+    let n = std.num.max(slices, 1u64)
+    let data = 0u64
+    for i in 0u64..n {
+        data += (bytes * (i + 1u64) / n - bytes * i / n + shard - 1u64) / shard
+    }
+    if data == 0u64 { return 0.0 }
+    100.0 * std.u64.saturating_sub(packets, data).to_f64() / data.to_f64()
+}
+
+/// How much parity the last video frame sent carried. `SessionStats.fec_parity_pct`
+/// is about the frames received.
+pub fn Session.sent_parity_pct(s: Session) -> f64 {
+    let last = s.sent_frames[s.last_send_trace.frame_id.to_u64() % SENT_FRAME_RING]
+    parity_pct(last.bytes, last.slices.to_u64(), last.packets, s.shard_size)
 }
 
 struct VideoPacer {
@@ -727,4 +748,31 @@ pub fn Session.send_feedback(
     if s.closed { fail .Closed }
     fb.put(mut s.small_plain)
     session_send_datagram_now(mut s, s.small_plain[0..planck.wire.FEEDBACK_LEN])?
+}
+
+/// Sends `n` pings `every_ms` apart and returns the round trips that came back, in
+/// nanoseconds. A ping is one UDP datagram, so as in Go a lost one is left out
+/// instead of ending the run. The whole run waits `timeout_ms` for losses.
+pub fn Session.pings(
+    mut s: Session,
+    n: u64,
+    every_ms: u64,
+    timeout_ms: u64,
+) -> Vec<i64> needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let out: Vec<i64> = Vec.with_capacity(n)
+    let every_ns = every_ms * 1_000_000u64
+    let deadline = planck.transport_core.mono_ns() + n * every_ns + timeout_ms * 1_000_000u64
+    for i in 0u64..n {
+        let t0 = planck.transport_core.mono_ns()
+        if t0 >= deadline { break }
+        // Half of what is left, so one loss never uses up the time of the others.
+        let wait_ms = std.num.max((deadline - t0) / 2_000_000u64, 1u64)
+        match try s.ping(wait_ms) {
+            .Ok(rtt) => out.push(rtt)
+            .Err(e) => if !(e is .Timeout) { fail e }
+        }
+        let took = planck.transport_core.mono_ns() - t0
+        if i + 1u64 < n && took < every_ns { std.sys.Clock.sleep(std.time.nanos(every_ns - took)) }
+    }
+    out
 }

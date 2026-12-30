@@ -41,9 +41,11 @@ priv fn client_read_control_msg(
     sid: planck.quic_mtls.StreamId,
     mut buf: ControlBuf,
     deadline_ns: u64,
+    cancel: std.tasks.CancelSource,
 ) -> planck.wire.Message needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let tmp = std.bytes.Bytes.with_capacity(4096u64)
     loop {
+        if cancel.is_cancelled() { fail .Cancelled }
         if buf.next_message()? is .Some(msg) {
             return msg
         }
@@ -127,6 +129,23 @@ pub fn dial(
     remote: std.sys.SocketAddr,
     cfg: ClientConfig,
 ) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    dial_until(remote, cfg, never)?
+}
+
+// A handshake that times out before the host said anything means a dead
+// route, which the caller may answer by trying another one.
+priv fn dial_error(move e: planck.quic_mtls.Error) -> Error {
+    if e is .Timeout { .Unanswered } else { map_quic_err(move e) }
+}
+
+/// `dial`, abandoned with `.Cancelled` once `cancel` fires. Every wait is at most 25 ms.
+pub fn dial_until(
+    remote: std.sys.SocketAddr,
+    cfg: ClientConfig,
+    cancel: std.tasks.CancelSource,
+) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let deadline_ns = std.u64.saturating_add(
         planck.transport_core.mono_ns(),
         cfg.handshake_timeout_ms * 1_000_000u64,
@@ -138,7 +157,7 @@ pub fn dial(
         server_name: "",
         transport: cfg.transport.clone(),
     }
-    let cli = planck.quic_mtls.Client.connect(remote, quic_cfg) catch { e => fail map_quic_err(move e) }
+    let cli = planck.quic_mtls.Client.connect_until(remote, quic_cfg, cancel) catch { e => fail dial_error(move e) }
     let init_res: Result<DialReady, Error> = try {
         let peer_fp = cli.peer_cert_fingerprint() catch { e => fail map_quic_err(move e) }
         let sid = cli.open_bidi_stream() catch { e => fail map_quic_err(move e) }
@@ -160,7 +179,7 @@ pub fn dial(
             features: local_features,
         }))?
 
-        let host_hello = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+        let host_hello = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns, cancel)? {
             .Hello(h) => h,
             .Goodbye(g) => fail Error.ClosedByPeer { reason: g.reason, message: g.message },
             _ => fail Error.Protocol { detail: "expected Host Hello" },
@@ -201,7 +220,7 @@ pub fn dial(
             pin_proof: client_proof,
         }))?
 
-        let auth_resp = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+        let auth_resp = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns, cancel)? {
             .AuthResponse(r) => r,
             .Goodbye(g) => fail Error.ClosedByPeer { reason: g.reason, message: g.message },
             _ => fail Error.Protocol { detail: "expected AuthResponse" },
@@ -230,7 +249,7 @@ pub fn dial(
                 role: .Client,
                 json: cfg.capabilities_json.clone(),
             }))?
-            match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+            match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns, cancel)? {
                 .Capabilities(c) => { peer_caps = move c.json }
                 .Goodbye(g) => fail Error.ClosedByPeer { reason: g.reason, message: g.message },
                 _ => fail Error.Protocol { detail: "expected Host Capabilities" },
@@ -239,7 +258,7 @@ pub fn dial(
 
         // 4. SessionConfig -> SessionReady (+ optional Profile)
         client_write_control_msg(mut cli, sid, .SessionConfig(cfg.session_config))?
-        let ready = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+        let ready = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns, cancel)? {
             .SessionReady(r) => r,
             .Goodbye(g) => {
                 if g.reason is .ProtocolError && (cfg.session_config.codec is .PyroWave) && !with_caps {
@@ -258,7 +277,7 @@ pub fn dial(
 
         let profile_json: Vec<u8> = []
         if with_caps {
-            match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+            match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns, cancel)? {
                 .Profile(p) => { profile_json = move p.json }
                 .Goodbye(g) => fail Error.ClosedByPeer { reason: g.reason, message: g.message },
                 _ => fail Error.Protocol { detail: "expected Host Profile" },
@@ -389,7 +408,7 @@ pub fn dial(
 
     if !cfg.skip_wait_media {
         let wait_res: Result<(), Error> = try {
-            sess.wait_media(cfg.media_timeout_ms)?
+            sess.wait_media_until(cfg.media_timeout_ms, cancel)?
             .Ok(())
         } catch { e => .Err(move e) }
         if wait_res is .Err(e) {
@@ -416,6 +435,7 @@ pub fn probe_peer(
     identity: planck.quic_mtls.Identity,
     client_name: str,
     timeout_ms: u64,
+    cancel: std.tasks.CancelSource,
 ) -> PeerProbe needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let deadline_ns = std.u64.saturating_add(
         planck.transport_core.mono_ns(),
@@ -428,7 +448,7 @@ pub fn probe_peer(
         server_name: "",
         transport: planck.quic_mtls.TransportConfig { handshake_timeout_ms: timeout_ms },
     }
-    let cli = planck.quic_mtls.Client.connect(remote, quic_cfg) catch { e => fail map_quic_err(move e) }
+    let cli = planck.quic_mtls.Client.connect_until(remote, quic_cfg, cancel) catch { e => fail dial_error(move e) }
     let res: Result<PeerProbe, Error> = try {
         let peer_fp = cli.peer_cert_fingerprint() catch { e => fail map_quic_err(move e) }
         let sid = cli.open_bidi_stream() catch { e => fail map_quic_err(move e) }
@@ -439,7 +459,7 @@ pub fn probe_peer(
             name: client_name.clone(),
             features: 0u32,
         }))?
-        let host_hello = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns)? {
+        let host_hello = match client_read_control_msg(mut cli, sid, mut cbuf, deadline_ns, cancel)? {
             .Hello(h) => h,
             .Goodbye(g) => fail Error.ClosedByPeer { reason: g.reason, message: g.message },
             _ => fail Error.Protocol { detail: "expected Host Hello" },
