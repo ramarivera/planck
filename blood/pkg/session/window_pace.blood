@@ -1,0 +1,217 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// A decoded picture on its way to the compositor, or still being read by it.
+@derive(Copy)
+struct HeldPicture {
+    buf: planck.capture.DmaBuf,
+    /// The input it came from, for its timings.
+    id: i64 = 0i64,
+    /// The decoder's surface, to give back. A converted picture has none.
+    frame: Option<planck.decode_vaapi.DecodedFrame> = .None,
+    /// The converted surface it is in.
+    target: u32 = 0u32,
+}
+
+/// Pictures waiting for their refresh, and those handed over. Port of the
+/// queue in pkg/player/player.go, on the thread that decodes.
+struct PictureQueue {
+    waiting: Vec<HeldPicture> = [],
+    /// The one to show, once the window has said whether it redraws too.
+    next: Option<HeldPicture> = .None,
+    /// Newest last. The compositor may still read these.
+    out: Vec<HeldPicture> = [],
+    vsync: planck.player.VsyncState = planck.player.VsyncState.new(),
+    backlog: i64 = 0i64,
+    /// When to hand over the oldest waiting picture, and the refresh that makes.
+    start: i64 = 0i64,
+    refresh: i64 = 0i64,
+    /// The last picture handed over, until the compositor says what became of it.
+    flying: i64 = 0i64,
+    flying_since: i64 = 0i64,
+    /// The usual time between pictures, and when the last one came.
+    interval: i64 = 0i64,
+    came: i64 = 0i64,
+    /// Pictures on time still to come before the lead may shrink.
+    hold: i64 = 0i64,
+}
+
+/// How many pictures on time follow a miss before the lead shrinks again. Go
+/// shrinks it at once, creeps back to the edge and misses twice a second.
+priv const LEAD_HOLD: i64 = 600i64
+
+/// What a miss adds to the lead beside Go's half millisecond. A busy machine
+/// needs several more, and each step on the way costs an empty refresh.
+priv const MISS_STEP_NS: i64 = 1_500_000i64
+
+/// A compositor that reports nothing must not hold the stream back.
+priv const FLIGHT_LIMIT_NS: i64 = 100_000_000i64
+
+/// Pictures the compositor may read at once. With two waiting, one next and
+/// one being decoded this is every surface beside the decoder's references.
+const BUSY_PICTURES: u64 = 4u64
+
+/// Takes a new picture. Without a refresh to wait for it is the next to show.
+fn PictureQueue.push(mut q: PictureQueue, picture: HeldPicture, smooth: bool, now: i64) {
+    let since = now - q.came
+    if q.came > 0i64 && since < planck.player.MAX_REFRESH_NS * 2i64 {
+        // One gap says nothing: pictures may come in pairs.
+        let usual = if q.interval == 0i64 { std.num.max(since, q.vsync.period) } else { q.interval }
+        q.interval = usual + (since - usual) / 16i64
+    }
+    q.came = now
+    let (start, refresh, locked) = q.vsync.deadline(now)
+    let room = if smooth && locked { planck.player.SMOOTH_QUEUE } else { 1u64 }
+    while q.waiting.len() >= room { q.skip() }
+    if smooth && locked {
+        if q.waiting.is_empty() { q.start = start; q.refresh = refresh }
+        q.waiting.push(picture)
+        return
+    }
+    q.backlog = 0i64
+    q.make_next(picture)
+}
+
+// A picture still unshown is replaced by a newer one.
+priv fn PictureQueue.make_next(mut q: PictureQueue, picture: HeldPicture) {
+    if q.next.take() is .Some(old) { q.give_back(old) }
+    q.next = .Some(picture)
+}
+
+// A picture nobody will see goes back the way the shown ones do.
+priv fn PictureQueue.skip(mut q: PictureQueue) {
+    let old = q.waiting.remove(0u64) catch { NotFound => return }
+    q.give_back(old)
+}
+
+/// Queues a picture nobody shows behind those the decoder gets back.
+fn PictureQueue.give_back(mut q: PictureQueue, p: HeldPicture) {
+    // The end always exists, so this cannot fail.
+    let _ = try q.out.insert(0u64, p)
+}
+
+/// Makes the oldest waiting picture the next to show when its refresh is
+/// coming up, or the newest when the stream is faster than the display. Go
+/// then always shows the older of two.
+///
+/// A compositor still busy with the last picture takes the next one only at
+/// the refresh, and shows it one later. The picture after that finds it busy
+/// too, and so on. So a picture that would meet a busy compositor aims one
+/// refresh further, once, and the ones behind it are in step again.
+fn PictureQueue.due(mut q: PictureQueue, smooth: bool, now: i64) {
+    if q.waiting.is_empty() { return }
+    let (start, refresh, locked) = q.vsync.deadline(now)
+    if smooth && locked {
+        if now < q.start { return }
+        if q.flying != 0i64 && now - q.flying_since < FLIGHT_LIMIT_NS {
+            q.start += q.vsync.period
+            q.refresh += q.vsync.period
+            // The delay this costs goes with the next picture left waiting.
+            q.backlog = planck.player.CATCH_UP_TICKS - 1i64
+            return
+        }
+        if now >= q.refresh {
+            // The loop came round too late for that one.
+            q.start = start
+            q.refresh = refresh
+            if now < start { return }
+        }
+    }
+    let picture = q.waiting.remove(0u64) catch { NotFound => return }
+    if q.waiting.is_empty() {
+        q.backlog = 0i64
+    } else if q.interval < q.vsync.period * 4i64 / 5i64 {
+        q.give_back(picture)
+        picture = q.waiting.remove(0u64) catch { NotFound => return }
+    } else {
+        // A backlog that lasts a second at 60 Hz drops one picture to win its
+        // delay back.
+        q.backlog += 1i64
+        if q.backlog >= planck.player.CATCH_UP_TICKS {
+            q.skip()
+            q.backlog = 0i64
+        }
+    }
+    if smooth && locked {
+        q.vsync.aim(picture.id, q.refresh)
+        q.start = q.refresh + q.vsync.period - q.vsync.lead
+        q.refresh += q.vsync.period
+    }
+    q.make_next(picture)
+}
+
+/// Forgets every picture that `reading` says nobody reads, and returns them.
+/// One still being read is never taken back: its surface would be drawn over.
+fn PictureQueue.reap(mut q: PictureQueue, reading: |u64| -> bool) -> Vec<HeldPicture> {
+    let done: Vec<HeldPicture> = []
+    let i = 0u64
+    while i < q.out.len() {
+        if reading(q.out[i].buf.serial) {
+            i += 1u64
+        } else {
+            done.push(q.out.remove(i) catch { NotFound => return move done })
+        }
+    }
+    move done
+}
+
+/// The next picture, unless the compositor holds as many as there are
+/// surfaces for. It then stays next, or a newer one takes its place.
+fn PictureQueue.take_next(mut q: PictureQueue, reading: |u64| -> bool) -> Option<HeldPicture> {
+    let busy = 0u64
+    for p in q.out { if reading(p.buf.serial) { busy += 1u64 } }
+    if busy >= BUSY_PICTURES { return .None }
+    q.next.take()
+}
+
+/// Whether a waiting picture's time comes within `work`, too soon to do
+/// anything else first on this thread. With the last one still on its way
+/// there is nothing to gain.
+fn PictureQueue.pressing(q: PictureQueue, now: i64, work: i64) -> bool {
+    !q.waiting.is_empty() && q.flying == 0i64 && q.start - now < work
+}
+
+/// Drops what nobody has seen yet, for a stream whose decoder goes on. What
+/// the compositor reads stays out until it lets go.
+fn PictureQueue.restart(mut q: PictureQueue) {
+    while !q.waiting.is_empty() { q.skip() }
+    if q.next.take() is .Some(p) { q.give_back(p) }
+    q.backlog = 0i64
+    q.interval = 0i64
+    q.came = 0i64
+}
+
+/// Notes a picture handed to the compositor, and `landed` what became of it.
+fn PictureQueue.launched(mut q: PictureQueue, id: i64, now: i64) {
+    q.flying = id
+    q.flying_since = now
+}
+
+/// Takes the refresh a picture was shown at.
+fn PictureQueue.seen(mut q: PictureQueue, id: i64, at: i64) {
+    let lead = q.vsync.lead
+    q.vsync.observe(id, at)
+    if q.vsync.lead > lead && lead > 0i64 {
+        q.vsync.lead = std.num.min(q.vsync.lead + MISS_STEP_NS, std.num.max(lead, q.vsync.period - planck.player.MIN_LEAD_NS))
+        q.hold = LEAD_HOLD
+    } else if q.vsync.lead < lead && q.hold > 0i64 {
+        q.vsync.lead = lead
+        q.hold -= 1i64
+    }
+}
+
+fn PictureQueue.landed(mut q: PictureQueue, id: i64) {
+    if q.flying == id { q.flying = 0i64 }
+}
+
+/// A converted surface no picture is in.
+fn PictureQueue.free_target(q: PictureQueue) -> Option<u32> {
+    for t in 0u32..planck.decode_vaapi.RGB_SURFACES {
+        let used = false
+        for p in q.waiting { if p.frame.is_none() && p.target == t { used = true } }
+        for p in q.out { if p.frame.is_none() && p.target == t { used = true } }
+        if q.next is .Some(p) && p.frame.is_none() && p.target == t { used = true }
+        if !used { return .Some(t) }
+    }
+    .None
+}

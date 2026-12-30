@@ -234,4 +234,10 @@ int32_t planck_pw_stream_next(
 }
 
 int32_t planck_pw_stream_release(uint8_t *stream) { (void)stream; return -11; }
+const uint8_t *planck_pw_stream_pixels(
+    uint8_t *stream, uint32_t width, uint32_t height, uint32_t pitch, size_t *size
+) {
+    (void)stream; (void)width; (void)height; (void)pitch; (void)size;
+    return NULL;
+}
 void planck_pw_stream_close(uint8_t *stream) { (void)stream; }
