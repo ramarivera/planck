@@ -1,0 +1,286 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// What a client sees of the host while its settings change.
+struct SettingsViewer {
+    frames: u64 = 0u64,
+    state: planck.wire.PeerState = planck.wire.PeerState {},
+    decision: Option<planck.wire.FileDecision> = .None,
+    said: str = "",
+    ended: bool = false,
+}
+
+impl planck.transport.SessionHandler for SettingsViewer {
+    fn on_video_frame(mut v: Self, _meta: planck.transport.VideoFrameMeta, _data: [u8]) { v.frames += 1u64 }
+    fn on_control(mut v: Self, msg: planck.wire.Message) {
+        match msg {
+            .PeerState(s) => v.state = s.clone()
+            .FileDecision(d) => v.decision = .Some(d.clone())
+            _ => {}
+        }
+    }
+    fn on_goodbye(mut v: Self, goodbye: planck.wire.Goodbye) {
+        v.said = goodbye.message.clone()
+        v.ended = true
+    }
+}
+
+priv layer ProblemLog(seen: std.sync.Shared<std.sync.Mutex<str>>): SessionObserver {
+    fn on_session_start(_name: str, _fp: str, _addr: str, _port: u16) {}
+    fn on_session_end(_name: str, _fp: str, _by_host: bool) {}
+    fn on_problem(text: str) { std.sync.Shared.with_mutex(seen) { mut s => s = text.clone() } }
+}
+
+priv layer TestStop(stop: std.sync.Atomic<bool>): StopFlag {
+    fn is_stopped() -> bool { stop.load(.Acquire) }
+}
+
+/// Stands in for the clipboard task, so no test opens this computer's clipboard.
+priv fn agree_to_share(state: std.sync.Shared<std.sync.Mutex<ClipExchange>>, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    while !stop.load(.Acquire) {
+        std.sync.Shared.with_mutex(state) { mut s => if s.peer.is_some() { s.available = s.requested } }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn serve_until(
+    mut host: Host, stop: std.sync.Atomic<bool>, problem: std.sync.Shared<std.sync.Mutex<str>>,
+) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.linkinfo.RouteSys, planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native, planck.win.Native, FileStorageNative,
+} {
+    let clip = std.sync.Shared.share(host.clipboard.state)
+    defer std.sync.Shared.release_mutex(move clip)
+    scope {
+        let sharing = fork { agree_to_share(clip, stop) }
+        while !stop.load(.Acquire) {
+            let _ = provide { TestStop(stop), KickFlag.Never, ProblemLog(problem) } { try host.serve_next(50u64, true) }
+        }
+        sharing.join_ok()
+    }
+}
+
+/// Pumps until `done`, for two seconds at most.
+priv fn pump_to(mut sess: planck.transport.Session, mut v: SettingsViewer, done: (SettingsViewer) -> bool) -> bool needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    let end = planck.transport_core.mono_ns() + 2_000_000_000u64
+    while planck.transport_core.mono_ns() < end {
+        if done(v) { return true }
+        if (try sess.pump(mut v, 2u64)) is .Err(_) { break }
+    }
+    done(v)
+}
+
+/// The stream still delivers new pictures.
+priv fn still_streams(mut sess: planck.transport.Session, mut v: SettingsViewer) -> bool needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    let want = v.frames + 10u64
+    pump_to(mut sess, mut v) { now => now.frames >= want } && !v.ended && !sess.is_closed()
+}
+
+/// Offers one small file after another until the host answers with `reason`.
+priv fn offer_until(mut sess: planck.transport.Session, mut v: SettingsViewer, mut id: u64, reason: str) -> bool needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    for _ in 0u64..40u64 {
+        id += 1u64
+        let asked = id
+        v.decision = .None
+        let offer = planck.wire.FileOffer {
+            transfer_id: asked, total_bytes: 4u64, files: [planck.wire.FileOfferEntry { path: "note.txt", size: 4u64 }],
+        }
+        if (try sess.send_control(.FileOffer(move offer))) is .Err(_) { return false }
+        let answered = pump_to(mut sess, mut v) { now => now.decision is .Some(d) && d.transfer_id == asked }
+        if !answered { return false }
+        if v.decision is .Some(d) && d.reason == reason && d.accepted == reason.is_empty() { return true }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    false
+}
+
+test "a stream of generated pictures stays while each live setting changes and takes effect" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+        planck.encode_vaapi.Native, planck.encode_nvenc.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+        planck.encode_vpl.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native,
+        planck.decode_d3d11.Native, planck.audio.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+        planck.capture_win.Native, planck.input.XTestFFI, planck.input.PortalFFI, planck.darwin_io.Native,
+        planck.win.Native, FileStorageNative, planck.vdd.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+        planck.gamepad.EvdevFFI,
+    } {
+        if !hw_video_available(.Hevc) { return }
+        let dir = std.r#test.TempDir.with_prefix("planck-live-settings-")?
+        defer { let _ = try dir.close() }
+        let files_dir = dir.path().clone()
+        let host_id = planck.quic_mtls.Identity.generate("host")?
+        let host_fp = host_id.fingerprint()
+        let viewer_id = planck.quic_mtls.Identity.generate("viewer")?
+        let second_id = planck.quic_mtls.Identity.generate("second")?
+        let trusted: Vec<[u8; 32]> = [viewer_id.fingerprint(), second_id.fingerprint()]
+        let first = LiveHostSettings { name: "Desk", file_transfer: true }
+        let window = HostSettingsExchange.new()
+        defer window.close()
+        window.set(first)
+        let shared = window.worker_state()
+        defer std.sync.Shared.release_mutex(move shared)
+        let problem = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move problem)
+        let ports = std.sync.Channel.new<u64>(1u64)
+        defer ports.release()
+        let stop = std.sync.Atomic.new(false)
+        let env = std.sys.Env.snapshot()
+        let sessions = scope {
+            let server = fork {
+                let tx = ports.sink()
+                defer tx.release()
+                let started = try Host.start_synth(HostConfig {
+                    name: "Desk", listen_addr: std.sys.SocketAddr.localhost(0u16), synth: true, fps: 60u32,
+                    width: 640u32, height: 360u32, identity: .Some(host_id.clone()), trusted_fingerprints: trusted.clone(),
+                    file_transfer: true, file_transfer_dir: files_dir.clone(),
+                })
+                match move started {
+                    .Err(_) => { let _ = tx.send(0u64); 0u64 }
+                    .Ok(host) => {
+                        let link = HostSettingsExchange.from_worker(shared)
+                        host.attach_settings(link)
+                        link.close()
+                        let _ = tx.send(host.local_addr().port().to_u64())
+                        provide { std.sys.Env.Fixed(env.clone()) } { serve_until(mut host, stop, problem) }
+                        let n = host.sessions_served
+                        host.stop()
+                        n
+                    }
+                }
+            }
+            errdefer {
+                stop.store(true, .Release)
+                let _ = server.join_ok()
+            }
+            let port = ports.recv()?
+            assert port != 0u64
+            let addr = std.sys.SocketAddr.localhost(port.to_u16())
+            let never = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move never)
+            let cfg = ClientConfig {
+                name: "viewer", identity: .Some(viewer_id.clone()), host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                no_audio: true, overrides: planck.defaults.UserOverrides { codec: "hevc", fps: "60" },
+            }
+            let ClientRoute { session: sess, .. } = provide { std.sys.Env.Fixed(env.clone()) } { ClientRoute.dial(addr, cfg, never)? }
+            defer sess.close(.Normal, "")
+            let v = SettingsViewer {}
+            assert sess.peer_name == "Desk" && still_streams(mut sess, mut v)
+
+            // The offer the host took is still open when files are turned off.
+            let id = 0u64
+            assert offer_until(mut sess, mut v, mut id, "")
+            let next = first.clone()
+            next.file_transfer = false
+            window.set(next)
+            assert offer_until(mut sess, mut v, mut id, FILES_DISABLED_MSG)
+            next.file_transfer = true
+            window.set(next)
+            assert offer_until(mut sess, mut v, mut id, "")
+            assert still_streams(mut sess, mut v)
+
+            assert !v.state.clipboard_send && !v.state.clipboard_recv
+            next.clipboard = stored_clipboard_config("host-to-client")
+            window.set(next)
+            assert pump_to(mut sess, mut v) { now => now.state.clipboard_send && !now.state.clipboard_recv }
+            next.clipboard = stored_clipboard_config("client-to-host")
+            window.set(next)
+            assert pump_to(mut sess, mut v) { now => !now.state.clipboard_send && now.state.clipboard_recv }
+            next.clipboard = stored_clipboard_config("off")
+            window.set(next)
+            assert pump_to(mut sess, mut v) { now => !now.state.clipboard_send && !now.state.clipboard_recv }
+            assert still_streams(mut sess, mut v)
+
+            // Privacy mode waits for the next stream. This host has no virtual display, so
+            // no client gets in under it, and the one that streams never notices.
+            next.privacy_mode = true
+            window.set(next)
+            for _ in 0u64..100u64 {
+                if !std.sync.Shared.with_mutex(problem, { mut s => s.is_empty() }) { break }
+                std.sys.Clock.sleep(std.time.millis(10i64))
+            }
+            assert std.sync.Shared.with_mutex(problem, { mut s => s.clone() }) == PRIVACY_CONFLICT
+            std.sys.Clock.sleep(std.time.millis(50i64))
+            let other = cfg.clone()
+            other.name = "second"
+            other.identity = .Some(second_id.clone())
+            let refused = match move (provide { std.sys.Env.Fixed(env.clone()) } { try ClientRoute.dial(addr, other, never) }) {
+                .Err(_) => true
+                .Ok(r) => { r.close(); false }
+            }
+            assert refused && still_streams(mut sess, mut v)
+
+            // A client that connects from now on hears the new name and that files are off.
+            next.privacy_mode = false
+            next.name = "Attic"
+            next.file_transfer = false
+            window.set(next)
+            std.sys.Clock.sleep(std.time.millis(100i64))
+            assert still_streams(mut sess, mut v)
+            let ClientRoute { session: late, .. } = provide { std.sys.Env.Fixed(env.clone()) } { ClientRoute.dial(addr, other, never)? }
+            defer late.close(.Normal, "")
+            assert late.peer_name == "Attic" && file_refusal(late.peer_features, true) == FILES_DISABLED_MSG
+            assert pump_to(mut sess, mut v) { now => now.ended } && v.said == "taken over by second"
+
+            let w = SettingsViewer {}
+            next.idle_timeout_ns = 60_000_000_000u64
+            window.set(next)
+            assert still_streams(mut late, mut w)
+            next.idle_timeout_ns = 100_000_000u64
+            window.set(next)
+            assert pump_to(mut late, mut w) { now => now.ended } && w.said == "Idle disconnect timeout"
+            stop.store(true, .Release)
+            server.join_ok()
+        }
+        assert sessions == 2u64
+    }
+}
+
+test "discovery answers with the name the host has now" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.discovery.DiscSys } {
+        let fd = planck.discovery.open_udp(std.sys.SocketAddr.localhost(0u16), planck.discovery.UdpOptions {})?
+        let port = std.sys.Net.local_port(fd) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+        std.sys.Net.close_quiet(move fd)
+        let at = std.sys.SocketAddr.localhost(port)
+        let listener = HostDiscovery.open(at.ip(), port)?
+        defer listener.close()
+        let window = HostSettingsExchange.new()
+        defer window.close()
+        let never = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move never)
+        let heard: Vec<str> = []
+        listener.with_live_worker(planck.discovery.Beacon { host_id: "desk", name: "Desk", control_port: 42009u16 }, window) { _stopped =>
+            for name in ["", "Attic", "Attic 2"] {
+                if !name.is_empty() { window.set(LiveHostSettings { name: name.clone() }) }
+                if (try planck.discovery.probe(at, 2_000_000_000u64, never)) is .Ok((b, _)) { heard.push(b.name.clone()) }
+            }
+        }?
+        assert heard == ["Desk", "Attic", "Attic 2"]
+    }
+}
+
+/// Mutes whatever sound server PULSE_SERVER names, so only a run with a
+/// private one may set PLANCK_TEST_PULSE.
+test "the speakers follow the setting and get their old state back" {
+    provide { std.sys.Host, planck.audio.Native, planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native, SessionObserver.None } {
+        if std.sys.Env.var("PLANCK_TEST_PULSE").is_none() { return }
+        let held: SpeakerMute = .Disabled
+        held.follow(false)
+        assert held is .Disabled
+        held.follow(true)
+        let muted = held is .Linux(_)
+        held.follow(false)
+        let let_go = held is .Disabled
+        let _ = try held.restore()
+        assert muted && let_go
+    }
+}

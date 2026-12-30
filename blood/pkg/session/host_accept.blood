@@ -72,25 +72,33 @@ priv fn accept_beside(
     planck.darwin_io.Native, planck.win_io.Native,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, SessionObserver,
 } {
-    let accepted: Result<planck.transport.Session, planck.transport.Error> = provide { SessionPeerLink, HostGate(trust, turn) } {
-        std.sync.Shared.with_mutex(server) { mut s =>
-            try { .Ok(s.accept_beside_session(mut hooks)?) } catch { e => .Err(move e) }
-        }
-    }
-    if move accepted is .Ok(sess) {
-        // The channel is new, holds one item and closes after this task ends.
-        match next.try_send(HostArrival { sess: move sess, hooks: move hooks }) {
-            .Ok(()) => {}
-            .Err(e) => match move e {
-                .Closed { item } => item.close("")
-                .Full { item } => item.close("")
+    loop {
+        // Privacy mode may change beside a stream, and the next client negotiates under it.
+        hooks.privacy_mode = std.sync.Shared.with_mutex(trust) { mut t => t.privacy_mode }
+        std.sync.Shared.with_mutex(turn) { mut t => t.offered_privacy = hooks.privacy_mode }
+        let accepted: Result<planck.transport.Session, planck.transport.Error> = provide { SessionPeerLink, HostGate(trust, turn) } {
+            std.sync.Shared.with_mutex(server) { mut s =>
+                try { .Ok(s.accept_beside_session(mut hooks)?) } catch { e => .Err(move e) }
             }
         }
+        if move accepted is .Ok(sess) {
+            // The channel is new, holds one item and closes after this task ends.
+            match next.try_send(HostArrival { sess: move sess, hooks: move hooks }) {
+                .Ok(()) => {}
+                .Err(e) => match move e {
+                    .Closed { item } => item.close("")
+                    .Full { item } => item.close("")
+                }
+            }
+            return
+        }
+        let again = std.sync.Shared.with_mutex(turn) { mut t => std.mem.replace(mut t.stale, false) && !t.gone }
+        if !again { return }
     }
 }
 
 /// Serves the client that took the last stream over, or waits for one.
-priv fn Host.serve_next(
+fn Host.serve_next(
     mut h: Host, accept_timeout_ms: u64, synth: bool,
 ) -> HostStats needs {
     std.tasks.Tasks,
@@ -116,6 +124,8 @@ priv fn Host.serve_next(
     planck.win.Native, FileStorageNative,
     StopFlag, KickFlag, SessionObserver,
 } fails { SessionError } {
+    let _ = h.take_settings()
+    h.settle_privacy()
     let arrival = match std.mem.replace(mut h.arrival, .None) {
         .Some(a) => move a
         .None => h.accept_idle(accept_timeout_ms)?
@@ -223,23 +233,10 @@ priv fn Host.serve_arrival(
             fail move e
         }
     }
-    let muted = mute_for_stream(h.cfg.mute_speakers && !force_synth) catch {
-        e => {
-            video.close()
-            let removed = try display.close()
-            sess.close(.ProtocolError, e.detail)
-            h.clipboard.disconnected()
-            SessionObserver.on_session_end(client_name, client_fp, true)
-            if removed is .Err(cleanup) { fail cleanup.clone() }
-            fail move e
-        }
-    }
     let res = try h.run_accepted_session(move sess, move video, hooks.calibrate_mode, active, mut display)
     let removed = try display.close()
-    let restore = try muted.restore()
     SessionObserver.on_session_end(client_name, client_fp, StopFlag.is_stopped() || KickFlag.is_kicked())
     if removed is .Err(e) { fail e.clone() }
-    if restore is .Err(e) { fail e.clone() }
     match move res {
         .Ok(st) => st
         .Err(e) => fail move e
