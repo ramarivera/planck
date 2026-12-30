@@ -20,6 +20,8 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: errors from audio, the clipboard, controllers, the network and the graphics card read as sentences on screen and in the log, and `planck-host -synth` streams the codec the client picks unless `-codec` names one.
 - Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
 - Blood port: a host takes in mouse, keyboard and gamepad input at once, also while it waits for the display or encodes a picture. On Windows that wait was about 8 ms on a still desktop.
+- Blood port: a host opens its control port again when it stops working, raises an AMD GPU's clocks on Linux while it streams (where the user may), says which port another app is using, and logs who connects and leaves.
+- Blood port: the headless client's report has the same lines as the Go build's, and the round trip no longer starts out seconds too high.
 - Blood port: changing the host name, file transfers, the clipboard, stay awake, lock, mute, privacy mode or the idle limit while hosting, or rotating the PIN, no longer disconnects the device that is streaming.
 
 ## [0.2.1]

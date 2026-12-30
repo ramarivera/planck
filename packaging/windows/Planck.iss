@@ -66,6 +66,7 @@ Source: "{#SourceDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef LicensesDir
 ; Only the Blood build has these.
 Source: "{#SourceDir}\{#LicensesDir}\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#SourceDir}\fonts\*"; DestDir: "{app}\fonts"; Flags: ignoreversion
 #endif
 Source: "{#SourceDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: ConfigureService
 

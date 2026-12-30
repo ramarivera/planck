@@ -72,3 +72,55 @@ test "render_nodes discovers live Radeon 8060S on this host" {
         assert amd.path == first.path
     }
 }
+
+/// One GPU of a made-up machine, and the file with its power level.
+priv fn fake_node(sys_dir: str, name: str, vendor: Vendor, luid: u64, level: str) -> (RenderNode, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dev = std.path.join(std.path.join(sys_dir, name), "device")
+    std.sys.Fs.make_dir_all(dev)?
+    let file = std.path.join(dev, "power_dpm_force_performance_level")
+    if !level.is_empty() { std.sys.write_text(file, "$level\n")? }
+    let adapter = Adapter.empty()
+    adapter.vendor = vendor
+    adapter.luid = Luid.new(luid)
+    (RenderNode { path: "/dev/dri/$name", driver: "", drm_desc: "", adapter }, file)
+}
+
+test "an AMD GPU's clocks go up for a session and back to what they were" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("planck-gpu-clocks-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let sys = tmp.path().clone()
+        let (nvidia, _) = fake_node(sys, "renderD128", Vendor.nvidia(), 1u64, "auto")?
+        let (amd, level) = fake_node(sys, "renderD129", Vendor.amd(), 2u64, "auto")?
+        let (other, second) = fake_node(sys, "renderD130", Vendor.amd(), 3u64, "low")?
+        let (bare, missing) = fake_node(sys, "renderD131", Vendor.amd(), 4u64, "")?
+        let nodes = [nvidia, amd, other, bare]
+
+        let g = raise_clocks(nodes, sys, Luid.new(2u64))
+        assert g.raised() && std.sys.Fs.read_text(level)? == "high\n" && std.sys.Fs.read_text(second)? == "low\n"
+        // A second session on it finds them raised and must not lower them at its end.
+        let again = raise_clocks(nodes, sys, Luid.new(2u64))
+        assert !again.raised()
+        again.restore()
+        assert std.sys.Fs.read_text(level)? == "high\n"
+        g.restore()
+        assert !g.raised() && std.sys.Fs.read_text(level)? == "auto\n"
+        g.restore()
+
+        // Not a GPU nobody named, nor another vendor's, nor one without the setting.
+        assert !raise_clocks(nodes, sys, Luid.zero()).raised() && std.sys.Fs.read_text(level)? == "auto\n"
+        assert !raise_clocks(nodes, sys, Luid.new(1u64)).raised()
+        assert !raise_clocks(nodes, sys, Luid.new(4u64)).raised() && (try std.sys.Fs.stat(missing)).is_err()
+
+        // Written into the file that is there. A new one renamed over it, as `Fs.write`
+        // makes, would replace this link, and sysfs takes none.
+        let real = std.path.join(sys, "level")
+        std.sys.write_text(real, "auto\n")?
+        std.sys.Fs.symlink(real, missing)?
+        let linked = raise_clocks(nodes, sys, Luid.new(4u64))
+        assert linked.raised() && std.sys.Fs.read_text(real)? == "high\n"
+        linked.restore()
+        assert std.sys.Fs.read_text(real)? == "auto\n" && std.sys.Fs.read_link(missing)? == real
+    }
+}

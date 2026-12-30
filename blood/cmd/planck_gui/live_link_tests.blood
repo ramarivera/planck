@@ -1,0 +1,125 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv fn linked_app() -> LiveApp {
+    let app = LiveApp { ui: planck.ui_app.AppState {}, backend: LiveBackend {} }
+    app.ui.screen = .Stream
+    app.ui.telemetry.connected = true
+    app
+}
+
+test "a transfer waits for its own answer, and one given up is given up by name" {
+    let desk = StreamDesk {}
+    let f = ViewerFiles {}
+    let _ = f.prepare(["/a"])
+    assert f.advance(mut desk, 0u64).is_none() && f.busy()
+    assert desk.orders.len() == 1u64 && desk.orders[0] is .SendFiles { batch, paths } && batch == 1u64 && paths == ["/a"]
+    // What the session says of an earlier one is not the answer.
+    desk.view.files = FilesView { refused: "old" }
+    assert f.advance(mut desk, 0u64).is_none() && f.busy()
+    desk.view.files = FilesView { batch: 1u64, refused: "no room" }
+    assert f.advance(mut desk, 0u64) is .Some(s) && s.phase is .Error && s.message == "no room"
+    assert !f.busy()
+
+    let _ = f.prepare(["/b"])
+    let _ = f.advance(mut desk, 0u64)
+    desk.view.files = FilesView { batch: 2u64, status: planck.session.FileStatus { id: 7u64, name: "b", accepted: true, total: 10u64 } }
+    assert f.advance(mut desk, 0u64) is .Some(s) && s.phase is .Sending && s.file_name == "b"
+    f.cancel = true
+    assert f.advance(mut desk, 1u64) is .Some(s) && s.message == "Transfer canceled"
+    assert desk.orders[desk.orders.len() - 1u64] is .CancelFiles { batch } && batch == 2u64
+    // The next one has a name of its own.
+    let _ = f.prepare(["/c"])
+    let _ = f.advance(mut desk, 2u64)
+    assert desk.orders[desk.orders.len() - 1u64] is .SendFiles { batch, .. } && batch == 3u64
+}
+
+test "the microphone is asked for once, and a refusal is shown and undone" {
+    let app = linked_app()
+    let desk = StreamDesk {}
+    app.backend.mic_pending = .Some(true)
+    apply_mic_toggle(mut app, mut desk)
+    apply_mic_toggle(mut app, mut desk)
+    assert desk.orders.len() == 1u64 && desk.orders[0] is .ShareMicrophone(on) && on && app.ui.telemetry.mic_enabled
+    follow_mic(mut app, mut desk)
+    assert app.ui.telemetry.mic_enabled && !app.ui.toast.visible
+    desk.view.mic_refused = .Some("The host turned the microphone off")
+    follow_mic(mut app, mut desk)
+    assert !app.ui.telemetry.mic_enabled && app.ui.toast.visible && app.ui.toast.pane is .Stream && desk.view.mic_refused.is_none()
+    // Another device starts out muted.
+    app.ui.telemetry.mic_enabled = true
+    app.ui.client_settings.mic_device = "other"
+    apply_mic_toggle(mut app, mut desk)
+    assert !app.ui.telemetry.mic_enabled && desk.orders.len() == 1u64
+}
+
+test "one request for a display is under way at a time, and a full queue is asked again" {
+    provide { ui.WindowHost, NativeVideoWindow, planck.win_io.Native, planck.decode_vt.Native, planck.transport_core.Native } {
+        let app = linked_app()
+        let win = ui.Window.headless(ui.tokens.Theme.Dark)
+        defer win.close()
+        let desk = StreamDesk {}
+        let displays: Vec<planck.defaults.HostDisplay> = [planck.defaults.HostDisplay { id: "A" }, planck.defaults.HostDisplay { id: "B" }]
+        app.backend.selection = planck.session.DisplaySelection { displays, active: "A", enabled: true }
+        desk.view.profile = .Some(planck.defaults.ResolvedProfile { capture_display: "A" })
+        let vp = ui.Size { w: 100.0, h: 100.0 }
+        assert app.backend.selection.request("B").is_none()
+        let _ = apply_display_controls(mut app, mut desk, win, vp)
+        let _ = apply_display_controls(mut app, mut desk, win, vp)
+        assert desk.orders.len() == 1u64 && desk.orders[0] is .SwitchDisplay(id) && id == "B"
+        desk.view.display = .Some(.Full)
+        let _ = apply_display_controls(mut app, mut desk, win, vp)
+        assert desk.orders.len() == 2u64 && !app.ui.toast.visible
+        desk.view.display = .Some(.Failed("closed"))
+        assert apply_display_controls(mut app, mut desk, win, vp)
+        assert desk.orders.len() == 2u64 && app.ui.toast.visible && app.ui.toast.message == "closed" && app.backend.selection.ask().is_none()
+    }
+}
+
+/// The session looks at the controllers again.
+priv fn see_pads(mut desk: StreamDesk, obeyed: u64, learning: bool) {
+    let v = desk.view.pads.take() ?? PadsView {}
+    v.fresh = true
+    v.obeyed = obeyed
+    v.learning = learning
+    desk.view.pads = .Some(move v)
+}
+
+test "learning a button is judged by a view that knows of it" {
+    provide { std.sys.Host, planck.transport_core.Native } {
+        let app = linked_app()
+        app.ui.screen = .Settings
+        app.ui.settings_tab = .Gamepad
+        app.ui.client_settings.gamepad.enabled = true
+        let desk = StreamDesk {}
+        let info = planck.gamepad.ControllerInfo { id: 5i32, guid: "g", name: "Pad" }
+        let pad = PadView { info, state: planck.gamepad.State {}, default_mapping: planck.gamepad.Mapping {} }
+        desk.view.pads = .Some(PadsView { pads: [pad] })
+        assert follow_stream_pads(mut app, mut desk) && app.ui.gamepads.len() == 1u64
+        // The same view again says nothing new.
+        assert !follow_stream_pads(mut app, mut desk)
+
+        app.ui.pad_mapping = planck.ui_app.PadMappingEditor { pad_id: "5", guid: "g", busy: true, action: .Learn, target: 2u64 }
+        app.ui.pad_mapping.pending = .Some(planck.ui_app.PadMappingIntent { pad_id: "5", action: .Learn, target: "b" })
+        see_pads(mut desk, 0u64, false)
+        assert !follow_stream_pads(mut app, mut desk) && app.ui.pad_mapping.busy
+        assert desk.orders.len() == 1u64 && desk.orders[0] is .Pads(.Learn { id, target }) && id == "5" && target == "b"
+        see_pads(mut desk, 1u64, true)
+        assert follow_stream_pads(mut app, mut desk) && app.ui.pad_mapping.busy
+        see_pads(mut desk, 1u64, false)
+        assert follow_stream_pads(mut app, mut desk) && !app.ui.pad_mapping.busy
+
+        // Controllers go off with the page open: the session is told, and what it said before is no answer to the next one.
+        assert stream_wishes(app).watch_pads
+        app.ui.client_settings.gamepad.enabled = false
+        assert !stream_wishes(app).watch_pads
+        assert follow_stream_pads(mut app, mut desk) && desk.view.pads.is_none()
+        app.ui.client_settings.gamepad.enabled = true
+        assert stream_wishes(app).watch_pads
+        app.ui.pad_mapping = planck.ui_app.PadMappingEditor { pad_id: "5", guid: "g", busy: true, action: .Learn, target: 2u64 }
+        app.ui.pad_mapping.pending = .Some(planck.ui_app.PadMappingIntent { pad_id: "5", action: .Learn, target: "b" })
+        assert !follow_stream_pads(mut app, mut desk) && app.ui.pad_mapping.busy && desk.orders.len() == 2u64
+        see_pads(mut desk, 0u64, false)
+        assert !follow_stream_pads(mut app, mut desk) && app.ui.pad_mapping.busy
+    }
+}

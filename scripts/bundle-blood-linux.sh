@@ -122,6 +122,8 @@ cp packaging/linux/planck.desktop "$root/share/applications/planck.desktop"
 cp packaging/linux/60-planck-uinput.rules "$root/share/planck/60-planck-uinput.rules"
 cp packaging/linux/planck-host.service "$root/share/systemd/user/planck-host.service"
 cp scripts/install-blood-linux.sh "$root/install.sh"
+mkdir -p "$root/share/planck/fonts"
+cp assets/fonts/*.ttf assets/fonts/*.otf "$root/share/planck/fonts/"
 for png in assets/png/linux-hicolor/planck-*.png; do
   size=${png##*-}
   size=${size%.png}
