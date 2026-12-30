@@ -4,6 +4,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 
 ## [Unreleased]
 
+- Mac hosts measure latency from frame delivery when the display timestamp is missing, in the future or at least a second old.
 - On macOS, launch Planck.app with `-host` to host without a window under the app's Screen Recording permission.
 - macOS local installs preserve the Developer ID signatures that macOS uses to recognize the app and host across updates.
 - Blood port: Linux tarball (x86_64) and macOS disk image (Apple silicon) with installers, under the same names and paths as the Go build.
