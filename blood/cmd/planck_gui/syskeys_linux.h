@@ -151,6 +151,12 @@ int32_t planck_gui_key_layout(uint64_t host, uint32_t code) {
     return usage_of_char(xkb_keysym_to_utf32(syms[0]));
 }
 
+// Whether the toolkit leaves its own Ctrl+Q, F11 and Ctrl+Super+F alone. The
+// host has them in immersive mode, as in Go, and Settings while it records.
+static bool planck_keys_kept(const LinuxShell *s) {
+    return keys_recorded || (inhibit.owner == s && s->focused);
+}
+
 int32_t planck_gui_system_keys(uint64_t host, int32_t on) {
     BORROW_SHELL(s, host);
     if (!on || !s || s->dead || !s->focused || (inhibit.owner && inhibit.owner != s)) {
