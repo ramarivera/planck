@@ -11,10 +11,11 @@
 
 static int fronted, restored;
 @interface TestWindow : NSWindow
-@property(nonatomic) BOOL down;
+@property(nonatomic) BOOL down, visibly;
 @end
 @implementation TestWindow
 - (BOOL)isMiniaturized { return _down; }
+- (NSWindowOcclusionState)occlusionState { return _visibly ? NSWindowOcclusionStateVisible : 0; }
 - (void)deminiaturize:(id)sender { (void)sender; _down = NO; restored++; }
 - (void)makeKeyAndOrderFront:(id)sender { (void)sender; fronted++; }
 @end
@@ -70,7 +71,16 @@ int main(void) {
         say(NSWindowDidExitFullScreenNotification, launcher);
         CHECK(planck_gui_window_moving(9));
         say(NSWindowDidExitFullScreenNotification, stream);
-        CHECK(!planck_gui_window_moving(9) && !planck_gui_window_moving(7) && !planck_gui_window_unshown(9));
+        CHECK(!planck_gui_window_moving(9) && !planck_gui_window_moving(7));
+
+        // Out of sight, a window waits, unless it was never seen.
+        CHECK(!planck_gui_window_unshown(9) && !planck_gui_window_unshown(7));
+        stream.visibly = YES;
+        CHECK(!planck_gui_window_unshown(9));
+        stream.visibly = NO;
+        CHECK(planck_gui_window_unshown(9) && !planck_gui_window_unshown(8));
+        stream.visibly = YES;
+        CHECK(!planck_gui_window_unshown(9));
         puts("window: ok");
     }
     return 0;
