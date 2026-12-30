@@ -30,6 +30,8 @@ priv struct PendingHandshake {
     asked: Option<AuthInfo>,
     with_caps: bool,
     peer_caps: Vec<u8>,
+    /// Why it is turned away.
+    refused: str,
 }
 
 @derive(Copy, Eq, Show)
@@ -61,6 +63,7 @@ priv fn Server.reject_conn(
     conn_id: u64,
     reason: str,
 ) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    for i in 0u64..s.pending.len() { if s.pending[i].conn_id == conn_id { s.pending[i].refused = reason.clone() } }
     std.sync.Shared.with_mutex(s.hub) { mut h =>
         match try h.server.close_conn(conn_id, planck.quic_mtls.ERR_APPLICATION_ERROR, reason) {
             .Ok(()) => (),
@@ -150,10 +153,12 @@ priv fn Server.send_hs_msg_best_effort(
     }
 }
 
+/// Returns the clients it turned away, and why.
 priv fn server_admit_new_peers(
     mut s: Server,
     now_ns: u64,
-) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+) -> Vec<(std.sys.SocketAddr, str)> needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    let refused: Vec<(std.sys.SocketAddr, str)> = []
     loop {
         let next_peer = std.sync.Shared.with_mutex(s.hub) { mut h =>
             hub_pop_connected(mut h)
@@ -164,6 +169,7 @@ priv fn server_admit_new_peers(
             || s.count_pending_ip(peer.peer_addr.ip()) >= s.max_handshakes_per_ip
         {
             s.reject_conn(peer.conn_id, "too many concurrent handshakes")
+            refused.push((peer.peer_addr, "too many clients are signing in at once"))
             continue
         }
 
@@ -172,6 +178,7 @@ priv fn server_admit_new_peers(
         }
         let .Ok(peer_fp) = fp_res else {
             s.reject_conn(peer.conn_id, "missing client certificate")
+            refused.push((peer.peer_addr, "missing client certificate"))
             continue
         }
 
@@ -191,8 +198,10 @@ priv fn server_admit_new_peers(
             asked: .None,
             with_caps: false,
             peer_caps: [],
+            refused: "",
         })
     }
+    refused
 }
 
 priv fn Server.bind_media_socket(
@@ -249,6 +258,7 @@ priv fn server_answer_auth<H: ServerHooks>(
         return .Waiting
     }
     if !dec.ok {
+        s.pending[idx].refused = dec.message.clone()
         let status: planck.wire.AuthStatus = if info.method is .Paired { .PinRequired } else { .Denied }
         s.send_hs_msg_best_effort(conn_id, sid, .AuthResponse(planck.wire.AuthResponse {
             status, identity: "", pin_proof: [0u8; 32], message: dec.message,
@@ -292,6 +302,7 @@ priv fn server_step_pending<H: ServerHooks>(
     let closed = std.sync.Shared.with_mutex(s.hub) { mut h => hub_is_conn_closed(h, conn_id) }
     if closed {
         std.sync.Shared.with_mutex(s.hub) { mut h => hub_forget_conn(mut h, conn_id) }
+        s.pending[idx].refused = "it left before it was signed in"
         return .Drop
     }
 
@@ -485,6 +496,7 @@ priv fn server_remove_pending(mut s: Server, idx: u64) -> PendingHandshake {
             asked: .None,
             with_caps: false,
             peer_caps: [],
+            refused: "",
         }
     }
     if idx == last {
