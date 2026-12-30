@@ -274,8 +274,9 @@ void *planck_darwin_present_open(
         layer.pixelFormat = fmt;
         layer.framebufferOnly = YES;
         layer.displaySyncEnabled = NO;
-        // One on screen, one drawn. A third only queues a frame behind it.
-        layer.maximumDrawableCount = 2;
+        // One on screen, one on its way there, and one ready for the next picture.
+        // `flying` keeps a second from queueing behind the one on its way.
+        layer.maximumDrawableCount = 3;
         layer.presentsWithTransaction = NO;
         layer.opaque = YES;
         apply_layer_hdr_config(layer, hdr10 != 0, 0, 0, 0, 0);
@@ -573,6 +574,7 @@ static int32_t present_textures(
     }];
     [cb presentDrawable:drawable];
     [cb commit];
+    [ctx.drawables ahead:ctx.layer];
     if (submitted_ns_out) *submitted_ns_out = submitted;
     if (encoded_ns_out) *encoded_ns_out = mach_now_ns_internal();
     return PLANCK_DARWIN_OK;
