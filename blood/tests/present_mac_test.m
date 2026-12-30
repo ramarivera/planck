@@ -165,6 +165,18 @@ int main(void) {
         CHECK(t.texture.width == 400 && t.texture.height == 200 && is(t, 151, 100, 255, 0, 0) && is(t, 148, 100, 0, 0, 0));
         CHECK(events(ev) == 0 && planck_darwin_present_follow(ctx) == 0);
 
+        // Both drawables out while it changes again: the held picture waits its turn, and is not forgotten.
+        CHECK(show(red, 0) == PLANCK_DARWIN_OK && show(red, 0) == PLANCK_DARWIN_OK);
+        [win setContentSize:NSMakeSize(320, 180)];
+        CHECK(planck_darwin_present_follow(ctx) == 0 && planck_darwin_present_follow(ctx) == 0);
+        for (NSUInteger i = layer.made.count - 2; i < layer.made.count; i++) layer.made[i].seen(layer.made[i]);
+        CHECK(planck_darwin_present_follow(ctx) == 1);
+        t = land(4.5);
+        CHECK(t.texture.width == 320 && is(t, 0, 0, 255, 0, 0) && planck_darwin_present_follow(ctx) == 0);
+        [win setContentSize:NSMakeSize(400, 200)];
+        CHECK(planck_darwin_present_follow(ctx) == 1);
+        land(4.6);
+
         // Another decoder's picture is a texture of this device.
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:2 height:1 mipmapped:NO];
         id<MTLTexture> tex = [c.device newTextureWithDescriptor:d];
