@@ -29,6 +29,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: on macOS and Linux with Wayland a stream keeps playing while its window is moved, resized or held, too. On a Mac, entering and leaving full screen no longer stops the picture for up to 0.6 seconds.
 - Blood port: the app takes 10-bit HEVC and AV1 streams on Windows.
 - Blood port: 10-bit streams have the right colours on KDE with Wayland. They were far too strong, because KDE took them for HDR.
+- Blood port: on Windows the viewer shows each picture sooner. It no longer copies every picture on the GPU, only to have it when the window changes size.
 - Blood port: on Windows, coloured edges in a stream look the same on every GPU. Some drivers moved the colour by up to a row of pixels.
 - Blood port: hosts with an NVIDIA GPU stream the desktop's colours as they are. Saturated ones used to come out slightly off, as with the Go build.
 - Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
