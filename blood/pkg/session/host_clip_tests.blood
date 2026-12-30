@@ -132,6 +132,18 @@ test "a copy made while a client is away waits ten seconds for that client alone
                 let _ = copy_text(board, std.text.repeat("x", planck.clipboard.MAX_SIZE + 1u64))
                 pump.connected(phone)
                 got.push(first_clip(pump))
+                // Both came while the first item was still on its way, and then it left.
+                for text in [std.text.repeat("y", planck.clipboard.MAX_SIZE + 1u64), "newest"] {
+                    // The client doesn't take anything, so the copy waits.
+                    std.sync.Shared.with_mutex(pump.state) { mut s =>
+                        s.allowed = planck.clipboard.ClipboardConfig {}
+                        s.sending = .Some(planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("cut short")))
+                    }
+                    let _ = copy_text(board, text)
+                    pump.disconnected(false)
+                    pump.connected(phone)
+                    got.push(first_clip(pump))
+                }
                 // It was sent away.
                 pump.disconnected(true)
                 std.sync.Shared.with_mutex(board) { mut b => b.text = "after it was sent away" }
@@ -140,8 +152,9 @@ test "a copy made while a client is away waits ten seconds for that client alone
                 got.push(first_clip(pump))
             }
         }
-        assert got == ["", "while away", "", "", "", "newer", "", ""]
-        assert pump.take_notes() == ["clipboard item of 16 MiB not shared (the limit is 16 MiB)"]
+        assert got == ["", "while away", "", "", "", "newer", "", "", "newest", ""]
+        let large = "clipboard item of 16 MiB not shared (the limit is 16 MiB)"
+        assert pump.take_notes() == [large.clone(), large.clone()]
     }
 }
 
@@ -192,6 +205,43 @@ test "a clipboard that hangs through all of it brings no copy to a client that w
             assert before.is_empty() && reading
             assert after == want && later.is_empty()
         }
+    }
+}
+
+test "a large copy that was read for one client leaves alone what waits for the next" {
+    if std.os.windows() || std.os.macos() { return }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
+    } {
+        let board = std.sync.Shared.new_mutex(PaperBoard {})
+        defer std.sync.Shared.release_mutex(move board)
+        let pump = ClipboardPump.new(CLIP_BOTH)
+        defer pump.close()
+        let (reading, apart, kept) = provide { PaperTools(board) } {
+            pump.with_tools(.Ok(planck.clipboard.ToolChoice { wayland: true })) {
+                pump.connected([1u8; 32])
+                let _ = first_clip(pump)
+                std.sync.Shared.with_mutex(board) { mut b => {
+                    b.text = std.text.repeat("x", planck.clipboard.MAX_SIZE + 1u64)
+                    b.stuck = true
+                } }
+                let reading = false
+                for _ in 0u64..1_000u64 {
+                    reading = std.sync.Shared.with_mutex(board) { mut b => b.reading }
+                    if reading { break }
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                }
+                pump.disconnected(true)
+                pump.connected([2u8; 32])
+                let theirs = planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("for the next"))
+                std.sync.Shared.with_mutex(pump.state) { mut s => { s.outgoing = .Some(theirs.clone()); s.sending = .Some(theirs.clone()) } }
+                std.sync.Shared.with_mutex(board) { mut b => b.stuck = false }
+                // It serves the next one once it is done with that.
+                let served = clip_waits(pump) { mut s => s.available.send }
+                (reading, served && pump.take_notes().is_empty() && pump.stats().skipped == 0u64, std.sync.Shared.with_mutex(pump.state) { mut s => s.outgoing.is_some() && s.sending.is_some() })
+            }
+        }
+        assert reading && apart && kept
     }
 }
 
