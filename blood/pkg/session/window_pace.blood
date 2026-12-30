@@ -1,0 +1,117 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// A decoded picture on its way to the compositor, or still being read by it.
+@derive(Copy)
+struct HeldPicture {
+    buf: planck.capture.DmaBuf,
+    /// The input it came from, for its timings.
+    id: i64 = 0i64,
+    /// The decoder's surface, to give back. A converted picture has none.
+    frame: Option<planck.decode_vaapi.DecodedFrame> = .None,
+    /// The converted surface it is in.
+    target: u32 = 0u32,
+}
+
+/// Pictures waiting for their refresh, and those handed over. Port of the
+/// queue in pkg/player/player.go, on the thread that decodes.
+struct PictureQueue {
+    waiting: Vec<HeldPicture> = [],
+    /// Newest last. The compositor may still read these.
+    out: Vec<HeldPicture> = [],
+    vsync: planck.player.VsyncState = planck.player.VsyncState.new(),
+    backlog: i64 = 0i64,
+    /// When to hand over the oldest waiting picture, and the refresh that makes.
+    start: i64 = 0i64,
+    refresh: i64 = 0i64,
+}
+
+// What the decoder keeps beside its references is one picture to decode into
+// and these.
+priv const HELD_PICTURES: u64 = 4u64
+
+/// Takes a new picture, and with it returns the one to show now. Without a
+/// refresh to wait for that is always the new one.
+fn PictureQueue.push(mut q: PictureQueue, next: HeldPicture, smooth: bool, now: i64) -> Option<HeldPicture> {
+    let (start, refresh, locked) = q.vsync.deadline(now)
+    let room = if smooth && locked { planck.player.SMOOTH_QUEUE } else { 1u64 }
+    while q.waiting.len() >= room { q.skip() }
+    if smooth && locked {
+        if q.waiting.is_empty() { q.start = start; q.refresh = refresh }
+        q.waiting.push(next)
+        return .None
+    }
+    q.backlog = 0i64
+    .Some(next)
+}
+
+// A picture nobody will see goes back the way the shown ones do.
+priv fn PictureQueue.skip(mut q: PictureQueue) {
+    let old = q.waiting.remove(0u64) catch { NotFound => return }
+    q.give_back(old)
+}
+
+/// Queues a picture nobody shows behind those the decoder gets back.
+fn PictureQueue.give_back(mut q: PictureQueue, p: HeldPicture) {
+    // The end always exists, so this cannot fail.
+    let _ = try q.out.insert(0u64, p)
+}
+
+/// The picture whose refresh is coming up. A backlog that lasts a second at
+/// 60 Hz drops one picture to win its delay back.
+fn PictureQueue.due(mut q: PictureQueue, smooth: bool, now: i64) -> Option<HeldPicture> {
+    if q.waiting.is_empty() { return .None }
+    let (start, refresh, locked) = q.vsync.deadline(now)
+    if smooth && locked {
+        if now < q.start { return .None }
+        if now >= q.refresh {
+            // The loop came round too late for that one.
+            q.start = start
+            q.refresh = refresh
+            if now < start { return .None }
+        }
+    }
+    let next = q.waiting.remove(0u64) catch { NotFound => return .None }
+    if q.waiting.is_empty() {
+        q.backlog = 0i64
+    } else {
+        q.backlog += 1i64
+        if q.backlog >= planck.player.CATCH_UP_TICKS {
+            q.skip()
+            q.backlog = 0i64
+        }
+    }
+    if smooth && locked {
+        q.vsync.aim(next.id, q.refresh)
+        q.start = q.refresh + q.vsync.period - q.vsync.lead
+        q.refresh += q.vsync.period
+    }
+    .Some(next)
+}
+
+/// Forgets every picture handed over that `reading` says nobody reads, and
+/// returns them. The newest one is on screen and stays.
+fn PictureQueue.reap(mut q: PictureQueue, reading: |u64| -> bool) -> Vec<HeldPicture> {
+    let done: Vec<HeldPicture> = []
+    let i = 0u64
+    while i < q.out.len() {
+        let over = q.waiting.len() + q.out.len() > HELD_PICTURES && i + 1u64 < q.out.len()
+        if reading(q.out[i].buf.serial) && !over {
+            i += 1u64
+        } else {
+            done.push(q.out.remove(i) catch { NotFound => return move done })
+        }
+    }
+    move done
+}
+
+/// A converted surface no picture is in.
+fn PictureQueue.free_target(q: PictureQueue) -> Option<u32> {
+    for t in 0u32..planck.decode_vaapi.RGB_SURFACES {
+        let used = false
+        for p in q.waiting { if p.frame.is_none() && p.target == t { used = true } }
+        for p in q.out { if p.frame.is_none() && p.target == t { used = true } }
+        if !used { return .Some(t) }
+    }
+    .None
+}

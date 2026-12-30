@@ -53,6 +53,8 @@ linear struct Dialer {
     replies: std.sync.Channel<DialReply>,
     revision: u64 = 0u64,
     current: std.tasks.CancelSource,
+    /// The last picture of the stream being dialed again.
+    held: Option<planck.session.WindowVideo> = .None,
 }
 
 fn Dialer.new(jobs: std.sync.Channel<DialJob>) -> Dialer {
@@ -103,12 +105,17 @@ fn Dialer.stop(mut d: Dialer) {
     d.jobs.close()
 }
 
+fn drop_held(move held: Option<planck.session.WindowVideo>) needs { planck.win_io.Native, planck.decode_vaapi.Native } {
+    match move held { .Some(w) => w.close(), .None => {} }
+}
+
 fn Dialer.close(move d: Dialer) needs {
     planck.gamepad.EvdevSys,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
     planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
 } {
-    let Dialer { jobs, replies, current, .. } = move d
+    let Dialer { jobs, replies, current, held, .. } = move d
+    drop_held(move held)
     std.tasks.CancelSource.close(move current)
     jobs.release()
     for reply in move replies.into_vec() {
@@ -437,8 +444,15 @@ fn tick_dial(
     }
     app.backend.cancel_dial = false
     if app.backend.disconnect_video || app.backend.video_dial.is_some() {
-        close_video(slot.take())
         let held = app.ui.telemetry.connected && replacing_stream(app)
+        match slot.take() {
+            .Some(client) => {
+                if held { drop_held(std.mem.replace(mut dialer.held, .Some(client.take_window()))) }
+                client.close()
+            }
+            .None => {}
+        }
+        if !held { drop_held(dialer.held.take()) }
         if held { hold_picture(mut app) } else { prepare_video_change(mut sh, mut app) }
         changed = true
         if app.backend.video_dial.take() is .Some(dial) {
@@ -449,7 +463,10 @@ fn tick_dial(
         }
     } else if app.backend.dial_task.take() is .Some(task) {
         // The dial this one replaces will never answer.
-        if app.backend.dialing.take().is_some() { stop_picture(mut sh, mut app, "") }
+        if app.backend.dialing.take().is_some() {
+            stop_picture(mut sh, mut app, "")
+            drop_held(dialer.held.take())
+        }
         // A stream stays up while an address is looked up. Without one the
         // window shows the connect, so it can be cancelled.
         if slot.is_none() && task is .Resolve { address, .. } {
@@ -470,10 +487,12 @@ fn tick_dial(
             let prefix = if app.backend.paired_now { "Paired, but the stream did not start: " } else { "" }
             app.backend.paired_now = false
             stop_picture(mut sh, mut app, "$prefix$message")
+            drop_held(dialer.held.take())
         }
         .Connected(client) => {
             app.backend.paired_now = false
             close_video(slot.take())
+            if dialer.held.take() is .Some(w) { client.give_window(move w) }
             start_stream(sh, mut app, mut client, helpers)
             close_video(std.mem.replace(mut slot, .Some(move client)))
         }

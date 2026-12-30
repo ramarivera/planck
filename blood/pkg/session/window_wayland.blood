@@ -1,0 +1,160 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// How the last picture reached the window.
+@derive(Copy, Eq, Show)
+pub enum PicturePath {
+    /// Nothing was shown, or this session has no window.
+    None
+    /// The display system reads the decoder's own surface.
+    Direct
+    /// Converted to RGB on the GPU, and read from there.
+    Converted
+    /// Read back to memory and uploaded again.
+    Copied
+}
+
+/// The Linux half of `WindowVideo`.
+struct WaylandPictures {
+    queue: PictureQueue = PictureQueue {},
+    tried: bool = false,
+}
+
+fn close_wayland(move slot: Option<planck.decode_vaapi.WaylandVideo>) needs { planck.decode_vaapi.Native } {
+    match move slot { .Some(w) => w.close(), .None => {} }
+}
+
+/// Opens the picture's own surface once for each window. A window that has
+/// none gets its pictures through memory, and `why` says so.
+fn WindowVideo.prepare_wayland(mut v: WindowVideo) needs { planck.decode_vaapi.Native } {
+    if v.wayland_state.tried { return }
+    v.wayland_state.tried = true
+    if v.hwnd == 0u64 {
+        v.why = "this window is not on Wayland"
+        return
+    }
+    match try planck.decode_vaapi.WaylandVideo.open(v.hwnd) {
+        .Ok(w) => close_wayland(std.mem.replace(mut v.wayland, .Some(move w)))
+        .Err(e) => v.why = e.detail.clone()
+    }
+}
+
+/// Gives back the surfaces the compositor is done with.
+fn WindowVideo.reap(mut v: WindowVideo, mut dec: planck.decode_vaapi.Decoder) needs { planck.decode_vaapi.Native } {
+    let done = match v.wayland {
+        .Some(w) => v.wayland_state.queue.reap(|serial| w.busy(serial))
+        .None => v.wayland_state.queue.reap(|_| false)
+    }
+    for p in done {
+        if p.frame is .Some(f) { dec.release(f) }
+    }
+}
+
+/// Before a stream changes: its decoder's surfaces are about to go. The
+/// picture on screen stays until the next one.
+fn WindowVideo.forget_pictures(mut v: WindowVideo, mut slot: ClientHardwareDecoder) needs {
+    planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    let q = std.mem.replace(mut v.wayland_state.queue, PictureQueue {})
+    v.wayland_state.queue.vsync = q.vsync.clone()
+    match std.mem.replace(mut slot, .None) {
+        .Vaapi(d) => {
+            for p in q.waiting { if p.frame is .Some(f) { d.release(f) } }
+            for p in q.out { if p.frame is .Some(f) { d.release(f) } }
+            put_back_client_decoder(mut slot, .Vaapi(move d))
+        }
+        other => put_back_client_decoder(mut slot, move other)
+    }
+    if v.wayland is .Some(w) { w.forget() }
+}
+
+// Prefers the decoder's own surface. A compositor that reads no YUV, or
+// can't be told its colours, gets RGB made on the GPU.
+priv fn WindowVideo.hold(
+    mut v: WindowVideo, mut dec: planck.decode_vaapi.Decoder, f: planck.decode_vaapi.DecodedFrame, w: planck.decode_vaapi.WaylandVideo,
+) -> HeldPicture needs { planck.decode_vaapi.Native } fails { planck.decode_vaapi.Error } {
+    if (try dec.export_dmabuf(f)) is .Ok(buf) && w.takes(buf) {
+        v.path = .Direct
+        return HeldPicture { buf, id: f.pts, frame: .Some(f) }
+    }
+    let .Some(target) = v.wayland_state.queue.free_target() else {
+        fail planck.decode_vaapi.Error { kind: .PoolExhausted, detail: "every converted picture is still in use" }
+    }
+    let buf = dec.convert_rgb(f, target)?
+    // The bytes are the same, and the alpha means nothing.
+    if buf.fourcc == planck.capture.FOURCC_ARGB8888 { buf.fourcc = planck.capture.FOURCC_XRGB8888 }
+    if !w.takes(buf) {
+        fail planck.decode_vaapi.Error { kind: .Unsupported, detail: "the compositor reads none of the GPU's picture layouts" }
+    }
+    v.path = .Converted
+    HeldPicture { buf, id: f.pts, target }
+}
+
+/// Shows a decoded picture, or queues it for its refresh. True when it took
+/// the frame; on false the caller still owns it and copies it.
+fn WindowVideo.submit_vaapi(
+    mut v: WindowVideo, mut dec: planck.decode_vaapi.Decoder, f: planck.decode_vaapi.DecodedFrame, mut call: PresentCall,
+) -> bool needs { planck.decode_vaapi.Native, planck.transport_core.Native } {
+    let .Some(w) = v.wayland.take() else {
+        v.path = .Copied
+        return false
+    }
+    match try v.hold(mut dec, f, w) {
+        .Ok(held) => {
+            let now = planck.transport_core.mono_ns().to_i64()
+            let next = v.wayland_state.queue.push(held, v.smooth, now)
+            let shown = match next { .Some(p) => v.show(w, p, mut call), .None => true }
+            if shown {
+                close_wayland(std.mem.replace(mut v.wayland, .Some(move w)))
+                if held.frame.is_none() { dec.release(f) }
+                v.pending = .Some((f.width, f.height))
+                return true
+            }
+            v.why = "the compositor refused the picture"
+        }
+        .Err(e) => v.why = e.detail.clone()
+    }
+    // This window goes on through memory, until it is given a new stream.
+    w.close()
+    v.path = .Copied
+    v.pending = .None
+    v.history.clear()
+    false
+}
+
+priv fn WindowVideo.show(
+    mut v: WindowVideo, w: planck.decode_vaapi.WaylandVideo, p: HeldPicture, mut call: PresentCall,
+) -> bool needs { planck.decode_vaapi.Native, planck.transport_core.Native } {
+    let tracked = v.history.ready(p.id)
+    let start = planck.transport_core.mono_ns().to_i64()
+    if !w.present(p.buf, if tracked { p.id } else { 0i64 }) { return false }
+    if tracked { call = PresentCall { id: p.id, start, end_ns: planck.transport_core.mono_ns().to_i64() } }
+    v.wayland_state.queue.out.push(p)
+    true
+}
+
+/// Hands over a picture whose refresh has come and takes in when the last
+/// ones were seen. Runs on every pump, so a held picture follows the window.
+fn ClientVideoDecoder.poll_wayland(mut v: ClientVideoDecoder) needs { planck.decode_vaapi.Native, planck.transport_core.Native } {
+    let .Some(w) = v.window.wayland.take() else { return }
+    let now = planck.transport_core.mono_ns().to_i64()
+    while w.poll() is .Some(s) {
+        if s.presented <= 0i64 { continue }
+        v.window.wayland_state.queue.vsync.observe(s.tag, s.presented)
+        let (period, anchor, locked) = v.window.wayland_state.queue.vsync.grid()
+        let grid = if locked { planck.phaselock.Grid { period, anchor } } else { planck.phaselock.Grid {} }
+        // Drivers stamp a flip with the end of the vertical blank, which the
+        // report can beat by a millisecond.
+        v.window.history.refresh_on(s.tag.to_u64(), s.presented, std.num.max(now, s.presented),
+            grid, mut v.tracer, mut v.phase)
+    }
+    if v.window.wayland_state.queue.due(v.window.smooth, now) is .Some(p) {
+        let call = PresentCall {}
+        if v.window.show(w, p, mut call) {
+            v.window.history.presented(call, mut v.present_win, mut v.tracer)
+        } else {
+            v.window.wayland_state.queue.give_back(p)
+        }
+    }
+    close_wayland(std.mem.replace(mut v.window.wayland, .Some(move w)))
+}

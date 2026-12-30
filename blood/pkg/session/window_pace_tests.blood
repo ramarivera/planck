@@ -1,0 +1,97 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+priv const REFRESH: i64 = 16_666_667i64
+
+// Ten refreshes on the grid lock the clock.
+priv fn locked_queue() -> PictureQueue {
+    let q = PictureQueue {}
+    for i in 1i64..12i64 { q.vsync.observe(0i64, i * REFRESH) }
+    let (_, _, locked) = q.vsync.deadline(11i64 * REFRESH)
+    assert locked
+    q
+}
+
+priv fn picture(serial: u64) -> HeldPicture {
+    let buf = planck.capture.DmaBuf.empty()
+    buf.serial = serial
+    HeldPicture { buf, id: serial.to_i64() }
+}
+
+test "without VSync every picture is shown at once" {
+    let q = locked_queue()
+    let now = 11i64 * REFRESH + 1i64
+    for s in 1u64..5u64 {
+        assert q.push(picture(s), false, now) is .Some(p) && p.buf.serial == s
+        assert q.waiting.is_empty() && q.due(false, now).is_none()
+    }
+    // VSync waits too until the refresh is known.
+    let fresh = PictureQueue {}
+    assert fresh.push(picture(9u64), true, now) is .Some(p) && p.buf.serial == 9u64
+}
+
+test "with VSync each picture gets a refresh of its own" {
+    let q = locked_queue()
+    let base = 11i64 * REFRESH
+    let lead = q.vsync.lead
+    // A pair arrives inside one refresh: the second waits instead of replacing the first.
+    assert q.push(picture(1u64), true, base + 1_000_000i64).is_none()
+    assert q.push(picture(2u64), true, base + 2_000_000i64).is_none()
+    let shown: Vec<(u64, i64)> = []
+    let now = base + 2_000_000i64
+    while now < base + 3i64 * REFRESH {
+        // The window's loop comes round every 2 ms.
+        if q.due(true, now) is .Some(p) { shown.push((p.buf.serial, now)) }
+        now += 2_000_000i64
+    }
+    assert shown.len() == 2u64 && shown[0u64].0 == 1u64 && shown[1u64].0 == 2u64
+    for i in 0u64..2u64 {
+        let refresh = base + (i.to_i64() + 1i64) * REFRESH
+        assert shown[i].1 >= refresh - lead - 100i64 && shown[i].1 < refresh
+    }
+    // A third with two waiting drops the oldest, and the decoder gets it back.
+    for s in 3u64..6u64 { assert q.push(picture(s), true, now).is_none() }
+    assert q.waiting.len() == 2u64 && q.waiting[0u64].buf.serial == 4u64
+    assert q.out.len() == 1u64 && q.out[0u64].buf.serial == 3u64
+}
+
+test "a loop that slept through a refresh aims at the next one" {
+    let q = locked_queue()
+    let base = 11i64 * REFRESH
+    assert q.push(picture(1u64), true, base + 1_000_000i64).is_none()
+    let late = base + REFRESH + 500_000i64
+    assert q.due(true, late).is_none() && q.waiting.len() == 1u64
+    assert q.due(true, base + 2i64 * REFRESH - 1_000_000i64) is .Some(p) && p.buf.serial == 1u64
+}
+
+test "turning VSync off shows a waiting picture now" {
+    let q = locked_queue()
+    let now = 11i64 * REFRESH + 1_000_000i64
+    assert q.push(picture(1u64), true, now).is_none() && q.due(true, now).is_none()
+    assert q.due(false, now) is .Some(p) && p.buf.serial == 1u64
+}
+
+test "the decoder gets back what the compositor let go, and never runs dry" {
+    let q = PictureQueue {}
+    for s in 1u64..4u64 { q.out.push(picture(s)) }
+    let done = q.reap(|serial| serial != 2u64)
+    assert done.len() == 1u64 && done[0u64].buf.serial == 2u64 && q.out.len() == 2u64
+    // A compositor that never lets go cannot hold more than four.
+    for s in 4u64..8u64 { q.out.push(picture(s)) }
+    let forced = q.reap(|_| true)
+    assert forced.len() == 2u64 && forced[0u64].buf.serial == 1u64 && forced[1u64].buf.serial == 3u64
+    assert q.out.len() == 4u64 && q.out[3u64].buf.serial == 7u64
+}
+
+test "a converted picture never lands on one still in use" {
+    let q = PictureQueue {}
+    assert q.free_target() == .Some(0u32)
+    for t in 0u32..planck.decode_vaapi.RGB_SURFACES {
+        let p = picture(t.to_u64() + 1u64)
+        p.target = t
+        if t % 2u32 == 0u32 { q.out.push(p) } else { q.waiting.push(p) }
+    }
+    assert q.free_target().is_none()
+    let _ = q.reap(|serial| serial != 3u64)
+    assert q.free_target() is .Some(t) && t < planck.decode_vaapi.RGB_SURFACES
+}
