@@ -1,13 +1,16 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.quic_mtls
 
+/// Added to a port, what is sent there vanishes and nobody hears of it.
+priv const VANISHES: u64 = 65_536u64
+
 /// A network where nothing can be sent to `port` any more, as when that peer's route is gone.
-/// With 1 every datagram is too long for its path.
 priv layer NoRoute(port: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Net needs { std.sys.Net } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         let gone = port.with { p => p.load(.Acquire) }
         if gone == addr.port().to_u64() { fail std.sys.IoError { kind: .Other { code: 113i32 }, path: "" } }
+        if gone == addr.port().to_u64() + VANISHES { return bytes.len() }
         std.sys.Net.send_to(fd, addr, bytes)?
     }
     ..
@@ -74,5 +77,39 @@ test "a port that could not be opened again is not mistaken for an open one" {
         server.local = real
         server.reopen()?
         server.drive_once(0u64)?
+    }
+}
+
+test "a peer that can't be sent to any more is closed by the packets its timer sends again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let gone = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move gone)
+        let host = Identity.generate("host")?
+        let host_fp = host.fingerprint()
+        let far = Identity.generate("far")?
+        provide { NoRoute(gone) } {
+            let server = Server.bind(std.sys.SocketAddr.localhost(0u16), ServerConfig { identity: host })?
+            defer server.close()
+            let addr = server.local_addr()
+            let closed = scope {
+                let far_task = fork { provide { std.sys.Host } { let _ = try ask(addr, far, host_fp) } }
+                errdefer { far_task.join_ok() }
+                let id = server.accept_conn(5_000u64)?
+                let sid = server.accept_stream(id, 5_000u64)?
+                // All that was said is acknowledged, so the peer has no reason to send.
+                for _ in 0u64..20u64 { server.drive_once(5u64)? }
+                let port = server.peer_addr(id)?.port().to_u64()
+                gone.with { p => p.store(port + VANISHES, .Release) }
+                server.stream_write_all(id, sid, b"answer", true)?
+                gone.with { p => p.store(port, .Release) }
+                // Only the timer sends now.
+                let until = std.sys.Clock.now() + 1_000_000_000u64
+                while std.sys.Clock.now() < until && (try server.peer_addr(id)).is_ok() { server.drive_once(5u64)? }
+                let closed = (try server.peer_addr(id)).is_err()
+                far_task.join_ok()
+                closed
+            }
+            assert closed
+        }
     }
 }
