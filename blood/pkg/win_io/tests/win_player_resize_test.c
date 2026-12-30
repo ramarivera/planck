@@ -2,7 +2,8 @@
 /* Windows SDK test. Link user32 and d3d11. Exercise a real HWND, GPU copy and
  * video processor with an offscreen swap-chain substitute. The player lives on
  * a thread of its own, as a stream does, while the window's thread waits here
- * and handles no message, as while the user holds the window. */
+ * and handles no message, as while the user holds the window. Run it in a signed-in
+ * session: one without a desktop, as over SSH, makes no swap chain on any thread. */
 #include <assert.h>
 #include "../win_player_shim.c"
 
