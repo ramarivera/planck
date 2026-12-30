@@ -7,6 +7,9 @@
 
 /* Blood 0.0.22's opaque host ID resolves through the window backend. */
 extern void *ui_win_hwnd_for_host(uint64_t host);
+#elif defined(__APPLE__)
+/* Its NSWindow. The picture goes in the window it is given, not the key one. */
+extern void *blood_mac_nswindow(uint64_t host);
 #endif
 
 #ifndef __linux__ /* video_linux.h */
@@ -15,6 +18,8 @@ uint64_t planck_gui_video_hwnd(uint64_t host) {
     HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
     if (!hwnd || !(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)) return 0;
     return (uint64_t)(uintptr_t)hwnd;
+#elif defined(__APPLE__)
+    return (uint64_t)(uintptr_t)blood_mac_nswindow(host);
 #else
     (void)host;
     return 0;

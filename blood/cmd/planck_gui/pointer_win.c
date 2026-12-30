@@ -171,6 +171,12 @@ static void release_mouse(void) {
     owner = NULL;
 }
 
+// One pixel keeps the cursor still while the raw motion goes on.
+static int clip_at(POINT at) {
+    RECT one = {at.x, at.y, at.x + 1, at.y + 1};
+    return ClipCursor(&one) != 0;
+}
+
 static LRESULT CALLBACK pointer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                      UINT_PTR id, DWORD_PTR data) {
     (void)id; (void)data;
@@ -200,13 +206,12 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
     release_cursor();
     if (owner != hwnd) {
         release_mouse();
-        RECT bounds;
-        if (!GetClientRect(hwnd, &bounds) || IsRectEmpty(&bounds)) return 0;
-        MapWindowPoints(hwnd, NULL, (POINT *)&bounds, 2);
+        POINT at;
+        if (!GetCursorPos(&at)) return 0;
         RAWINPUTDEVICE device = {1, 2, 0, hwnd};
         if (!SetWindowSubclass(hwnd, pointer_proc, 1, 0)) return 0;
         owner = hwnd;
-        if (!RegisterRawInputDevices(&device, 1, sizeof(device)) || !ClipCursor(&bounds)) {
+        if (!RegisterRawInputDevices(&device, 1, sizeof(device)) || !clip_at(at)) {
             release_mouse();
             return 0;
         }
@@ -216,6 +221,21 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
     *dx = x; *dy = y;
     x = y = 0;
     return 1;
+}
+
+int32_t planck_gui_pointer_place(uint64_t host, double vw, double vh, double px, double py) {
+    HWND hwnd = front_window(host);
+    RECT client;
+    if (!hwnd || !(px >= 0 && py >= 0 && px <= vw && py <= vh && vw > 0 && vh > 0) ||
+        !GetClientRect(hwnd, &client) || IsRectEmpty(&client)) return 0;
+    // The picture's far edge is one past its last pixel.
+    POINT at = {(LONG)(px * client.right / vw), (LONG)(py * client.bottom / vh)};
+    if (at.x >= client.right) at.x = client.right - 1;
+    if (at.y >= client.bottom) at.y = client.bottom - 1;
+    if (!ClientToScreen(hwnd, &at)) return 0;
+    // The clip moves first, or it would take the cursor back.
+    if (owner == hwnd && !clip_at(at)) return 0;
+    return SetCursorPos(at.x, at.y) != 0;
 }
 
 static SRWLOCK edge_mu = SRWLOCK_INIT;
