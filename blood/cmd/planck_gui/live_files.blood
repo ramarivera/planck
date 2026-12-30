@@ -7,6 +7,9 @@ const DROP_LIMIT: u64 = 1_048_576u64
 
 struct ViewerFiles {
     pending: Vec<str> = [],
+    /// The transfers asked for so far, and whether the last one's answer is still to come.
+    batch: u64 = 0,
+    asked: bool = false,
     id: u64 = 0,
     cancel: bool = false,
     dismiss_ns: u64 = 0,
@@ -17,10 +20,10 @@ fn file_error(message: str) -> planck.ui_app.FileStatus {
     planck.ui_app.FileStatus { outgoing: true, phase: .Error, message: message.clone() }
 }
 
-fn ViewerFiles.busy(f: ViewerFiles) -> bool { f.id != 0 || !f.pending.is_empty() }
+fn ViewerFiles.busy(f: ViewerFiles) -> bool { f.id != 0 || f.asked || !f.pending.is_empty() }
 
 fn ViewerFiles.prepare(mut f: ViewerFiles, move paths: Vec<str>) -> planck.ui_app.FileStatus {
-    f = ViewerFiles { pending: move paths }
+    f = ViewerFiles { pending: move paths, batch: f.batch }
     planck.ui_app.FileStatus { outgoing: true, phase: .Offering }
 }
 
@@ -30,7 +33,7 @@ fn ViewerFiles.progress(mut f: ViewerFiles, status: planck.session.FileStatus, n
         if status.error.is_empty() { .Done } else { .Error }
     } else if status.accepted { .Sending } else { .Offering }
     if status.done {
-        f = ViewerFiles {}
+        f = ViewerFiles { batch: f.batch }
         if phase is .Done { f.dismiss_ns = now + 4_000_000_000u64 }
     } else {
         f.refresh_ns = now + 50_000_000u64
@@ -42,19 +45,25 @@ fn ViewerFiles.progress(mut f: ViewerFiles, status: planck.session.FileStatus, n
     })
 }
 
-fn ViewerFiles.advance(mut f: ViewerFiles, mut client: planck.session.Client, now: u64) -> Option<planck.ui_app.FileStatus> {
+/// Asks for a transfer, or for its end, and follows it.
+fn ViewerFiles.advance(mut f: ViewerFiles, mut link: StreamLink, now: u64) -> Option<planck.ui_app.FileStatus> {
     if f.cancel {
-        if f.id != 0 && client.file_status().id == f.id { client.cancel_files() }
-        f = ViewerFiles {}
+        if f.id != 0 || f.asked { link.order(.CancelFiles { batch: f.batch }) }
+        f = ViewerFiles { batch: f.batch }
         return .Some(file_error("Transfer canceled"))
     }
     if !f.pending.is_empty() {
         let paths = std.mem.take(mut f.pending)
-        let reason = client.send_files(paths.view_of())
-        if !reason.is_empty() { return .Some(file_error(reason)) }
-        f.id = client.file_status().id
+        f.batch += 1u64
+        f.asked = true
+        link.order(.SendFiles { batch: f.batch, paths: move paths })
     }
-    if f.id != 0 && now >= f.refresh_ns { return f.progress(client.file_status(), now) }
+    if f.asked && link.view.files.batch == f.batch {
+        f.asked = false
+        if !link.view.files.refused.is_empty() { return .Some(file_error(link.view.files.refused)) }
+        f.id = link.view.files.status.id
+    }
+    if f.id != 0 && now >= f.refresh_ns { return f.progress(link.view.files.status, now) }
     if f.dismiss_ns != 0 && now >= f.dismiss_ns {
         f.dismiss_ns = 0
         return .Some(planck.ui_app.FileStatus {})
@@ -92,12 +101,12 @@ fn DropTarget.detach(mut d: DropTarget, window: u64) needs { NativeVideoWindow }
     d.unavailable = false
 }
 
-fn DropTarget.poll(mut d: DropTarget, window: u64, mut app: LiveApp, mut client: planck.session.Client) -> bool needs {
+fn DropTarget.poll(mut d: DropTarget, window: u64, mut app: LiveApp, mut link: StreamLink) -> bool needs {
     NativeVideoWindow, std.sys.Clock,
 } {
     let now = planck.transport_core.mono_ns()
     let changed = false
-    if app.backend.files.advance(mut client, now) is .Some(next) && next != app.ui.file_status {
+    if app.backend.files.advance(mut link, now) is .Some(next) && next != app.ui.file_status {
         app.ui.file_status = next.clone()
         changed = true
     }
@@ -118,7 +127,7 @@ fn DropTarget.poll(mut d: DropTarget, window: u64, mut app: LiveApp, mut client:
     app.ui.drop_active = n == -3
     app.ui.drop_refusal = ""
     if n == -4 { return true }
-    let reason = client.file_refusal()
+    let reason = link.view.file_refusal.clone()
     if n == -3 {
         app.ui.drop_refusal = reason.clone()
     } else if app.backend.files.busy() {
@@ -127,7 +136,7 @@ fn DropTarget.poll(mut d: DropTarget, window: u64, mut app: LiveApp, mut client:
             visible: true, is_error: true, pane: .Stream, message: "A transfer is already in progress",
         }
     } else {
-        app.backend.files = ViewerFiles {}
+        app.backend.files = ViewerFiles { batch: app.backend.files.batch }
         if n == -2 {
             app.ui.file_status = file_error("File drops are unavailable in this window")
         } else if !reason.is_empty() {

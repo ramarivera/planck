@@ -44,33 +44,71 @@ fn preview_gamepads(
         .Some(current) => move current
         .None => planck.session.ClientPads.open(cfg.enabled)
     }
-    let _ = pads.poll(cfg, planck.transport_core.mono_ns())
-    let changed = sync_gamepads(mut app, mut pads, cfg)
+    let now = planck.transport_core.mono_ns()
+    let _ = pads.poll(cfg, now)
+    let last: Option<PadsView> = .None
+    for o in pad_orders(mut app) { last = .Some(obey_for_pads(mut pads, cfg, o, last.take())) }
+    let changed = false
+    if last.is_some() || now >= app.backend.next_pad_preview_ns {
+        app.backend.next_pad_preview_ns = now + 33_000_000u64
+        let view = look_at_pads(mut pads, last.take())
+        changed = show_pads(mut app, mut view, cfg)
+    }
     close_preview(std.mem.replace(mut slot, .Some(move pads)))
     changed
 }
 
-fn sync_gamepads(
-    mut app: LiveApp, mut pads: planck.session.ClientPads, cfg: planck.session.GamepadClientSettings,
-) -> bool needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.darwin_io.Native, planck.transport_core.Native, std.sys.Fs } {
-    if !viewing_gamepads(app) || !cfg.enabled {
-        if pads.learning_active() { pads.cancel_gamepad_binding() }
+/// The same for the controllers of a stream, which are its session's.
+fn follow_stream_pads(mut app: LiveApp, mut link: StreamLink) -> bool needs { planck.transport_core.Native, std.sys.Fs } {
+    if !viewing_gamepads(app) || !app.ui.client_settings.gamepad.enabled {
+        link.pads_asked = 0u64
         return clear_pad_preview(mut app)
     }
-    let now = planck.transport_core.mono_ns()
-    if now < app.backend.next_pad_preview_ns && app.ui.pad_mapping.pending.is_none() && app.backend.pad_test.is_none() {
-        return false
+    for o in pad_orders(mut app) {
+        link.order(.Pads(o.clone()))
+        link.pads_asked += 1u64
     }
-    app.backend.next_pad_preview_ns = now + 33_000_000u64
-    if app.backend.pad_test.take() is .Some(id) && !pads.test_rumble(cfg, id) {
+    // One that doesn't know the last order yet would say it failed.
+    let .Some(view) = link.view.pads.take() else { return false }
+    let changed = view.fresh && view.obeyed >= link.pads_asked
+    if changed { let _ = show_pads(mut app, mut view, app.backend.client_pads()) }
+    link.view.pads = .Some(move view)
+    changed
+}
+
+/// What Settings asks of the controllers since it was last asked.
+priv fn pad_orders(mut app: LiveApp) -> Vec<PadOrder> {
+    let orders: Vec<PadOrder> = []
+    if app.backend.pad_test.take() is .Some(id) { orders.push(.Rumble(move id)) }
+    if std.mem.replace(mut app.backend.pad_cancel, false) { orders.push(.CancelLearn) }
+    if app.ui.pad_mapping.busy && app.ui.pad_mapping.action is .CancelLearn {
+        let _ = app.ui.take_pad_mapping()
+        orders.push(.CancelLearn)
+        finish_mapping(mut app, "")
+    } else if app.ui.pad_mapping.busy && app.ui.pad_mapping.pending is .Some(request) && request.action is .Learn {
+        orders.push(.Learn { id: request.pad_id.clone(), target: request.target.clone() })
+        let _ = app.ui.take_pad_mapping()
+    }
+    move orders
+}
+
+/// Puts the controllers in Settings, and finishes a mapping that has its answer.
+priv fn show_pads(
+    mut app: LiveApp, mut view: PadsView, cfg: planck.session.GamepadClientSettings,
+) -> bool needs { planck.transport_core.Native, std.sys.Fs } {
+    view.fresh = false
+    if view.rumble_failed {
+        view.rumble_failed = false
         app.ui.toast = planck.ui_app.ToastState {
             visible: true, is_error: true, message: "Rumble is disabled or unavailable on this controller",
         }
     }
     app.ui.gamepads.clear()
     app.ui.gamepad_state = planck.ui_app.GamepadState {}
-    let selected: Option<planck.gamepad.ControllerInfo> = .None
-    for (info, state) in pads.gamepads() {
+    let selected: Option<PadView> = .None
+    for p in view.pads {
+        let info = p.info
+        let state = p.state
         let id = "${info.id}"
         let chosen = app.ui.pad_mapping.pad_id == id && app.ui.pad_mapping.guid == info.guid
         if app.ui.gamepads.is_empty() || chosen {
@@ -88,16 +126,16 @@ fn sync_gamepads(
         })
         if chosen {
             let custom = cfg.saved_mapping(info.guid)
-            let mapping = if custom is .Some(i) { cfg.mappings[i].clone() } else { pads.default_mapping(info) }
+            let mapping = if custom is .Some(i) { cfg.mappings[i].clone() } else { p.default_mapping.clone() }
             let target = app.ui.pad_mapping.target
             app.ui.pad_mapping.binding = binding_description(mapping, target)
             app.ui.pad_mapping.mapping = mapping.format_sdl()
             app.ui.pad_mapping.custom = custom.is_some()
             app.ui.pad_mapping.active = state.input_active(target)
-            selected = .Some(info.clone())
+            selected = .Some(p.clone())
         }
     }
-    sync_mapping(mut app, mut pads, selected)
+    sync_mapping(mut app, mut view, selected)
     true
 }
 
@@ -120,41 +158,34 @@ fn finish_mapping(mut app: LiveApp, error: str) {
     let _ = live_on(mut app, move msg, ui.Cmds.new<planck.ui_app.Msg>())
 }
 
-fn sync_mapping(
-    mut app: LiveApp, mut pads: planck.session.ClientPads, selected: Option<planck.gamepad.ControllerInfo>,
+priv fn sync_mapping(
+    mut app: LiveApp, mut view: PadsView, selected: Option<PadView>,
 ) needs { std.sys.Fs, planck.transport_core.Native } {
     if !app.ui.pad_mapping.busy { return }
     let pending = app.ui.take_pad_mapping()
-    if app.ui.pad_mapping.action is .CancelLearn {
-        pads.cancel_gamepad_binding()
-        finish_mapping(mut app, "")
-        return
-    }
-    let .Some(info) = selected else {
-        pads.cancel_gamepad_binding()
+    let .Some(pad) = selected else {
+        app.backend.pad_cancel = true
         finish_mapping(mut app, "Controller disconnected.")
         return
     }
     let binding: Option<planck.gamepad.Binding> = .None
-    if pending is .Some(request) {
-        if request.action is .Learn {
-            if !pads.map_gamepad_button(request.pad_id, request.target) {
-                finish_mapping(mut app, "Could not start learning on this controller.")
-            }
+    if pending.is_none() {
+        if view.learn_failed {
+            view.learn_failed = false
+            finish_mapping(mut app, "Could not start learning on this controller.")
             return
         }
-    } else {
-        let .Some(result) = pads.take_gamepad_binding() else {
-            if !pads.learning_active() { finish_mapping(mut app, "Learning timed out. Try again.") }
+        let .Some(result) = view.learnt.take() else {
+            if !view.learning { finish_mapping(mut app, "Learning timed out. Try again.") }
             return
         }
-        if result.id != info.id || result.target.index() != app.ui.pad_mapping.target {
+        if result.id != pad.info.id || result.target.index() != app.ui.pad_mapping.target {
             finish_mapping(mut app, "Controller changed. Try again.")
             return
         }
         binding = .Some(result.binding)
     }
-    let error = persist_mapping(mut app.backend, info, pads.default_mapping(info), app.ui.pad_mapping, binding)
+    let error = persist_mapping(mut app.backend, pad.info, pad.default_mapping, app.ui.pad_mapping, binding)
     if error.is_empty() {
         app.ui.client_settings.gamepad = app.backend.settings().gamepad
         app.backend.next_pad_preview_ns = 0u64
