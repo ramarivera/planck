@@ -234,8 +234,9 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
 static bool keys_recorded;
 
 int32_t planck_gui_keys_enable(uint64_t host, int32_t mode) {
-    (void)host;
+    BORROW_SHELL(s, host);
     if (mode <= 0) edge_count = 0;
+    edge_shell = s;
     edge_mode = mode > 0 ? mode : 0;
     keys_recorded = mode == 3;
     return 1;
