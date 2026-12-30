@@ -9,10 +9,14 @@
 #include <stdlib.h>
 #include "../win_player_draw.h"
 
-enum { W = 64, H = 48, SHOWN = 40, OUT_W = 96, OUT_H = 40 };
+/* A coded picture, what of it is visible, and what it is shown on. The rest is padding, in another
+ * colour that must not be seen. */
+typedef struct layout { int w, h, shown_w, shown_h, out_w, out_h; } layout;
+static layout at;
+static uint8_t *seen;
+static int wrong;
 static ID3D11Device *device;
 static ID3D11DeviceContext *context;
-static uint8_t seen[OUT_W * OUT_H * 4];
 
 static ID3D11Texture2D *texture(DXGI_FORMAT format, UINT w, UINT h, UINT slices, UINT bind) {
     D3D11_TEXTURE2D_DESC d = {.Width = w, .Height = h, .MipLevels = 1, .ArraySize = slices, .Format = format, .SampleDesc = {1, 0}, .BindFlags = bind};
@@ -31,7 +35,7 @@ static void exact(double k, double y, double u, double v, double rgb[3]) {
 
 /* The chroma sample at `x`, `y` of its plane: one colour, or another right of or below the middle. */
 typedef struct picture { int y, u[2], v[2]; char edge; } picture;
-static int side(const picture *p, int x, int y) { return p->edge == 'x' ? x >= W / 4 : p->edge == 'y' ? y >= SHOWN / 4 : 0; }
+static int side(const picture *p, int x, int y) { return p->edge == 'x' ? x >= at.shown_w / 4 : p->edge == 'y' ? y >= at.shown_h / 4 : 0; }
 
 /* Through a staging texture. UpdateSubresource on an array of decoder textures writes wrong pictures and
  * breaks the heap in AMD's driver 32.0.32031.5009. The player never fills a texture itself. */
@@ -46,9 +50,11 @@ static void fill(ID3D11Texture2D *t, UINT slice, BOOL ten, const picture *p) {
     assert(SUCCEEDED(ID3D11Device_CreateTexture2D(device, &d, NULL, &from)));
     D3D11_MAPPED_SUBRESOURCE m;
     assert(SUCCEEDED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)from, 0, D3D11_MAP_WRITE, 0, &m)));
-    for (int y = 0; y < H * 3 / 2; ++y) for (int x = 0; x < W; ++x) {
-        int code = y < SHOWN ? p->y : 235 << (ten ? 2 : 0);
-        if (y >= H) code = y - H >= SHOWN / 2 ? 240 << (ten ? 2 : 0) : (x & 1 ? p->v : p->u)[side(p, x / 2, y - H)];
+    int k = ten ? 4 : 1;
+    for (int y = 0; y < at.h * 3 / 2; ++y) for (int x = 0; x < at.w; ++x) {
+        /* The padding is green, whatever the picture is. */
+        int code = y < at.shown_h && x < at.shown_w ? p->y : 200 * k;
+        if (y >= at.h) code = y - at.h >= (at.shown_h + 1) / 2 || x / 2 >= (at.shown_w + 1) / 2 ? 30 * k : (x & 1 ? p->v : p->u)[side(p, x / 2, y - at.h)];
         uint8_t *row = (uint8_t *)m.pData + (size_t)y * m.RowPitch;
         if (ten) ((uint16_t *)(void *)row)[x] = (uint16_t)(code << 6); else row[x] = (uint8_t)code;
     }
@@ -68,63 +74,68 @@ static void read_back(ID3D11Texture2D *t) {
     ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)copy, (ID3D11Resource *)t);
     D3D11_MAPPED_SUBRESOURCE m;
     assert(SUCCEEDED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)copy, 0, D3D11_MAP_READ, 0, &m)));
-    for (UINT y = 0; y < OUT_H; ++y) memcpy(seen + y * OUT_W * 4, (uint8_t *)m.pData + y * m.RowPitch, OUT_W * 4);
+    for (int y = 0; y < at.out_h; ++y) memcpy(seen + y * at.out_w * 4, (uint8_t *)m.pData + (size_t)y * m.RowPitch, (size_t)at.out_w * 4);
     ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)copy, 0);
     ID3D11Texture2D_Release(copy);
 }
 
 /* How far the picture on screen is from the exact one, each chroma sample lying in the middle of its
- * four pixels and blending linearly with the next. It fills the height, with a black bar on each side. */
+ * four pixels and blending linearly with the next, and the last ones going on to the edge. */
 static double furthest(const picture *p, double k) {
     double most = 0;
-    for (int y = 0; y < OUT_H; ++y) for (int x = 0; x < OUT_W; ++x) {
-        const uint8_t *c = seen + (y * OUT_W + x) * 4;
-        int px = x - (OUT_W - W) / 2;
+    RECT fit = player_fit((UINT)at.shown_w, (UINT)at.shown_h, (UINT)at.out_w, (UINT)at.out_h);
+    for (int y = 0; y < at.out_h; ++y) for (int x = 0; x < at.out_w; ++x) {
+        const uint8_t *c = seen + (y * at.out_w + x) * 4;
         double rgb[3] = {0, 0, 0};
-        if (px >= 0 && px < W) {
-            double at = (p->edge == 'x' ? px : y) / 2.0 - 0.25;
-            int n = (int)floor(at), a = n < 0 ? 0 : n;
-            int s = side(p, a, a), t = side(p, n + 1, n + 1);
-            exact(k, p->y, p->u[s] + (p->u[t] - p->u[s]) * (at - n), p->v[s] + (p->v[t] - p->v[s]) * (at - n), rgb);
-            /* The last row blends with what lies below the visible part. */
-            if (y == OUT_H - 1) continue;
+        if (x >= fit.left && x < fit.right && y >= fit.top && y < fit.bottom) {
+            BOOL down = p->edge == 'y';
+            double scale = down ? (double)at.shown_h / (fit.bottom - fit.top) : (double)at.shown_w / (fit.right - fit.left);
+            double pos = ((down ? y - fit.top : x - fit.left) + 0.5) * scale / 2 - 0.5;
+            int last = ((down ? at.shown_h : at.shown_w) + 1) / 2 - 1;
+            pos = fmin(last, fmax(0, pos));
+            int n = (int)floor(pos), a = side(p, n, n), b = side(p, n < last ? n + 1 : n, n < last ? n + 1 : n);
+            exact(k, p->y, p->u[a] + (p->u[b] - p->u[a]) * (pos - n), p->v[a] + (p->v[b] - p->v[a]) * (pos - n), rgb);
         }
         for (int i = 0; i < 3; ++i) most = fmax(most, fabs(c[2 - i] - rgb[i]));
     }
     return most;
 }
 
-static void check(player_shader *s, BOOL ten) {
+static void check(player_shader *s, BOOL ten, layout l) {
+    at = l;
+    const UINT W = (UINT)l.w, H = (UINT)l.h, SHOWN_W = (UINT)l.shown_w, SHOWN = (UINT)l.shown_h;
+    seen = malloc((size_t)l.out_w * (size_t)l.out_h * 4);
     ID3D11Texture2D *src = texture(ten ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12, W, H, 3, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_DECODER);
-    ID3D11Texture2D *out = texture(DXGI_FORMAT_B8G8R8A8_UNORM, OUT_W, OUT_H, 1, D3D11_BIND_RENDER_TARGET);
-    if (!src) { printf("  no decoder textures with %d bits\n", ten ? 10 : 8); ID3D11Texture2D_Release(out); return; }
+    ID3D11Texture2D *out = texture(DXGI_FORMAT_B8G8R8A8_UNORM, (UINT)l.out_w, (UINT)l.out_h, 1, D3D11_BIND_RENDER_TARGET);
+    if (!src) { printf("  no decoder textures with %d bits\n", ten ? 10 : 8); ID3D11Texture2D_Release(out); free(seen); return; }
     player_drop_target(s, context);
     assert(player_target(s, device, out));
-    player_views *v = player_view(s, device, src, 1, W, SHOWN);
+    player_views *v = player_view(s, device, src, 1, SHOWN_W, SHOWN);
     /* The same picture again makes nothing new, and another slice has views of its own. */
-    assert(v && player_view(s, device, src, 2, W, SHOWN) != v && player_view(s, device, src, 1, W, SHOWN) == v);
-    assert(!player_view(s, device, src, 3, W, SHOWN) && !player_view(s, device, src, 0, W + 1, SHOWN));
+    assert(v && player_view(s, device, src, 2, SHOWN_W, SHOWN) != v && player_view(s, device, src, 1, SHOWN_W, SHOWN) == v);
+    assert(!player_view(s, device, src, 3, SHOWN_W, SHOWN) && !player_view(s, device, src, 0, W + 1, SHOWN));
     double k = ten ? 4 : 1, flat = 0, edge = 0;
     static const double levels[5] = {0, 64, 128, 192, 255};
-    for (int i = 0; i < 125; ++i) {
+    /* The large ones take only some of the colours. */
+    for (int i = 0; i < 125; i += W > 1000 ? 31 : 1) {
         double r = levels[i / 25] / 255, g = levels[i / 5 % 5] / 255, b = levels[i % 5] / 255, y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         picture p = {.y = (int)lrint((16 + 219 * y) * k)};
         p.u[0] = p.u[1] = (int)lrint((128 + 224 * (b - y) / 1.8556) * k);
         p.v[0] = p.v[1] = (int)lrint((128 + 224 * (r - y) / 1.5748) * k);
         fill(src, 1, ten, &p);
-        player_draw(s, context, v, W, SHOWN);
+        player_draw(s, context, v, SHOWN_W, SHOWN);
         read_back(out);
         flat = fmax(flat, furthest(&p, k));
     }
     for (const char *way = "xy"; *way; ++way) {
         picture p = {(int)(126 * k), {(int)(90 * k), (int)(170 * k)}, {(int)(170 * k), (int)(90 * k)}, *way};
         fill(src, 1, ten, &p);
-        player_draw(s, context, v, W, SHOWN);
+        player_draw(s, context, v, SHOWN_W, SHOWN);
         read_back(out);
         edge = fmax(edge, furthest(&p, k));
     }
-    printf("  %d bits: flat colours %.2f steps off at most, edges %.2f\n", ten ? 10 : 8, flat, edge);
-    assert(flat < 1 && edge < 1);
+    printf("  %d bits, %dx%d of %dx%d on %dx%d: flat colours %.2f steps off at most, edges %.2f\n", ten ? 10 : 8, l.shown_w, l.shown_h, l.w, l.h, l.out_w, l.out_h, flat, edge);
+    if (flat >= 1 || edge >= 1) ++wrong;
     /* Another decoder's pictures take the place of these, which then go. */
     ID3D11Texture2D *other = texture(DXGI_FORMAT_B8G8R8A8_UNORM, 64, 64, 1, D3D11_BIND_SHADER_RESOURCE);
     assert(player_view(s, device, other, 0, 64, 64));
@@ -134,6 +145,7 @@ static void check(player_shader *s, BOOL ten) {
     ULONG left = ID3D11Texture2D_Release(src);
     assert(!left);
     ID3D11Texture2D_Release(out);
+    free(seen);
 }
 
 int main(void) {
@@ -151,8 +163,10 @@ int main(void) {
             printf("%ls\n", d.Description);
             player_shader s = {0};
             assert(player_open_shader(&s, device, context) && s.yuv);
-            check(&s, FALSE);
-            check(&s, TRUE);
+            /* As it is with bars, larger, an odd size, and 1080 lines in the 1088 that a codec makes of them. */
+            static const layout all[] = {{64, 48, 60, 40, 96, 40}, {64, 48, 60, 40, 180, 120}, {64, 48, 60, 40, 200, 90},
+                                         {64, 48, 51, 37, 51, 37}, {64, 48, 51, 37, 153, 111}, {1920, 1088, 1920, 1080, 1920, 1080}, {1920, 1088, 1920, 1080, 2560, 1440}};
+            for (UINT l = 0; l < ARRAYSIZE(all); ++l) for (int ten = 0; ten < 2; ++ten) check(&s, ten, all[l]);
             player_close_shader(&s, context);
             ID3D11DeviceContext_Release(context);
             ID3D11Device_Release(device);
@@ -162,6 +176,6 @@ int main(void) {
     }
     IDXGIFactory1_Release(factory);
     assert(tested);
-    puts("ok");
-    return 0;
+    if (wrong) printf("%d of them are a step or more off\n", wrong); else puts("ok");
+    return wrong != 0;
 }
