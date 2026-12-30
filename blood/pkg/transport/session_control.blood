@@ -227,43 +227,46 @@ pub fn Session.probe(
         }
     }
 
-    let deadline = std.u64.saturating_add(planck.transport_core.mono_ns(), timeout_ms * 1_000_000u64)
+    let train = try s.collect_train(train_id, std.u64.saturating_add(planck.transport_core.mono_ns(), timeout_ms * 1_000_000u64))
+    s.probe_in_flight = false
+    train?
+}
+
+/// Takes a train in until the host says it went out, and then what is still on its way.
+/// The media socket is emptied each time: a wait for control can last 15 ms on Windows, and
+/// at 1 Gbps more arrives in that time than one `poll_media` takes in, until the socket overflows.
+priv fn Session.collect_train(
+    mut s: Session, train_id: u32, deadline: u64,
+) -> ProbeTrain needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let noop = NoopHandler {}
     loop {
-        let _ = s.poll_media(mut noop) catch {
-            e => {
-                s.probe_in_flight = false
-                fail move e
-            }
-        }
-        let _ = s.poll_control(mut noop, 2u64) catch {
-            e => {
-                s.probe_in_flight = false
-                fail move e
-            }
-        }
+        let took = s.take_probes(mut noop, deadline)?
+        let _ = s.poll_control(mut noop, if took > 0u64 { 0u64 } else { 1u64 })?
         if s.pending_probe_done is .Some(done) && done.train == train_id {
             s.pending_probe_done = .None
-            // Drain any trailing in-flight probe packets briefly (5 ms)
-            let tail_end = std.u64.saturating_add(planck.transport_core.mono_ns(), 5_000_000u64)
-            while planck.transport_core.mono_ns() < tail_end {
-                let got = s.poll_media(mut noop) catch {
-                    e => {
-                        s.probe_in_flight = false
-                        fail move e
-                    }
-                }
-                if got == 0u64 {
-                    std.sys.Clock.sleep(std.time.millis(1i64))
-                }
+            let until = std.u64.saturating_add(planck.transport_core.mono_ns(), PROBE_GRACE_NS + std.num.max(s.clock.rtt_ns(), 0i64).to_u64() / 2u64)
+            while planck.transport_core.mono_ns() < until {
+                if s.take_probes(mut noop, until)? == 0u64 { std.sys.Clock.sleep(std.time.millis(1i64)) }
             }
-            s.probe_in_flight = false
+            // The last sleep may have been a long one.
+            let _ = s.take_probes(mut noop, std.u64.saturating_add(planck.transport_core.mono_ns(), PROBE_GRACE_NS))?
             return s.probe_collector.finish(done.sent, done.send_ns)
         }
-        if planck.transport_core.mono_ns() >= deadline {
-            s.probe_in_flight = false
-            fail .Timeout
-        }
+        if planck.transport_core.mono_ns() >= deadline { fail .Timeout }
+    }
+}
+
+/// Empties the media socket, which one `poll_media` need not: it ends at the first batch that is not full.
+/// While packets keep coming it goes on to `until` and doesn't look at control. A host that sent without
+/// end would hold a probe up to its deadline, and no longer.
+priv fn Session.take_probes(
+    mut s: Session, mut noop: NoopHandler, until: u64,
+) -> u64 needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let took = 0u64
+    loop {
+        let got = s.poll_media(mut noop)?
+        took += got
+        if got == 0u64 || planck.transport_core.mono_ns() >= until { return took }
     }
 }
 

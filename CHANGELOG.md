@@ -19,11 +19,14 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: in full screen, a game that hides the cursor without capturing the mouse turns its camera without stopping at the screen's edge. Locking the mouse on a desktop keeps the cursor visible and on the picture. Coming back to the stream waits for a click before it locks the mouse again.
 - Blood port: errors from audio, the clipboard, controllers, the network and the graphics card read as sentences on screen and in the log, and `planck-host -synth` streams the codec the client picks unless `-codec` names one.
 - Blood port: `-no-tailscale` makes the app, `planck-client` and `planck-host` leave this machine's Tailscale alone: they ask it nothing and send nothing to its addresses.
+- Blood port: Auto-tune's result shows what the Go build's does: the gain and what it measures, the whole route, and each candidate's network time, bitrate, bad frames and score. On Windows it no longer reports packet loss that isn't there.
+- Blood port: the main window has a smallest size, Settings shows this computer's name, each GPU is one choice beside Automatic and can be measured again on Windows, and a screen reader hears which setting a choice belongs to.
 - Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
 - Blood port: a host takes in mouse, keyboard and gamepad input at once, also while it waits for the display or encodes a picture. On Windows that wait was about 8 ms on a still desktop.
 - Blood port: a host opens its control port again when it stops working, raises an AMD GPU's clocks on Linux while it streams (where the user may), says which port another app is using, and logs who connects and leaves.
 - Blood port: the headless client's report has the same lines as the Go build's, and the round trip no longer starts out seconds too high.
 - Blood port: changing the host name, file transfers, the clipboard, stay awake, lock, mute, privacy mode or the idle limit while hosting, or rotating the PIN, no longer disconnects the device that is streaming.
+- Blood port: Settings sets a bitrate up to 1000 Mbps, leaves out apps that aren't running by name, and shows every left-out app and never-sent key when there are many.
 
 ## [0.2.1]
 
