@@ -11,7 +11,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a display that changes its resolution, sleeps or disappears no longer disconnects the client.
 - Blood port: Windows hosts with an Intel GPU stream HEVC through oneVPL (not yet tried on an Intel GPU).
 - Blood port: Windows hosts stream PyroWave from any Direct3D 11 GPU.
-- Blood port: changing the host name, file transfers, the clipboard, stay awake, lock, mute, privacy mode or the idle limit while hosting no longer disconnects the device that is streaming.
+- Blood port: changing the host name, file transfers, the clipboard, stay awake, lock, mute, privacy mode or the idle limit while hosting, or rotating the PIN, no longer disconnects the device that is streaming.
 
 ## [0.2.1]
 
