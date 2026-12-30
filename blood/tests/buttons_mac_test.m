@@ -58,6 +58,55 @@ static uint32_t next(void) {
     return planck_gui_keys_read(UINT64_MAX, &code, &at_x, &at_y) == 1 ? code : 0;
 }
 
+// Cmd+Q as a menu bar has it.
+@interface Quitter : NSObject
+@property(nonatomic) int quits;
+@end
+@implementation Quitter
+- (void)quit:(id)sender { (void)sender; _quits++; }
+@end
+
+static NSEvent *key(NSEventType kind, NSString *text, unsigned short code, NSEventModifierFlags mods) {
+    return [NSEvent keyEventWithType:kind location:NSZeroPoint modifierFlags:mods timestamp:0
+        windowNumber:viewer.windowNumber context:nil characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:code];
+}
+
+// Hands everything queued to the app as the toolkit does, menu first. Returns the presses it saw.
+static int pump(void) {
+    int seen = 0;
+    NSEvent *e;
+    while ((e = [NSApp nextEventMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp untilDate:NSDate.distantPast
+            inMode:NSDefaultRunLoopMode dequeue:YES])) {
+        if (e.type != NSEventTypeKeyDown) continue;
+        seen++;
+        [NSApp.mainMenu performKeyEquivalent:e];
+    }
+    return seen;
+}
+
+static void test_recording(void) {
+    Quitter *quitter = [Quitter new];
+    NSMenu *bar = [NSMenu new], *menu = [NSMenu new];
+    NSMenuItem *item = [bar addItemWithTitle:@"App" action:nil keyEquivalent:@""];
+    [menu addItemWithTitle:@"Quit" action:@selector(quit:) keyEquivalent:@"q"].target = quitter;
+    item.submenu = menu;
+    NSApp.mainMenu = bar;
+    const uint32_t q = 12;
+    for (int mode = 1; mode <= 3; mode += 2) {
+        CHECK(planck_gui_keys_enable(9, mode) == 1);
+        [NSApp postEvent:key(NSEventTypeKeyDown, @"q", q, NSEventModifierFlagCommand) atStart:NO];
+        [NSApp postEvent:key(NSEventTypeKeyUp, @"q", q, NSEventModifierFlagCommand) atStart:NO];
+        // The app hears both edges either way. Only outside a recording does the menu act.
+        CHECK(pump() == (mode == 1) && quitter.quits == 1);
+        CHECK(next() == q && next() == (q | EDGE_UP) && !next());
+    }
+    CHECK(planck_gui_keys_enable(9, 1) == 1);
+    [NSApp postEvent:key(NSEventTypeKeyDown, @"q", q, NSEventModifierFlagCommand) atStart:NO];
+    CHECK(pump() == 1 && quitter.quits == 2 && next() == q);
+    CHECK(planck_gui_keys_enable(9, 0) == 1);
+    puts("macOS recording passed: Cmd+Q is heard and doesn't quit, and quits again afterwards");
+}
+
 int main(void) {
     @autoreleasepool {
         [FrontApplication sharedApplication];
@@ -129,6 +178,7 @@ int main(void) {
         mouse(NSEventTypeRightMouseDown, 1, 20, 90);
         CHECK(!next());
         CHECK((planck_gui_buttons_down(9) & ~0x3e) == 0);
+        test_recording();
         puts("macOS buttons passed: pairs, drags, scale, other windows, real event, off");
     }
     return 0;
