@@ -53,7 +53,7 @@ wayland-scanner client-header "$xml" pkg/ui/linux/xdg-activation.h
 wayland-scanner private-code "$xml" pkg/ui/linux/xdg-activation.c
 printf '\n#undef WL_PRIVATE\n#include "xdg-activation.c"\n' >> pkg/ui/linux/protocols_linux.c
 sed -i '/^#include "x11_linux.c"/a#include "window_linux.h"' pkg/ui/linux/shell_linux.c
-if [[ "${1:-}" == --test-?* ]]; then
+if [[ "${1:-}" == --test-?* && "$1" != --test-all ]]; then
     # Exercise the staged toolkit callbacks. Never connect to the desktop.
     unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
     name=${1#--test-}
@@ -89,7 +89,7 @@ BUS
 fi
 sed -i 's|"blood/cmd/\*"|"blood/cmd/*", "pkg/**"|' workspace.blood
 sed -i 's/name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: \["blood_ui_live_relayout_cb"\]/name: "ui", allow_ffi: true/; s/name: "ui.tokens", source: .Blood/name: "ui.tokens"/' blood/{cmd/planck_gui,pkg/ui_app}/package.blood
-if [[ "${1:-}" == --test ]]; then
+if [[ "${1:-}" == --test || "${1:-}" == --test-all ]]; then
     # Native workspace tests type-check the toolkit's own tests too. Fetch
     # only their missing test dependency from the same upstream revision.
     rev=$(awk -F'"' '/commit: "/ { print $2; exit }' "$OLDPWD/package.lock")
@@ -100,7 +100,26 @@ if [[ "${1:-}" == --test ]]; then
         git -C "$BLOOD_SOURCE" fetch --quiet --depth=1 https://github.com/anomalyco/blood.git "$rev"
     fi
     git -C "$BLOOD_SOURCE" archive "$rev" pkg/verify | tar -xf -
-    blood test --release blood/pkg/session blood/cmd/planck_gui blood/pkg/ui_app blood/pkg/power
+    if [[ "$1" == --test-all ]]; then
+        # The compiler follows callers into the UI even for non-UI packages.
+        # Run the entire suite in this workspace with its shared Go fixtures.
+        (cd "$OLDPWD" && cp -R --parents cmd/planck-{host,client}/rsrc_windows_amd64.syso \
+            pkg/{decode/vt,player,pyrowave/ref,wire}/testdata pkg/pyrowave/shaders/msl/decode.metal "$stage/")
+        # These cases expect an AMD render node first, with VA-API encode,
+        # decode and DMA-BUF export. Keep the fixtures in every run.
+        hardware=()
+        if [[ ${PLANCK_LIVE_RADEON_TEST:-0} != 1 ]]; then
+            echo "Live Radeon and VA-API tests require PLANCK_LIVE_RADEON_TEST=1" >&2
+            hardware=(--skip-tag live-radeon)
+            if ! compgen -G '/dev/dri/renderD*' >/dev/null && [[ -z ${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}} ]]; then
+                echo "Window tests need a render node or a Vulkan driver set in VK_DRIVER_FILES" >&2
+                hardware+=(--skip-tag live-vulkan)
+            fi
+        fi
+        blood test --release "${hardware[@]}" blood/pkg/* blood/cmd/*
+    else
+        blood test --release blood/pkg/session blood/cmd/planck_gui blood/pkg/ui_app blood/pkg/power
+    fi
 else
     # The release dependency store excludes the upstream test runner.
     sed -i '/test_deps: .*"verify"/d' pkg/ui/package.blood
