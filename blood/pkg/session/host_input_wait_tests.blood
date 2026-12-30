@@ -1,0 +1,274 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// How long each input of a host's trace took from `sent`, by its sequence number, until
+/// it was read, sorted. Both ends are in this process, so they share a clock.
+priv fn input_waits(csv: str, sent: [i64]) -> Vec<i64> fails { std.Malformed, std.Overflow } {
+    let waits: Vec<i64> = []
+    for line in csv.trim().split("\n") {
+        let row = line.split(",")
+        if row[0u64] == "seq" { continue }
+        let seq = std.num.parse_i64(row[0u64])?.to_u64()
+        waits.push(std.num.parse_i64(row[2u64])? - sent[seq - 1u64])
+    }
+    waits.sort()
+    waits
+}
+
+/// How many pictures the host began from `asked` on until the first keyframe, or `.None`
+/// without one.
+priv fn pictures_before_key(csv: str, asked: i64) -> Option<u64> fails { std.Malformed, std.Overflow } {
+    let before = 0u64
+    for line in csv.trim().split("\n") {
+        let row = line.split(",")
+        if row[0u64] == "frame" || std.num.parse_i64(row[3u64])? < asked { continue }
+        if row[1u64] == "true" { return .Some(before) }
+        before += 1u64
+    }
+    .None
+}
+
+priv layer TestKick(kick: std.sync.Atomic<bool>): KickFlag {
+    fn is_kicked() -> bool { kick.load(.Acquire) }
+    fn reason() -> str { "Disconnected by the host" }
+}
+
+priv fn serve_kickable(mut host: Host, kick: std.sync.Atomic<bool>) -> Result<HostStats, SessionError> needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.linkinfo.RouteSys, planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.encode_vpl.Native, planck.pyrowave_d3d11.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native, planck.win.Native, FileStorageNative,
+} {
+    provide { StopFlag.Never, TestKick(kick), SessionObserver.None } { try host.serve_next(6_000u64, true) }
+}
+
+test "a busy encoder holds up neither input, a keyframe nor a disconnect" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        planck.gpu.Native,
+        planck.encode_vaapi.Native,
+        planck.encode_nvenc.Native,
+        planck.encode_vt.Native,
+        planck.encode_amf.Native,
+        planck.pyrowave_d3d11.Native,
+        planck.encode_vpl.Native,
+        planck.decode_vaapi.Native,
+        planck.decode_nvdec.Native,
+        planck.audio.Native, planck.decode_vt.Native,
+        planck.decode_d3d11.Native,
+        planck.capture_linux.Native,
+        planck.capture_darwin.Native,
+        planck.capture_win.Native,
+        planck.input.XTestFFI, planck.input.PortalFFI,
+        planck.darwin_io.Native,
+        planck.win.Native, FileStorageNative,
+        planck.vdd.Native,
+        planck.linkinfo.RouteSys, planck.win_io.Native,
+        planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live,
+    } {
+        // The one that Windows can decode here.
+        let codec: planck.encode.Codec = if std.os.windows() { .Hevc } else { .H264 }
+        if !hw_video_available(codec) { return }
+        let dir = std.r#test.TempDir.with_prefix("planck-input-wait-")?
+        defer { let _ = try dir.close() }
+        let trace = std.path.join(dir.path(), "input.csv")
+        let host_id = planck.quic_mtls.Identity.generate("busy-host")?
+        let host_fp = host_id.fingerprint()
+        let client_id = planck.quic_mtls.Identity.generate("busy-client")?
+        let client_fp = client_id.fingerprint()
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+        let host_trace = std.path.join(dir.path(), "host.csv")
+        let env = std.sys.Env.snapshot()
+        let kick = std.sync.Atomic.new(false)
+        let sent: Vec<i64> = []
+        let asked = 0i64
+        let ending_ns = 0u64
+        let served: Result<HostStats, SessionError> = scope {
+            let host_task = fork {
+                // Far more pictures than any encoder makes at this size, so it never rests.
+                let out: Result<HostStats, SessionError> = match move (try Host.start_synth(HostConfig {
+                    name: "busy-host", listen_addr: std.sys.SocketAddr.localhost(0u16),
+                    codec, chroma: .Nv12, width: 3840u32, height: 2160u32, fps: 240u32,
+                    bitrate_kbps: 40_000u32, slices: 1u32, synth: true,
+                    identity: .Some(host_id.clone()), trusted_fingerprints: [client_fp],
+                    trace_input_path: trace.clone(), trace_host_path: host_trace.clone(), max_duration_ms: 20_000u64,
+                    handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+                })) {
+                    .Err(e) => {
+                        let _ = port_ch.send(std.u64.MAX)
+                        .Err(move e)
+                    }
+                    .Ok(host) => {
+                        let _ = port_ch.send(host.local_addr().port().to_u64())
+                        let res: Result<HostStats, SessionError> = provide { std.sys.Env.Fixed(env.clone()) } {
+                            serve_kickable(mut host, kick)
+                        }
+                        host.stop()
+                        res
+                    }
+                }
+                out
+            }
+            errdefer { let _ = host_task.join_ok() }
+            let port = port_ch.recv()?
+            assert port != std.u64.MAX
+            let client = Client.connect(std.sys.SocketAddr.localhost(port.to_u16()), ClientConfig {
+                name: "busy-client", identity: .Some(move client_id),
+                quality: Quality {
+                    codec, chroma: .Nv12, width: 3840u32, height: 2160u32, fps: 240u32, bitrate_kbps: 40_000u32, slices: 1u32,
+                },
+                overrides: planck.defaults.UserOverrides { codec: if std.os.windows() { "hevc" } else { "h264" }, fps: "240", bitrate_mbps: 40i64 },
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+            })?
+            let ran: Result<(), SessionError> = try {
+                // The host opens its encoder first.
+                let open = planck.transport_core.mono_ns() + 4_000_000_000u64
+                while client.stats().frames_decoded < 5u64 && planck.transport_core.mono_ns() < open {
+                    let _ = client.pump_once(1u64)?
+                }
+                let end = planck.transport_core.mono_ns() + 1_500_000_000u64
+                while planck.transport_core.mono_ns() < end {
+                    sent.push(planck.transport_core.mono_ns().to_i64())
+                    client.send_input(planck.input.Event { kind: .MouseMoveRel })?
+                    let next = planck.transport_core.mono_ns() + 3_000_000u64
+                    while planck.transport_core.mono_ns() < next { let _ = client.pump_once(1u64)? }
+                }
+                asked = planck.transport_core.mono_ns().to_i64()
+                client.request_keyframe()
+                let shown = client.stats().frames_decoded + 5u64
+                let late = planck.transport_core.mono_ns() + 4_000_000_000u64
+                while client.stats().frames_decoded < shown && planck.transport_core.mono_ns() < late {
+                    if !client.pump_once(1u64)? { break }
+                }
+                .Ok(())
+            } catch { e => .Err(move e) }
+            // The host's streaming ends both of its threads before it returns.
+            let began = planck.transport_core.mono_ns()
+            kick.store(true, .Release)
+            let out = host_task.join_ok()
+            ending_ns = planck.transport_core.mono_ns() - began
+            client.close()
+            assert ran.is_ok()
+            out
+        }
+        let stats = served?
+        let waits = input_waits(std.text.from_utf8_slice(std.sys.Fs.read(trace)?.view_of())?, sent.view_of())?
+        assert waits.len() > 50u64 && stats.encode_ms.p50 > 1.0
+        // Read between pictures, half of them would wait for half an encode or more.
+        let median_ms = waits[waits.len() / 2u64].to_f64() / 1_000_000.0
+        std.sys.Stdio.eprintln("[input] ${waits.len()} inputs, median wait $median_ms ms, encode ${stats.encode_ms.p50} ms")
+        assert median_ms < stats.encode_ms.p50 / 5.0
+        let host_csv = std.text.from_utf8_slice(std.sys.Fs.read(host_trace)?.view_of())?
+        // One picture may begin while the request is still on its way.
+        let .Some(before) = pictures_before_key(host_csv, asked)? else { assert false; return }
+        assert before <= 1u64
+        assert ending_ns < 1_000_000_000u64
+    }
+}
+
+/// A clock whose sleeps last two seconds while `stuck`. The picture thread sleeps until its
+/// next picture, so it stands still as in a driver that hangs.
+priv layer StuckClock(stuck: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        let hangs = stuck.with { b => b.load(.Acquire) }
+        std.sys.Clock.sleep(if hangs { std.time.millis(2_000i64) } else { d })
+    }
+    ..
+}
+
+test "a client hears of a disconnect while the capture hangs" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        planck.quic_mtls.Native,
+        planck.transport_core.Native,
+        planck.gpu.Native,
+        planck.encode_vaapi.Native,
+        planck.encode_nvenc.Native,
+        planck.encode_vt.Native,
+        planck.encode_amf.Native,
+        planck.pyrowave_d3d11.Native,
+        planck.encode_vpl.Native,
+        planck.decode_vaapi.Native,
+        planck.decode_nvdec.Native,
+        planck.audio.Native, planck.decode_vt.Native,
+        planck.decode_d3d11.Native,
+        planck.capture_linux.Native,
+        planck.capture_darwin.Native,
+        planck.capture_win.Native,
+        planck.input.XTestFFI, planck.input.PortalFFI,
+        planck.darwin_io.Native,
+        planck.win.Native, FileStorageNative,
+        planck.vdd.Native,
+        planck.linkinfo.RouteSys, planck.win_io.Native,
+        planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live,
+    } {
+        let codec: planck.encode.Codec = if std.os.windows() { .Hevc } else { .H264 }
+        if !hw_video_available(codec) { return }
+        let host_id = planck.quic_mtls.Identity.generate("stuck-host")?
+        let host_fp = host_id.fingerprint()
+        let client_id = planck.quic_mtls.Identity.generate("stuck-client")?
+        let client_fp = client_id.fingerprint()
+        let port_ch = std.sync.Channel.new<u64>(1u64)
+        defer port_ch.release()
+        let env = std.sys.Env.snapshot()
+        let kick = std.sync.Atomic.new(false)
+        let stuck = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stuck)
+        let (told_ns, ended_ns) = scope {
+            let host_task = fork {
+                match move (try Host.start_synth(HostConfig {
+                    name: "stuck-host", listen_addr: std.sys.SocketAddr.localhost(0u16),
+                    codec, chroma: .Nv12, width: 1280u32, height: 720u32, fps: 60u32, bitrate_kbps: 8_000u32, slices: 1u32,
+                    synth: true, identity: .Some(host_id.clone()), trusted_fingerprints: [client_fp], max_duration_ms: 20_000u64,
+                    handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+                })) {
+                    .Err(_) => { let _ = port_ch.send(std.u64.MAX) }
+                    .Ok(host) => {
+                        let _ = port_ch.send(host.local_addr().port().to_u64())
+                        let _ = provide { std.sys.Env.Fixed(env.clone()), StuckClock(stuck) } { serve_kickable(mut host, kick) }
+                        host.stop()
+                    }
+                }
+            }
+            errdefer { let _ = host_task.join_ok() }
+            let port = port_ch.recv()?
+            assert port != std.u64.MAX
+            let client = Client.connect(std.sys.SocketAddr.localhost(port.to_u16()), ClientConfig {
+                name: "stuck-client", identity: .Some(move client_id),
+                quality: Quality { codec, chroma: .Nv12, width: 1280u32, height: 720u32, fps: 60u32, bitrate_kbps: 8_000u32, slices: 1u32 },
+                overrides: planck.defaults.UserOverrides { codec: if std.os.windows() { "hevc" } else { "h264" }, fps: "60", bitrate_mbps: 8i64 },
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+            })?
+            let open = planck.transport_core.mono_ns() + 4_000_000_000u64
+            while client.stats().frames_decoded < 5u64 && planck.transport_core.mono_ns() < open {
+                if (try client.pump_once(1u64)) is .Err(_) { break }
+            }
+            stuck.with { b => b.store(true, .Release) }
+            let settle = planck.transport_core.mono_ns() + 200_000_000u64
+            while planck.transport_core.mono_ns() < settle { let _ = try client.pump_once(1u64) }
+            let began = planck.transport_core.mono_ns()
+            kick.store(true, .Release)
+            while planck.transport_core.mono_ns() - began < 5_000_000_000u64 {
+                if !((try client.pump_once(1u64)) is .Ok(true)) { break }
+            }
+            let told = planck.transport_core.mono_ns() - began
+            stuck.with { b => b.store(false, .Release) }
+            host_task.join_ok()
+            let ended = planck.transport_core.mono_ns() - began
+            client.close()
+            (told, ended)
+        }
+        // The picture thread stood still for what was left of two seconds, and the end waited for it.
+        assert ended_ns > 1_000_000_000u64
+        assert told_ns < 500_000_000u64
+    }
+}
