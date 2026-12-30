@@ -29,7 +29,49 @@ static uint64_t draw(UiGpu *g) {
     return ui_gpu_render(g, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
 }
 
+// A swap chain that only knows how many frames it was given.
+static UINT frames;
+static HRESULT WINAPI count_frames(IDXGISwapChain3 *self, UINT *n) { (void)self; *n = frames; return S_OK; }
+static IDXGISwapChain3Vtbl methods = {.GetLastPresentCount = count_frames};
+static IDXGISwapChain3 chain = {&methods};
+
+static void finish(UiGpu *g, uint64_t frame) { assert(SUCCEEDED(ID3D12Fence_Signal(g->fence, frame))); }
+
+// The test hands frames over and finishes them itself, so nothing here depends on time.
+static void waits_for_one_frame(void) {
+    UiGpu *g = soft_window();
+    uint64_t before = g->fence_next;
+    assert(ID3D12Fence_GetCompletedValue(g->fence) == before);
+    g->swapchain = &chain;
+    // No frame yet, though all the work so far is done.
+    planck_moved_frame = 0uLL;
+    frames = 0u;
+    assert(!planck_ui_gpu_drawn(g) && !planck_ui_gpu_drawn(g));
+    // The first is handed over, then a second. Only the first gets done.
+    frames = 1u;
+    g->fence_next = before + 1u;
+    assert(!planck_ui_gpu_drawn(g));
+    frames = 2u;
+    g->fence_next = before + 2u;
+    assert(!planck_ui_gpu_drawn(g));
+    finish(g, before + 1u);
+    assert(planck_ui_gpu_drawn(g));
+    // The next window to move starts over, and may be seen only after two frames.
+    planck_moved_frame = 0uLL;
+    assert(!planck_ui_gpu_drawn(g));
+    frames = 3u;
+    g->fence_next = before + 3u;
+    finish(g, before + 2u);
+    assert(planck_ui_gpu_drawn(g));
+    finish(g, before + 3u);
+    planck_moved_frame = 0uLL;
+    g->swapchain = NULL;
+    assert(!planck_ui_gpu_drawn(g));
+    ui_gpu_destroy(g);
+}
+
 int main(void) {
+    waits_for_one_frame();
     UiGpu *a = soft_window(), *b = soft_window();
     (void)draw(a);
     if (!planck_ui_warm_hardware(1)) {
@@ -49,8 +91,10 @@ int main(void) {
     // A move that fails leaves nothing half made. Resizing before the next frame does no harm.
     a = soft_window();
     assert(planck_ui_warm_hardware(1));
+    planck_moved_frame = 7uLL;
     fail = true;
     assert(!planck_ui_gpu_to_hardware(a));
+    assert(!planck_moved_frame);
     assert(!a->shared && !a->srv_heap && !a->rtv_heap && a->device_lost && !g_current[0]);
     assert(!ui_gpu_resize(a, 400u, 300u, 1.0f));
     // A later frame gets the graphics card after all.

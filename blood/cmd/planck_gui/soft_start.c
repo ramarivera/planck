@@ -12,13 +12,16 @@
 
 extern int32_t planck_gui_window_wake(uint64_t host);
 // In toolkit_gpu_win.h and toolkit_shell_win.h, which only scripts/bundle-blood-windows.ps1 adds to
-// the toolkit. Any other build links these two instead and starts on the graphics card.
+// the toolkit. Any other build links the ones here instead and starts on the graphics card.
 extern int32_t planck_ui_warm_hardware(int32_t begin);
 extern int32_t planck_ui_to_hardware(uint64_t host);
+extern int32_t planck_ui_show_moved(uint64_t host, int32_t now);
 int32_t planck_gui_warm_missing(int32_t begin) { (void)begin; return 0; }
 int32_t planck_gui_move_missing(uint64_t host) { (void)host; return 0; }
+int32_t planck_gui_show_missing(uint64_t host, int32_t now) { (void)host; (void)now; return 1; }
 #pragma comment(linker, "/alternatename:planck_ui_warm_hardware=planck_gui_warm_missing")
 #pragma comment(linker, "/alternatename:planck_ui_to_hardware=planck_gui_move_missing")
+#pragma comment(linker, "/alternatename:planck_ui_show_moved=planck_gui_show_missing")
 
 static HANDLE warmer;
 static volatile LONG ready;
@@ -51,9 +54,11 @@ int32_t planck_gui_graphics_ready(int32_t wait) {
 }
 
 int32_t planck_gui_to_hardware(uint64_t host) { return planck_ui_to_hardware(host); }
+int32_t planck_gui_show_moved(uint64_t host, int32_t now) { return planck_ui_show_moved(host, now); }
 #else
 int32_t planck_gui_soft_start(int32_t on) { (void)on; return 0; }
 int32_t planck_gui_warm_graphics(uint64_t host) { (void)host; return 0; }
 int32_t planck_gui_graphics_ready(int32_t wait) { (void)wait; return -1; }
 int32_t planck_gui_to_hardware(uint64_t host) { (void)host; return 0; }
+int32_t planck_gui_show_moved(uint64_t host, int32_t now) { (void)host; (void)now; return 1; }
 #endif

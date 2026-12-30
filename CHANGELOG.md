@@ -30,7 +30,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: on Windows the stream's own window opens sooner after a click on Connect, because the app keeps one ready while it is idle.
 - Blood port: on a Windows PC with an AMD GPU, a click on Connect right after the start could freeze or close the app, because AMD's driver crashes when a window is made while its encoder is being opened. The app now keeps the two apart, and the window opens sooner after such a click.
 - Blood port: on a Windows PC with an AMD GPU, the app could also crash when a stream's picture first showed or its window was resized while the app checked the encoders, which it does every few seconds while Settings is open. Both now wait for the check to be done with AMD's encoder.
-- Blood port: on Windows the app's window shows sooner after the start. The first windows are drawn by the processor and move to the graphics card as soon as its driver is ready.
+- Blood port: on Windows the app's window shows sooner after the start. The first windows are drawn by the processor and move to the graphics card as soon as its driver is ready. They keep their last picture until it has drawn the next one.
 - Blood port: on Windows a stream keeps playing while its window or the main window is dragged to another size, and both windows keep drawing. Until now the picture froze until the mouse button was up. On Linux with X11, sound and input no longer wait for the window either.
 - Blood port: on macOS and Linux with Wayland a stream keeps playing while its window is moved, resized or held, too. On a Mac, entering and leaving full screen no longer stops the picture for up to 0.6 seconds.
 - Blood port: the app takes 10-bit HEVC and AV1 streams on Windows.
