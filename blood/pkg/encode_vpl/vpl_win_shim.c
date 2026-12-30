@@ -652,8 +652,10 @@ int32_t planck_vpl_encode_surface(
         return PLANCK_VPL_ERR_DROPPED;
     }
 
+    // A picture that isn't done by then answers with a warning, and the GPU still writes to
+    // the buffer that the next picture would use.
     st = g_vpl.sync_op(enc->session, syncp, VPL_SYNC_TIMEOUT_MS);
-    if (st < 0) {
+    if (st != 0) {
         if (status_out) *status_out = st;
         write_mfx_err(err_buf, err_len, "MFXVideoCORE_SyncOperation", st);
         return PLANCK_VPL_ERR_VPL;
