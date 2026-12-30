@@ -8,6 +8,8 @@ namespace planck.session
 /// How far the cursor moves, on either axis, with no input of the host's to move it,
 /// before the trace calls it a jump.
 priv const JUMP_PIXELS: i32 = 2i32
+/// How long X11 may take to show a move that came through the kernel.
+priv const LATE_MOVE_NS: u64 = 50_000_000u64
 
 /// The host's trace file. It outlives sessions, as in Go.
 pub struct HostTrace {
@@ -188,6 +190,8 @@ struct TraceFeed {
     // The cursor after the last injection, and how many there were.
     after: Option<TracePoint> = .None,
     injects: u32 = 0u32,
+    // Until then the cursor may still take the last move, which is no jump.
+    late_until: u64 = 0u64,
     // The last poll, and the point the next is compared with.
     last: Option<planck.capture_linux.CursorState> = .None,
     base: Option<TracePoint> = .None,
@@ -207,6 +211,7 @@ fn TraceFeed.set_epoch(mut f: TraceFeed, epoch: u32) -> bool {
     f.last = .None
     f.base = .None
     f.polled = f.injects
+    f.late_until = 0u64
     f.seen = .None
     epoch != 0u32
 }
@@ -246,18 +251,34 @@ struct TracedInput {
     seq: u32,
     ev: planck.input.Event,
     before: Option<TracePoint>,
+    /// The move before this input may have shown only now.
+    late: bool = false,
 }
 
 /// Begins the trace of the mouse input at `index` of pending_input. Keys, and the
 /// releases the host makes by itself, are never traced.
 fn TraceFeed.begin(mut f: TraceFeed, index: u64, ev: planck.input.Event) -> Option<TracedInput> needs {
+    std.sys.Clock,
     planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native,
 } {
     if !f.on() || !(ev.kind is .MouseMoveAbs | .MouseMoveRel | .MouseButton | .MouseWheel) { return .None }
     for (at, seq) in f.seqs {
-        if at == index { return .Some(TracedInput { seq, ev, before: f.point() }) }
+        if at == index {
+            let late = std.sys.Clock.now() < f.late_until
+            return .Some(TracedInput { seq, ev, before: f.point(), late })
+        }
     }
     .None
+}
+
+/// Notes whether the cursor read next shows the input just injected. X11 answers
+/// one connection before it has carried out what another one sent.
+fn TraceFeed.injected(mut f: TraceFeed, ev: planck.input.Event, applied: bool) needs { std.sys.Clock } {
+    if applied {
+        f.late_until = 0u64
+    } else if ev.kind is .MouseMoveAbs | .MouseMoveRel {
+        f.late_until = std.sys.Clock.now() + LATE_MOVE_NS
+    }
 }
 
 fn TraceFeed.end(
@@ -265,7 +286,7 @@ fn TraceFeed.end(
 ) needs { std.sys.Clock, planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native } {
     let .Some(t) = traced else { return }
     let after = f.point()
-    if f.after is .Some(prev) && t.before is .Some(before) && moved(prev, before) {
+    if !t.late && f.after is .Some(prev) && t.before is .Some(before) && moved(prev, before) {
         f.jump("input_gap", prev, before)
     }
     f.after = after
@@ -392,7 +413,8 @@ fn TraceFeed.poll(mut f: TraceFeed) needs { std.sys.Clock, planck.capture_win.Na
         f.base = f.after
     }
     let at = TracePoint { x: s.x, y: s.y }
-    if f.base is .Some(base) && moved(base, at) { f.jump("poll", base, at) }
+    let late = std.sys.Clock.now() < f.late_until
+    if !late && f.base is .Some(base) && moved(base, at) { f.jump("poll", base, at) }
     f.base = .Some(at)
 }
 
