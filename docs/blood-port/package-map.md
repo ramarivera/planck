@@ -11,6 +11,7 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 - **Streaming in both directions with Go.** Pairing by PIN or Tailscale identity, video, audio, microphone, keyboard, mouse, controllers, clipboard and sending files to the host.
 - **Hosts.** Linux on AMD, with X11 or Wayland (#119). macOS with VideoToolbox. Windows on AMD with HEVC, AV1 and H.264 (#118), on NVIDIA (#116) and with PyroWave on either (#121), with SudoVDA virtual displays, as an app or as the Planck Host service (#105).
 - **The viewer app.** Hosts list that keeps itself current (#113), background connecting (#107), switching routes without losing the stream (#110, #112), video changes on a running stream (#111), immersive mode (#102), Auto-tune, settings and statistics. The stream has a window of its own (#139). Auto-tune shows where a run stopped. Statistics names the host's encoder and display (#201).
+- **Immersive mode on Wayland.** In a private Hyprland session the host received the presses and releases for Ctrl+Q and F11. The viewer stayed open at the same size. This used a virtual keyboard and a separate X11 host display.
 - **Go's look.** The stream button (#156), the stream menu (#159), the metrics window and Statistics (#160), the Hosts page (#162) and Settings (#163) follow Go's layout, with Planck's icons and typefaces (#150).
 - **10-bit streams on Windows**, HEVC and AV1, shown in SDR as in Go (#174).
 - **PyroWave in the viewer** on Windows (#141) and macOS (#142), not on Linux.
@@ -25,24 +26,22 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 
 Go and Blood both offer PyroWave encoding only on Windows and show HDR10 only on macOS. The Windows viewer shows 10-bit streams in SDR. Its shader clips the edges to the visible picture even when the decoder allocated extra rows (#193).
 
+On X11 both viewers copy the picture through main memory. Go uploads NV12 from a bitmap in `third_party/mygo/gpusurface/picture_linux.go`. Blood runs the stream on a separate thread (#172, #178). While the window is busy, sound and input continue but the picture waits for the window to draw.
+
 ### What still differs from Go
 
 - **Windows startup and presentation.** A later comparison found slow stream-window openings and a hang when creating a window during the graphics probe (planck-ibu, planck-h8j). On Zeph the 95th percentile from the last packet to presentation remained slower than Go in the shader trials (#193, planck-aex).
-- **X11 presentation.** The viewer copies each picture through main memory.
-- **Holding the stream's window on X11.** Each stream runs on a thread of its own (#172, #178), so it goes on while its window is moved, resized or held. On X11 the window still draws the picture, so whatever keeps the window busy keeps the picture, not the sound.
 
 ### What is unproven
 
 These still need a live check on the relevant hardware.
 
 - Full-screen Auto-tune on macOS now follows each trial's Direct to display setting. The caption yields to the picture when Metal takes over. A real display must confirm the switch and the return to the launcher.
-
 - PyroWave from a Windows host to a Mac. The Mac decoded pictures those hosts had coded, but no live stream (#142).
 - NVIDIA encoding on Linux, and Intel encoding on Windows (#120). We have no such machines. The Intel encoder ran against a stand-in.
 - Signing in over a real tailnet. A stand-in Tailscale daemon answered in the tests (#108, #114).
 - Controller battery and connection on a real wireless controller.
 - Recording shortcuts, and keys held through a network loss, on a live macOS or Windows desktop.
-- Immersive mode's Ctrl+Q and F11 on a Wayland compositor. They were tested on X11.
 
 Blood's own cryptography and TLS are unaudited. The gaps in Blood 0.0.22 itself, and how the port gets around them, are in [`gaps/`](./gaps/).
 
