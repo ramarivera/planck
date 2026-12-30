@@ -117,19 +117,28 @@ test "a control port that dies beside a stream is opened again while the stream 
             let server = std.sync.Shared.new_mutex(move listening)
             defer std.sync.Shared.release_mutex_with(move server) { move s => s.close() }
             dead.with { n => n.store(1u64, .Release) }
-            let reached = scope {
+            let reached: Result<(), planck.transport.Error> = scope {
                 let beside = fork { accept_beside(server, addr, trust, turn, hooks.duplicate(), next) }
-                let dialing = fork {
-                    match move (try planck.transport.dial(addr, planck.transport.ClientConfig {
+                // Only the listener should see the injected socket error.
+                let dialed = provide { std.sys.Net.Live } {
+                    try planck.transport.dial(addr, planck.transport.ClientConfig {
                         identity: viewer.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(fp), lan_path: false,
-                    })) { .Ok(s) => { s.close(.Normal, ""); true }, .Err(_) => false }
+                    })
                 }
-                let reached = dialing.join_ok()
-                std.sync.Shared.with_mutex(turn) { mut t => t.gone = true }
+                let result: Result<(), planck.transport.Error> = match move dialed {
+                    .Ok(s) => { s.close(.Normal, ""); .Ok(()) }
+                    .Err(e) => {
+                        // An idle listener ignores gone. Stop it before joining on a failed dial.
+                        std.sync.Shared.with_mutex(turn) { mut t => t.idle = false; t.gone = true }
+                        .Err(move e)
+                    }
+                }
                 beside.join_ok()
-                reached
+                move result
             }
-            assert reached && next.len() == 1u64 && dead.with { n => n.load(.Acquire) } == 0u64
+            if reached is .Err(e) { std.sys.Stdio.eprintln("control port dial: ${err_from_transport(e).detail}") }
+            reached?
+            assert next.len() == 1u64 && dead.with { n => n.load(.Acquire) } == 0u64
         }
     }
 }
