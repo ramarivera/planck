@@ -40,6 +40,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a graphics driver that hangs no longer locks everyone out of a host. After five seconds the host says so in its log and takes the next client.
 - Blood port: a sound server that never answers no longer locks everyone out of a host either.
 - Blood port: the mouse and keyboard no longer stall while a host writes a received file to its disk, however slow that is.
+- Blood port: a host that was killed while it received a file removes what is left of that file when it starts again.
 - Blood port: a host says why it can't move the mouse or type, which client it turned away and why, and when its picture stops during a stream.
 - Blood port: the headless client's report has the same lines as the Go build's, and the round trip no longer starts out seconds too high.
 - Blood port: `planck-host` shares the clipboard both ways unless `host.json` or `-clipboard` says otherwise, as the Go build does. Its log names the encoders, the route, what a client and the host agreed on, and what holds the GPU's clocks up, and a client that is turned away reads why.

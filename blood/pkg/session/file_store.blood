@@ -48,10 +48,12 @@ linear struct FileSeat {
     jobs: std.sync.Channel<StoreJob>,
     news: std.sync.Sink<StoreNews>,
     gate: std.sync.Shared<std.sync.Mutex<FileGate>>,
+    /// Where the file in the making is written down.
+    config_dir: str,
 }
 
 fn FileSeat.close(move s: FileSeat) {
-    let FileSeat { jobs, news, gate } = move s
+    let FileSeat { jobs, news, gate, config_dir: _ } = move s
     jobs.release()
     news.release()
     std.sync.Shared.release_mutex(move gate)
@@ -74,12 +76,12 @@ linear struct FileStore {
     priv reported_ns: u64 = 0u64,
 }
 
-fn FileStore.open() -> (FileStore, FileSeat) {
+fn FileStore.open(config_dir: str) -> (FileStore, FileSeat) {
     let jobs = std.sync.Channel.unbounded<StoreJob>()
     let news = std.sync.Channel.unbounded<StoreNews>()
     let gate = std.sync.Shared.new_mutex(FileGate {})
     let tx = jobs.sink()
-    let seat = FileSeat { jobs: move jobs, news: news.sink(), gate: std.sync.Shared.share(gate) }
+    let seat = FileSeat { jobs: move jobs, news: news.sink(), gate: std.sync.Shared.share(gate), config_dir: config_dir.clone() }
     (FileStore { jobs: move tx, news: move news, gate: move gate }, move seat)
 }
 
@@ -143,25 +145,34 @@ fn FileStore.hand_over(mut s: FileStore, st: IncomingFileState, header: planck.w
 
 /// Runs until the session's end closes. The last flush, which can take long, and all the
 /// rest happen here.
-fn store_files(seat: FileSeat) needs { FileStorageNative, FileDisk } {
+fn store_files(seat: FileSeat) needs { FileStorageNative, FileDisk, std.sys.Fs } {
     let file = StagedFile {}
     defer file.close()
     let body = FileBody {}
     let at: Option<(u64, planck.wire.FileHeader)> = .None
     loop {
-        let .Ok(job) = (try seat.jobs.recv()) else { return }
+        let .Ok(job) = (try seat.jobs.recv()) else {
+            let _ = file.finish(false)
+            if at is .Some((_, h)) { forget_part(seat.config_dir, h) }
+            return
+        }
         match job {
             .Drop => {
                 let _ = file.finish(false)
+                if at is .Some((_, h)) { forget_part(seat.config_dir, h) }
                 at = .None
             }
             .Begin { turn, dir, path, header } => {
                 let _ = file.finish(false)
+                if at is .Some((_, h)) { forget_part(seat.config_dir, h) }
                 body = FileBody {}
                 at = .None
                 // A slow disk need not make what was given up meanwhile.
                 if !still_wanted(seat.gate, turn) { continue }
-                if file.begin_at(dir, path, header) { at = .Some((turn, header)) } else {
+                if file.begin_at(dir, path, header) {
+                    at = .Some((turn, header))
+                    note_part(seat.config_dir, file, dir, path, header)
+                } else {
                     let _ = seat.news.send(StoreNews { turn, piece: false, written: 0u64, state: .Failed })
                 }
             }
@@ -173,6 +184,7 @@ fn store_files(seat: FileSeat) needs { FileStorageNative, FileDisk } {
                 }
                 if !(state is .Writing) {
                     let _ = file.finish(false)
+                    if at is .Some((_, h)) { forget_part(seat.config_dir, h) }
                     at = .None
                 }
                 let _ = seat.news.send(StoreNews { turn, piece: true, written: body.written, state })

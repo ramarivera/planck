@@ -1,0 +1,171 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+fn part_header(id: u64) -> planck.wire.FileHeader { planck.wire.FileHeader { transfer_id: id, file_index: 0u32, declared_size: 2u64 } }
+
+/// What a host that is killed in the middle of a file leaves: the part, its record, and nobody
+/// who has it open. Where the part is.
+fn killed_host(config: str, dir: str, path: str, id: u64) -> str needs { std.sys.Fs, FileStorageNative } fails { std.sys.IoError } {
+    let file = StagedFile {}
+    assert file.begin_at(dir, path, part_header(id)) && file.append(b"ne")
+    note_part(config, file, dir, path, part_header(id))
+    // The same file under its final name goes back to the name it had.
+    let saved = file.finish(true)
+    file.close()
+    assert saved
+    let whole = std.path.join(dir, path)
+    let folder = std.path.parent(whole) catch { _ => dir.clone() }
+    let part = std.path.join(folder, part_name(id, 0u32))
+    std.sys.Fs.rename(whole, part)?
+    part
+}
+
+fn records(config: str) -> u64 needs { std.sys.Fs } { ((try std.sys.Fs.list(std.path.join(config, PARTS_FOLDER))).ok() ?? []).len() }
+
+test "a host removes the parts that a killed one left, and nothing beside them" {
+    provide { std.sys.Host, FileStorageNative } {
+        let tmp = std.r#test.TempDir.with_prefix("planck-parts-")?
+        defer { let _ = try tmp.close() }
+        let config = std.path.join(tmp.path(), "config")
+        let dir = std.path.join(tmp.path(), "files")
+        std.sys.Fs.make_dir_all(dir)?
+        let one = killed_host(config, dir, "notes", 1u64)?
+        let two = killed_host(config, dir, "a/b/notes", 2u64)?
+        // A user's own files, one of them named as this program names a part.
+        let own = std.path.join(dir, "letter.txt")
+        std.sys.Fs.write(own, b"mine".to_vec())?
+        let alike = std.path.join(dir, part_name(9u64, 0u32))
+        std.sys.Fs.write(alike, b"mine too".to_vec())?
+        assert records(config) == 2u64
+
+        assert remove_old_parts(config) == 2u64
+        assert !std.sys.Fs.exists(one)? && !std.sys.Fs.exists(two)? && records(config) == 0u64
+        assert std.sys.Fs.read_text(own)? == "mine" && std.sys.Fs.read_text(alike)? == "mine too"
+        assert remove_old_parts(config) == 0u64
+    }
+}
+
+test "a part that is somebody else's by now stays" {
+    provide { std.sys.Host, FileStorageNative } {
+        let tmp = std.r#test.TempDir.with_prefix("planck-parts-")?
+        defer { let _ = try tmp.close() }
+        let config = std.path.join(tmp.path(), "config")
+        let dir = std.path.join(tmp.path(), "files")
+        std.sys.Fs.make_dir_all(dir)?
+        // Another file took its name. The first one is kept, or its number could be given again.
+        let part = killed_host(config, dir, "notes", 1u64)?
+        std.sys.Fs.rename(part, std.path.join(dir, "kept"))?
+        std.sys.Fs.write(part, b"other".to_vec())?
+        // One that another host still receives.
+        let file = StagedFile {}
+        assert file.begin_at(dir, "running", part_header(2u64)) && file.append(b"ne")
+        note_part(config, file, dir, "running", part_header(2u64))
+
+        let gone = remove_old_parts(config)
+        let there = std.sys.Fs.exists(std.path.join(dir, part_name(2u64, 0u32))) ?? false
+        // It goes on as if nothing had been.
+        let saved = file.finish(true)
+        file.close()
+        assert gone == 0u64 && there && saved
+        assert std.sys.Fs.read_text(part)? == "other" && std.sys.Fs.read_text(std.path.join(dir, "running"))? == "ne"
+        assert std.sys.Fs.read_text(std.path.join(dir, "kept"))? == "ne"
+    }
+}
+
+test "no link leads out of the folder, and no record names a file outside it" {
+    provide { std.sys.Host, FileStorageNative } {
+        let tmp = std.r#test.TempDir.with_prefix("planck-parts-")?
+        defer { let _ = try tmp.close() }
+        let config = std.path.join(tmp.path(), "config")
+        let dir = std.path.join(tmp.path(), "files")
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(dir)?
+        // Both files are exactly the recorded ones. Only the way to them is not.
+        let nested = killed_host(config, dir, "sub/notes", 1u64)?
+        let part = killed_host(config, dir, "plain", 2u64)?
+        std.sys.Fs.rename(std.path.join(dir, "sub"), outside)?
+        let moved = std.path.join(outside, part_name(1u64, 0u32))
+        // Windows makes links for administrators alone. The records are tried there too.
+        let _ = try std.sys.Fs.symlink(outside, std.path.join(dir, "sub"))
+        let target = std.path.join(tmp.path(), "target")
+        std.sys.Fs.rename(part, target)?
+        let _ = try std.sys.Fs.symlink(target, part)
+        // A record that somebody wrote by hand.
+        let victim = std.path.join(tmp.path(), part_name(3u64, 0u32))
+        std.sys.Fs.write(victim, b"mine".to_vec())?
+        for path in ["../x", "/x", "sub/../../x", ""] {
+            let forged = FilePart { version: 1u32, dir: dir.clone(), path: path.clone(), transfer_id: 3u64 }
+            std.sys.Fs.write(part_record(config, 3u64, 0u32), std.bytes.of_str(std.json.encode(forged)))?
+            assert remove_old_parts(config) == 0u64
+        }
+        assert std.sys.Fs.read_text(moved)? == "ne" && std.sys.Fs.read_text(target)? == "ne" && std.sys.Fs.read_text(victim)? == "mine"
+        assert !nested.is_empty()
+    }
+}
+
+test "a file that arrived whole leaves no record, and stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, FileStorageNative } {
+        let tmp = std.r#test.TempDir.with_prefix("planck-parts-")?
+        defer { let _ = try tmp.close() }
+        let config = std.path.join(tmp.path(), "config")
+        let dir = std.path.join(tmp.path(), "files")
+        std.sys.Fs.make_dir_all(dir)?
+        let (store, seat) = FileStore.open(config)
+        defer seat.close()
+        hand_new(mut store, dir, 1u64)
+        store.want(.Some(stored_header(1u64)))
+        let gate = std.sync.Shared.share(seat.gate)
+        defer std.sync.Shared.release_mutex(move gate)
+        store.close()
+        // Closing calls off what isn't stored yet. This one was wanted to the end.
+        std.sync.Shared.with_mutex(gate) { mut g => g.wanted = .Some(1u64) }
+        provide { FileDisk.System } { store_files(seat) }
+        assert std.sys.Fs.read_text(std.path.join(dir, "notes"))? == "new" && records(config) == 0u64
+        assert remove_old_parts(config) == 0u64
+        assert std.sys.Fs.read_text(std.path.join(dir, "notes"))? == "new"
+    }
+}
+
+test "a damaged record removes nothing, and neither the others nor the host mind it" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, planck.gpu.Native, planck.vdd.Native,
+        planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native,
+        planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+        planck.capture_win.Native, planck.darwin_io.Native, planck.win.Native, planck.audio.Native, planck.win_io.Native, FileStorageNative,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("planck-parts-")?
+        defer { let _ = try tmp.close() }
+        let config = std.path.join(tmp.path(), "config")
+        let dir = std.path.join(tmp.path(), "files")
+        std.sys.Fs.make_dir_all(dir)?
+        let part = killed_host(config, dir, "notes", 1u64)?
+        let record = part_record(config, 1u64, 0u32)
+        let whole = std.sys.Fs.read_text(record)?
+        let damaged: Vec<Vec<u8>> = [[], b"{".to_vec(), b"null".to_vec(), b"[1]".to_vec(), [0xffu8, 0u8, 0xfeu8]]
+        // Every way that it can be cut short, and one with more behind it.
+        for n in 1u64..whole.len() { damaged.push(std.bytes.of_str(whole[0u64..n])) }
+        damaged.push(std.bytes.of_str("$whole$whole"))
+        // One of a newer host, one without a version, and one whose number is a word.
+        for other in ["\"version\":2", "\"other\":1", "\"version\":\"1\""] {
+            let changed = whole.replace("\"version\":1", other)
+            assert changed != whole
+            damaged.push(std.bytes.of_str(changed))
+        }
+        for bytes in damaged {
+            std.sys.Fs.write(record, bytes.clone())?
+            assert remove_old_parts(config) == 0u64
+            assert std.sys.Fs.read_text(part)? == "ne" && records(config) == 1u64
+        }
+
+        // A host with such a record starts, and removes the part of a whole one.
+        let next = killed_host(config, dir, "more", 2u64)?
+        let worker = PictureWorker { desk: std.sync.Shared.new_mutex(CrewDesk {}), config_dir: config.clone() }
+        let served = provide { HungDriver.Wait } { worker.with_worker() { true } }
+        worker.close()
+        assert served && !std.sys.Fs.exists(next)? && std.sys.Fs.read_text(part)? == "ne" && records(config) == 1u64
+
+        // The record as it was does remove it.
+        std.sys.Fs.write(record, std.bytes.of_str(whole))?
+        assert remove_old_parts(config) == 1u64 && !std.sys.Fs.exists(part)?
+    }
+}
