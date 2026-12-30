@@ -7,7 +7,7 @@
 #include <xcb/xtest.h>
 
 static LinuxShell shell;
-static uint64_t host;
+static uint64_t host, second;
 static xcb_connection_t *other;
 
 void ui_gpu_resize(UiGpu *g, uint32_t w, uint32_t h, float scale) {
@@ -116,6 +116,13 @@ static void test_x11(void) {
     fake(XCB_BUTTON_RELEASE, 9, 0, 0);
     pump();
     assert(!next_edge(&x, &y));
+
+    // Another window of ours has them now: a click in this one is not for the host.
+    assert(planck_gui_keys_enable(second, 1) == 1);
+    fake(XCB_BUTTON_PRESS, 8, 0, 0);
+    fake(XCB_BUTTON_RELEASE, 8, 0, 0);
+    pump();
+    assert(!next_edge(&x, &y));
     assert(planck_gui_keys_enable(host, 1) == 1);
 }
 
@@ -127,6 +134,11 @@ static void test_wayland(void) {
     shell.wl_surf = surface;
     ptr_motion(&shell, NULL, 0, wl_fixed_from_double(12.5), wl_fixed_from_int(9));
     no_event();
+    assert(planck_gui_keys_enable(second, 1) == 1);
+    ptr_button(&shell, NULL, 0, 0, 0x113, WL_POINTER_BUTTON_STATE_PRESSED);
+    ptr_button(&shell, NULL, 0, 0, 0x113, WL_POINTER_BUTTON_STATE_RELEASED);
+    assert(!next_edge(&x, &y));
+    assert(planck_gui_keys_enable(host, 1) == 1);
     for (uint32_t code = 0x110; code <= 0x114; code++) {
         uint32_t button = code - 0x110 + 1;
         ptr_button(&shell, NULL, 0, 0, code, WL_POINTER_BUTTON_STATE_PRESSED);
@@ -165,6 +177,11 @@ int main(void) {
     shell.scale = shell.ui_scale = 1.0f;
     host = ui_host_table_alloc(&g_shells, &shell);
     assert(host);
+    static LinuxShell launcher;
+    assert(!pthread_mutex_init(&launcher.mu, NULL));
+    launcher.wake_fds[0] = launcher.wake_fds[1] = -1;
+    second = ui_host_table_alloc(&g_shells, &launcher);
+    assert(second);
     shell.kind = UI_SURFACE_XCB;
     shell.xcb = xcb_connect(display, NULL);
     other = xcb_connect(display, NULL);
@@ -179,7 +196,7 @@ int main(void) {
     sync_x(shell.xcb);
     assert(planck_gui_keys_enable(host, 1) == 1);
     test_x11();
-    puts("Xvfb buttons passed: all five, wheel, release outside, held state, off");
+    puts("Xvfb buttons passed: all five, wheel, release outside, held state, off, another window");
     xcb_connection_t *ours = shell.xcb;
     test_wayland();
     puts("Wayland buttons passed: all five, others ignored, pointer taken away");
