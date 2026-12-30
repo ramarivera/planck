@@ -1,0 +1,277 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// A driver that keeps one thread: the first to sleep once `hold` is 1 doesn't wake until
+/// it is 0. The picture thread sleeps until its next picture.
+layer KeepingClock(hold: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        let (_, mine) = hold.with { h => h.compare_exchange(1u64, 2u64, .AcqRel, .Acquire) }
+        if !mine { std.sys.Clock.sleep(d); return }
+        while (hold.with { h => h.load(.Acquire) }) != 0u64 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+    }
+    ..
+}
+
+/// Keeps what the host's log would say, and after which streams it would lock the screen.
+layer HeardProblems(said: std.sync.Shared<std.sync.Mutex<str>>): SessionObserver {
+    fn on_session_start(_name: str, _fp: str, _addr: str, _media_port: u16) {}
+    fn on_session_end(name: str, _fp: str, ended_by_host: bool) {
+        if !ended_by_host { std.sync.Shared.with_mutex(said) { mut s => s = "${s}lock after $name\n" } }
+    }
+    fn on_problem(text: str) { std.sync.Shared.with_mutex(said) { mut s => s = "$s$text\n" } }
+}
+
+fn hung_client(port: u64, name: str, move id: planck.quic_mtls.Identity, host_fp: [u8; 32]) -> Client needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.linkinfo.RouteSys,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+    planck.capture_win.Native, planck.darwin_io.Native, planck.win.Native, planck.win_io.Native, planck.audio.Native,
+    planck.gamepad.EvdevSys,
+} fails { SessionError } {
+    let codec: planck.encode.Codec = if std.os.windows() { .Hevc } else { .H264 }
+    Client.connect(std.sys.SocketAddr.localhost(port.to_u16()), ClientConfig {
+        name: name.clone(), identity: .Some(move id),
+        quality: Quality { codec, chroma: .Nv12, width: 1280u32, height: 720u32, fps: 60u32, bitrate_kbps: 8_000u32, slices: 1u32 },
+        overrides: planck.defaults.UserOverrides { codec: if std.os.windows() { "hevc" } else { "h264" }, fps: "60", bitrate_mbps: 8i64 },
+        host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+        handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+    })?
+}
+
+fn serve_heard(mut host: Host, kick: std.sync.Atomic<bool>) -> Result<HostStats, SessionError> needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.linkinfo.RouteSys, planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.encode_vpl.Native, planck.pyrowave_d3d11.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native, planck.win.Native, FileStorageNative, SessionObserver,
+} {
+    // The stream's other threads sleep as they should. Only the picture threads have the driver.
+    provide { StopFlag.Never, TestKick(kick), std.sys.Clock.Live } { try host.serve_next(6_000u64, true) }
+}
+
+/// Two streams, one after the other. `over` counts those that ended.
+fn serve_two(
+    mut host: Host, kick: std.sync.Atomic<bool>, kick_again: std.sync.Atomic<bool>, over: std.sync.Atomic<u64>,
+) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.linkinfo.RouteSys, planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.encode_vpl.Native, planck.pyrowave_d3d11.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native, planck.win.Native, FileStorageNative, SessionObserver, HungDriver,
+} {
+    let threads = host.picture_worker()
+    defer threads.close()
+    threads.with_worker() {
+        let _ = serve_heard(mut host, kick)
+        over.store(1u64, .Release)
+        let _ = serve_heard(mut host, kick_again)
+        over.store(2u64, .Release)
+    }
+}
+
+test "the host goes on without a stream whose driver hangs, and that thread leaves the next one alone" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+        planck.encode_vaapi.Native, planck.encode_nvenc.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+        planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native,
+        planck.audio.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+        planck.input.XTestFFI, planck.input.PortalFFI, planck.darwin_io.Native, planck.win.Native, FileStorageNative,
+        planck.vdd.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+        planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live,
+    } {
+        if !hw_video_available(if std.os.windows() { planck.encode.Codec.Hevc } else { planck.encode.Codec.H264 }) { return }
+        let host_id = planck.quic_mtls.Identity.generate("hung-host")?
+        let host_fp = host_id.fingerprint()
+        let first_id = planck.quic_mtls.Identity.generate("first")?
+        let second_id = planck.quic_mtls.Identity.generate("second")?
+        let trusted = [first_id.fingerprint(), second_id.fingerprint()]
+        let ports = std.sync.Channel.new<u64>(1u64)
+        defer ports.release()
+        let env = std.sys.Env.snapshot()
+        let hold = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move hold)
+        let said = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move said)
+        let (kick, kick_again) = (std.sync.Atomic.new(false), std.sync.Atomic.new(false))
+        let over = std.sync.Atomic.new(0u64)
+        // Threads that a driver still keeps at the end.
+        let kept = std.sync.Atomic.new(99u64)
+        let (waited_ns, before, after) = scope {
+            let host_task = fork {
+                match move (try Host.start_synth(HostConfig {
+                    name: "hung-host", listen_addr: std.sys.SocketAddr.localhost(0u16),
+                    chroma: .Nv12, width: 1280u32, height: 720u32, fps: 60u32, bitrate_kbps: 8_000u32, slices: 1u32,
+                    synth: true, identity: .Some(host_id.clone()), trusted_fingerprints: trusted.to_vec(), max_duration_ms: 20_000u64,
+                    handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+                })) {
+                    .Err(_) => { let _ = ports.send(std.u64.MAX) }
+                    .Ok(host) => {
+                        let _ = ports.send(host.local_addr().port().to_u64())
+                        provide { std.sys.Env.Fixed(env.clone()), KeepingClock(hold), HeardProblems(said), HungDriver.Wait } {
+                            serve_two(mut host, kick, kick_again, over)
+                        }
+                        kept.store(std.sync.Shared.with_mutex(host.desk) { mut d => d.hung }, .Release)
+                        host.stop()
+                    }
+                }
+            }
+            errdefer {
+                hold.with { h => h.store(0u64, .Release) }
+                kick.store(true, .Release)
+                kick_again.store(true, .Release)
+                let _ = host_task.join_ok()
+            }
+            let port = ports.recv()?
+            assert port != std.u64.MAX
+            let first = hung_client(port, "first", move first_id, host_fp)?
+            defer first.close()
+            let open = planck.transport_core.mono_ns() + 4_000_000_000u64
+            while first.stats().frames_decoded < 5u64 && planck.transport_core.mono_ns() < open {
+                if (try first.pump_once(1u64)) is .Err(_) { break }
+            }
+            hold.with { h => h.store(1u64, .Release) }
+            while (hold.with { h => h.load(.Acquire) }) != 2u64 { let _ = try first.pump_once(1u64) }
+            let began = planck.transport_core.mono_ns()
+            kick.store(true, .Release)
+            while over.load(.Acquire) == 0u64 && planck.transport_core.mono_ns() - began < 9_000_000_000u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+            let waited = planck.transport_core.mono_ns() - began
+
+            let second = hung_client(port, "second", move second_id, host_fp)?
+            defer second.close()
+            let end = planck.transport_core.mono_ns() + 5_000_000_000u64
+            while second.stats().frames_decoded < 20u64 && planck.transport_core.mono_ns() < end {
+                if (try second.pump_once(1u64)) is .Err(_) { break }
+            }
+            let before = second.stats().frames_decoded
+            // The driver gives the first stream's thread back in the middle of the second.
+            hold.with { h => h.store(0u64, .Release) }
+            while second.stats().frames_decoded < before + 40u64 && planck.transport_core.mono_ns() < end {
+                if (try second.pump_once(1u64)) is .Err(_) { break }
+            }
+            let after = second.stats().frames_decoded
+            kick_again.store(true, .Release)
+            host_task.join_ok()
+            (waited, before, after)
+        }
+        assert waited_ns >= 5_000_000_000u64 && waited_ns < 6_500_000_000u64
+        assert before >= 20u64 && after >= before + 40u64
+        assert over.load(.Acquire) == 2u64 && kept.load(.Acquire) == 0u64
+        let log = std.sync.Shared.with_mutex(said) { mut s => s.clone() }
+        assert log == "the stream of first took over 5 s to stop; going on without it\n"
+    }
+}
+
+test "a stream that was seen locks the screen, also when its connection breaks while the driver hangs" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+        planck.encode_vaapi.Native, planck.encode_nvenc.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+        planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native,
+        planck.audio.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+        planck.input.XTestFFI, planck.input.PortalFFI, planck.darwin_io.Native, planck.win.Native, FileStorageNative,
+        planck.vdd.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+        planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live,
+    } {
+        if !hw_video_available(if std.os.windows() { planck.encode.Codec.Hevc } else { planck.encode.Codec.H264 }) { return }
+        let host_id = planck.quic_mtls.Identity.generate("hung-host")?
+        let host_fp = host_id.fingerprint()
+        let first_id = planck.quic_mtls.Identity.generate("first")?
+        let trusted = [first_id.fingerprint()]
+        let ports = std.sync.Channel.new<u64>(1u64)
+        defer ports.release()
+        let env = std.sys.Env.snapshot()
+        let hold = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move hold)
+        let dead = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move dead)
+        let said = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move said)
+        let (kick, kick_again) = (std.sync.Atomic.new(false), std.sync.Atomic.new(false))
+        let over = std.sync.Atomic.new(0u64)
+        // Threads that a driver still keeps at the end.
+        let kept = std.sync.Atomic.new(99u64)
+        scope {
+            // The host opens its port on that network, or it would never notice.
+            let host_task = fork { provide { DyingNet(dead) } {
+                match move (try Host.start_synth(HostConfig {
+                    name: "hung-host", listen_addr: std.sys.SocketAddr.localhost(0u16),
+                    chroma: .Nv12, width: 1280u32, height: 720u32, fps: 60u32, bitrate_kbps: 8_000u32, slices: 1u32,
+                    synth: true, identity: .Some(host_id.clone()), trusted_fingerprints: trusted.to_vec(), max_duration_ms: 20_000u64,
+                    handshake_timeout_ms: 5_000u64, media_timeout_ms: 5_000u64,
+                })) {
+                    .Err(_) => { let _ = ports.send(std.u64.MAX) }
+                    .Ok(host) => {
+                        let _ = ports.send(host.local_addr().port().to_u64())
+                        provide { std.sys.Env.Fixed(env.clone()), KeepingClock(hold), HeardProblems(said), HungDriver.Wait } {
+                            serve_two(mut host, kick, kick_again, over)
+                        }
+                        kept.store(std.sync.Shared.with_mutex(host.desk) { mut d => d.hung }, .Release)
+                        host.stop()
+                    }
+                }
+            } }
+            errdefer {
+                hold.with { h => h.store(0u64, .Release) }
+                kick.store(true, .Release)
+                kick_again.store(true, .Release)
+                let _ = host_task.join_ok()
+            }
+            let port = ports.recv()?
+            assert port != std.u64.MAX
+            let first = hung_client(port, "first", move first_id, host_fp)?
+            defer first.close()
+            let open = planck.transport_core.mono_ns() + 4_000_000_000u64
+            while first.stats().frames_decoded < 5u64 && planck.transport_core.mono_ns() < open {
+                if (try first.pump_once(1u64)) is .Err(_) { break }
+            }
+            hold.with { h => h.store(1u64, .Release) }
+            while (hold.with { h => h.load(.Acquire) }) != 2u64 { let _ = try first.pump_once(1u64) }
+            let began = planck.transport_core.mono_ns()
+            dead.with { n => n.store(50u64, .Release) }
+            while over.load(.Acquire) == 0u64 && planck.transport_core.mono_ns() - began < 9_000_000_000u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+            // Nobody else comes. The next accept ends by itself.
+            hold.with { h => h.store(0u64, .Release) }
+            kick_again.store(true, .Release)
+            host_task.join_ok()
+        }
+        let log = std.sync.Shared.with_mutex(said) { mut s => s.clone() }
+        // Without these the stream went on, and the rest would say nothing.
+        assert log.contains("control listener on") && log.contains("the stream of first took over 5 s to stop")
+        assert log.contains("lock after first\n")
+    }
+}
+
+/// A program that notes when it is to end without its threads.
+layer CountedLeave(left: std.sync.Shared<std.sync.Atomic<u64>>): HungDriver {
+    fn leave() { let _ = left.with { n => n.fetch_add(1u64, .AcqRel) } }
+}
+
+test "a host that ends doesn't wait for a thread a driver still keeps" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, planck.gpu.Native, planck.vdd.Native,
+        planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native,
+        planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+        planck.capture_win.Native, planck.darwin_io.Native, planck.win.Native,
+    } {
+        let left = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move left)
+        for (kept, want) in [(0u64, 0u64), (1u64, 1u64)] {
+            left.with { n => n.store(0u64, .Release) }
+            // A display that a driver gave back after the last stream is closed as well.
+            let late = SessionDisplay { output: .Some(made_up_display(HostVideoParams { source: .LiveDisplay { display_id: "" }, encoder_luid: 42u64 })?) }
+            let worker = PictureWorker { desk: std.sync.Shared.new_mutex(CrewDesk { hung: kept, late: [late] }) }
+            let ran = provide { CountedLeave(left) } { worker.with_worker() { true } }
+            let waiting = std.sync.Shared.with_mutex(worker.desk) { mut d => d.late.len() }
+            worker.close()
+            assert waiting == 0u64
+            assert ran && left.with { n => n.load(.Acquire) } == want
+        }
+    }
+}
