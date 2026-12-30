@@ -97,6 +97,25 @@ test "input does not wait for the encoder to open" {
     }
 }
 
+/// Notes whether the host ended the session, which is when its screen stays unlocked.
+priv layer EndWatch(by_host: std.sync.Shared<std.sync.Atomic<bool>>): SessionObserver {
+    fn on_session_start(_name: str, _fp: str, _addr: str, _media_port: u16) {}
+    fn on_session_end(_name: str, _fp: str, ended_by_host: bool) { by_host.with { b => b.store(ended_by_host, .Release) } }
+}
+
+priv fn serve_watched(
+    mut host: Host, kick: std.sync.Atomic<bool>, by_host: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<HostStats, SessionError> needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.linkinfo.RouteSys, planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.encode_vpl.Native, planck.pyrowave_d3d11.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+    planck.darwin_io.Native, planck.win_io.Native, planck.audio.Native, planck.win.Native, FileStorageNative,
+} {
+    provide { StopFlag.Never, TestKick(kick), EndWatch(by_host) } { try host.serve_next(6_000u64, true) }
+}
+
 test "a client is told when the host's encoder cannot open" {
     provide {
         std.sys.Host,
@@ -137,6 +156,9 @@ test "a client is told when the host's encoder cannot open" {
         let env = std.sys.Env.snapshot()
         let kick = std.sync.Atomic.new(false)
         let told = false
+        let reason = ""
+        let by_host = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move by_host)
         let served: Result<HostStats, SessionError> = scope {
             let host_task = fork {
                 let out: Result<HostStats, SessionError> = match move (try Host.start_synth(HostConfig {
@@ -151,7 +173,7 @@ test "a client is told when the host's encoder cannot open" {
                     }
                     .Ok(host) => {
                         let _ = port_ch.send(host.local_addr().port().to_u64())
-                        let res: Result<HostStats, SessionError> = provide { std.sys.Env.Fixed(env.clone()) } { serve_kickable(mut host, kick) }
+                        let res: Result<HostStats, SessionError> = provide { std.sys.Env.Fixed(env.clone()) } { serve_watched(mut host, kick, by_host) }
                         host.stop()
                         res
                     }
@@ -172,12 +194,16 @@ test "a client is told when the host's encoder cannot open" {
             while !told && planck.transport_core.mono_ns() - began < 5_000_000_000u64 {
                 told = !((try client.pump_once(1u64)) is .Ok(true))
             }
+            reason = client.events.goodbye_reason.clone()
             kick.store(true, .Release)
             let out = host_task.join_ok()
             client.close()
             out
         }
-        assert told && served.is_err()
+        // The client hears the host's own reason. Nobody saw the screen, so nobody's leaving locks it.
+        let .Err(e) = served else { std.test.fail_msg("the host went on without an encoder"); return }
+        assert told && !reason.is_empty() && reason == e.detail
+        assert by_host.with { b => b.load(.Acquire) }
     }
 }
 
