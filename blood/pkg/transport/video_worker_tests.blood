@@ -39,13 +39,18 @@ priv fn send_worker_frames(
     host.submit_video_frame(planck.wire.VideoInfo { frame_id: 1u32, slice_count: 1u8 }, first.view_of())?
     first.clear()
     if !host.video_pending() || host.stats().frames_sent != before.frames_sent { return false }
-    let _ = host.send_ping()?
+    // A ping goes out at once, ahead of what is left of the picture. The receiver counts
+    // no datagram as stale, though these are sealed after the picture was queued.
+    let began = planck.transport_core.mono_ns()
+    for _ in 0u64..8u64 { let _ = host.send_ping()? }
+    if !host.video_pending() || planck.transport_core.mono_ns() - began > 2_000_000u64 { return false }
+    host.finish_video_send()?
     let trace = host.last_send_trace()
     let after = host.stats()
     if host.video_pending() || trace.frame_id != 1u32 ||
-        trace.send_end_ns < trace.encode_end_ns || host.last_ping_sent_ns < trace.send_end_ns ||
+        trace.send_end_ns < trace.encode_end_ns || host.last_ping_sent_ns > trace.send_end_ns ||
         trace.packets <= planck.transport_core.UDP_BATCH_MAX ||
-        after.packets_sent != before.packets_sent + trace.packets + 1u64 ||
+        after.packets_sent != before.packets_sent + trace.packets + 8u64 ||
         after.frames_sent != before.frames_sent + 1u64 { return false }
     host.finish_video_send()?
     if host.stats().frames_sent != after.frames_sent { return false }
@@ -62,7 +67,10 @@ priv fn send_worker_frames(
     if (try host.submit_video_slices(info, 1u64, third.view_of(), ends.view_of()[0u64..1u64])).is_ok()
         || (try host.submit_video_slices(info, 0u64, third.view_of()[0u64..10u64], ends.view_of())).is_ok() { return false }
     host.submit_video_slices(info, 0u64, third.view_of(), ends.view_of()[0u64..1u64])?
-    while !host.video_idle()? { std.sys.Clock.sleep(std.time.millis(1)) }
+    // The sender ends the wait for a datagram when it is done.
+    let waited = planck.transport_core.mono_ns()
+    while !host.video_idle()? { host.wait_media_readable_ns(2_000_000_000u64) }
+    if planck.transport_core.mono_ns() - waited > 1_000_000_000u64 { return false }
     // The second frame is out, the third only began.
     let begun = host.last_send_trace()
     if host.stats().frames_sent != sent + 1u64 || begun.frame_id != 3u32 || begun.slice_index != 0u8 { return false }
@@ -78,7 +86,9 @@ priv fn send_worker_frames(
     if (try host.submit_chunked_frame(key, fourth.view_of(), chunks.view_of()[0u64..2u64], 1u64)).is_ok() { return false }
     host.submit_chunked_frame(key, fourth.view_of(), chunks.view_of(), 1u64)?
     fourth.clear()
-    // It is out already, paced for its whole size and not from its small first slice.
+    if !host.video_pending() { return false }
+    host.finish_video_send()?
+    // Paced for its whole size and not from its small first slice.
     let whole = VideoPacer { policy: host.video_pacer.policy }
     let kbps = std.num.max(host.ratectl.target_kbps(), 0i64).to_u64()
     let _ = configure_video_pacer(mut whole, key, 50_000u64, false, host.config.fps.to_u64(), kbps, host.max_datagram)
@@ -87,8 +97,7 @@ priv fn send_worker_frames(
         && rate > 0.0 && rate == whole.packets.rate()
 }
 
-test "sender keeps frame order across ping, slices as they finish and close" {
-    if !(std.os.target() is .Linux) && !std.os.windows() { return }
+test "pings overtake a picture, which keeps its order through slices as they finish and close" {
     provide {
         planck.quic_mtls.Native, planck.transport_core.Native,
         std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live,
@@ -116,6 +125,16 @@ test "sender keeps frame order across ping, slices as they finish and close" {
             }
             errdefer { let _ = client.join_ok() }
             let host = server.accept(5_000u64)?
+            let .Some(wake) = planck.transport_core.Waker.open() else { host.close(.Normal, "no wake"); assert false; return }
+            defer wake.close()
+            host.wake_by(wake)
+            // Fired before the wait, it ends it. Once seen, the next wait lasts.
+            wake.fire()
+            let began = planck.transport_core.mono_ns()
+            host.wait_media_readable_ns(2_000_000_000u64)
+            let woken = planck.transport_core.mono_ns()
+            host.wait_media_readable_ns(5_000_000u64)
+            let woke = woken - began < 500_000_000u64 && planck.transport_core.mono_ns() - woken >= 4_000_000u64
             let started = host.video_worker()
             let success = match move started {
                 .None => {
@@ -135,7 +154,7 @@ test "sender keeps frame order across ping, slices as they finish and close" {
                 }
             }
             let received = client.join_ok()
-            success && received
+            success && received && woke
         }
         assert ok
     }

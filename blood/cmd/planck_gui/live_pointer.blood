@@ -23,113 +23,163 @@ pub extern service NativePointer {
     // Scene points. Returns 1 for held, 2 for pending enter, 0 for released
     // or unavailable, and -1 if a previous Windows clip still needs restoring.
     fn confine(host: u64, enable: i32, vw: f64, vh: f64, x: f64, y: f64, w: f64, h: f64) -> i32 = "planck_gui_confine";
+    // Hides the cursor and holds it still while on, and gives the motion since the last call.
+    // Answers as confine does, never -1.
     fn poll(host: u64, enable: i32, mut dx: f64, mut dy: f64) -> i32 = "planck_gui_pointer";
+    // Puts the cursor at a scene point, or what holds it still there. Returns 0 if it can't.
+    fn place(host: u64, vw: f64, vh: f64, x: f64, y: f64) -> i32 = "planck_gui_pointer_place";
 }
 
+/// This window's pointer. Letting go last leaves the cursor where a hold was moved to, on every system.
+layer DesktopPointer(host: u64, vw: f32, vh: f32): PointerSys needs { NativePointer } {
+    fn hold(mode: planck.ui_app.CursorLockMode, area: ui.Rect, at: Option<planck.ui_app.PointF>) -> i32 {
+        if mode is .Confined {
+            if at is .Some(p) { let _ = NativePointer.place(host, vw.to_f64(), vh.to_f64(), p.x.to_f64(), p.y.to_f64()) }
+            let dx = 0.0f64
+            let dy = 0.0f64
+            let _ = NativePointer.poll(host, 0, mut dx, mut dy)
+            return std.num.max(0, NativePointer.confine(host, 1, vw.to_f64(), vh.to_f64(),
+                area.x.to_f64(), area.y.to_f64(), area.w.to_f64(), area.h.to_f64()))
+        }
+        if NativePointer.confine(host, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) < 0 { return POINTER_REFUSED }
+        let dx = 0.0f64
+        let dy = 0.0f64
+        let answer = NativePointer.poll(host, 1, mut dx, mut dy)
+        if answer == POINTER_HELD && at is .Some(p) {
+            let _ = NativePointer.place(host, vw.to_f64(), vh.to_f64(), p.x.to_f64(), p.y.to_f64())
+        }
+        answer
+    }
+    fn free(_mode: planck.ui_app.CursorLockMode, at: Option<planck.ui_app.PointF>) -> bool {
+        if at is .Some(p) { let _ = NativePointer.place(host, vw.to_f64(), vh.to_f64(), p.x.to_f64(), p.y.to_f64()) }
+        let_go_native(host)
+    }
+}
+
+/// Returns false if a Windows clip still needs restoring.
+priv fn let_go_native(host: u64) -> bool needs { NativePointer } {
+    let dx = 0.0f64
+    let dy = 0.0f64
+    let _ = NativePointer.poll(host, 0, mut dx, mut dy)
+    NativePointer.confine(host, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) >= 0
+}
+
+/// Lets go at once, as the window closes or stops showing the stream. A lock still wanted takes hold again.
 fn StreamInput.drop_pointer(mut s: StreamInput, host: u64) needs { NativePointer } {
-    if !s.grabbed && !s.confined { return }
-    if s.grabbed {
-        let x = 0.0f64
-        let y = 0.0f64
-        let _ = NativePointer.poll(host, 0, mut x, mut y)
-    }
-    if s.confined {
-        s.confined = NativePointer.confine(host, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) < 0
-    }
+    if !s.grabbed && !s.confined && !s.awaiting_enter { return }
+    let _ = let_go_native(host)
+    s.pointer_let_go()
+}
+
+priv fn StreamInput.pointer_let_go(mut s: StreamInput) {
     s.awaiting_enter = false
     s.grabbed = false
+    s.confined = false
     s.pointer = .None
     s.remainder_x = 0.0
     s.remainder_y = 0.0
 }
 
-fn StreamInput.pointer_mode(s: StreamInput, app: LiveApp, connected: bool) -> planck.ui_app.CursorLockMode {
-    if !connected || !s.focused || !accepts_input(app) || app.ui.telemetry.connecting ||
-        app.ui.telemetry.reconnecting { return .Released }
-    app.ui.bridge.cursor_lock
+/// Tells the lock what this window shows. `streaming` says a stream runs in it.
+fn StreamInput.aim_pointer(s: StreamInput, mut app: LiveApp, streaming: bool, vp: ui.Size) {
+    let video = app.ui.bridge.video
+    let busy = !streaming || !accepts_input(app) || app.ui.telemetry.connecting
+    app.backend.lock.frame(s.focused, app.ui.bridge.fullscreen, busy, video_rect(vp, video.frame_width, video.frame_height))
 }
 
-fn StreamInput.release_changed(mut s: StreamInput, host: u64, mode: planck.ui_app.CursorLockMode) needs { NativePointer } {
-    if (s.grabbed && !(mode is .RelativeRaw)) || (s.confined && !(mode is .Confined)) {
-        s.drop_pointer(host)
+/// How long to wait before asking a system that refused again, and before saying so.
+priv const POINTER_RETRY_NS: u64 = 250_000_000u64
+priv const POINTER_GIVE_UP_NS: u64 = 1_000_000_000u64
+
+/// Brings the system's pointer to what the lock wants, and takes the motion since the last call.
+/// Returns whether to repaint.
+fn StreamInput.sync_pointer(mut s: StreamInput, host: u64, mut app: LiveApp, streaming: bool, vp: ui.Size, now_ns: u64) -> bool needs { NativePointer } {
+    s.aim_pointer(mut app, streaming, vp)
+    let was = app.backend.lock.mode
+    let held = true
+    if was is .Confined {
+        let r = app.backend.lock.held_area
+        held = NativePointer.confine(host, 1, vp.w.to_f64(), vp.h.to_f64(), r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64()) == POINTER_HELD
+    } else if was is .RelativeRaw {
+        let dx = 0.0f64
+        let dy = 0.0f64
+        held = NativePointer.poll(host, 1, mut dx, mut dy) == POINTER_HELD
+        if held { s.delta(dx.to_f32(), dy.to_f32()) }
     }
-}
-
-fn StreamInput.sync_pointer(mut s: StreamInput, host: u64, mut app: LiveApp, connected: bool, vp: ui.Size) needs { NativePointer } {
-    let mode = s.pointer_mode(app, connected)
-    s.release_changed(host, mode)
-    if mode is .Released { return }
-    if mode is .Confined {
-        let video = app.ui.bridge.video
-        let r = video_rect(vp, video.frame_width, video.frame_height)
-        if r.w <= 0.0 || r.h <= 0.0 { s.drop_pointer(host); return }
-        let status = NativePointer.confine(host, 1, vp.w.to_f64(), vp.h.to_f64(),
-            r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64())
-        s.confined = status != 0
-        s.awaiting_enter = status == 2
-        if status <= 0 {
-            app.ui.bridge.cursor_lock = .Released
-            app.backend.error = "Absolute mouse confinement is unavailable"
+    let waits = app.backend.lock.pending && now_ns < s.pointer_retry_ns && !(app.backend.lock.target() is .Released)
+    if !waits {
+        let refused = provide { DesktopPointer(host, vp.w, vp.h) } { app.backend.lock.apply(held) }
+        if !refused {
+            s.pointer_refused_ns = 0u64
+        } else {
+            s.pointer_retry_ns = now_ns + POINTER_RETRY_NS
+            if s.pointer_refused_ns == 0u64 { s.pointer_refused_ns = now_ns }
+            if s.pointer_refused_ns != std.u64.MAX && now_ns - s.pointer_refused_ns >= POINTER_GIVE_UP_NS {
+                s.pointer_refused_ns = std.u64.MAX
+                app.backend.error = "This desktop doesn't let Planck lock the mouse"
+            }
         }
-        return
     }
-    if s.confined { return }
-    let dx = 0.0f64
-    let dy = 0.0f64
-    if NativePointer.poll(host, 1, mut dx, mut dy) == 0 {
-        s.drop_pointer(host)
-        app.ui.bridge.cursor_lock = .Released
-        app.backend.error = "Relative mouse capture is unavailable"
-        return
-    }
-    if !s.grabbed {
-        s.grabbed = true
-        s.remainder_x = 0.0
-        s.remainder_y = 0.0
-    }
-    s.delta(dx.to_f32(), dy.to_f32())
+    let mode = app.backend.lock.mode
+    if mode != was { s.pointer_let_go() }
+    s.grabbed = mode is .RelativeRaw
+    s.confined = mode is .Confined
+    s.awaiting_enter = app.backend.lock.pending
+    show_lock(mut app)
 }
 
+/// Lets go within a batch of events once the lock no longer wants what it holds, so that the rest
+/// of the batch goes where it should.
+fn StreamInput.release_changed(mut s: StreamInput, host: u64, mut app: LiveApp, streaming: bool, vp: ui.Size, now_ns: u64) -> bool needs { NativePointer } {
+    s.aim_pointer(mut app, streaming, vp)
+    let lock = app.backend.lock
+    if lock.mode is .Released || lock.target() == lock.mode { return false }
+    s.sync_pointer(host, mut app, streaming, vp, now_ns)
+}
+
+/// Shows the lock in the window. The first one of a stream says how to release it.
+fn show_lock(mut app: LiveApp) -> bool {
+    let lock = app.backend.lock
+    let was = (app.ui.bridge.cursor_lock, app.ui.bridge.cursor_locked, app.ui.bridge.cursor_paused)
+    app.ui.bridge.cursor_lock = lock.mode
+    app.ui.bridge.cursor_locked = lock.locked()
+    app.ui.bridge.cursor_paused = lock.waits_for_click()
+    if lock.locked() && !lock.told {
+        app.backend.lock.told = true
+        if !app.ui.toast.visible { app.ui.tell_lock(true) }
+    }
+    was != (app.ui.bridge.cursor_lock, app.ui.bridge.cursor_locked, app.ui.bridge.cursor_paused)
+}
+
+/// Sends motion in whole units, keeping the fractions for the next.
 fn StreamInput.delta(mut s: StreamInput, x: f32, y: f32) {
-    let mx = std.num.clamp(x + s.remainder_x, -32768.0, 32767.0)
-    let my = std.num.clamp(y + s.remainder_y, -32768.0, 32767.0)
-    let dx = mx.to_i16()
-    let dy = my.to_i16()
-    s.remainder_x = mx - dx.to_f32()
-    s.remainder_y = my - dy.to_f32()
-    if dx != 0i16 || dy != 0i16 {
+    s.remainder_x += x
+    s.remainder_y += y
+    loop {
+        let dx = std.num.clamp(s.remainder_x, -32768.0, 32767.0).to_i16()
+        let dy = std.num.clamp(s.remainder_y, -32768.0, 32767.0).to_i16()
+        if dx == 0i16 && dy == 0i16 { return }
+        s.remainder_x -= dx.to_f32()
+        s.remainder_y -= dy.to_f32()
         s.pending.push(planck.input.Event { kind: .MouseMoveRel, mouse_rel: planck.input.MouseMoveRel { dx, dy } })
     }
 }
 
-// A captured but visible host cursor (for example an RTS) still uses absolute
-// input. A user release lasts across visibility changes in the same capture.
+/// Takes the host's cursor state. The client keeps the last one, so only a change is news.
 fn update_capture(mut app: LiveApp, state: Option<planck.wire.CursorState>) {
-    let captured = state is .Some(next) && next.captured
-    let changed = captured != app.backend.pointer_captured
-    app.backend.cursor.state = state
-    app.backend.pointer_captured = captured
-    if changed { app.backend.cursor.paused = false }
-    if !captured {
-        if changed { app.ui.bridge.cursor_lock = .Released }
-        return
-    }
-    if !changed && app.ui.bridge.cursor_lock is .Released { return }
-    app.ui.bridge.cursor_lock = if state is .Some(c) && c.visible { .Confined } else { .RelativeRaw }
+    if state is .Some(next) && app.backend.lock.host != .Some(next) { app.backend.lock.set_host(next) }
 }
 
-// Refocus alone must never trap the pointer again. Consume the re-lock
-// click on the picture, leaving buttons in the overlay for the local UI.
-fn StreamInput.resume_confined(s: StreamInput, ev: ui.engine.HostEvent, scene: ui.Scene<planck.ui_app.Msg>, mut app: LiveApp) -> bool {
-    if !app.backend.cursor.paused { return false }
-    if !(app.ui.bridge.cursor_lock is .Released) { app.backend.cursor.paused = false; return false }
-    if !s.focused || !accepts_input(app) || ev.kind != ui.engine.EV_DOWN { return false }
+/// Refocus alone must never trap the pointer again. Consume the re-lock
+/// click on the picture, leaving buttons in the overlay for the local UI.
+fn StreamInput.click_locks(s: StreamInput, ev: ui.engine.HostEvent, scene: ui.Scene<planck.ui_app.Msg>, mut app: LiveApp) -> bool {
+    if ev.kind != ui.engine.EV_DOWN || !s.focused || !accepts_input(app) { return false }
     let x = ev.a.to_f32() / 16.0
     let y = ev.b.to_f32() / 16.0
     let video = app.ui.bridge.video
     if !video_rect(scene.vp(), video.frame_width, video.frame_height).contains(x, y) ||
         scene.pick(.Control, x, y).is_some() { return false }
-    app.backend.cursor.paused = false
-    app.ui.bridge.cursor_lock = .Confined
+    if !app.backend.lock.click() { return false }
+    let _ = show_lock(mut app)
     true
 }

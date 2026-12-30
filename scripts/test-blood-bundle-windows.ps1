@@ -57,7 +57,7 @@ try {
     Check ($full['planck-client'] -eq $full['planck-host']) 'both programs come from one build'
     $code = Run "$bin\planck-client.exe" '-headless-smoke' 60 "$work\smoke.json"
     $smoke = (Get-Content "$work\smoke.json" -Raw).Trim()
-    Check ($code -eq 0 -and $smoke.StartsWith('{"ok":true,')) "headless window: $smoke"
+    Check ($code -eq 0 -and $smoke.StartsWith('{"ok":true,') -and $smoke.Contains('"typefaces":true')) "headless window: $smoke"
 
     $port = Get-Random -Minimum 42000 -Maximum 49000
     $pin = '{0:d6}' -f (Get-Random -Maximum 1000000)

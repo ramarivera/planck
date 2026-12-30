@@ -18,6 +18,11 @@ linear enum ClientHardwareDecoder {
         dev: planck.capture_win.Device,
         dec: planck.decode_d3d11.Decoder,
     },
+    PyroD3d11 {
+        dev: planck.capture_win.Device,
+        dec: planck.pyrowave_d3d11.Decoder,
+    },
+    PyroMetal(planck.darwin_io.MetalPyroDecoder),
 }
 
 priv fn err_from_vt_dec(e: planck.decode_vt.Error) -> SessionError {
@@ -45,6 +50,7 @@ priv fn err_from_d3d11_dec(e: planck.decode_d3d11.Error) -> SessionError {
 fn ClientVideoDecoder.d3d11_adapter(v: ClientVideoDecoder) -> Option<planck.defaults.Adapter> {
     match v.decoder {
         .D3d11 { dev, .. } => .Some(defaults_adapter_from_gpu(dev.info))
+        .PyroD3d11 { dev, .. } => .Some(defaults_adapter_from_gpu(dev.info))
         _ => .None
     }
 }
@@ -143,7 +149,7 @@ priv fn vt_decode_config(
 
 priv fn close_client_decoder(
     move dec: ClientHardwareDecoder,
-) needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native } {
+) needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.darwin_io.Native } {
     match move dec {
         .None => {}
         .Vaapi(d) => d.close()
@@ -154,13 +160,19 @@ priv fn close_client_decoder(
             let dd = move dev
             dd.close()
         }
+        .PyroD3d11 { dev, dec: d } => {
+            d.close()
+            let dd = move dev
+            dd.close()
+        }
+        .PyroMetal(d) => d.close()
     }
 }
 
 fn put_back_client_decoder(
     mut slot: ClientHardwareDecoder,
     move dec: ClientHardwareDecoder,
-) needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native } {
+) needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.darwin_io.Native } {
     let old = std.mem.replace(mut slot, move dec)
     close_client_decoder(move old)
 }
@@ -174,6 +186,8 @@ pub linear struct ClientVideoDecoder {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The transport's shard size, which frames PyroWave's chunks.
+    chunk_len: u32 = 0u32,
     pub frames_received: u64,
     pub frames_decoded: u64,
     /// Submitted access units for which the decoder returned no picture.
@@ -220,11 +234,14 @@ fn open_client_decoder(
     height: u32,
     fps: u32,
     adapter_match: str,
+    chunk_len: u32,
 ) -> ClientHardwareDecoder needs {
-    std.sys.Fs, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native,
+    std.sys.Fs, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native,
     planck.decode_d3d11.Native, planck.win.Native,
 } fails { SessionError } {
-    if planck.decode_vt.is_darwin() {
+    if codec is .PyroWave && decodes_pyrowave() {
+        open_pyrowave_decoder(chroma, width, height, fps, chunk_len, adapter_match)?
+    } else if planck.decode_vt.is_darwin() {
         let vt_cfg = vt_decode_config(codec, chroma, width, height, fps)?
         let vt_dec = planck.decode_vt.Decoder.open(vt_cfg) catch { e => fail err_from_vt_dec(e) }
         .VideoToolbox(move vt_dec)
@@ -245,11 +262,12 @@ pub fn ClientVideoDecoder.open(
     fps: u32,
     adapter_match: str,
     trace_path: str,
+    chunk_len: u32 = 0u32,
 ) -> ClientVideoDecoder needs {
     std.sys.Fs,
     planck.gpu.Native,
     planck.decode_vaapi.Native, planck.decode_nvdec.Native,
-    planck.decode_vt.Native,
+    planck.decode_vt.Native, planck.darwin_io.Native,
     planck.decode_d3d11.Native,
     planck.win.Native,
 } fails { SessionError } {
@@ -257,7 +275,7 @@ pub fn ClientVideoDecoder.open(
     let eff_h = if height > 0u32 { height } else { 1080u32 }
     let eff_fps = if fps > 0u32 { fps } else { 60u32 }
 
-    let decoder = open_client_decoder(codec, chroma, eff_w, eff_h, eff_fps, adapter_match)?
+    let decoder = open_client_decoder(codec, chroma, eff_w, eff_h, eff_fps, adapter_match, chunk_len)?
 
     let period_ns = (1_000_000_000u64 / eff_fps.to_u64()).to_i64()
     let phase = planck.phaselock.Estimator.new()
@@ -269,6 +287,7 @@ pub fn ClientVideoDecoder.open(
         width: eff_w,
         height: eff_h,
         fps: eff_fps,
+        chunk_len,
         frames_received: 0u64,
         frames_decoded: 0u64,
         frames_lost: 0u64,
@@ -538,6 +557,24 @@ pub fn ClientVideoDecoder.decode_frame(
             put_back_client_decoder(mut v.decoder, .D3d11 { dev: move dev, dec: move d })
             out
         }
+        .PyroD3d11 { dev, dec: d } => {
+            if v.desktop {
+                v.window.prepare(dev.d3d)
+                if v.window.surface.is_some() {
+                    input_id = v.window.history.reserve(meta.info.frame_id, local_present)
+                }
+                dec_start = planck.transport_core.mono_ns().to_i64()
+            }
+            let pts = if v.desktop { input_id } else { meta.info.capture_ts }
+            let out = v.decode_pyrowave(mut d, data, pts, mut present_call, mut decoded_at)
+            put_back_client_decoder(mut v.decoder, .PyroD3d11 { dev: move dev, dec: move d })
+            out
+        }
+        .PyroMetal(d) => {
+            let out = v.decode_pyrowave_metal(mut d, data, meta.info.frame_id, meta.info.capture_ts, local_present, mut input_id, mut decoded_at)
+            put_back_client_decoder(mut v.decoder, .PyroMetal(move d))
+            out
+        }
     }
     // A native submit can block on DXGI. Keep its time out of decode
     // metrics, even when the submitted picture belongs to an earlier AU.
@@ -712,6 +749,7 @@ pub fn ClientVideoDecoder.close(
         width: _,
         height: _,
         fps: _,
+        chunk_len: _,
         frames_received: _,
         frames_decoded: _,
         frames_no_picture: _,
