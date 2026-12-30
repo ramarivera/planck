@@ -1,18 +1,19 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 
-/// The Windows side of `HostVideoEncoder`: NVENC on NVIDIA and AMF on AMD, fed
+/// The Windows side of `HostVideoEncoder`: NVENC on NVIDIA, AMF on AMD and oneVPL on Intel, fed
 /// with textures of the D3D11 device that captured or generated them.
 /// Port of Go `internal/session/platform_windows.go` and `media.go:openEncoder`.
 namespace planck.session
 
 @derive(Copy, Eq, Show)
-enum WinBackend { Nvenc, Amf }
+enum WinBackend { Nvenc, Amf, Vpl }
 
 /// The encoder this package can open on a GPU of `vendor`. Nothing else is
 /// advertised to a client.
 fn win_backend(vendor: planck.gpu.Vendor) -> Option<WinBackend> {
     if vendor == planck.gpu.Vendor.nvidia() { return .Some(.Nvenc) }
     if vendor == planck.gpu.Vendor.amd() { return .Some(.Amf) }
+    if vendor == planck.gpu.Vendor.intel() { return .Some(.Vpl) }
     .None
 }
 
@@ -38,8 +39,12 @@ fn select_win_adapter(
 linear struct WinEncoder {
     /// Set for generated pictures only. A capture source owns its own device.
     dev: Option<planck.capture_win.Device> = .None,
-    /// At most one of the two is open.
+    /// At most one of the four is open.
     amf: Option<planck.encode_amf.Encoder> = .None,
+    vpl: Option<planck.encode_vpl.Encoder> = .None,
+    /// PyroWave runs on any vendor's compute units, in place of its encoder.
+    pyro: Option<planck.pyrowave_d3d11.Encoder> = .None,
+    chunks: Option<ChunkedPicture> = .None,
     nvenc: planck.encode_nvenc.Encoder = planck.encode_nvenc.Encoder.closed(),
     pictures: Vec<planck.capture.Frame> = [],
     next_picture: u64 = 0u64,
@@ -47,9 +52,11 @@ linear struct WinEncoder {
 
 fn WinEncoder.close(
     move w: WinEncoder,
-) needs { planck.encode_amf.Native, planck.encode_nvenc.Native, planck.win.Native } {
-    let WinEncoder { dev, amf, nvenc, pictures, next_picture: _ } = move w
+) needs { planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.encode_nvenc.Native, planck.win.Native } {
+    let WinEncoder { dev, amf, vpl, pyro, chunks: _, nvenc, pictures, next_picture: _ } = move w
     if move amf is .Some(a) { a.close() }
+    if move vpl is .Some(v) { v.close() }
+    if move pyro is .Some(p) { p.close() }
     nvenc.close()
     release_pictures(pictures.view_of())
     if dev is .Some(d) {
@@ -64,7 +71,13 @@ priv fn release_pictures(pictures: [planck.capture.Frame]) needs { planck.win.Na
 
 priv fn open_win_backend(
     device: u64, adapter: planck.gpu.Adapter, c: HostEncoderConfig,
-) -> WinEncoder needs { planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
+) -> WinEncoder needs { planck.win.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
+    if c.codec is .PyroWave {
+        let enc = planck.pyrowave_d3d11.Encoder.open(device, c.generic(adapter.luid)) catch {
+            e => fail err_from_pyro(e)
+        }
+        return WinEncoder { pyro: .Some(move enc) }
+    }
     match win_backend(adapter.vendor) {
         .Some(.Nvenc) => {
             let cfg = c.nvenc()?
@@ -74,12 +87,16 @@ priv fn open_win_backend(
             WinEncoder { nvenc: move enc }
         }
         .Some(.Amf) => {
-            let enc = planck.encode_amf.Encoder.open(device, adapter, planck.encode.Config {
-                codec: c.codec, chroma: c.chroma, source: .Some(c.source), width: c.width, height: c.height,
-                fps: c.fps, bitrate_kbps: c.bitrate_kbps, slices: c.slices.to_i32(), sub_frame: c.sub_frame,
-                adapter: adapter.luid, hdr10: c.hdr10,
-            }) catch { e => fail err_from_amf_enc(e) }
+            let enc = planck.encode_amf.Encoder.open(device, adapter, c.generic(adapter.luid)) catch {
+                e => fail err_from_amf_enc(e)
+            }
             WinEncoder { amf: .Some(move enc) }
+        }
+        .Some(.Vpl) => {
+            let enc = planck.encode_vpl.Encoder.open(device, adapter, c.generic(adapter.luid)) catch {
+                e => fail err_from_vpl(e)
+            }
+            WinEncoder { vpl: .Some(move enc) }
         }
         .None => fail err(.Unsupported, "session: no encoder for ${adapter.vendor.label()} (${adapter.name})")
     }
@@ -88,7 +105,7 @@ priv fn open_win_backend(
 /// Opens the encoder of `adapter`, whole pictures where it has no slices.
 fn open_win_encoder(
     device: u64, adapter: planck.gpu.Adapter, c: HostEncoderConfig,
-) -> WinEncoder needs { planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
+) -> WinEncoder needs { planck.win.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
     match move (try open_win_backend(device, adapter, c)) {
         .Ok(w) => move w
         .Err(e) => {
@@ -103,7 +120,7 @@ fn open_win_encoder(
 fn open_win_synth_encoder(
     adapter: planck.gpu.Adapter, params: HostVideoParams,
 ) -> WinEncoder needs {
-    planck.win.Native, planck.encode_amf.Native, planck.encode_nvenc.Native,
+    planck.win.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.encode_nvenc.Native,
 } fails { SessionError } {
     let dev = planck.capture_win.open_device(adapter.luid) catch {
         ce => fail err(.Capture, "session: DXGI open_device: ${ce.detail}")
@@ -165,25 +182,74 @@ fn WinEncoder.generated(mut w: WinEncoder) -> planck.capture.Frame fails { Sessi
     w.pictures[at].clone()
 }
 
-fn WinEncoder.force_idr(mut w: WinEncoder) needs { planck.encode_amf.Native } {
+fn WinEncoder.force_idr(mut w: WinEncoder) needs { planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native } {
     if w.amf.take() is .Some(a) {
         a.force_idr()
         w.put_back(move a)
+    } else if w.vpl.take() is .Some(v) {
+        v.force_idr()
+        w.put_back_vpl(move v)
     } else {
         w.nvenc.force_idr()
     }
 }
 
-priv fn WinEncoder.put_back(mut w: WinEncoder, move a: planck.encode_amf.Encoder) needs { planck.encode_amf.Native } {
+priv fn WinEncoder.put_back(mut w: WinEncoder, move a: planck.encode_amf.Encoder) needs { planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native } {
     if move (std.mem.replace(mut w.amf, .Some(move a))) is .Some(old) { old.close() }
+}
+
+priv fn WinEncoder.put_back_vpl(
+    mut w: WinEncoder, move v: planck.encode_vpl.Encoder,
+) needs { planck.encode_vpl.Native } {
+    if move (std.mem.replace(mut w.vpl, .Some(move v))) is .Some(old) { old.close() }
+}
+
+priv fn err_from_vpl(e: planck.encode_vpl.Error) -> SessionError {
+    let kind: ErrorKind = match e.kind {
+        .InvalidConfig => .InvalidArgument,
+        .Unsupported | .UnsupportedPlatform | .NotAvailable => .Unsupported,
+        .Closed => .Closed,
+        .Dropped | .Vpl => .Encode,
+    }
+    SessionError { kind, detail: e.detail.clone() }
+}
+
+priv fn WinEncoder.put_back_pyro(
+    mut w: WinEncoder, move p: planck.pyrowave_d3d11.Encoder,
+) needs { planck.pyrowave_d3d11.Native } {
+    if move (std.mem.replace(mut w.pyro, .Some(move p))) is .Some(old) { old.close() }
+}
+
+priv fn err_from_pyro(e: planck.pyrowave_d3d11.Error) -> SessionError {
+    let kind: ErrorKind = match e.kind {
+        .InvalidConfig => .InvalidArgument,
+        .Unsupported => .Unsupported,
+        .D3D11 => .Encode,
+    }
+    SessionError { kind, detail: e.detail.clone() }
+}
+
+/// Whether the encoder for `codec` on this GPU codes 4:4:4.
+fn win_full_chroma(a: planck.gpu.Adapter, codec: planck.encode.Codec) -> bool {
+    codec is .PyroWave || win_backend(a.vendor) is .Some(.Nvenc | .Vpl)
 }
 
 fn WinEncoder.set_bitrate(
     mut w: WinEncoder, kbps: u32,
-) -> bool needs { planck.encode_amf.Native, planck.encode_nvenc.Native } {
+) -> bool needs { planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.encode_nvenc.Native } {
     if w.amf.take() is .Some(a) {
         let ok = (try a.set_bitrate(kbps)) is .Ok(())
         w.put_back(move a)
+        return ok
+    }
+    if w.pyro.take() is .Some(p) {
+        let ok = (try p.set_bitrate(kbps)) is .Ok(())
+        w.put_back_pyro(move p)
+        return ok
+    }
+    if w.vpl.take() is .Some(v) {
+        let ok = (try v.set_bitrate(kbps)) is .Ok(())
+        w.put_back_vpl(move v)
         return ok
     }
     (try w.nvenc.set_bitrate(kbps)) is .Ok(())
@@ -196,10 +262,10 @@ fn WinEncoder.invalidate(mut w: WinEncoder, pts: i64) -> bool needs { planck.enc
 }
 
 /// Starts encoding `frame`. NVENC returns `.None` at once and `advance` follows
-/// the picture. AMF returns when it is done.
+/// the picture. AMF and oneVPL return when it is done.
 fn WinEncoder.submit(
     mut w: WinEncoder, frame: planck.capture.Frame, force_key: bool, mut out: std.bytes.Bytes,
-) -> Option<HostEncodedMeta> needs { planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
+) -> Option<HostEncodedMeta> needs { planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
     out.clear()
     if w.amf.take() is .Some(a) {
         let res = try a.encode_into(frame, force_key, mut out)
@@ -208,6 +274,29 @@ fn WinEncoder.submit(
             .Ok(m) => .Some(HostEncodedMeta { bytes_written: m.bytes_written, keyframe: m.keyframe })
             .Err(e) => {
                 if !(e.kind is .NoOutput) { fail err_from_amf_enc(e) }
+                out.clear()
+                .Some(HostEncodedMeta { bytes_written: 0u64, keyframe: false })
+            }
+        }
+    }
+    if w.pyro.take() is .Some(p) {
+        let res = try p.encode_into(frame, mut out)
+        w.put_back_pyro(move p)
+        return match res {
+            .Ok(c) => {
+                w.chunks = .Some(ChunkedPicture { ends: c.slice_ends.clone(), critical: c.critical })
+                .Some(HostEncodedMeta { bytes_written: c.bytes_written, keyframe: true, unstaged: true })
+            }
+            .Err(e) => fail err_from_pyro(e)
+        }
+    }
+    if w.vpl.take() is .Some(v) {
+        let res = try v.encode_into(frame, force_key, mut out)
+        w.put_back_vpl(move v)
+        return match res {
+            .Ok(m) => .Some(HostEncodedMeta { bytes_written: m.bytes_written, keyframe: m.keyframe, unstaged: true })
+            .Err(e) => {
+                if !(e.kind is .Dropped) { fail err_from_vpl(e) }
                 out.clear()
                 .Some(HostEncodedMeta { bytes_written: 0u64, keyframe: false })
             }
@@ -227,7 +316,7 @@ fn WinEncoder.advance(
 /// Encodes one whole picture, for a caller with nowhere to send its slices.
 fn WinEncoder.encode(
     mut w: WinEncoder, frame: planck.capture.Frame, force_key: bool, mut out: std.bytes.Bytes,
-) -> HostEncodedMeta needs { planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
+) -> HostEncodedMeta needs { planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.encode_nvenc.Native } fails { SessionError } {
     let meta = w.submit(frame, force_key, mut out)?
     loop {
         if meta is .Some(m) { return m }
@@ -252,7 +341,7 @@ fn win_display_power(
 /// Puts the calling thread in MMCSS's "Games" task and takes the process out of
 /// EcoQoS. Without them a paced encode wakes late often enough to add tails of
 /// several milliseconds. Revert it on the same thread.
-fn boost_win_thread() -> Option<planck.win.ThreadBoostToken> needs { planck.win.Native, planck.encode_amf.Native } {
+fn boost_win_thread() -> Option<planck.win.ThreadBoostToken> needs { planck.win.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native } {
     if !planck.encode_amf.is_windows() { return .None }
     let _ = try planck.win.disable_power_throttling()
     match try planck.win.boost_thread("Games") {

@@ -49,8 +49,25 @@ int32_t planck_vpl_probe_summary(
     return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
 }
 
+int32_t planck_vpl_probe_hevc(
+    uint64_t adapter_luid,
+    uint32_t *caps,
+    size_t caps_len,
+    int32_t *status_out,
+    uint8_t *err_buf,
+    size_t err_len
+) {
+    (void)adapter_luid;
+    (void)caps;
+    (void)caps_len;
+    if (status_out) *status_out = 0;
+    write_unsupported(err_buf, err_len);
+    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
+}
+
 int32_t planck_vpl_open(
     uint64_t d3d11_device,
+    uint64_t adapter_luid,
     const uint8_t *video_param,
     size_t video_param_len,
     const uint8_t *ext_co,
@@ -68,6 +85,7 @@ int32_t planck_vpl_open(
     size_t err_len
 ) {
     (void)d3d11_device;
+    (void)adapter_luid;
     (void)video_param;
     (void)video_param_len;
     (void)ext_co;

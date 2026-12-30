@@ -9,17 +9,16 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 ### What works
 
 - **Streaming in both directions with Go.** Pairing by PIN or Tailscale identity, video, audio, microphone, keyboard, mouse, controllers, clipboard and sending files to the host.
-- **Hosts.** Linux with X11 on AMD. macOS with VideoToolbox. Windows on AMD with HEVC, AV1 and H.264 (#118) and on NVIDIA (#116), with SudoVDA virtual displays, as an app or as the Planck Host service (#105).
+- **Hosts.** Linux on AMD, with X11 or Wayland (#119). macOS with VideoToolbox. Windows on AMD with HEVC, AV1 and H.264 (#118), on NVIDIA (#116) and with PyroWave on either (#121), with SudoVDA virtual displays, as an app or as the Planck Host service (#105).
 - **The viewer app.** Hosts list that keeps itself current (#113), background connecting (#107), switching routes without losing the stream (#110, #112), video changes on a running stream (#111), immersive mode (#102), Auto-tune, settings and statistics.
 - **The command line.** `-headless`, `-calibrate` and `-reset` in the same `planck-client` program as the window (#100).
+- **Recovery.** A host whose display or encoder stops keeps its client and brings the picture back (#119).
 - **Release files and installers** for Linux, macOS on Apple silicon (#100) and Windows (#122), under Go's names. macOS files are unsigned.
 
 ### What doesn't work yet
 
-- **Wayland hosts** send no picture. #119 fixes that. Pictures the desktop shares in plain memory instead of GPU memory still can't be encoded after it.
-- **A host whose display or encoder stops** ends the session. In Go the picture pauses and comes back. #119.
-- **No host streams PyroWave.** #121 adds it on Windows. Linux and macOS have no work on it yet.
-- **A Windows host can't encode on an Intel GPU.** #120.
+- **Some Wayland hosts.** Pictures the desktop shares in plain memory instead of GPU memory, as some GNOME setups and virtual machines do, can't be encoded.
+- **PyroWave from Linux and macOS hosts.** Only Windows hosts stream it.
 - **The viewer decodes no PyroWave**, doesn't use NVIDIA's decoder on Linux, shows HDR10 only on macOS, and on Linux copies every picture through main memory.
 - **The stream has no window of its own.** It shows in the app's window, so "Open all host displays" shows one display and offers the rest in the stream menu.
 - **Some host settings restart hosting** and drop the client, where Go applies them to the running stream.
@@ -31,7 +30,7 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 
 Written and tested in parts, but never seen working in full:
 
-- NVIDIA encoding on Linux. We have no such machine.
+- NVIDIA encoding on Linux, and Intel encoding on Windows (#120). We have no such machines. The Intel encoder ran against a stand-in.
 - Signing in over a real tailnet. A stand-in Tailscale daemon answered in the tests (#108, #114).
 - Controller battery and connection on a real wireless controller.
 - Recording shortcuts, and keys held through a network loss, on a live macOS or Windows desktop.
@@ -83,7 +82,7 @@ Blood's own cryptography and TLS are unaudited. The gaps in Blood 0.0.22 itself,
 | `pkg/encode/nvenc`, `pkg/encode/amf`, `pkg/encode/vpl`, `pkg/encode/vt` | `blood/pkg/encode_nvenc`, `blood/pkg/encode_amf`, `blood/pkg/encode_vpl`, `blood/pkg/encode_vt` | `std.ffi` | NVENC (Linux CUDA + Windows D3D11, split & sub-frame slices), AMD AMF, Intel oneVPL, Apple VideoToolbox | `libnvidia-encode`/`nvEncodeAPI64.dll`, `amfrt64.dll`, `libvpl`, `VideoToolbox.framework` |
 | `pkg/decode`, `pkg/decode/linuxdec`, `pkg/decode/internal/hostbuf` | `blood/pkg/decode` | `std` | Decoder interface, pool/finisher contract, Linux VA-API/NVDEC selector | None |
 | `pkg/decode/vaapi`, `pkg/decode/nvdec`, `pkg/decode/vt`, `pkg/decode/d3d11` | `blood/pkg/decode_vaapi`, `blood/pkg/decode_nvdec`, `blood/pkg/decode_vt`, `blood/pkg/decode_d3d11` | `std.ffi` | VA-API HEVC/H.264 decode, NVDEC Linux (not used by the viewer yet), Apple VideoToolbox decode, Windows D3D11/Media Foundation decode | `libva`, `libnvcuvid`, `VideoToolbox.framework`, `mfplat.dll` + `d3d11.dll` |
-| `pkg/pyrowave`, `pkg/pyrowave/ref` | `blood/pkg/pyrowave` | `std.simd` | Wavelet 4:4:4 intra codec: chunk packetizer, bitstream, CPU ref + GPU DWT shaders (Vulkan/Metal/D3D11). The viewer does not decode it yet | Vulkan compute (Linux), Metal compute (macOS via `darwin_io`), D3D11 compute (Windows) |
+| `pkg/pyrowave`, `pkg/pyrowave/ref` | `blood/pkg/pyrowave`, `blood/pkg/pyrowave_d3d11` (Windows host encoder) | `std.simd` | Wavelet 4:4:4 intra codec: chunk packetizer, bitstream, CPU ref + GPU DWT shaders (Vulkan/Metal/D3D11). The viewer does not decode it yet | Vulkan compute (Linux), Metal compute (macOS via `darwin_io`), D3D11 compute (Windows) |
 | `pkg/audio` | `blood/pkg/audio` | `std.ffi` | 48 kHz stereo PCM pipeline, Opus encode/decode, adaptive jitter buffer, virtual mic routing | `libopus`; Linux PipeWire/PulseAudio; macOS CoreAudio Process Tap/HAL (`darwin_io`); Windows WASAPI (`win_io`) |
 | `pkg/input`, `pkg/inputtrace`, `pkg/gamepad`, `internal/linux/{evdev,uinput,portal}` | `blood/pkg/input`, `blood/pkg/inputtrace`, `blood/pkg/gamepad` | `std.json`, `std.sys.Fs` | HID scancodes, held-key tracking, input trace JSONL recorder/reader, gamepad calibration & rumble | Linux `evdev`/`uinput`/XTest/Portal; macOS `CGEvent`/IOHIDManager (`darwin_io`); Windows `SendInput`/XInput/ViGEm (`win_io`) |
 | `pkg/clipboard` | `blood/pkg/clipboard` | `std.sys.Fs`, `std.sys.Process` | Bidirectional text/image clipboard sync & loop suppression | Linux Wayland/X11 clipboard (`wl-clipboard`/XCB); macOS `NSPasteboard` (`darwin_io`); Windows Win32 clipboard (`win_io`) |
