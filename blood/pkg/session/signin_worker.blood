@@ -1,0 +1,112 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Tailscale lookups beside the handshake loop. A daemon that answers slowly
+/// delays the client that named it and no one else, as in Go, where each
+/// handshake has its own goroutine.
+namespace planck.session
+
+/// Go lets one address have three handshakes in flight. A slow answer for
+/// one device leaves room for two others.
+priv const LOOKUPS_AT_ONCE: u64 = 3u64
+/// No handshake waits longer than five seconds for its sign-in.
+priv const LOOKUP_KEPT_NS: u64 = 6_000_000_000u64
+
+enum LookupState { Queued, Asking, Done(WhoisAnswer) }
+
+struct Lookup {
+    /// The connection that asked. A lookup never answers another one.
+    conn_id: u64,
+    peer: str,
+    asked_ns: u64,
+    state: LookupState = .Queued,
+}
+
+struct SignInBoard {
+    /// Workers running. Without one a client is refused at once.
+    workers: u64 = 0u64,
+    stop: bool = false,
+    lookups: Vec<Lookup> = [],
+}
+
+/// `.None` while the daemon has not answered yet.
+fn SignInBoard.poll(mut b: SignInBoard, conn_id: u64, peer: str, now_ns: u64) -> Option<WhoisAnswer> {
+    b.lookups.retain(|l| now_ns - l.asked_ns < LOOKUP_KEPT_NS || l.state is .Asking)
+    if b.lookups.find_index(|l| l.conn_id == conn_id) is .Some(i) {
+        if b.lookups[i].state is .Done(answer) {
+            let known = answer.clone()
+            b.lookups.retain(|l| l.conn_id != conn_id)
+            return .Some(known)
+        }
+        return .None
+    }
+    if b.workers == 0u64 || b.stop || b.lookups.len() >= planck.transport.MAX_HANDSHAKES { return .Some(.Refused) }
+    b.lookups.push(Lookup { conn_id, peer: peer.clone(), asked_ns: now_ns })
+    .None
+}
+
+fn SignInBoard.has(b: SignInBoard, conn_id: u64) -> bool {
+    b.lookups.find_index(|l| l.conn_id == conn_id).is_some()
+}
+
+fn SignInBoard.take(mut b: SignInBoard) -> Option<(u64, str)> {
+    let i = b.lookups.find_index(|l| l.state is .Queued)
+    if i is .Some(at) {
+        b.lookups[at].state = .Asking
+        return .Some((b.lookups[at].conn_id, b.lookups[at].peer.clone()))
+    }
+    .None
+}
+
+fn SignInBoard.answer(mut b: SignInBoard, conn_id: u64, move answer: WhoisAnswer) {
+    if b.lookups.find_index(|l| l.conn_id == conn_id) is .Some(i) { b.lookups[i].state = .Done(move answer) }
+}
+
+/// Runs the lookups for as long as the host accepts clients.
+pub linear struct SignInWorker {
+    priv trust: std.sync.Shared<std.sync.Mutex<HostTrust>>,
+}
+
+pub fn Host.signin_worker(h: Host) -> SignInWorker { SignInWorker { trust: std.sync.Shared.share(h.trust) } }
+
+pub fn SignInWorker.close(move w: SignInWorker) {
+    let SignInWorker { trust } = move w
+    std.sync.Shared.release_mutex(move trust)
+}
+
+fn run_lookups(trust: std.sync.Shared<std.sync.Mutex<HostTrust>>) needs { std.sys.Clock, PeerWhois } {
+    loop {
+        let (stop, job) = std.sync.Shared.with_mutex(trust) { mut t => (t.board.stop, t.board.take()) }
+        if stop { return }
+        if job is .Some((conn_id, peer)) {
+            let answer = PeerWhois.same_user(peer)
+            std.sync.Shared.with_mutex(trust) { mut t => t.board.answer(conn_id, move answer) }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+    }
+}
+
+/// Keeps the lookups' lifetime nested in the accepting loop's.
+@inline
+pub fn SignInWorker.with_worker<R>(w: SignInWorker, serve: () -> R) -> R needs { std.tasks.Tasks, std.sys.Clock, PeerWhois } {
+    let trust = std.sync.Shared.share(w.trust)
+    defer std.sync.Shared.release_mutex(move trust)
+    std.sync.Shared.with_mutex(trust) { mut t =>
+        t.board.stop = false
+        t.board.workers = LOOKUPS_AT_ONCE
+    }
+    scope {
+        let a = fork { run_lookups(trust) }
+        let b = fork { run_lookups(trust) }
+        let c = fork { run_lookups(trust) }
+        let result = serve()
+        std.sync.Shared.with_mutex(trust) { mut t =>
+            t.board.stop = true
+            t.board.workers = 0u64
+        }
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+        move result
+    }
+}

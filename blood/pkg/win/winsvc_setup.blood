@@ -1,0 +1,326 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Installs, upgrades, rolls back and removes the machine's host service for
+/// both Windows installers. Port of Go `scripts/service-setup`.
+namespace planck.win
+
+/// The value under `SetupTarget.registry_key` that spans the installer's
+/// file-copy phase: "absent", "stopped" or "running", never a path.
+pub const SETUP_STATE_VALUE: str = "HostBeforeSetup"
+
+pub const SERVICE_STOPPED: u32 = 1u32
+pub const SERVICE_STOP_PENDING: u32 = 3u32
+pub const SERVICE_RUNNING: u32 = 4u32
+
+priv const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056u32
+priv const WAIT_POLL_MS: u64 = 250u64
+priv const WAIT_POLLS: u64 = 120u64
+
+/// What setup manages. `for_planck` is the only one that ships; tests on a
+/// real machine use other names, so they never meet an installed Planck.
+@derive(Eq, Show)
+pub struct SetupTarget {
+    pub service: str,
+    pub display: str,
+    pub exe: str,
+    /// The two folders under ProgramData that hold the host's config.
+    pub data_parent: str,
+    pub data_child: str,
+    /// Under HKEY_LOCAL_MACHINE.
+    pub registry_key: str,
+    /// The scheduled task that older installs ran the host from.
+    pub task: str,
+    pub host_args: Vec<str> = [],
+}
+
+/// Windows path of `name` in `dir`, whatever system this runs on.
+pub fn win_join(dir: str, name: str) -> str {
+    std.path.join_in(.Windows, dir, name)
+}
+
+pub fn SetupTarget.for_planck(program_files: str) -> SetupTarget {
+    SetupTarget {
+        service: SERVICE_NAME,
+        display: "Planck Host",
+        exe: win_join(win_join(program_files, "Planck"), "planck-host.exe"),
+        data_parent: "Planck",
+        data_child: "host",
+        registry_key: "SOFTWARE\\Planck",
+        task: "\\Planck Host",
+    }
+}
+
+@derive(Eq, Show)
+pub struct ServiceConfig {
+    pub argv: Vec<str>,
+    pub account: str,
+}
+
+@derive(Eq, Show)
+pub struct TaskOutput {
+    pub ok: bool,
+    pub out: Vec<u8>,
+}
+
+/// The parts of Windows that setup changes or asks.
+pub shareable service SetupSys {
+    fn service_config(name: str) -> Option<ServiceConfig> fails { Error };
+    fn service_state(name: str) -> u32 fails { Error };
+    fn create_service(name: str, display: str, cmdline: str) fails { Error };
+    fn set_recovery(name: str) fails { Error };
+    fn start_service(name: str) fails { Error };
+    fn request_stop(name: str) fails { Error };
+    fn delete_service(name: str) fails { Error };
+    fn saved_state(key: str) -> Option<str> fails { Error };
+    fn save_state(key: str, state: str) fails { Error };
+    fn forget_state(key: str) fails { Error };
+    /// The profile's Planck folder to import from, "" when there is none
+    /// setup may read.
+    fn profile(sid: str) -> str fails { Error };
+    fn prepare_config(from: str, parent: str, child: str) -> str fails { Error };
+    fn has_console_session() -> bool;
+    /// `schtasks.exe` with `args`.
+    fn schtasks(args: [str]) -> TaskOutput fails { Error };
+    fn end_image(path: str) fails { Error };
+    fn file_exists(path: str) -> bool;
+    fn remove_file(path: str) fails { Error };
+    fn pause_ms(ms: u64);
+}
+
+priv fn setup_fail(detail: str) -> Error {
+    Error { kind: .Unsupported, code: 0u32, detail: detail.clone() }
+}
+
+/// Runs every step and reports all that failed, as Go's `errors.Join` does.
+priv struct Failures { details: Vec<str> }
+
+priv fn Failures.note(mut f: Failures, r: Result<(), Error>) {
+    if r is .Err(e) { f.details.push(e.detail.clone()) }
+}
+
+priv fn Failures.joined(f: Failures) -> Error {
+    setup_fail(std.text.join(f.details, "\n"))
+}
+
+priv fn same_text(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    if x.len() != y.len() { return false }
+    for i in 0u64..x.len() {
+        if fold_ascii(x[i]) != fold_ascii(y[i]) { return false }
+    }
+    true
+}
+
+priv fn fold_ascii(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for ch in b { out.push_byte(fold_ascii(ch)) }
+    out.into_str_lossy()
+}
+
+/// The config folder of an installed service, or `.None` without one. A
+/// service that some other installation or an administrator set up in another
+/// shape is refused, never changed.
+priv fn owned_service(t: SetupTarget) -> Option<str> needs { SetupSys } fails { Error } {
+    let .Some(c) = SetupSys.service_config(t.service)? else { return .None }
+    if c.argv.len() < 2u64 || !same_text(c.argv[0], t.exe) || c.argv[1] != "service" {
+        fail setup_fail("another installation owns ${t.service}")
+    }
+    if c.argv.len() < 4u64 || c.argv[2] != "-config" || !std.path.is_fully_qualified_win(c.argv[3])
+        || !same_text(c.account, "LocalSystem")
+    {
+        fail setup_fail("unsupported ${t.service} configuration")
+    }
+    .Some(c.argv[3].clone())
+}
+
+priv fn wait_state(t: SetupTarget, want: u32, marker: str) needs { SetupSys } fails { Error } {
+    for _ in 0u64..WAIT_POLLS {
+        if SetupSys.service_state(t.service)? == want && (marker.is_empty() || SetupSys.file_exists(marker)) {
+            return
+        }
+        SetupSys.pause_ms(WAIT_POLL_MS)
+    }
+    fail Error { kind: .Timeout, code: 0u32, detail: "${t.service} timed out waiting for state $want ($marker)" }
+}
+
+priv fn stop_service(t: SetupTarget) needs { SetupSys } fails { Error } {
+    let state = SetupSys.service_state(t.service)?
+    if state == SERVICE_STOPPED { return }
+    if state != SERVICE_STOP_PENDING { SetupSys.request_stop(t.service)? }
+    wait_state(t, SERVICE_STOPPED, "")?
+}
+
+priv fn task_run(t: SetupTarget, action: str) -> bool needs { SetupSys } fails { Error } {
+    SetupSys.schtasks([action.clone(), "/TN", t.task.clone()])?.ok
+}
+
+/// `schtasks /Query /XML` answers in UTF-16 or the console's code page.
+priv fn task_xml_text(b: [u8]) -> str {
+    if b.len() < 2u64 || !(b[1] == 0u8 || b[0] == 0xffu8) { return std.text.from_utf8_lossy(b) }
+    let units: Vec<u8> = []
+    for i in 0u64..b.len() - b.len() % 2u64 { units.push(b[i]) }
+    units.push(0u8)
+    units.push(0u8)
+    decode_utf16z(units)
+}
+
+priv fn between(text: str, from: str, to: str) -> Option<str> {
+    let start = text.find(from) ?? std.u64.MAX
+    if start == std.u64.MAX { return .None }
+    let at = start + from.len()
+    let end = text.find_from(to, at) ?? std.u64.MAX
+    if end == std.u64.MAX { return .None }
+    .Some(text[at..end].clone())
+}
+
+priv fn xml_unescape(s: str) -> str {
+    s.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// The host an old "Planck Host" task runs: `planck-host.exe` beside the
+/// `run-host.cmd` that the task's own arguments name, in its own folder. Any
+/// other task is not ours.
+pub fn task_host(xml: str) -> str fails { Error } {
+    let exec = between(xml, "<Exec>", "</Exec>") ?? ""
+    let dir = xml_unescape(between(exec, "<WorkingDirectory>", "</WorkingDirectory>") ?? "")
+    let args = xml_unescape(between(exec, "<Arguments>", "</Arguments>") ?? "")
+    if !std.path.is_fully_qualified_win(dir)
+        || !lower_ascii(args).contains(lower_ascii("\"${win_join(dir, "run-host.cmd")}\""))
+    {
+        fail setup_fail("unrecognized Planck Host task")
+    }
+    win_join(dir, "planck-host.exe")
+}
+
+/// Starts the service and waits until its host serves, then retires the old
+/// scheduled task. If anything fails, the task runs the host again.
+priv fn start_host(t: SetupTarget, dir: str) needs { SetupSys } fails { Error } {
+    SetupSys.set_recovery(t.service)?
+    let legacy = task_run(t, "/Query")?
+    let marker = ""
+    if legacy || SetupSys.has_console_session() {
+        marker = win_join(dir, "host.ready")
+        SetupSys.remove_file(marker)?
+    }
+    if !legacy {
+        SetupSys.start_service(t.service)?
+        wait_state(t, SERVICE_RUNNING, marker)?
+        return
+    }
+    let query = SetupSys.schtasks(["/Query", "/TN", t.task.clone(), "/XML"])?
+    if !query.ok { fail setup_fail("could not read the task ${t.task}") }
+    let host = task_host(task_xml_text(query.out))?
+    let moved = try {
+        // /End can fail for an idle task, and a child can survive it.
+        let _ended = task_run(t, "/End")?
+        SetupSys.end_image(host)?
+        SetupSys.start_service(t.service)?
+        wait_state(t, SERVICE_RUNNING, marker)?
+        if !SetupSys.schtasks(["/Delete", "/TN", t.task.clone(), "/F"])?.ok {
+            fail setup_fail("could not delete the task ${t.task}")
+        }
+    }
+    if moved is .Err(e) {
+        let all = Failures { details: [e.detail.clone()] }
+        all.note(try stop_service(t))
+        match try task_run(t, "/Run") {
+            .Ok(true) => {}
+            .Ok(false) => all.details.push("could not run the task ${t.task} again")
+            .Err(again) => all.details.push(again.detail.clone())
+        }
+        fail all.joined()
+    }
+}
+
+priv fn install(t: SetupTarget, installed: Option<str>, prior: str, sid: str) needs { SetupSys } fails { Error } {
+    if installed is .Some(dir) {
+        // An upgrade leaves a service that was stopped as it was.
+        if prior == "stopped" { return }
+        if prior != "running" { fail setup_fail("${t.service} changed during setup") }
+        start_host(t, dir)?
+        return
+    }
+    if prior != "absent" { fail setup_fail("${t.service} disappeared during setup") }
+    let dir = SetupSys.prepare_config(SetupSys.profile(sid)?, t.data_parent, t.data_child)?
+    let argv: Vec<str> = [t.exe.clone(), "service", "-config", dir.clone()]
+    if !t.host_args.is_empty() {
+        argv.push("--")
+        for a in t.host_args { argv.push(a.clone()) }
+    }
+    SetupSys.create_service(t.service, t.display, compose_command_line(argv))?
+    if (try start_host(t, dir)) is .Err(e) {
+        let all = Failures { details: [e.detail.clone()] }
+        all.note(try stop_service(t))
+        all.note(try SetupSys.delete_service(t.service))
+        fail all.joined()
+    }
+}
+
+priv fn rollback(t: SetupTarget, installed: bool, prior: str) needs { SetupSys } fails { Error } {
+    if installed && prior == "absent" {
+        stop_service(t)?
+        SetupSys.delete_service(t.service)?
+    }
+    if installed && prior == "running" {
+        if (try SetupSys.start_service(t.service)) is .Err(e) && e.code != ERROR_SERVICE_ALREADY_RUNNING {
+            fail e.clone()
+        }
+        wait_state(t, SERVICE_RUNNING, "")?
+    }
+    SetupSys.forget_state(t.registry_key)?
+}
+
+/// One setup action, in the order an installer calls them:
+///
+/// - `prepare` remembers whether the service ran, and stops it.
+/// - `install [SID]` creates it, or starts it again if it ran before.
+/// - `commit` forgets what `prepare` remembered.
+/// - `rollback` restores what `prepare` found.
+/// - `quiesce` only stops it; `remove` stops and deletes it.
+pub fn run_setup(t: SetupTarget, args: [str]) needs { SetupSys } fails { Error } {
+    let action: str = if args.is_empty() { "" } else { args[0].clone() }
+    let known: Vec<str> = ["prepare", "install", "commit", "rollback", "quiesce", "remove"]
+    if !known.contains(action) {
+        fail setup_fail("invalid service action")
+    }
+    let installed = owned_service(t)?
+    if action == "prepare" {
+        let prior = "absent"
+        if installed.is_some() {
+            let state = SetupSys.service_state(t.service)?
+            prior = if state == SERVICE_STOPPED || state == SERVICE_STOP_PENDING { "stopped" } else { "running" }
+        }
+        SetupSys.save_state(t.registry_key, prior)?
+        if installed.is_some() { stop_service(t)? }
+        return
+    }
+    if action == "quiesce" {
+        if installed.is_some() { stop_service(t)? }
+        return
+    }
+    if action == "remove" && installed.is_some() {
+        stop_service(t)?
+        SetupSys.delete_service(t.service)?
+    }
+    if action == "remove" || action == "commit" {
+        SetupSys.forget_state(t.registry_key)?
+        return
+    }
+    let .Some(prior) = SetupSys.saved_state(t.registry_key)? else {
+        // Nothing was prepared, so there is nothing to undo.
+        if action == "rollback" { return }
+        fail setup_fail("${t.service} setup was not prepared")
+    }
+    if action == "rollback" {
+        rollback(t, installed.is_some(), prior)?
+        return
+    }
+    install(t, installed, prior, if args.len() > 1u64 { args[1].clone() } else { "" })?
+}

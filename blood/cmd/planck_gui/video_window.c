@@ -38,3 +38,11 @@ int32_t planck_gui_present_now(uint64_t host, int32_t now) {
     return now != 0;
 }
 #endif
+
+#ifndef __APPLE__
+/* Only macOS has a Dock that comes up over a full-screen window. */
+int64_t planck_gui_presentation(int64_t next) {
+    (void)next;
+    return -1;
+}
+#endif

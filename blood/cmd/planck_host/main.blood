@@ -1,7 +1,7 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 
 /// Production entry point for `planck_host`: handles `-version`, `-help`,
-/// `migrate-config`, signal-safe `SIGINT`/`SIGTERM` shutdown with <1s exit,
+/// `service`, `migrate-config`, signal-safe `SIGINT`/`SIGTERM` shutdown with <1s exit,
 /// `host.ready` lifecycle, and `PLANCK_TRACE_HOST` / `PLANCK_TRACE_INPUT` flushing.
 namespace planck.host_cli
 
@@ -16,13 +16,6 @@ priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
     }
 }
 
-/// Pairing uses the PIN up, and a second device may pair during a stream.
-priv layer PinNotice: planck.session.SessionObserver needs { std.sys.Stdio } {
-    fn on_session_start(_name: str, _fp: str, _addr: str, _media_port: u16) {}
-    fn on_session_end(_name: str, _fp: str, _ended_by_host: bool) {}
-    fn on_pin_change(pin: str) { write_stdout_line("pairing PIN is now $pin") }
-}
-
 priv fn resolve_config_dir(dir: str) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
     if !dir.is_empty() {
         return dir.clone()
@@ -30,36 +23,6 @@ priv fn resolve_config_dir(dir: str) -> str needs { std.sys.Env, std.sys.Fs } fa
     planck.config.open_dir() catch {
         ce => fail CliError { message: ce.format_message() }
     }
-}
-
-priv fn run_migrate_config(o: HostCliOptions) -> u8 needs {
-    std.sys.Fs,
-    std.sys.Env,
-    std.sys.Random,
-    std.sys.Stdio,
-} {
-    let dir = resolve_config_dir(o.cfg.config_dir) catch {
-        CliError { message } => {
-            std.sys.Stdio.eprintln("planck-host: $message")
-            return 1u8
-        }
-    }
-    let cfg = planck.config.load_host_config(dir) catch {
-        ce => {
-            std.sys.Stdio.eprintln("planck-host: migrate-config: ${ce.format_message()}")
-            return 1u8
-        }
-    }
-    if !o.migrate_dry_run {
-        planck.config.save_host_config(dir, cfg) catch {
-            ce => {
-                std.sys.Stdio.eprintln("planck-host: migrate-config: ${ce.format_message()}")
-                return 1u8
-            }
-        }
-    }
-    write_stdout_line("planck-host: migrated config in $dir (control=${cfg.control_port}, media=${cfg.media_port}, discovery=${cfg.discovery_port})")
-    0u8
 }
 
 priv fn run_host(o: HostCliOptions) -> u8 needs {
@@ -89,10 +52,13 @@ priv fn run_host(o: HostCliOptions) -> u8 needs {
     planck.win.Native,
     planck.vdd.Native,
     planck.linkinfo.RouteSys, planck.win_io.Native,
-    planck.session.SignalNative, planck.session.FileStorageNative,
+    planck.session.SignalNative, planck.session.FileStorageNative, planck.session.PeerWhois,
     planck.session.StopFlag,
 } {
     let _ = planck.session.install_shutdown_signals()
+    if std.sys.Env.var(planck.win.STOP_EVENT_ENV) is .Some(event) {
+        let _watching = planck.session.watch_stop_event(event)
+    }
 
     let cfg = o.cfg.clone()
     let dir = resolve_config_dir(cfg.config_dir) catch {
@@ -102,6 +68,12 @@ priv fn run_host(o: HostCliOptions) -> u8 needs {
         }
     }
     cfg.config_dir = dir.clone()
+    planck.session.ReadyMarker.for_dir(dir, "").clear_stale() catch {
+        e => {
+            std.sys.Stdio.eprintln("planck-host: ${e.detail}")
+            return 1u8
+        }
+    }
 
     // Apply -set-name into host.json or load stored host name
     if o.set_name is .Some(new_name) {
@@ -135,6 +107,7 @@ priv fn run_host(o: HostCliOptions) -> u8 needs {
     }
 
     // Honor trace env vars explicitly as well as inside Host.start
+    cfg.input_trace = o.input_trace || planck.inputtrace.env_on()
     if cfg.trace_host_path.is_empty() {
         cfg.trace_host_path = std.sys.Env.var(planck.session.TRACE_HOST_ENV) ?? ""
     }
@@ -177,16 +150,22 @@ priv fn run_host(o: HostCliOptions) -> u8 needs {
     write_stdout_line("Planck host \"${cfg.name}\" (${host.host_id})")
     write_stdout_line("  listening    ${host.local_addr()} (media port ${cfg.media_port}, discovery $disc_desc)")
     write_stdout_line("  source       $src_desc, ${cfg.codec.label()} ${cfg.chroma.label()}, up to ${cfg.bitrate_kbps} kbps")
+    write_stdout_line("  policy       ${policy_line(cfg.policy)}")
     write_stdout_line("  fingerprint  ${planck.quic_mtls.fingerprint_hex(host.fingerprint())}")
     write_stdout_line("  pairing PIN  ${host.pin()}")
+    let trace_note = host.take_trace_note()
+    if !trace_note.is_empty() { std.sys.Stdio.eprintln("planck-host: $trace_note") }
+    if !cfg.inject_input { write_stdout_line("  input        ignored (-no-input)") }
 
     // Poll for shutdown between sessions so an idle listener also clears host.ready.
     let worker = host.clipboard_worker()
     defer worker.close()
+    let signins = host.signin_worker()
+    defer signins.close()
     let beacon = host.beacon()
-    let result = worker.with_worker() { try discovery.with_worker(beacon) { stopped =>
+    let result = signins.with_worker() { worker.with_worker() { try discovery.with_worker(beacon) { stopped =>
         while !stopped.is_cancelled() && !planck.session.shutdown_requested() {
-            let served = provide { planck.session.KickFlag.Never, PinNotice } {
+            let served = provide { planck.session.KickFlag.Never, HostPrinter(o.stats_every_ms * 1_000_000u64, std.sync.Atomic.new(0u64)) } {
                 try host.accept_and_serve_one_observed(ACCEPT_POLL_MS)
             }
             match served {
@@ -209,7 +188,7 @@ priv fn run_host(o: HostCliOptions) -> u8 needs {
                 }
             }
         }
-    } }
+    } } }
     write_stdout_line("planck-host: shutting down")
     host.stop()
     if result is .Err(e) {
@@ -244,12 +223,14 @@ pub fn run_cli_args(args: [str]) -> u8 needs {
     planck.capture_darwin.Native,
     planck.capture_win.Native,
     planck.darwin_io.Native,
-    planck.win.Native,
+    planck.win.Native, planck.win.SvcNative, LogNative,
     planck.vdd.Native,
     planck.linkinfo.RouteSys, planck.win_io.Native,
-    planck.session.SignalNative, planck.session.FileStorageNative,
+    planck.session.SignalNative, planck.session.FileStorageNative, planck.session.PeerWhois,
     planck.session.StopFlag,
 } {
+    if args.len() > 0u64 && args[0] == "service" { return service_main(args[1u64..args.len()]) }
+    if args.len() > 0u64 && args[0] == "migrate-config" { return migrate_main(args[1u64..args.len()]) }
     let o = parse_args(args) catch {
         CliError { message } => {
             std.sys.Stdio.eprintln("planck-host: $message")
@@ -265,8 +246,17 @@ pub fn run_cli_args(args: [str]) -> u8 needs {
             write_stdout_line("planck-host ${planck.version.full()}")
             0u8
         }
-        .MigrateConfig => run_migrate_config(o),
-        .Run => run_host(o),
+        .Run => {
+            if !o.log_file.is_empty() {
+                redirect_output(o.log_file) catch {
+                    CliError { message } => {
+                        std.sys.Stdio.eprintln("planck-host: $message")
+                        return 1u8
+                    }
+                }
+            }
+            run_host(o)
+        }
     }
 }
 
@@ -289,10 +279,11 @@ pub fn main() -> u8 {
         planck.capture_darwin.Native,
         planck.capture_win.Native,
         planck.darwin_io.Native,
-        planck.win.Native,
+        planck.win.Native, planck.win.SvcNative, LogNative,
         planck.vdd.Native,
         planck.linkinfo.RouteSys, planck.win_io.Native,
         planck.session.SignalNative, planck.session.FileStorageNative,
+        planck.tailscale.LocalApiNative, planck.session.PeerWhois.Tailscale(planck.tailscale.Client.new().with_timeout_ms(planck.session.WHOIS_TIMEOUT_MS)),
         planck.session.StopFlag.Signal,
     } {
         let args = std.os.args()
