@@ -5,10 +5,36 @@ const QUICK_CALIBRATION: planck.calibrate.Timing = planck.calibrate.Timing {
     warmup_ms: 1_500u64, measure_ms: 400u64, display_measure_ms: 400u64, ramp_up_ms: 100u64,
 }
 
-/// Runs one queued calibration as the desktop does: the worker on its own
-/// thread, the display phase in a window here. Returns the progress events.
+/// Stands in for a window whose screen reports no refreshes: pumps and times the
+/// lent session, and keeps the VSync and phase lock the host gave it.
+fn measure_unseen(move job: StageJob, mut asked: Vec<(bool, bool)>) -> StageReply needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native,
+} {
+    let StageJob { revision, client, timing } = move job
+    if client.profile is .Some(p) { asked.push((p.vsync, p.phase_lock)) }
+    let m = planck.calibrate.Meter.start(timing, planck.transport_core.mono_ns())
+    let result: Result<planck.calibrate.Shown, planck.calibrate.CalibrateError> = loop {
+        if (try client.pump_once(5u64)) != .Ok(true) { break .Err(.Other { detail: "the stream ended" }) }
+        match m.step(planck.transport_core.mono_ns(), client.frames_received()) {
+            .Wait => {}
+            .Reset => client.reset_stats()
+            .Finished => break .Ok(planck.calibrate.Shown { stats: client.stats() })
+            .NoPicture => break .Err(.Other { detail: "no picture arrived" })
+        }
+    }
+    client.close()
+    StageReply { revision, result: move result }
+}
+
+/// Runs one queued calibration as the desktop does: the worker on its own thread,
+/// the display phase here. A headless window has no GPU to take the pictures, so
+/// with `unseen` the phase is measured without one. Returns the progress events.
 fn calibrate_in_window(
-    mut app: LiveApp, jobs: std.sync.Channel<CalibrationJob>, generation: std.sync.Atomic<u64>, events: std.sync.Channel<WorkerEvent>,
+    mut app: LiveApp, host_id: str, unseen: bool,
 ) -> u64 needs {
     planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
     planck.gamepad.EvdevSys,
@@ -17,6 +43,14 @@ fn calibrate_in_window(
     planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native,
     ui.WindowHost, NativeVideoWindow, std.tasks.Tasks,
 } {
+    let jobs = std.sync.Channel.unbounded<CalibrationJob>()
+    defer jobs.release()
+    let events = std.sync.Channel.unbounded<WorkerEvent>()
+    defer events.release()
+    let _ = live_on(mut app, .OpenCalibration { host_id: host_id.clone(), host_name: "studio" }, ui.Cmds.new<planck.ui_app.Msg>())
+    let generation = std.sync.Atomic.new(app.backend.calibration_revision)
+    schedule_calibration(mut app, jobs, planck.defaults.ClientDisplay {})
+    jobs.close()
     let win = ui.Window.headless(ui.tokens.Theme.Dark)
     defer win.close()
     let stage_jobs = std.sync.Channel.new<StageJob>(1u64)
@@ -28,7 +62,8 @@ fn calibrate_in_window(
     defer stage.close()
     let env = std.sys.Env.snapshot()
     let steps = 0u64
-    let shown: Map<str, Pacing> = Map.new()
+    let paced: Map<str, Pacing> = Map.new()
+    let asked: Vec<(bool, bool)> = []
     let deadline = planck.transport_core.mono_ns() + 90_000_000_000u64
     scope {
         let worker = fork {
@@ -39,9 +74,11 @@ fn calibrate_in_window(
                 if ev is .Progress { .. } { steps += 1u64 }
                 let _ = apply_event(mut app, move ev)
             }
-            let _ = stage.tick(mut win, mut app, stage_jobs, stage_replies, mut pixels)
-            if stage.client.is_some() && app.ui.bridge.video.frame_width > 0u32 {
-                shown.insert(app.ui.calibration.showing.clone(), app.backend.pacing)
+            if !unseen {
+                let _ = stage.tick(mut win, mut app, stage_jobs, stage_replies, mut pixels)
+                if stage.lent { paced.insert(app.ui.calibration.showing.clone(), app.backend.pacing) }
+            } else if stage_jobs.try_recv() is .Ok(job) {
+                let _ = stage_replies.try_send(measure_unseen(move job, mut asked))
             }
             std.sys.Clock.sleep(std.time.millis(1i64))
         }
@@ -53,21 +90,23 @@ fn calibrate_in_window(
     let _ = stage.tick(mut win, mut app, stage_jobs, stage_replies, mut pixels)
     // Without a codec this machine can stream there is nothing to show.
     if r.chips.is_empty() {
-        assert r.display.status is .Skipped && shown.len() == 0u64
+        assert r.display.status is .Skipped && paced.len() == 0u64 && asked.is_empty()
         return steps
     }
     let names: Vec<str> = []
     for v in r.display.variants {
-        assert v.error == ""
+        assert v.error == (if unseen { "" } else { "Window rejected the decoded picture" })
         names.push(v.name.clone())
     }
     assert names == ["Default", "VSync on", "Phase lock off"]
-    // Each variant is paced by the profile its session got.
-    assert shown.lookup("Default") == .Some(.LowestLatency)
-    assert shown.lookup("VSync on") == .Some(.Smooth)
-    // A window off screen has no refresh to time.
     assert r.display.status is .Failed && r.display.note.contains("does not report")
-    // The launcher has its window back.
+    if unseen {
+        // The host gave each variant the VSync and phase lock it stands for.
+        assert asked.len() == 3u64 && !asked[0].0 && asked[0].1 && asked[1].0 && !asked[2].1
+        return steps
+    }
+    // Each variant is paced by its profile, and the launcher has its window back.
+    assert paced.lookup("Default") == .Some(.LowestLatency) && paced.lookup("VSync on") == .Some(.Smooth)
     assert app.ui.calibration.showing.is_empty() && app.ui.bridge.video.frame_width == 0u32 && app.backend.pacing == .Smooth
     steps
 }
