@@ -1,8 +1,9 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 
-/// Only sealed bytes and the packet schedule leave the session thread. The two
-/// capacity-one channels shuttle a single allocation back and forth. Neither
-/// the encoder nor the sealer nor a borrow into the session crosses threads.
+/// Datagrams and the packet schedule leave the session thread. The two
+/// capacity-one channels shuttle a single allocation back and forth. As in Go, the
+/// sealer is shared under a lock and a datagram is sealed right before it goes out,
+/// so a pong or audio need not wait for a picture that is still being sent.
 namespace planck.transport
 
 struct VideoJob {
@@ -18,6 +19,9 @@ pub linear struct VideoWorker {
     priv socket: planck.transport_core.MediaUdpSender,
     priv jobs: std.sync.Channel<VideoJob>,
     priv done: std.sync.Sink<VideoJob>,
+    priv sealer: std.sync.Shared<std.sync.Mutex<planck.transport_core.Sealer>>,
+    /// Tells the session that a picture is out.
+    priv wake: Option<planck.transport_core.Waker>,
 }
 
 linear struct VideoDispatch {
@@ -34,7 +38,8 @@ fn VideoDispatch.close(move dispatch: VideoDispatch) {
 }
 
 pub fn VideoWorker.close(move worker: VideoWorker) needs { planck.transport_core.Native } {
-    let VideoWorker { socket, jobs, done } = move worker
+    let VideoWorker { socket, jobs, done, sealer, wake: _ } = move worker
+    std.sync.Shared.release_mutex(move sealer)
     done.close()
     jobs.close()
     done.release()
@@ -66,18 +71,20 @@ pub fn run_video_sender(start: std.sync.Channel<VideoWorker>) needs { planck.tra
 }
 
 priv fn VideoWorker.run(worker: VideoWorker) needs { planck.transport_core.Native, std.sys.Clock } {
+    let wire = std.bytes.Bytes.new()
     loop {
         let .Ok(job) = (try worker.jobs.recv()) else { return }
-        let sent = try job.packets.flush(worker.socket, job.remote, mut job.pacer, mut job.accepted)
+        let sent = try job.packets.flush(worker.sealer, mut wire, worker.socket, job.remote, mut job.pacer, mut job.accepted)
         match move sent {
             .Ok(()) => job.info.send_end_ns = planck.transport_core.mono_ns()
             .Err(e) => job.error = .Some(move e)
         }
         if worker.done.send(move job) is .Err(_) { return }
+        if worker.wake is .Some(w) { w.fire() }
     }
 }
 
-/// Start the worker on Linux and Windows. Failure to acquire a separate
+/// Starts the worker. Failure to acquire a separate
 /// descriptor leaves the original synchronous path intact.
 pub fn Session.video_worker(mut s: Session) -> Option<VideoWorker> needs {
     planck.transport_core.Native, std.sys.Net,
@@ -96,7 +103,7 @@ pub fn Session.video_worker(mut s: Session) -> Option<VideoWorker> needs {
         .None => {}
     }
     s.video_packets = move packets
-    .Some(VideoWorker { socket: move socket, jobs: move jobs, done: move reply })
+    .Some(VideoWorker { socket: move socket, jobs: move jobs, done: move reply, sealer: s.sealer.share(), wake: s.wake })
 }
 
 fn Session.dispatch_video(
@@ -114,8 +121,8 @@ fn Session.dispatch_video(
 
 pub fn Session.video_pending(s: Session) -> bool { s.video_pending_id != 0u32 }
 
-/// Do not let a later UDP send overtake an in-flight batch. The explicit
-/// failure bit also propagates errors seen during best-effort ping replies.
+/// Waits for the picture that is being sent. The explicit failure bit also
+/// propagates errors seen during best-effort ping replies.
 pub fn Session.finish_video_send(mut s: Session) fails { Error } {
     if s.video_failed { fail Error.Io { detail: "video sender failed" } }
     if !s.video_pending() { return }

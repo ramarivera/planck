@@ -146,8 +146,11 @@ pub linear struct Session {
     priv media_poller: Option<std.sys.Poller>,
     /// In place of the poller on Windows.
     priv media_waiter: Option<planck.transport_core.MediaWaiter>,
+    /// Lets other threads end the wait for a datagram. The caller of `wake_by` closes it.
+    priv wake: Option<planck.transport_core.Waker> = .None,
     priv media_poll_events: Vec<std.sys.PollEvent>,
-    priv sealer: planck.transport_core.Sealer,
+    /// The video sender has the other handle.
+    priv sealer: std.sync.Shared<std.sync.Mutex<planck.transport_core.Sealer>>,
     priv opener: planck.transport_core.Opener,
     priv encoders: Vec<planck.fec.Encoder>,
     priv send_train: SendTrain,
@@ -232,6 +235,8 @@ priv fn close_media_poller_quiet(move opt: Option<std.sys.Poller>) needs { std.s
     }
 }
 
+priv const WAKE_TOKEN: u64 = 2u64
+
 priv fn open_media_poller(sock: planck.transport_core.MediaUdpSocket) -> Option<std.sys.Poller> needs { std.sys.Poll } {
     let poller = match try std.sys.Poll.open() {
         .Ok(p) => p,
@@ -314,7 +319,7 @@ priv fn session_from_init(move init: SessionInit) -> Session needs { planck.tran
         media_poller: move media_poller,
         media_waiter: move media_waiter,
         media_poll_events: Vec.with_capacity(4u64),
-        sealer: move sealer,
+        sealer: std.sync.Shared.new_mutex(move sealer),
         opener: move opener,
         encoders: [planck.fec.Encoder.new(shard_size, 0u64, 0u64)],
         send_train: SendTrain.new(max_pkt),
@@ -492,6 +497,22 @@ pub fn Session.wait_media_readable(
     s.wait_media_readable_ns(timeout_ms * 1_000_000u64)
 }
 
+/// Lets `wake` end this session's waits for a datagram. The caller closes it after the
+/// session and after every thread that may fire it.
+pub fn Session.wake_by(mut s: Session, wake: planck.transport_core.Waker) needs { planck.transport_core.Native, std.sys.Poll } {
+    if s.wake.is_some() { return }
+    if s.media_waiter is .Some(w) {
+        w.wake_by(wake)
+    } else {
+        let .Some(fd) = wake.fd() else { return }
+        let .Some(poller) = s.media_poller.take() else { return }
+        let res = try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: WAKE_TOKEN }, std.sys.Interest.of(.Readable))
+        close_media_poller_quiet(std.mem.replace(mut s.media_poller, .Some(move poller)))
+        if res.is_err() { return }
+    }
+    s.wake = .Some(wake)
+}
+
 /// Waits up to `wait_ns` for a datagram or a message to this thread's window.
 /// `false` without waiting where the window's own wait ends on time.
 pub fn Session.wait_in_window(s: Session, wait_ns: u64) -> bool needs { planck.transport_core.Native } {
@@ -508,12 +529,13 @@ fn Session.wait_media_readable_ns(
         return
     }
     if s.media_waiter is .Some(w) {
-        let _ = w.wait(wait_ns, false)
+        let _ = w.wait(wait_ns)
+        if s.wake is .Some(wake) { wake.clear() }
     } else if s.media_poller.is_some() {
         let .Some(poller) = s.media_poller.take() else { return }
         s.media_poll_events.clear()
         match try std.sys.Poll.wait(mut poller, mut s.media_poll_events, .Some(wait_ns)) {
-            .Ok(_) => (),
+            .Ok(_) => for e in s.media_poll_events { if e.token.raw == WAKE_TOKEN && s.wake is .Some(wake) { wake.clear() } }
             .Err(_) => (),
         }
         let old = std.mem.replace(mut s.media_poller, .Some(move poller))
@@ -594,7 +616,8 @@ pub fn Session.close(
     }
     close_media_poller_quiet(move media_poller)
     if move media_waiter is .Some(w) { w.close() }
-    sealer.wipe()
+    std.sync.Shared.with_mutex(sealer) { mut k => k.wipe() }
+    std.sync.Shared.release_mutex(move sealer)
     opener.wipe()
     media_sock.close()
     control.close(planck.quic_mtls.ERR_NO_ERROR, message)
