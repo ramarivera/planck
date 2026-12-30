@@ -58,6 +58,8 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: Auto-tune shows the percentage and marks where a run stopped. Statistics shows the capture display and encoder while hosting and the display phase and refresh rate while streaming.
 - Blood port: the app and `planck-client` say in their log which route a stream takes, when it stalls, moves or ends, and when the decoder or the sound fails. Sound that failed is tried again after 250 ms.
 - Blood port: a Windows host starts its encoder again when an Intel GPU hangs over a picture for two seconds, instead of sending an empty one.
+- Blood port: a host sends its last picture again, up to five more times if the viewer hasn't confirmed it. Before, one lost just as the desktop came to rest stayed missing until something moved.
+- Blood port: a viewer whose first keyframe is lost asks for another even if nothing else comes. Before, it could stay black until something moved.
 
 ## [0.2.1]
 
