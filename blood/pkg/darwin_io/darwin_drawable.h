@@ -17,6 +17,10 @@ static int64_t drawable_wait_ns = 2000000;
     pthread_cond_t _answered;
     id<CAMetalDrawable> _ready;
     BOOL _asking;
+    // What the layer was when it was last asked.
+    CAMetalLayer *_layer;
+    CGSize _size;
+    MTLPixelFormat _format;
 }
 
 - (instancetype)init {
@@ -34,19 +38,16 @@ static int64_t drawable_wait_ns = 2000000;
     pthread_mutex_destroy(&_lock);
 }
 
-// Whether the layer changed since it gave this one out.
-static BOOL drawable_is_old(id<CAMetalDrawable> d, CAMetalLayer *layer) {
-    CGSize size = layer.drawableSize;
-    return d.layer != layer || d.texture.pixelFormat != layer.pixelFormat
-        || d.texture.width != (NSUInteger)size.width || d.texture.height != (NSUInteger)size.height;
-}
-
 // The drawable that came, or nil. Asks for one unless that is under way, and then waits only briefly.
 - (id<CAMetalDrawable>)next:(CAMetalLayer *)layer {
     pthread_mutex_lock(&_lock);
-    if (_ready && drawable_is_old(_ready, layer)) _ready = nil;
+    // One of another size or format is no use.
+    if (_layer != layer || !CGSizeEqualToSize(_size, layer.drawableSize) || _format != layer.pixelFormat) _ready = nil;
     if (!_ready && !_asking) {
         _asking = YES;
+        _layer = layer;
+        _size = layer.drawableSize;
+        _format = layer.pixelFormat;
         dispatch_async(_queue, ^{
             @autoreleasepool {
                 id<CAMetalDrawable> came = [layer nextDrawable];
