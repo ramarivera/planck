@@ -21,7 +21,6 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 - **The viewer decodes no PyroWave**, doesn't use NVIDIA's decoder on Linux, shows HDR10 only on macOS, and on Linux copies every picture through main memory.
 - **The stream has no window of its own.** It shows in the app's window, so "Open all host displays" shows one display and offers the rest in the stream menu.
 - **Some host settings restart hosting** and drop the client, where Go applies them to the running stream.
-- **Auto-tune skips its display phase.**
 - **Speed on Windows.** On a Radeon 780M the host is 0.1 to 0.3 ms slower than Go at the median, end to end, and 0.4 to 0.7 ms for the slowest 1% (#118). On Linux with VA-API it is as fast or faster: [measurements](../perf/blood-port-comparison.md).
 
 ### What is unproven
