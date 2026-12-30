@@ -1,9 +1,10 @@
 // Copyright Planck Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Linux NVENC hardware video encoder backed by runtime `dlopen` of
-/// `libnvidia-encode.so.1` and `libcuda.so.1` (exact port of
-/// `pkg/encode/nvenc/nvenc.go` and `nvenc_linux.go`).
+/// NVENC hardware video encoder: configuration, capabilities and sessions
+/// (port of `pkg/encode/nvenc/nvenc.go` and `nvenc_linux.go`). `picture.blood`
+/// takes a picture through an open session and `d3d11.blood` opens one on a
+/// Windows device.
 namespace planck.encode_nvenc
 
 /// Video codec supported by NVENC.
@@ -348,23 +349,38 @@ pub fn probe(adapter: planck.gpu.Adapter) -> Caps needs { std.sys.Fs, planck.gpu
     caps_from_raw(move resolved, raw_caps.view_of())
 }
 
-/// Live Linux NVENC hardware video encoder session.
+/// Live NVENC hardware video encoder session.
 pub struct Encoder {
     priv handle: u64,
     priv cfg: Config,
     priv opts: Options,
     priv caps: Caps,
-    priv last_first_slice_ns: u64,
+    priv force_idr_next: bool = false,
+    /// The picture submitted last is still encoding.
+    priv pending: bool = false,
+    priv forced: bool = false,
+    priv meta: [u64; 8] = [0u64; 8],
+    priv err: [u8; 512] = [0u8; 512],
+    priv offsets: Vec<u32> = [],
+    priv ends: Vec<u64> = [],
 }
 
-/// Opens an NVENC hardware encoder on `adapter`'s CUDA device.
-pub fn Encoder.open(
-    adapter: planck.gpu.Adapter,
-    cfg: Config,
-    opts: Options,
-) -> Encoder needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
-    cfg.validate()?
-    let (ord, resolved) = resolve_ordinal(adapter)?
+/// An encoder that never opened, for a holder that has none yet.
+pub fn Encoder.closed() -> Encoder {
+    let none: [u32; 10] = [0u32; 10]
+    Encoder { handle: 0u64, cfg: Config {}, opts: Options {}, caps: caps_from_raw(planck.gpu.Adapter.empty(), none) }
+}
+
+fn encoder_of(
+    handle: u64, cfg: Config, opts: Options, move adapter: planck.gpu.Adapter, raw_caps: [u32],
+) -> Encoder {
+    let offsets: Vec<u32> = []
+    let slices = std.num.max(cfg.slices, 1u32)
+    for _ in 0u32..slices { offsets.push(0u32) }
+    Encoder { handle, cfg, opts, caps: caps_from_raw(move adapter, raw_caps), offsets: move offsets }
+}
+
+fn shim_config(cfg: Config, opts: Options) -> [u32; 11] {
     let src_id: u32 = match cfg.source {
         .Bgra8 => 1u32
         .Rgb10A2 => 2u32
@@ -373,7 +389,7 @@ pub fn Encoder.open(
         .P010 => 5u32
     }
     let flags: u32 = (if cfg.sub_frame { 1u32 } else { 0u32 }) | (if cfg.hdr10 { 2u32 } else { 0u32 })
-    let cfg_u32: Vec<u32> = [
+    [
         cfg.codec.shim_id(),
         cfg.chroma.shim_id(),
         src_id,
@@ -386,33 +402,22 @@ pub fn Encoder.open(
         flags,
         split_mode_for(cfg, opts),
     ]
-    let raw_caps: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
-    let err_buf = std.bytes.Bytes.zeroed(512u64)
-    let handle = Native.open(
-        ord,
-        cfg_u32.view_of(),
-        mut raw_caps.items.slice_mut(0u64, 10u64),
-        mut err_buf.slice_mut(0u64, 512u64),
-    )
-    if handle == 0u64 {
-        let msg = cstr_buf_to_str(err_buf.view_of())
-        let kind: Error.Kind = if msg.contains("no NVIDIA") || msg.contains("no NVENC") || msg.contains("no CUDA") {
-            .NotAvailable
-        } else if msg.contains("unsupported") {
-            .Unsupported
-        } else {
-            .Nvenc
-        }
-        fail Error { kind, detail: msg }
-    }
-    let caps = caps_from_raw(move resolved, raw_caps.view_of())
-    Encoder {
-        handle,
-        cfg,
-        opts,
-        caps: move caps,
-        last_first_slice_ns: 0u64,
-    }
+}
+
+/// Opens an NVENC hardware encoder on `adapter`'s CUDA device.
+pub fn Encoder.open(
+    adapter: planck.gpu.Adapter,
+    cfg: Config,
+    opts: Options,
+) -> Encoder needs { std.sys.Fs, planck.gpu.Native, Native } fails { Error } {
+    cfg.validate()?
+    let (ord, resolved) = resolve_ordinal(adapter)?
+    let raw_caps: [u32; 10] = [0u32; 10]
+    let err_buf: [u8; 512] = [0u8; 512]
+    let handle = 0u64
+    let rc = Native.open(ord, shim_config(cfg, opts), mut raw_caps, mut handle, mut err_buf)
+    if rc != 0i32 { fail error_from_shim(rc, err_buf) }
+    encoder_of(handle, cfg, opts, move resolved, raw_caps)
 }
 
 pub fn Encoder.caps(e: Encoder) -> Caps {
@@ -433,84 +438,7 @@ pub fn Encoder.caps(e: Encoder) -> Caps {
 
 pub fn Encoder.config(e: Encoder) -> Config { e.cfg }
 pub fn Encoder.options(e: Encoder) -> Options { e.opts }
-pub fn Encoder.first_slice_ns(e: Encoder) -> u64 { e.last_first_slice_ns }
-
-pub fn Encoder.encode_bgra_into(
-    mut e: Encoder,
-    bgra: [u8],
-    stride: u32,
-    width: u32,
-    height: u32,
-    force_key: bool,
-    mut out: std.bytes.Bytes,
-) -> PacketMeta needs { Native } fails { Error } {
-    e.ensure_open()?
-    let empty: Vec<u8> = []
-    e.encode_host_planes(planck.capture.FOURCC_XRGB8888, bgra, stride, empty.view_of(), 0u32, width, height, force_key, mut out)?
-}
-
-pub fn Encoder.encode_nv12_into(
-    mut e: Encoder,
-    y_plane: [u8],
-    uv_plane: [u8],
-    y_stride: u32,
-    uv_stride: u32,
-    width: u32,
-    height: u32,
-    force_key: bool,
-    mut out: std.bytes.Bytes,
-) -> PacketMeta needs { Native } fails { Error } {
-    e.ensure_open()?
-    e.encode_host_planes(planck.capture.FOURCC_NV12, y_plane, y_stride, uv_plane, uv_stride, width, height, force_key, mut out)?
-}
-
-pub fn Encoder.encode_p010_into(
-    mut e: Encoder,
-    y_plane: [u8],
-    uv_plane: [u8],
-    y_stride: u32,
-    uv_stride: u32,
-    width: u32,
-    height: u32,
-    force_key: bool,
-    mut out: std.bytes.Bytes,
-) -> PacketMeta needs { Native } fails { Error } {
-    e.ensure_open()?
-    e.encode_host_planes(planck.capture.FOURCC_P010, y_plane, y_stride, uv_plane, uv_stride, width, height, force_key, mut out)?
-}
-
-pub fn Encoder.encode_dmabuf_into(
-    mut e: Encoder,
-    dmabuf: planck.capture.DmaBuf,
-    force_key: bool,
-    mut out: std.bytes.Bytes,
-) -> PacketMeta needs { Native } fails { Error } {
-    e.ensure_open()?
-    let fds: Vec<i32> = [dmabuf.fds[0u64], dmabuf.fds[1u64], dmabuf.fds[2u64], dmabuf.fds[3u64]]
-    let offsets: Vec<u32> = [dmabuf.offsets[0u64], dmabuf.offsets[1u64], dmabuf.offsets[2u64], dmabuf.offsets[3u64]]
-    let pitches: Vec<u32> = [dmabuf.pitches[0u64], dmabuf.pitches[1u64], dmabuf.pitches[2u64], dmabuf.pitches[3u64]]
-    let meta: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64]
-    let err_buf = std.bytes.Bytes.zeroed(512u64)
-    let rc = Native.encode_dmabuf(
-        e.handle,
-        dmabuf.fourcc,
-        dmabuf.modifier,
-        dmabuf.width,
-        dmabuf.height,
-        dmabuf.planes,
-        fds.view_of(),
-        offsets.view_of(),
-        pitches.view_of(),
-        dmabuf.serial,
-        if force_key { 1u32 } else { 0u32 },
-        mut meta.items.slice_mut(0u64, 5u64),
-        mut err_buf.slice_mut(0u64, 512u64),
-    )
-    if rc != 0i32 {
-        fail error_from_shim(rc, err_buf.view_of())
-    }
-    e.finish_copy_coded(meta.view_of(), mut out)?
-}
+pub fn Encoder.is_open(e: Encoder) -> bool { e.handle != 0u64 }
 
 pub fn Encoder.set_bitrate(mut e: Encoder, kbps: u32) needs { Native } fails { Error } {
     e.ensure_open()?
@@ -541,96 +469,13 @@ pub fn Encoder.close(mut e: Encoder) needs { Native } {
     if e.handle != 0u64 {
         Native.close(e.handle)
         e.handle = 0u64
+        e.pending = false
     }
 }
 
-priv fn Encoder.ensure_open(e: Encoder) fails { Error } {
+fn Encoder.ensure_open(e: Encoder) fails { Error } {
     if e.handle == 0u64 {
         fail Error { kind: .Nvenc, detail: "nvenc: encoder is closed" }
-    }
-}
-
-priv fn Encoder.encode_host_planes(
-    mut e: Encoder,
-    drm_fourcc: u32,
-    plane0: [u8],
-    pitch0: u32,
-    plane1: [u8],
-    pitch1: u32,
-    w: u32,
-    h: u32,
-    force_key: bool,
-    mut out: std.bytes.Bytes,
-) -> PacketMeta needs { Native } fails { Error } {
-    let meta: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64]
-    let err_buf = std.bytes.Bytes.zeroed(512u64)
-    let rc = Native.encode_host(
-        e.handle,
-        drm_fourcc,
-        plane0,
-        pitch0,
-        plane1,
-        pitch1,
-        w,
-        h,
-        if force_key { 1u32 } else { 0u32 },
-        mut meta.items.slice_mut(0u64, 5u64),
-        mut err_buf.slice_mut(0u64, 512u64),
-    )
-    if rc != 0i32 {
-        fail error_from_shim(rc, err_buf.view_of())
-    }
-    e.finish_copy_coded(meta.view_of(), mut out)?
-}
-
-priv fn Encoder.finish_copy_coded(
-    mut e: Encoder,
-    meta: [u64],
-    mut out: std.bytes.Bytes,
-) -> PacketMeta needs { Native } fails { Error } {
-    let size = meta[0u64]
-    let keyframe = meta[1u64] != 0u64
-    let pts = meta[2u64].to_i64()
-    let num_slices_hint = meta[3u64]
-    let first_slice_ns = meta[4u64]
-    e.last_first_slice_ns = first_slice_ns
-
-    out.clear()
-    out.resize(size, 0u8)
-    let slice_cap: u64 = if e.cfg.slices > 1u32 { e.cfg.slices.to_u64() } else { 1u64 }
-    let offsets: Vec<u32> = Vec.with_capacity(slice_cap)
-    for _ in 0u64..slice_cap {
-        offsets.push(0u32)
-    }
-    let copied_slices: u32 = 0u32
-    let rc = Native.copy_coded(
-        e.handle,
-        mut out.slice_mut(0u64, size),
-        mut offsets.items.slice_mut(0u64, slice_cap),
-        mut copied_slices,
-    )
-    if rc != 0i32 {
-        fail Error { kind: .Nvenc, detail: "nvenc: failed to copy coded bitstream" }
-    }
-
-    let slice_ends: Vec<u64> = []
-    if e.cfg.slices > 1u32 && e.cfg.sub_frame && num_slices_hint > 0u64 {
-        let _ = append_slice_ends(
-            mut slice_ends,
-            out.view_of(),
-            copied_slices.to_u64(),
-            e.cfg.codec,
-            offsets.view_of(),
-            true,
-        )
-    }
-
-    PacketMeta {
-        bytes_written: size,
-        keyframe,
-        slice_ends,
-        pts,
-        first_slice_ns,
     }
 }
 
