@@ -127,6 +127,74 @@ Tested live on `arch-cachy` (`1080p60` HEVC NV12, 20 Mbps, `-headless -json`, PI
 
 Both directions authenticate via mTLS QUIC + PIN, negotiate `ResolvedProfile` JSON, establish AEAD UDP media + NTP clock sync, stream VA-API HEVC frames with 0 lost / 0 dropped, and shut down cleanly on `SIGINT` with exit code `0`.
 
+## Packaged Blood streams on the local network
+
+On December 30, 2026, the Linux and Windows packages from `69f59c35`
+discovered each other by name, paired by PIN and streamed synthetic HEVC
+over Wi-Fi. Each viewer ran headless for 10 seconds at a target of 60 fps
+and 20 Mbps. Both ends counted the same frames. Neither viewer reported a
+lost frame, dropped frame or sink error. The delay ends at decode, before
+display. The runs used different resolutions, so they check interoperability
+and don't rank the hosts.
+
+| Host to viewer | Size | Frames | Encode p50 | Decode p50 | Capture to decode p50 / p95 |
+|---|---|---:|---:|---:|---:|
+| Linux to Windows | 1920×1080 | 596 | 4.29 ms | 0.44 ms | 8.59 / 11.34 ms |
+| Windows to Linux | 1280×720 | 593 | 1.89 ms | 1.79 ms | 7.87 / 15.79 ms |
+
+### Repeat a direct LAN run
+
+Use one row of the fleet's permanent UDP test range per cross-machine
+session. The table lists host ports. Leave the firewall rules in place.
+Loopback tests can choose their own ports. These assignments don't change
+Planck's defaults.
+
+| Control | Media | Discovery |
+|---:|---:|---:|
+| 47565 | 47566 | 47567 |
+| 47568 | 47569 | 47570 |
+| 47571 | 47572 | 47573 |
+| 47574 | 47575 | 47576 |
+
+Run these Nushell commands with the matching package on each machine's
+PATH. On both ends, enter the same host LAN IPv4 address, unique discovery
+name and fresh six-digit PIN. Each process needs an empty configuration
+directory. The example uses the first row and 1080p.
+
+```nu
+let ip = (input 'Host LAN IPv4 address? ')
+let tag = (input 'Discovery name? ')
+let pin = (input --suppress-output 'Pairing PIN? ')
+let cfg = ($nu.home-path | path join dev agentic-scratchpads planck lan (random uuid))
+mkdir $cfg
+```
+
+Start the host first.
+
+```nu
+let flags = [
+  -synth -width 1920 -height 1080 -codec hevc -fps 60 -bitrate 20000
+  -name $tag -listen $"($ip):47565" -media-port 47566 -discovery-port 47567
+  -no-input -no-audio -clipboard off -mic-device off -no-tailscale
+  -no-telemetry -vdd off -file-transfer=false -pin $pin -config $cfg
+]
+^planck-host ...$flags
+```
+
+Once the host is ready, run the viewer. Check that `path_kind` is
+`lan-direct` and that the host's session count matches `frames_decoded`.
+Stop the host after the viewer exits.
+
+```nu
+let flags = [
+  -headless -no-tailscale -json -clipboard off -no-audio -disable-files
+  -discover $tag -discovery-port 47567 -discovery-addrs $"($ip):47567"
+  -path-mode lan -pin $pin -fps 60 -res 1920x1080 -codec hevc
+  -bitrate 20000 -duration 10s -config $cfg
+]
+^planck-client ...$flags
+```
+
 ## Linux to Windows over Tailscale
 
 ### Linux packet pacing and decoded pictures, 2026-12-29
