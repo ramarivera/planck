@@ -34,6 +34,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: the mouse and keyboard work as soon as a stream starts, not only once the host's capture and encoder are open, which took up to a second.
 - Blood port: a host opens its control port again when it stops working, raises an AMD GPU's clocks on Linux while it streams (where the user may), says which port another app is using, and logs who connects and leaves.
 - Blood port: a graphics driver that hangs no longer locks everyone out of a host. After five seconds the host says so in its log and takes the next client.
+- Blood port: a sound server that never answers no longer locks everyone out of a host either.
 - Blood port: a host says why it can't move the mouse or type, which client it turned away and why, and when its picture stops during a stream.
 - Blood port: the headless client's report has the same lines as the Go build's, and the round trip no longer starts out seconds too high.
 - Blood port: `planck-host` shares the clipboard both ways unless `host.json` or `-clipboard` says otherwise, as the Go build does. Its log names the encoders, the route, what a client and the host agreed on, and what holds the GPU's clocks up, and a client that is turned away reads why.

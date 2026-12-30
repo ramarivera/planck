@@ -1,0 +1,81 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// A sound server that keeps the first who listens while `hold` is 1, whatever its stream says.
+/// It finds a microphone at once.
+layer KeepingServer(hold: std.sync.Shared<std.sync.Atomic<u64>>, heard: std.sync.Shared<std.sync.Atomic<u64>>): SoundServer needs {
+    std.sys.Clock,
+} {
+    fn listen(_cfg: HostConfig, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) {
+        let first = heard.with { n => n.fetch_add(1u64, .AcqRel) } == 0u64
+        while first && (hold.with { h => h.load(.Acquire) }) == 1u64 || !(std.sync.Shared.with_mutex(sound) { mut x => x.stop }) {
+            std.sys.Clock.sleep(std.time.millis(2i64))
+        }
+        std.sync.Shared.with_mutex(sound) { mut x => x.notes.push("listened") }
+    }
+    fn find_mic(_setting: str, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) {
+        std.sync.Shared.with_mutex(sound) { mut x => x.mic = .Some(FoundMic { dev: planck.audio.VirtualMic {}, stats: MicStats {} }) }
+    }
+}
+
+/// One stream's sound, begun and stopped. Whether its threads came back, how long that took,
+/// and whether it was given a microphone.
+fn stream_sound(
+    desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>,
+    heard: std.sync.Shared<std.sync.Atomic<u64>>, listeners: u64,
+) -> (bool, u64, bool) needs { planck.transport_core.Native, std.sys.Clock } {
+    let own = std.sync.Channel.new<SoundSeat>(2u64)
+    let threads = SoundThreads.start(desk, sound, [.Listen(HostConfig {}), .FindMic("")], own)
+    let until = planck.transport_core.mono_ns() + 2_000_000_000u64
+    loop {
+        let ready = heard.with { n => n.load(.Acquire) } == listeners && std.sync.Shared.with_mutex(sound) { mut x => x.mic.is_some() }
+        if ready || planck.transport_core.mono_ns() >= until { break }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+    let began = planck.transport_core.mono_ns()
+    let back = threads.finish(stop_sound(sound))
+    let took = planck.transport_core.mono_ns() - began
+    threads.close()
+    own.close_drain { move left => left.close() }
+    (back, took, std.sync.Shared.with_mutex(sound) { mut x => x.mic.is_some() })
+}
+
+test "a sound server that never answers keeps its own stream's thread and no later one's" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native } {
+        let hold = std.sync.Shared.new_atomic(1u64)
+        defer std.sync.Shared.release_atomic(move hold)
+        let heard = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move heard)
+        let desk = std.sync.Shared.new_mutex(CrewDesk {})
+        defer std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
+        let first = std.sync.Shared.new_mutex(SoundExchange {})
+        defer std.sync.Shared.release_mutex(move first)
+        let second = std.sync.Shared.new_mutex(SoundExchange {})
+        defer std.sync.Shared.release_mutex(move second)
+        let seats = std.sync.Channel.unbounded<SoundSeat>()
+        let calls = std.sync.Channel.unbounded<bool>()
+        let (stuck, hung, next, left) = provide { KeepingServer(hold, heard) } { scope {
+            let crew = fork { run_sound_crew(seats, calls, desk) }
+            open_sound(desk, seats.sink(), calls.sink())
+            let stuck = stream_sound(desk, first, heard, 1u64)
+            let hung = std.sync.Shared.with_mutex(desk) { mut d => d.hung }
+            // The second stream listens beside it, and stops as soon as it is told to.
+            let next = stream_sound(desk, second, heard, 2u64)
+            hold.with { h => h.store(0u64, .Release) }
+            close_desk(desk)
+            seats.close()
+            calls.close()
+            crew.join_ok()
+            (stuck, hung, next, std.sync.Shared.with_mutex(desk) { mut d => d.hung })
+        } }
+        seats.close_drain { move s => s.close() }
+        calls.release()
+        assert !stuck.0 && stuck.1 >= STOP_WITHIN_NS && stuck.1 < STOP_WITHIN_NS + 1_000_000_000u64 && stuck.2
+        assert hung == 1u64
+        assert next.0 && next.1 < 1_000_000_000u64 && next.2
+        assert left == 0u64
+        // What the late one had to say went to its own stream alone.
+        assert std.sync.Shared.with_mutex(first) { mut x => x.notes.len() } == 1u64
+        assert std.sync.Shared.with_mutex(second) { mut x => x.notes.len() } == 1u64
+    }
+}
