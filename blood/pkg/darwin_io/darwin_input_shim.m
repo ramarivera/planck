@@ -6,6 +6,7 @@
 
 #ifdef __APPLE__
 
+#import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -88,6 +89,12 @@ int32_t planck_darwin_input_main_display_pixel_mode(
     if (scale_out) *scale_out = scale;
     if (refresh_hz_out) *refresh_hz_out = refresh;
     return PLANCK_DARWIN_OK;
+}
+
+double planck_darwin_display_headroom(void) {
+    @autoreleasepool {
+        return NSScreen.screens.firstObject.maximumPotentialExtendedDynamicRangeColorComponentValue;
+    }
 }
 
 int32_t planck_darwin_input_cursor_location(

@@ -7,7 +7,7 @@
 #include <xcb/xtest.h>
 
 static LinuxShell shell;
-static uint64_t host;
+static uint64_t host, second;
 static xcb_connection_t *other;
 
 void ui_gpu_resize(UiGpu *g, uint32_t w, uint32_t h, float scale) {
@@ -116,7 +116,56 @@ static void test_x11(void) {
     fake(XCB_BUTTON_RELEASE, 9, 0, 0);
     pump();
     assert(!next_edge(&x, &y));
+
+    // Another window of ours has them now: a click in this one is not for the host.
+    assert(planck_gui_keys_enable(second, 1) == 1);
+    fake(XCB_BUTTON_PRESS, 8, 0, 0);
+    fake(XCB_BUTTON_RELEASE, 8, 0, 0);
+    pump();
+    assert(!next_edge(&x, &y));
     assert(planck_gui_keys_enable(host, 1) == 1);
+}
+
+static void pointer_at(int16_t x, int16_t y) {
+    xcb_query_pointer_reply_t *at = xcb_query_pointer_reply(other, xcb_query_pointer(other, shell.xwin), NULL);
+    assert(at && at->win_x == x && at->win_y == y);
+    free(at);
+}
+
+// A held pointer stays on its spot while its motion goes on, and moves only when it is put elsewhere.
+static void test_x11_hold(void) {
+    double dx = 0, dy = 0;
+    fake(XCB_MOTION_NOTIFY, 0, 20, 30);
+    pump();
+    assert(planck_gui_pointer(host, 1, &dx, &dy) == 0);
+    shell.focused = true;
+    assert(planck_gui_pointer(host, 1, &dx, &dy) == 1 && dx == 0 && dy == 0);
+    for (int i = 0; i < 100; i++) fake(XCB_MOTION_NOTIFY, 1, -25, 3);
+    pump();
+    pointer_at(20, 30);
+    assert(planck_gui_pointer(host, 1, &dx, &dy) == 1 && dx == -2500 && dy == 300);
+    // Ending a confinement that isn't there leaves the hold alone.
+    assert(planck_gui_confine(host, 0, 0, 0, 0, 0, 0, 0) == 0);
+    assert(planck_gui_pointer_place(host, 64, 64, 40, 64) == 1);
+    pump();
+    pointer_at(40, 63);
+    fake(XCB_MOTION_NOTIFY, 1, 7, -7);
+    pump();
+    pointer_at(40, 63);
+    assert(planck_gui_pointer(host, 1, &dx, &dy) == 1 && dx == 7 && dy == -7);
+    // Let go, the cursor starts from there. Confined, it keeps to the picture.
+    assert(planck_gui_pointer(host, 0, &dx, &dy) == 0);
+    fake(XCB_MOTION_NOTIFY, 1, -2, -3);
+    pointer_at(38, 60);
+    assert(planck_gui_pointer_place(host, 64, 64, 65, 1) == 0);
+    assert(planck_gui_confine(host, 1, 64, 64, 8, 8, 32, 32) == 1);
+    assert(planck_gui_pointer(host, 0, &dx, &dy) == 0);
+    fake(XCB_MOTION_NOTIFY, 1, -100, -100);
+    pointer_at(8, 8);
+    assert(planck_gui_pointer(host, 1, &dx, &dy) == 1 && planck_gui_pointer(host, 0, &dx, &dy) == 0);
+    fake(XCB_MOTION_NOTIFY, 0, 20, 30);
+    pointer_at(20, 30);
+    shell.focused = false;
 }
 
 static void test_wayland(void) {
@@ -127,6 +176,11 @@ static void test_wayland(void) {
     shell.wl_surf = surface;
     ptr_motion(&shell, NULL, 0, wl_fixed_from_double(12.5), wl_fixed_from_int(9));
     no_event();
+    assert(planck_gui_keys_enable(second, 1) == 1);
+    ptr_button(&shell, NULL, 0, 0, 0x113, WL_POINTER_BUTTON_STATE_PRESSED);
+    ptr_button(&shell, NULL, 0, 0, 0x113, WL_POINTER_BUTTON_STATE_RELEASED);
+    assert(!next_edge(&x, &y));
+    assert(planck_gui_keys_enable(host, 1) == 1);
     for (uint32_t code = 0x110; code <= 0x114; code++) {
         uint32_t button = code - 0x110 + 1;
         ptr_button(&shell, NULL, 0, 0, code, WL_POINTER_BUTTON_STATE_PRESSED);
@@ -165,6 +219,11 @@ int main(void) {
     shell.scale = shell.ui_scale = 1.0f;
     host = ui_host_table_alloc(&g_shells, &shell);
     assert(host);
+    static LinuxShell launcher;
+    assert(!pthread_mutex_init(&launcher.mu, NULL));
+    launcher.wake_fds[0] = launcher.wake_fds[1] = -1;
+    second = ui_host_table_alloc(&g_shells, &launcher);
+    assert(second);
     shell.kind = UI_SURFACE_XCB;
     shell.xcb = xcb_connect(display, NULL);
     other = xcb_connect(display, NULL);
@@ -179,7 +238,9 @@ int main(void) {
     sync_x(shell.xcb);
     assert(planck_gui_keys_enable(host, 1) == 1);
     test_x11();
-    puts("Xvfb buttons passed: all five, wheel, release outside, held state, off");
+    test_x11_hold();
+    puts("Xvfb pointer passed: held still, motion, moved, let go, confined");
+    puts("Xvfb buttons passed: all five, wheel, release outside, held state, off, another window");
     xcb_connection_t *ours = shell.xcb;
     test_wayland();
     puts("Wayland buttons passed: all five, others ignored, pointer taken away");
