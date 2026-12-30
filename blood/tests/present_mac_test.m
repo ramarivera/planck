@@ -1,8 +1,9 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 // Standalone: clang -fobjc-arc -Wall -Wextra -Werror present_mac_test.m
 //   -framework AppKit -framework Metal -framework QuartzCore -framework IOSurface -framework CoreGraphics
-// The window is never ordered in. The GPU draws into drawables this test holds,
-// so it can read them and decide when they reach the screen.
+// The default tests keep the window hidden and supply their own drawables.
+// Set PLANCK_LIVE_METAL_TEST=1 on a Mac with a display to also show a small
+// window and check actual presentation from the stream thread.
 #import "../pkg/darwin_io/darwin_metal_shim.m"
 #include <stdio.h>
 #include <stdlib.h>
@@ -264,8 +265,54 @@ static void test_two_threads(void) {
     }
 }
 
+static void test_live_window(void) {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [NSApp finishLaunching];
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(32, 32, 160, 90)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    win.ignoresMouseEvents = YES;
+    [win orderFrontRegardless];
+    uint64_t handle = (uint64_t)(uintptr_t)(__bridge void *)win;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    // Keep the worker alive without a run loop, just like a streaming session.
+    // Returning to a dispatch queue between frames can commit the transaction.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            int32_t code = 0;
+            ctx = planck_darwin_present_open(handle, 1, 0, 0, &code, why, sizeof(why));
+            CHECK(ctx);
+            IOSurfaceRef frame = nv12(160, 90, 85, 145, 110);
+            int presented = 0;
+            for (int i = 1; i <= 80 && presented < 3; i++) {
+                int32_t rc = show(frame, i);
+                CHECK(rc == PLANCK_DARWIN_OK || rc == PLANCK_DARWIN_ERR_BUSY);
+                PAUSE;
+                planck_darwin_present_event_t out[8];
+                size_t n = events(out);
+                for (size_t j = 0; j < n; j++) {
+                    if (out[j].presented_ns > out[j].submitted_ns) presented++;
+                }
+            }
+            CFRelease(frame);
+            planck_darwin_present_close(ctx);
+            CHECK(presented >= 3);
+            dispatch_semaphore_signal(done);
+        }
+    });
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+    while (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW)) {
+        CHECK(deadline.timeIntervalSinceNow > 0);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, false);
+    }
+    [win orderOut:nil];
+    puts("live Metal presentation ok");
+}
+
 int main(void) {
     @autoreleasepool {
+        const char *live = getenv("PLANCK_LIVE_METAL_TEST");
+        if (live && !strcmp(live, "1")) test_live_window();
         // Only the test of a display that holds them all is about how long this takes.
         drawable_wait_ns = 1000000000;
         TestWindow *win = [[TestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 180)

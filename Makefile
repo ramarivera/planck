@@ -1,27 +1,56 @@
-.PHONY: build test install install-no-launch
+.PHONY: build test install install-no-launch build-go test-go install-go install-go-no-launch
 
 ifeq ($(OS),Windows_NT)
-INSTALL = powershell -ExecutionPolicy Bypass -File scripts/install-windows.ps1
-INSTALL_NO_LAUNCH = $(INSTALL)
+PS = powershell -NoProfile -ExecutionPolicy Bypass -File
+BUILD = $(PS) scripts/bundle-blood-windows.ps1
+TEST = $(PS) scripts/test-blood-windows.ps1
+INSTALL = $(PS) scripts/install-blood-windows.ps1
+GO_INSTALL = $(PS) scripts/install-windows.ps1
 else ifeq ($(shell uname -s),Darwin)
-INSTALL = ./scripts/install-macos.sh
-INSTALL_NO_LAUNCH = ./scripts/install-macos.sh --no-launch
+BUILD = ./scripts/bundle-blood-macos.sh
+TEST = ./scripts/test-blood-unix.sh
+INSTALL = ./scripts/install-blood-macos.sh
+GO_INSTALL = ./scripts/install-macos.sh
+NO_LAUNCH = --no-launch
 else ifeq ($(shell uname -s),Linux)
-INSTALL = ./scripts/install-linux.sh
-INSTALL_NO_LAUNCH = $(INSTALL)
+BUILD = ./scripts/bundle-blood-linux.sh --native
+TEST = ./scripts/test-blood-unix.sh
+INSTALL = ./scripts/install-blood-linux.sh
+GO_INSTALL = ./scripts/install-linux.sh
+ifdef PREFIX
+INSTALL_PREFIX = --prefix "$(PREFIX)"
+endif
 else
-INSTALL = @echo "install is supported on macOS, Windows and Linux only"; exit 1
-INSTALL_NO_LAUNCH = $(INSTALL)
+UNSUPPORTED = $(error Planck requires macOS, Windows or Linux)
+BUILD = $(UNSUPPORTED)
+TEST = $(UNSUPPORTED)
+INSTALL = $(UNSUPPORTED)
+GO_INSTALL = $(UNSUPPORTED)
 endif
 
 build:
-	CGO_ENABLED=0 go build ./cmd/planck-client ./cmd/planck-host
+	$(BUILD)
 
 test:
-	go test ./...
+	$(TEST)
 
 install:
-	$(INSTALL)
+	$(INSTALL) $(INSTALL_PREFIX)
 
 install-no-launch:
-	$(INSTALL_NO_LAUNCH)
+	$(INSTALL) $(INSTALL_PREFIX) $(NO_LAUNCH)
+
+# Keep the Go reference available for comparison and interoperability tests.
+GO_DIST_DIR ?= dist/go
+build-go: export CGO_ENABLED = 0
+build-go:
+	go build -o "$(GO_DIST_DIR)/" ./cmd/planck-client ./cmd/planck-host
+
+test-go:
+	go test ./...
+
+install-go:
+	$(GO_INSTALL) $(INSTALL_PREFIX)
+
+install-go-no-launch:
+	$(GO_INSTALL) $(INSTALL_PREFIX) $(NO_LAUNCH)
