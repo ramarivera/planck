@@ -11,6 +11,8 @@ struct VideoJob {
     remote: std.sys.SocketAddr,
     pacer: planck.transport_core.Pacer,
     info: VideoSendCompletion,
+    /// The first datagram to send. The ones before it went out with earlier slices.
+    from: VideoCursor = VideoCursor {},
     accepted: u64 = 0u64,
     error: Option<Error> = .None,
 }
@@ -74,7 +76,7 @@ priv fn VideoWorker.run(worker: VideoWorker) needs { planck.transport_core.Nativ
     let wire = std.bytes.Bytes.new()
     loop {
         let .Ok(job) = (try worker.jobs.recv()) else { return }
-        let sent = try job.packets.flush(worker.sealer, mut wire, worker.socket, job.remote, mut job.pacer, mut job.accepted)
+        let sent = try job.packets.flush(worker.sealer, mut wire, worker.socket, job.remote, mut job.pacer, mut job.accepted, job.from)
         match move sent {
             .Ok(()) => job.info.send_end_ns = planck.transport_core.mono_ns()
             .Err(e) => job.error = .Some(move e)
@@ -107,11 +109,11 @@ pub fn Session.video_worker(mut s: Session) -> Option<VideoWorker> needs {
 }
 
 fn Session.dispatch_video(
-    mut s: Session, remote: std.sys.SocketAddr, info: VideoSendCompletion,
+    mut s: Session, remote: std.sys.SocketAddr, info: VideoSendCompletion, from: VideoCursor = VideoCursor {},
 ) fails { Error } {
     let .Some(tx) = s.video_tx else { fail Error.Io { detail: "video sender unavailable" } }
     let packets = std.mem.replace(mut s.video_packets, VideoPackets.empty())
-    let job = VideoJob { packets: move packets, remote, pacer: s.video_pacer.packets, info }
+    let job = VideoJob { packets: move packets, remote, pacer: s.video_pacer.packets, info, from }
     if tx.jobs.send(move job) is .Err(_) {
         s.video_failed = true
         fail Error.Io { detail: "video sender stopped" }
@@ -162,5 +164,72 @@ priv fn Session.accept_video_job(mut s: Session, move job: VideoJob) fails { Err
         s.video_failed = true
         fail move err
     }
+    if info.again {
+        s.unconfirmed.sent_ns = info.send_end_ns
+        return
+    }
+    let whole = !info.sliced || info.slice_index + 1u64 == info.slice_count.to_u64()
+    s.unconfirmed = Unconfirmed { frame_id: if whole { info.frame_id } else { 0u32 }, sent_ns: info.send_end_ns }
     let _ = s.apply_video_send_completion(info)
+}
+
+/// How often a picture goes out again. A viewer that has gone silent gets no more than that, in a
+/// little over a second.
+const RESENDS: u64 = 5u64
+/// What a viewer gets to put a picture together and answer, beside the round trip.
+const RESEND_GRACE_NS: u64 = 30_000_000u64
+
+/// The newest picture while it is out whole and its receiver hasn't said so. Its datagrams are then
+/// the ones in `video_packets`. There is none from the moment a newer one begins. Frame IDs start at 1.
+@derive(Copy, Eq, Show)
+struct Unconfirmed {
+    frame_id: u32 = 0u32,
+    sent_ns: u64 = 0u64,
+    tries: u64 = 0u64,
+}
+
+fn Unconfirmed.due(u: Unconfirmed, rtt_ns: i64, now_ns: u64) -> bool {
+    if u.frame_id == 0u32 || u.tries >= RESENDS { return false }
+    let wait = (std.num.max(rtt_ns, 0i64).to_u64() + RESEND_GRACE_NS) << u.tries
+    now_ns >= u.sent_ns + wait
+}
+
+/// Its receiver has this picture. Word of an older one, late or out of order, changes nothing.
+fn Session.confirm_picture(mut s: Session, frame_id: u32) {
+    if s.unconfirmed.frame_id == frame_id { s.unconfirmed = Unconfirmed {} }
+}
+
+/// Every picture, or slice of one, passes here before its datagrams are made.
+fn Session.configure_frame_pacer(mut s: Session, info: planck.wire.VideoInfo, bytes: u64, sliced: bool) -> bool {
+    s.unconfirmed = Unconfirmed {}
+    let kbps = s.ratectl.target_kbps()
+    let target = if kbps > 0i64 { kbps.to_u64() } else { 0u64 }
+    configure_video_pacer(mut s.video_pacer, info, bytes, sliced, s.config.fps.to_u64(), target, s.max_datagram)
+}
+
+/// Sends the last picture once more when its receiver hasn't said that it came whole. A viewer
+/// notices a lost picture by the next one, and on a still desktop there is none. While pictures
+/// follow each other this finds nothing to do. Call it often. True when one went out.
+pub fn Session.resend_unconfirmed(mut s: Session, now_ns: u64) -> bool fails { Error } {
+    if s.closed || s.video_tx.is_none() { return false }
+    // First of all, as a send that finishes here changes which picture is the last one.
+    if !s.video_idle()? || !s.unconfirmed.due(s.clock.rtt_ns(), now_ns) { return false }
+    let .Some(remote) = s.remote_media else { return false }
+    let idx = s.unconfirmed.frame_id.to_u64() % SENT_FRAME_RING
+    if s.unconfirmed.tries == 0u64 {
+        // The receiver will report it whole after all. Without a word of the loss here, pictures
+        // would get ever fewer spare packets, and need this ever more often.
+        let packets = std.num.max(s.sent_frames[idx].packets, 1u64)
+        s.fec_policy.observe(packets - 1u64, packets)
+    }
+    // Nobody can tell which try an answer is about, so it says nothing about the time it took.
+    s.sent_frames[idx].valid = false
+    s.unconfirmed.tries += 1u64
+    let bytes = s.video_packets.end().offset
+    s.dispatch_video(remote, VideoSendCompletion {
+        frame_id: s.unconfirmed.frame_id, slice_index: 0u64, slice_count: 1u8, sliced: false, encode_end_ns: now_ns,
+        send_end_ns: 0u64, packets: 0u64, wire_bytes: bytes, frame_bytes: 0u64, again: true,
+    })?
+    s.bytes_sent += bytes
+    true
 }

@@ -1,0 +1,175 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// The host's threads for what may keep a caller waiting: the sound server, and the disk that
+/// received files go to. Like the picture threads they belong to the host and not to one
+/// stream, so whoever never answers keeps a thread and nobody else.
+namespace planck.session
+
+/// What a stream asks of a sound server. Tests stand in for one that never answers.
+shareable service SoundServer {
+    /// Sends the desktop's sound until the stream stops.
+    fn listen(cfg: HostConfig, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>);
+    fn find_mic(setting: str, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>);
+}
+
+layer SoundServer.System: SoundServer needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native, planck.win.Native,
+    planck.transport_core.Native,
+} {
+    fn listen(cfg: HostConfig, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) { run_sound(cfg, sound) }
+    fn find_mic(setting: str, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) { run_mic_search(setting, sound) }
+}
+
+/// What one of the threads does for a stream. It holds all that it uses, so one that comes
+/// back late finds nothing of a later stream.
+linear enum HelperWork {
+    Listen { cfg: HostConfig, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>> },
+    FindMic { setting: str, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>> },
+    StoreFiles(FileSeat),
+}
+
+/// Whom a thread waits for.
+@derive(Copy, Eq, Show)
+enum HelpFrom { SoundServer, Disk }
+
+fn HelperWork.from(w: HelperWork) -> HelpFrom { if w is .StoreFiles(_) { .Disk } else { .SoundServer } }
+
+fn HelperWork.close(move w: HelperWork) needs { FileStorageNative } {
+    match move w {
+        .Listen { cfg: _, sound } => std.sync.Shared.release_mutex(move sound)
+        .FindMic { setting: _, sound } => std.sync.Shared.release_mutex(move sound)
+        .StoreFiles(seat) => seat.close()
+    }
+}
+
+linear struct HelperSeat {
+    work: HelperWork,
+    done: std.sync.Sink<HelpFrom>,
+}
+
+fn HelperSeat.close(move s: HelperSeat) needs { FileStorageNative } {
+    let HelperSeat { work, done } = move s
+    work.close()
+    done.release()
+}
+
+/// The stream's end of its helping threads.
+linear struct HelperThreads {
+    priv done: std.sync.Channel<HelpFrom>,
+    /// Whom the threads at work for the stream wait for.
+    priv busy: Vec<HelpFrom> = [],
+    /// Whether they are the host's, which can go on without them.
+    priv hosted: bool = true,
+    priv desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>,
+}
+
+fn HelperThreads.new(desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) -> HelperThreads {
+    HelperThreads { done: std.sync.Channel.unbounded<HelpFrom>(), desk: std.sync.Shared.share(desk) }
+}
+
+/// Hands out one piece of work. What finds no thread of the host's goes to `own`, for
+/// threads that the caller brings.
+fn HelperThreads.add(mut t: HelperThreads, move work: HelperWork, own: std.sync.Channel<HelperSeat>) needs { FileStorageNative } {
+    t.busy.push(work.from())
+    let seat = HelperSeat { work: move work, done: t.done.sink() }
+    let left = std.sync.Shared.with_mutex(t.desk) { mut d => d.helper_seat(move seat) }
+    if move left is .Some(mine) {
+        t.hosted = false
+        match own.send(move mine) {
+            .Ok(()) => {}
+            .Err(e) => match move e { .Closed { item } => item.close(), .Full { item } => item.close() }
+        }
+    }
+}
+
+fn HelperThreads.came_back(mut t: HelperThreads, from: HelpFrom) {
+    for i in 0u64..t.busy.len() {
+        if t.busy[i] == from { let _ = try t.busy.remove(i); return }
+    }
+}
+
+/// Waits for the threads of a stream that stopped at `stopped_ns`. Whom some still wait for:
+/// those are the host's problem from then on, and others take their place.
+fn HelperThreads.finish(mut t: HelperThreads, stopped_ns: u64) -> Vec<HelpFrom> needs { planck.transport_core.Native } {
+    let until = stopped_ns + STOP_WITHIN_NS
+    while !t.busy.is_empty() {
+        if !t.hosted {
+            let .Ok(from) = (try t.done.recv()) else { break }
+            t.came_back(from)
+            continue
+        }
+        let now = planck.transport_core.mono_ns()
+        let .Ok(from) = t.done.recv_timeout(if until > now { until - now } else { 0u64 }) else { break }
+        t.came_back(from)
+    }
+    let missing = t.busy.len()
+    if missing == 0u64 { return [] }
+    std.sync.Shared.with_mutex(t.desk) { mut d => d.hung += missing }
+    // From here on none can say that it is done, so both ends agree on which are kept.
+    t.done.close()
+    loop {
+        let .Ok(from) = t.done.try_recv() else { break }
+        t.came_back(from)
+    }
+    let kept = t.busy.len()
+    std.sync.Shared.with_mutex(t.desk) { mut d =>
+        d.hung -= missing - kept
+        if d.helper_calls is .Some(calls) { for _ in 0u64..kept { let _ = calls.send(true) } }
+    }
+    t.busy.clone()
+}
+
+/// For the host's log, once for each that kept a thread.
+fn say_late(late: Vec<HelpFrom>) needs { SessionObserver } {
+    let within = STOP_WITHIN_NS / 1_000_000_000u64
+    if late.contains(.SoundServer) { SessionObserver.on_problem("the sound server took over $within s to stop; going on without it") }
+    if late.contains(.Disk) { SessionObserver.on_problem("the folder for received files took over $within s to answer; going on without it") }
+}
+
+fn HelperThreads.close(move t: HelperThreads) {
+    let HelperThreads { done, desk, .. } = move t
+    done.release()
+    std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
+}
+
+/// Gives the work to one of the host's threads, or gives it back if they don't run.
+fn CrewDesk.helper_seat(mut d: CrewDesk, move seat: HelperSeat) -> Option<HelperSeat> {
+    match d.helpers {
+        .None => .Some(move seat)
+        .Some(sink) => match move (sink.send(move seat)) {
+            .Ok(()) => .None
+            .Err(e) => match move e { .Closed { item } => .Some(move item), .Full { item } => .Some(move item) }
+        }
+    }
+}
+
+/// Threads that every stream has work for: its sound, the microphone and received files.
+const HELPERS_EACH: u64 = 3u64
+
+/// One thread, and one more for each call: for the rest of a stream's work at the start, and
+/// for each that is kept.
+fn run_helper_crew(
+    seats: std.sync.Channel<HelperSeat>, calls: std.sync.Channel<bool>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>,
+) needs { std.tasks.Tasks, SoundServer, FileStorageNative, FileDisk } {
+    scope {
+        let thread = fork { take_helpers(seats, desk) }
+        if (try calls.recv()) is .Ok(_) { run_helper_crew(seats, calls, desk) }
+        thread.join_ok()
+    }
+}
+
+/// Works for one stream after another, until there are none or one went on without it.
+fn take_helpers(seats: std.sync.Channel<HelperSeat>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) needs { SoundServer, FileStorageNative, FileDisk } {
+    loop {
+        let .Ok(seat) = (try seats.recv()) else { return }
+        match seat.work {
+            .Listen { cfg, sound } => SoundServer.listen(cfg, sound)
+            .FindMic { setting, sound } => SoundServer.find_mic(setting, sound)
+            .StoreFiles(files) => store_files(files)
+        }
+        let kept = seat.done.send(seat.work.from()).is_err()
+        seat.close()
+        // Another thread serves by now.
+        if kept { std.sync.Shared.with_mutex(desk) { mut d => d.hung -= 1u64 }; return }
+    }
+}

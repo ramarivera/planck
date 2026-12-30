@@ -28,6 +28,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: on Windows a stream keeps playing while its window or the main window is dragged to another size, and both windows keep drawing. Until now the picture froze until the mouse button was up. On Linux with X11, sound and input no longer wait for the window either.
 - Blood port: on macOS and Linux with Wayland a stream keeps playing while its window is moved, resized or held, too. On a Mac, entering and leaving full screen no longer stops the picture for up to 0.6 seconds.
 - Blood port: the app takes 10-bit HEVC and AV1 streams on Windows.
+- Blood port: 10-bit streams have the right colours on KDE with Wayland. They were far too strong, because KDE took them for HDR.
 - Blood port: on Windows, coloured edges in a stream look the same on every GPU. Some drivers moved the colour by up to a row of pixels.
 - Blood port: hosts with an NVIDIA GPU stream the desktop's colours as they are. Saturated ones used to come out slightly off, as with the Go build.
 - Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
@@ -38,6 +39,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a host opens its control port again when it stops working, raises an AMD GPU's clocks on Linux while it streams (where the user may), says which port another app is using, and logs who connects and leaves.
 - Blood port: a graphics driver that hangs no longer locks everyone out of a host. After five seconds the host says so in its log and takes the next client.
 - Blood port: a sound server that never answers no longer locks everyone out of a host either.
+- Blood port: the mouse and keyboard no longer stall while a host writes a received file to its disk, however slow that is.
 - Blood port: a host says why it can't move the mouse or type, which client it turned away and why, and when its picture stops during a stream.
 - Blood port: the headless client's report has the same lines as the Go build's, and the round trip no longer starts out seconds too high.
 - Blood port: `planck-host` shares the clipboard both ways unless `host.json` or `-clipboard` says otherwise, as the Go build does. Its log names the encoders, the route, what a client and the host agreed on, and what holds the GPU's clocks up, and a client that is turned away reads why.
@@ -57,6 +59,9 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a lost picture no longer costs the viewer's host a keyframe where it can do without, and the figures of lost and dropped pictures start again when the stream or its route changes.
 - Blood port: Auto-tune shows the percentage and marks where a run stopped. Statistics shows the capture display and encoder while hosting and the display phase and refresh rate while streaming.
 - Blood port: the app and `planck-client` say in their log which route a stream takes, when it stalls, moves or ends, and when the decoder or the sound fails. Sound that failed is tried again after 250 ms.
+- Blood port: a Windows host starts its encoder again when an Intel GPU hangs over a picture for two seconds, instead of sending an empty one.
+- Blood port: a host sends its last picture again, up to five more times if the viewer hasn't confirmed it. Before, one lost just as the desktop came to rest stayed missing until something moved.
+- Blood port: a viewer whose first keyframe is lost asks for another even if nothing else comes. Before, it could stay black until something moved.
 
 ## [0.2.1]
 

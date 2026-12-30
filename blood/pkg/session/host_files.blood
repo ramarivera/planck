@@ -7,20 +7,17 @@ fn HostConfig.permits_files(cfg: HostConfig, mode: CalibrationMode, trusted: boo
 }
 
 struct FileBody {
-    chunk: std.bytes.Bytes = std.bytes.Bytes.new(),
     written: u64 = 0,
     digest: std.crypto.Sha256 = std.crypto.Sha256.new(),
     trailer: [u8; 32] = [0u8; 32],
     trailer_len: u64 = 0,
-    reported_ns: u64 = 0,
 }
 
 // The final read may contain data and only part of the digest. Require
 // exactly 32 digest bytes and FIN before allowing publication.
 fn FileBody.consume(
-    mut body: FileBody, file: StagedFile, size: u64, fin: bool,
+    mut body: FileBody, file: StagedFile, bytes: [u8], size: u64, fin: bool,
 ) -> bool needs { FileStorageNative } {
-    let bytes = body.chunk.view_of()
     let n = std.num.min(bytes.len(), size - body.written)
     if bytes.len() - n > 32 - body.trailer_len { return false }
     if n > 0 {
@@ -36,51 +33,63 @@ fn FileBody.consume(
         && std.crypto.ct_eq_fixed(body.digest.finish(), body.trailer))
 }
 
+/// Passes what arrived of a file to the thread that stores it, and the client what became of
+/// it. Never waits for the disk.
 fn HostSessionEvents.receive_file(
-    mut ev: HostSessionEvents, mut sess: planck.transport.Session, mut file: StagedFile, now: u64,
-) needs { FileStorageNative, planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
+    mut ev: HostSessionEvents, mut sess: planck.transport.Session, mut store: FileStore, now: u64,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
     // Includes cancellation followed by another offer in the same control drain.
     if ev.file_wait_ns.is_none() || ev.files.active_offer.is_none() {
         sess.discard_files()
-        if ev.file_body.is_some() {
-            let _ = file.finish(false)
-            ev.file_body = .None
-        }
+        store.drop_file()
+        store.reported_ns = now
         return
     }
     let .Some(header) = ev.files.expected_file() else { return }
     let .Some(last) = ev.file_wait_ns else { return }
-    let body = std.mem.replace(mut ev.file_body, .None) ?? FileBody { reported_ns: last }
-    let commit = false
-    if now - last < FILE_TIMEOUT_NS {
-        match sess.read_file_chunk(header, mut body.chunk) {
-            .Waiting => {
-                ev.file_body = .Some(move body)
-                return
-            }
-            .Failed => {}
-            .Chunk { fin } => {
-                let started = body.written > 0 || body.trailer_len > 0 || file.begin(ev.files, header)
-                if started && body.consume(file, header.declared_size, fin) {
-                    if !fin {
-                        ev.file_wait_ns = .Some(now)
-                        if now - body.reported_ns >= 100_000_000 {
-                            body.reported_ns = now
-                            ev.pending_controls.push(.FileProgress(planck.wire.FileProgress {
-                                transfer_id: header.transfer_id, files_completed: ev.files.next_index,
-                                bytes_received: ev.files.bytes_received + body.written,
-                            }))
-                        }
-                        ev.file_body = .Some(move body)
-                        return
-                    }
-                    commit = true
-                }
-            }
+    // One that belongs to a transfer before this one.
+    if store.at is .Some(at) && at != header { store.drop_file() }
+    match store.hear(now) {
+        .Writing => {}
+        .Saved => { ev.end_file(mut sess, mut store, header, true); return }
+        .Failed => { ev.end_file(mut sess, mut store, header, false); return }
+    }
+    // The client gives up after a while without news, also when only the disk is slow.
+    if (store.at.is_some() || store.is_full()) && now - store.reported_ns >= (if store.whole || store.at.is_none() { 1_000_000_000u64 } else { 100_000_000u64 }) {
+        store.reported_ns = now
+        ev.pending_controls.push(.FileProgress(planck.wire.FileProgress {
+            transfer_id: header.transfer_id, files_completed: ev.files.next_index,
+            bytes_received: ev.files.bytes_received + store.written,
+        }))
+    }
+    if store.queued > 0u64 && now - store.heard_ns >= FILE_DISK_TIMEOUT_NS {
+        ev.end_file(mut sess, mut store, header, false)
+        return
+    }
+    if store.whole || store.is_full() {
+        ev.file_wait_ns = .Some(now)
+        return
+    }
+    if now - last >= FILE_TIMEOUT_NS {
+        ev.end_file(mut sess, mut store, header, false)
+        return
+    }
+    let piece = std.bytes.Bytes.new()
+    match sess.read_file_chunk(header, mut piece) {
+        .Waiting => {}
+        .Failed => ev.end_file(mut sess, mut store, header, false)
+        .Chunk { fin } => {
+            store.hand_over(ev.files, header, piece, fin, now)
+            ev.file_wait_ns = .Some(now)
         }
     }
+}
+
+priv fn HostSessionEvents.end_file(
+    mut ev: HostSessionEvents, mut sess: planck.transport.Session, mut store: FileStore, header: planck.wire.FileHeader, saved: bool,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock } {
     sess.discard_files()
-    let saved = file.finish(commit)
+    if saved { store.want(.None) } else { store.drop_file() }
     ev.file_wait_ns = .None
     ev.pending_controls.push(.FileProgress(ev.files.complete_file(header, saved)))
 }
