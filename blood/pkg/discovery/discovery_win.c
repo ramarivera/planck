@@ -3,7 +3,7 @@
  *
  * Windows WinSock2 + IP Helper socket option & interface-broadcast helpers for planck.discovery:
  * - SO_BROADCAST for UDP LAN discovery probes/announcements
- * - SO_REUSEADDR for shared discovery port binding
+ * - binding a shared discovery port with SO_REUSEADDR
  * - GetAdaptersAddresses enumeration of up, non-loopback IPv4 interfaces with prefix < 31
  */
 #ifdef _WIN32
@@ -55,14 +55,47 @@ int32_t planck_disc_enable_broadcast(uint64_t fd) {
     return 0;
 }
 
+/* planck_disc_bind_shared does both steps here. */
 int32_t planck_disc_enable_reuse(uint64_t fd) {
+    (void)fd;
+    errno = EINVAL;
+    return -1;
+}
+
+/*
+ * Binds a port that other sockets may share, as Go's shareAddr does. Blood's
+ * own bind sets SO_EXCLUSIVEADDRUSE, which excludes SO_REUSEADDR. A program
+ * that holds the port without sharing it still keeps it.
+ */
+int32_t planck_disc_bind_shared(uint64_t fd, const uint8_t *ip, size_t ip_len, uint32_t port, uint32_t scope) {
     SOCKET s = (SOCKET)(uintptr_t)fd;
-    if (s == INVALID_SOCKET) {
-        errno = EBADF;
+    struct sockaddr_storage at;
+    int at_len;
+    memset(&at, 0, sizeof(at));
+    if (s == INVALID_SOCKET || ip == NULL || port > 65535u) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (ip_len == 4) {
+        struct sockaddr_in *in = (struct sockaddr_in *)&at;
+        in->sin_family = AF_INET;
+        in->sin_port = htons((u_short)port);
+        memcpy(&in->sin_addr, ip, 4);
+        at_len = (int)sizeof(*in);
+    } else if (ip_len == 16) {
+        struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&at;
+        in6->sin6_family = AF_INET6;
+        in6->sin6_port = htons((u_short)port);
+        in6->sin6_scope_id = scope;
+        memcpy(&in6->sin6_addr, ip, 16);
+        at_len = (int)sizeof(*in6);
+    } else {
+        errno = EINVAL;
         return -1;
     }
     BOOL one = TRUE;
-    if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, (int)sizeof(one)) != 0) {
+    if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, (int)sizeof(one)) != 0 ||
+        bind(s, (const struct sockaddr *)&at, at_len) != 0) {
         errno = wsa_to_errno(WSAGetLastError());
         return -1;
     }
