@@ -256,7 +256,6 @@ static int descend(Dir *d, const char *part) {
 }
 
 static int publish_unique(Dir d, Output file, const char *tmp, const char *path) {
-    if (!seal(file)) return 0;
     const char *ext = strrchr(path, '.');
     if (!ext || ext == path) ext = path + strlen(path);
     for (int i = 0; i < 10000; ++i) {
@@ -365,6 +364,7 @@ typedef struct {
     Dir dir;
     Output file;
     char tmp[64], leaf[256];
+    int named; /* It has its final name, and from then on it is the user's. */
 #ifdef _WIN32
     HANDLE user;
 #endif
@@ -418,13 +418,34 @@ int32_t planck_file_append(void *ptr, const uint8_t *data, size_t n) {
     return append_output(out->file, data, n);
 }
 
+/* Before the name: the client is told that the file is saved, and a power cut must not leave an
+   empty one under it. Slow, so never on a thread that anything waits for. */
+int32_t planck_file_flush(void *ptr) {
+    Staging *out = ptr;
+    return seal(out->file);
+}
+
+/* Gives the file its final name. Nothing removes it after that. */
+int32_t planck_file_publish(void *ptr) {
+    Staging *out = ptr;
+    if (out->named) return 1;
+#ifdef _WIN32
+    if (out->user && !ImpersonateLoggedOnUser(out->user)) return 0;
+#endif
+    out->named = publish_unique(out->dir, out->file, out->tmp, out->leaf);
+#ifdef _WIN32
+    if (out->user && !RevertToSelf()) abort();
+#endif
+    return out->named;
+}
+
+/* Without commit the part is removed. A file that has its name stays: a user may have changed it. */
 int32_t planck_file_finish(void *ptr, int32_t commit) {
     Staging *out = ptr;
+    int saved = out->named || (commit && planck_file_publish(ptr));
 #ifdef _WIN32
     int impersonated = out->user && ImpersonateLoggedOnUser(out->user);
-    if (out->user && !impersonated) commit = 0;
 #endif
-    int saved = commit && publish_unique(out->dir, out->file, out->tmp, out->leaf);
     finish(out->dir, out->file, out->tmp, saved);
     drop(out->dir);
 #ifdef _WIN32

@@ -230,12 +230,13 @@ fn Host.run_accepted_session(
         defer std.sync.Shared.release_mutex(move sound)
         let sounding = !h.cfg.no_audio && sess.config.audio_channels == 2u8
         let offers_mic = mode is .None && sess.negotiated_feature(planck.wire.FEATURE_PEER_STATE)
-        let asked: Vec<SoundWork> = []
-        if sounding { asked.push(.Listen(h.cfg.clone())) }
-        if offers_mic { asked.push(.FindMic(h.cfg.mic_device.clone())) }
-        let sound_seats = std.sync.Channel.new<SoundSeat>(2u64)
-        let sounds = SoundThreads.start(h.desk, sound, asked, sound_seats)
-        sound_seats.close()
+        let helper_seats = std.sync.Channel.new<HelperSeat>(HELPERS_EACH)
+        let helpers = HelperThreads.new(h.desk)
+        if sounding { helpers.add(.Listen { cfg: h.cfg.clone(), sound: std.sync.Shared.share(sound) }, helper_seats) }
+        if offers_mic { helpers.add(.FindMic { setting: h.cfg.mic_device.clone(), sound: std.sync.Shared.share(sound) }, helper_seats) }
+        let (files, file_seat) = FileStore.open()
+        helpers.add(.StoreFiles(move file_seat), helper_seats)
+        helper_seats.close()
         // The environment itself can't be read from two threads.
         let env = std.sys.Env.snapshot()
         let result = scope {
@@ -247,27 +248,28 @@ fn Host.run_accepted_session(
                 planck.transport.run_video_sender(starts)
                 raised.restore()
             }
-            let listener = fork { provide { SoundServer.System } { take_sounds(sound_seats, desk) } }
-            let searcher = fork { provide { SoundServer.System } { take_sounds(sound_seats, desk) } }
+            let listener = fork { provide { SoundServer.System, FileDisk.System } { take_helpers(helper_seats, desk) } }
+            let storer = fork { provide { SoundServer.System, FileDisk.System } { take_helpers(helper_seats, desk) } }
+            let searcher = fork { provide { SoundServer.System, FileDisk.System } { take_helpers(helper_seats, desk) } }
             let painter = fork { provide { std.sys.Env.Fixed(env.clone()) } { take_seats(seats, desk) } }
-            let result = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, mut display, cursor, cursor_enabled, pictures, sound)
+            let result = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, mut display, cursor, cursor_enabled, pictures, sound, move files)
             pictures.end()
             std.sync.Shared.with_mutex(cursor) { mut c => c.stop = true }
-            if !sounds.finish(stop_sound(sound)) {
-                SessionObserver.on_problem("the sound server took over ${STOP_WITHIN_NS / 1_000_000_000u64} s to stop; going on without it")
-            }
+            let late = helpers.finish(stop_sound(sound))
+            say_late(late)
             say_sound_notes(sound)
             painter.join_ok()
             listener.join_ok()
             searcher.join_ok()
+            storer.join_ok()
             sender.join_ok()
             tracker.join_ok()
             move result
         }
         starts.close_drain { move left => left.close() }
         pictures.close()
-        sounds.close()
-        sound_seats.close_drain { move left => left.close() }
+        helpers.close()
+        helper_seats.close_drain { move left => left.close() }
         seats.close_drain { move left => left.close() }
         input.flush(mut events, .ReleaseHeld)
         input.close(mut events)
@@ -296,7 +298,7 @@ priv fn Host.stream_video(
     mode: CalibrationMode,
     resolved_profile: Option<planck.defaults.ResolvedProfile>,
     mut display: SessionDisplay, cursor: std.sync.Shared<std.sync.Mutex<CursorExchange>>, cursor_enabled: bool,
-    pictures: PictureThread, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>,
+    pictures: PictureThread, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>, move files: FileStore,
 ) -> HostStats needs {
     planck.audio.Native, std.sys.Fs, std.sys.Random, std.sys.Env, planck.gpu.Native, planck.vdd.Native,
     std.sys.Net,
@@ -328,7 +330,7 @@ priv fn Host.stream_video(
     h.gamepad_slots.set_session_active(events.gamepads.settings.allow)
     defer h.gamepad_slots.set_session_active(false)
     let work = PacketWork {
-        file: StagedFile {}, pads: HostPadDevices.new(),
+        files: move files, pads: HostPadDevices.new(),
         sound: std.sync.Shared.share(sound), receiver: MicReceiver.new(planck.audio.VirtualMic {}),
         idle: InputIdle { last_ns: start_ns }, cursor_enabled, mode,
     }
@@ -431,8 +433,11 @@ priv fn Host.stream_video(
                 input.flush(mut events, .ReleaseHeld)
                 end = .Some(StreamEnd { reason: why })
             }
-            // Both get the same five seconds.
-            if end.is_some() { let _ = stop_sound(sound) }
+            // All the stream's threads get the same five seconds.
+            if end.is_some() {
+                let _ = stop_sound(sound)
+                work.files.end()
+            }
             // This waits for a capture or an encode that is still running.
             let .Some(job) = pictures.take() else {
                 display.opened = seen
@@ -560,6 +565,7 @@ priv fn Host.stream_video(
     }
 
     let _ = stop_sound(sound)
+    work.files.end()
     display.opened = video.opened
     events.finish_trace(h.itrace)
     events.input_tracer.settle(sess, planck.transport_core.mono_ns())
