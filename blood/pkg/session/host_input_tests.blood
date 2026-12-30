@@ -95,3 +95,52 @@ test "the input trace times the injection of each input that waits, and closes t
         assert off.input_tracer.rows.is_empty() && !off.input_tracer.on()
     }
 }
+
+/// An X server that only counts the presses and releases it is asked for.
+priv layer CountingX(presses: std.sync.Shared<std.sync.Atomic<u64>>, releases: std.sync.Shared<std.sync.Atomic<u64>>): planck.input.XTestSys {
+    fn open(mut out_handle: u64) -> i32 { out_handle = 7u64; 0i32 }
+    fn display_size(_handle: u64, mut out_w: i32, mut out_h: i32) -> i32 { out_w = 1920i32; out_h = 1080i32; 0i32 }
+    fn fake_key(_handle: u64, _keycode: u32, press: i32) -> i32 {
+        if press != 0i32 { presses.with { n => n.fetch_add(1u64, .AcqRel) } } else { releases.with { n => n.fetch_add(1u64, .AcqRel) } }
+        0i32
+    }
+    fn fake_button(_handle: u64, _button: u32, _press: i32) -> i32 { 0i32 }
+    fn fake_motion(_handle: u64, _x: i32, _y: i32) -> i32 { 0i32 }
+    fn fake_relative(_handle: u64, _dx: i32, _dy: i32) -> i32 { 0i32 }
+    fn flush(_handle: u64) -> i32 { 0i32 }
+    fn sync(_handle: u64) -> i32 { 0i32 }
+    fn close(_handle: u64) -> i32 { 0i32 }
+}
+
+test "a key held while the capture opens stays held once its display is known" {
+    provide {
+        std.sys.Host, planck.transport_core.Native, planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native,
+        planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native, planck.gamepad.EvdevFFI, planck.input.PortalFFI,
+    } {
+        let presses = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move presses)
+        let releases = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move releases)
+        provide {
+            planck.gamepad.EvdevSys.Live, planck.input.PortalSys.Live, CountingX(presses, releases),
+            planck.input.UinputPadBus(std.sync.Shared.new_mutex(planck.gamepad.UinputPadPool.new())),
+        } {
+            let events = HostSessionEvents.new(false, "", GamepadHostSettings { allow: false }, "")
+            events.forward_input = true
+            events.input_display = .Some("")
+            let input: DesktopInput = .Linux(planck.input.LinuxInjector.open_with_env(planck.input.InjectEnv { forced: "xtest", display: ":0" })?)
+            events.pending_input.push(planck.input.Event { kind: .Key, key: planck.input.KeyEvent { usage: planck.input.KEY_A, pressed: true } })
+            input.flush(mut events, .Received)
+            assert presses.with { n => n.load(.Acquire) } == 1u64 && events.held.any_key_down()
+            // The first opening names the display. A shared Wayland screen has no place to look up.
+            events.aim_input(mut input, "portal")
+            let kept = events.held.any_key_down() && releases.with { n => n.load(.Acquire) } == 0u64 && input is .Linux(_)
+            let named = events.input_display == .Some("portal")
+            // Another display later is a real change, and lets go.
+            events.retarget_input(mut input, "other")
+            let let_go = !events.held.any_key_down() && releases.with { n => n.load(.Acquire) } == 1u64
+            input.close(mut events)
+            assert kept && named && let_go
+        }
+    }
+}
