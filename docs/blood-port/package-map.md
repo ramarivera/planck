@@ -10,24 +10,28 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 
 - **Streaming in both directions with Go.** Pairing by PIN or Tailscale identity, video, audio, microphone, keyboard, mouse, controllers, clipboard and sending files to the host.
 - **Hosts.** Linux on AMD, with X11 or Wayland (#119). macOS with VideoToolbox. Windows on AMD with HEVC, AV1 and H.264 (#118), on NVIDIA (#116) and with PyroWave on either (#121), with SudoVDA virtual displays, as an app or as the Planck Host service (#105).
-- **The viewer app.** Hosts list that keeps itself current (#113), background connecting (#107), switching routes without losing the stream (#110, #112), video changes on a running stream (#111), immersive mode (#102), Auto-tune, settings and statistics.
+- **The viewer app.** Hosts list that keeps itself current (#113), background connecting (#107), switching routes without losing the stream (#110, #112), video changes on a running stream (#111), immersive mode (#102), Auto-tune, settings and statistics. The stream has a window of its own (#139).
+- **Go's look.** The stream button (#156), the stream menu (#159), the metrics window and Statistics (#160), the Hosts page (#162) and Settings (#163) follow Go's layout, with Planck's icons and typefaces (#150).
+- **PyroWave in the viewer** on Windows (#141) and macOS (#142), not on Linux.
+- **Runs that leave Tailscale alone.** `-no-tailscale` keeps the viewer away from this machine's Tailscale (#161). Every test run of the app uses it.
 - **The command line.** `-headless`, `-calibrate` and `-reset` in the same `planck-client` program as the window (#100).
 - **Recovery.** A host whose display or encoder stops keeps its client and brings the picture back (#119).
-- **Release files and installers** for Linux, macOS on Apple silicon (#100) and Windows (#122), under Go's names. macOS files are unsigned.
+- **Release files and installers** for Linux on x86-64 and ARM (#145), macOS on Apple silicon (#100) and Windows (#122), under Go's names. macOS files are unsigned.
 
 ### What doesn't work yet
 
 - **PyroWave from Linux and macOS hosts.** Only Windows hosts stream it.
 - **The viewer** shows HDR10 only on macOS, and on X11 copies every picture through main memory.
-- **One window for streams.** "Open all host displays" shows one display and offers the rest in the stream menu, where Go opens a window for each.
+- **One window for streams.** "Open all host displays" shows one display and offers the rest in the stream menu, where Go opens a window for each (planck-7bp).
 - **Auto-tune measures full screen without "Direct to display".** Only a normal stream takes that path on macOS, so the result holds for the slower one.
-- **Some host settings restart hosting** and drop the client, where Go applies them to the running stream.
+- **Smaller differences from Go's app**, found by reading both on 2026-12-30: Settings can't set a bitrate above 300 Mbps or leave out an app that isn't running (planck-woq), a host's own settings don't say what Auto follows (planck-tyv), paired devices are unsorted (planck-ddu), the pairing panel says less (planck-u8j), and a few small states are missing (planck-ymt).
 - **Speed on Windows.** On a Radeon 780M the host is 0.1 to 0.3 ms slower than Go at the median, end to end, and 0.4 to 0.7 ms for the slowest 1% (#118). On Linux with VA-API it is as fast or faster: [measurements](../perf/blood-port-comparison.md).
 
 ### What is unproven
 
 Written and tested in parts, but never seen working in full:
 
+- PyroWave from a Windows host to a Mac. The Mac decoded pictures those hosts had coded, but no live stream (#142).
 - NVIDIA encoding on Linux, and Intel encoding on Windows (#120). We have no such machines. The Intel encoder ran against a stand-in.
 - Signing in over a real tailnet. A stand-in Tailscale daemon answered in the tests (#108, #114).
 - Controller battery and connection on a real wireless controller.
@@ -68,7 +72,7 @@ Blood's own cryptography and TLS are unaudited. The gaps in Blood 0.0.22 itself,
 | `pkg/linkinfo` | `blood/pkg/linkinfo` | `std.sys.Fs`, `std.sys.Net` | Route/interface classification (wired/speed/MTU) | Linux netlink/sysfs; macOS `SCNetwork`/ioctl; Windows `GetIpForwardTable2`/`GetIfEntry2` |
 | `pkg/tailscale` | `blood/pkg/tailscale` | `pkg/http` / `std.json`, `std.sys.Net` | LocalAPI status, peer list, WhoIs auth, tailnet routes | Unix domain socket (`tailscaled.sock`) / macOS app-group / Windows named pipe |
 | `pkg/transport` | `blood/pkg/quic_mtls`, `blood/pkg/transport_core`, `blood/pkg/transport` | `std.crypto` (AES-128-GCM, ChaCha20-Poly1305, SHA-256, HMAC), `std.sys.Net`, `std.tasks`, `pkg/quic` patterns | Pinned-cert mTLS QUIC control stream (`planck-v1`), TLS 1.3 exporters, AEAD sealer/opener + replay window, UDP media session, pacer, impairment | `libngtcp2` + `libngtcp2_crypto_ossl` + OpenSSL 4.x (`quic_mtls`), UDP `sendmmsg`/`recvmmsg` & socket buffer tuning |
-| `internal/clock`, `internal/rtprio`, `internal/bench`, `internal/synth`, `internal/telemetry` | `blood/pkg/clock`, `blood/pkg/rtprio`, `blood/pkg/bench`, `blood/pkg/synth`, `blood/pkg/telemetry` | `std.perf`, `pkg/http` | Monotonic clock, thread priority helpers, latency benchmark harness, BGRA/NV12/P010 synth pattern, TelemetryDeck client, which no program uses yet | `clock_gettime` / QPC / `mach_absolute_time`; `sched_setscheduler` / RTKit / `pthread_set_qos_class_self_np` / MMCSS |
+| `internal/clock`, `internal/rtprio`, `internal/bench`, `internal/synth`, `internal/telemetry` | `blood/pkg/clock`, `blood/pkg/rtprio`, `blood/pkg/bench`, `blood/pkg/synth`, `blood/pkg/telemetry` | `std.perf`, `pkg/http` | Monotonic clock, thread priority helpers, latency benchmark harness, BGRA/NV12/P010 synth pattern, TelemetryDeck client (#131) | `clock_gettime` / QPC / `mach_absolute_time`; `sched_setscheduler` / RTKit / `pthread_set_qos_class_self_np` / MMCSS |
 | `pkg/codec/hevc` | `blood/pkg/codec_hevc` | `std.bytes` | Annex B NAL scanner, exp-Golomb reader, VPS/SPS/PPS/slice header & POC tracker | None |
 | `pkg/gpu` | `blood/pkg/gpu` | `pkg/gpu` (layout/lease primitives where useful) | GPU adapter enumeration, LUID/vendor model, high-perf power hints | Linux `libdrm` `/dev/dri/renderD*` + sysfs; macOS Metal/IOKit; Windows DXGI + NVAPI |
 | `pkg/capture`, `pkg/capture/hdrmath` | `blood/pkg/capture` | `std.math` | Capture `Frame`, `Format`, `Display`, `DMABuf`, HDR10 PQ/scRGB math | None (DMA-BUF fd wrapper on Linux) |
