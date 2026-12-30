@@ -82,6 +82,7 @@ The Blood port has its own scripts. They need the Blood version in `workspace.bl
 |---|---|
 | `scripts/release-blood-macos.sh --skip-sign` | `planck-<version>-macos-arm64.dmg`, unsigned (Apple silicon only) |
 | `scripts/bundle-blood-linux.sh` | the Linux tarball for this machine's architecture |
+| `scripts\bundle-blood-windows.ps1 -Installer` | the Windows zip, EXE and MSI (needs Visual Studio's C++ tools and Perl, and for `-Installer` Inno Setup 6 and WiX 5) |
 
 The `cmd/spike-*` and `cmd/planck-spike2` programs are Phase 0 experiments, and `cmd/planck-trace` and `cmd/planck-vdd` are developer tools. None of them ship.
 
@@ -96,7 +97,7 @@ make install-no-launch    # same, without launching
 
 On macOS the app is built and signed by `scripts/bundle-macos.sh` into a temporary folder, verified, then swapped into place. A running copy in the destination is stopped first. Pick the signing identity with `--identity "Developer ID Application: …"`, `PLANCK_SIGN_IDENTITY`, or a git-ignored `.env.local` in the repo root containing `PLANCK_SIGN_IDENTITY="…"`; `--adhoc` signs ad hoc. With none of these, a single Developer ID Application identity in your keychain is used, several are an error, and none means an ad hoc signature. `scripts/install-macos.sh --help` lists `--arch` and `--dest`.
 
-To install the Blood build instead, run `scripts/install-blood-macos.sh` or `scripts/install-blood-linux.sh`. They take the same options and install the same names in the same places, so one replaces the other.
+To install the Blood build instead, run `scripts/install-blood-macos.sh`, `scripts/install-blood-linux.sh` or `scripts\install-blood-windows.ps1`. They take the same options and install the same names in the same places, so one replaces the other.
 
 On Windows (PowerShell):
 
