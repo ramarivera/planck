@@ -1,0 +1,173 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Where a client connects and how it picks a route. Port of Go's
+/// `session.Target`, `resolve` and `nextRoute`.
+namespace planck.session
+
+/// How long the candidates may race before the target's address is dialed.
+priv const RACE_BEFORE_ADDR_NS: u64 = 1_000_000_000u64
+/// Bounds the race of a target with no address to fall back on. A host that
+/// discovery found may have gone since.
+priv const RACE_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+/// Discovery candidates, raced LAN first, then Tailscale direct, then its
+/// relay. `addr` is the control address dialed when none of them answers, as
+/// for a host with discovery off.
+pub struct RouteTarget {
+    pub candidates: Vec<planck.discovery.Candidate> = [],
+    pub addr: Option<std.sys.SocketAddr> = .None,
+    pub host_id: str = "",
+}
+
+/// A control address and the kind of path it is on.
+pub struct ResolvedRoute {
+    pub addr: std.sys.SocketAddr,
+    pub kind: planck.discovery.PathKind,
+    pub host_id: str = "",
+    pub name: str = "",
+    /// The candidate a race picked this from.
+    pub probed: Option<std.sys.SocketAddr> = .None,
+}
+
+/// Classifies an address by itself: the tailnet's as Tailscale direct, which
+/// only the daemon can correct to a relay, the rest as LAN.
+pub fn kind_of(ip: std.sys.IpAddr) -> planck.discovery.PathKind {
+    if planck.ratectl.classify_addr(ip) is .TailscaleDirect { .TailscaleDirect } else { .LanDirect }
+}
+
+fn ResolvedRoute.won(r: planck.discovery.RaceResult) -> ResolvedRoute {
+    ResolvedRoute {
+        addr: r.control_addr, kind: r.candidate.kind, host_id: r.beacon.host_id.clone(),
+        name: r.beacon.name.clone(), probed: .Some(r.candidate.addr),
+    }
+}
+
+fn RouteTarget.of_kind(t: RouteTarget, keep: planck.discovery.PathKind -> bool) -> Vec<planck.discovery.Candidate> {
+    let out: Vec<planck.discovery.Candidate> = []
+    for c in t.candidates { if keep(c.kind) { out.push(c.clone()) } }
+    out
+}
+
+/// The routes the route setting allows (Go `routeAllowed`): "lan",
+/// "tailscale", or any other value for all of them.
+pub fn RouteTarget.allowed(t: RouteTarget, policy: str) -> RouteTarget fails { SessionError } {
+    if policy != "lan" && policy != "tailscale" { return t.clone() }
+    let lan = policy == "lan"
+    let out = RouteTarget { host_id: t.host_id.clone(), addr: t.addr }
+    out.candidates = t.of_kind(|kind| -> bool { (kind is .LanDirect) == lan })
+    if t.addr is .Some(a) && (kind_of(a.ip()) is .LanDirect) != lan { out.addr = .None }
+    if out.candidates.is_empty() && out.addr.is_none() {
+        fail err(.InvalidArgument, "the route setting is $policy, and the host has no ${if lan { "LAN" } else { "Tailscale" }} route")
+    }
+    out
+}
+
+// How long a host gets to free its media port after a dial without media: 2 s.
+priv const MEDIA_PAUSE_MS: i64 = 250i64
+priv const MEDIA_RETRIES: u64 = 8u64
+
+/// Whether another route may do better. A route can carry the handshake and
+/// still lose the media. A refusal by the host would be the same on each.
+fn SessionError.of_the_route(e: SessionError) -> bool { e.kind is .Unanswered || e.kind is .Timeout }
+
+/// Races the routes and dials the winner. A route that answered discovery
+/// but not the dial gives way to the next one.
+pub fn RouteTarget.dial(t: RouteTarget, cfg: ClientConfig, cancel: std.tasks.CancelSource) -> ClientRoute needs {
+    std.tasks.Tasks, std.sys.Unix, planck.tailscale.LocalApiNative,
+    planck.linkinfo.RouteSys, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+    planck.darwin_io.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+} fails { SessionError } {
+    let tried: Vec<ResolvedRoute> = []
+    let again = 0u64
+    let r = t.resolve(cancel)?
+    loop {
+        match try ClientRoute.dial(r.addr, cfg.on_route(r), cancel) {
+            .Ok(route) => return move route
+            .Err(e) => {
+                // The host may still be letting go of the attempt whose media failed.
+                if again > 0u64 && (e.kind is .Transport || e.kind is .Closed) && !cancel.is_cancelled() {
+                    again -= 1u64
+                    std.sys.Clock.sleep(std.time.millis(MEDIA_PAUSE_MS))
+                    continue
+                }
+                if !e.of_the_route() { fail move e }
+                again = if e.kind is .Timeout { MEDIA_RETRIES } else { 0u64 }
+                tried.push(r)
+                let .Some(rest) = t.without(tried.clone()) else { fail move e }
+                let .Ok(next) = (try rest.resolve(cancel)) else { fail move e }
+                for old in tried { if old.addr == next.addr && old.probed == next.probed { fail move e } }
+                r = next
+            }
+        }
+    }
+}
+
+// Only the daemon knows whether a tailnet peer is reached through a relay,
+// and the probe that just answered may have opened a direct path.
+priv fn checked_kind(addr: std.sys.SocketAddr, kind: planck.discovery.PathKind) -> planck.discovery.PathKind needs {
+    std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, planck.tailscale.LocalApiNative,
+} {
+    if kind is .LanDirect { return kind }
+    match try planck.tailscale.Client.new().with_timeout_ms(1_000u64).path_info(addr.ip()) {
+        .Ok(p) => if p.direct { .TailscaleDirect } else { .TailscaleDerp }
+        .Err(_) => kind
+    }
+}
+
+/// Picks the route: the race's winner, or the plain address with the
+/// daemon's word on whether it is relayed.
+pub fn RouteTarget.resolve(t: RouteTarget, cancel: std.tasks.CancelSource) -> ResolvedRoute needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Random, planck.tailscale.LocalApiNative,
+} fails { SessionError } {
+    if !t.candidates.is_empty() {
+        let wait = if t.addr.is_some() { RACE_BEFORE_ADDR_NS } else { RACE_TIMEOUT_NS }
+        let race = provide { planck.discovery.Prober.Udp } {
+            try planck.discovery.Racer {}.race(t.candidates.view_of(), wait, cancel)
+        }
+        if cancel.is_cancelled() { fail err(.Cancelled, "session: cancelled") }
+        match race {
+            .Ok(won) => {
+                let r = ResolvedRoute.won(won)
+                r.kind = checked_kind(r.addr, r.kind)
+                return r
+            }
+            .Err(e) => {
+                if t.addr.is_none() {
+                    fail err(.Unanswered, if e is .Timeout { "the host did not answer on any route" } else { "$e" })
+                }
+            }
+        }
+    }
+    let .Some(addr) = t.addr else { fail err(.InvalidArgument, "session: no host address or candidates") }
+    ResolvedRoute { addr, kind: checked_kind(addr, kind_of(addr.ip())), host_id: t.host_id.clone() }
+}
+
+/// The target without the routes already tried: the candidates not raced to
+/// yet, then its address. None when nothing is left.
+pub fn RouteTarget.without(t: RouteTarget, tried: Vec<ResolvedRoute>) -> Option<RouteTarget> {
+    let rest = RouteTarget { host_id: t.host_id.clone(), addr: t.addr }
+    for c in t.candidates {
+        let seen = for r in tried { if r.probed == .Some(c.addr) { break true } } else { false }
+        if !seen { rest.candidates.push(c.clone()) }
+    }
+    for r in tried { if rest.addr == .Some(r.addr) { rest.addr = .None } }
+    if rest.candidates.is_empty() && rest.addr.is_none() { return .None }
+    .Some(move rest)
+}
+
+/// `cfg` for a dial on `r`: its path, and what the host was calibrated to there.
+fn ClientConfig.on_route(c: ClientConfig, r: ResolvedRoute) -> ClientConfig needs { std.sys.Fs } {
+    let cfg = c.clone()
+    cfg.lan_path = r.kind is .LanDirect && is_lan_addr(r.addr.ip())
+    cfg.tailscale_relay = r.kind is .TailscaleDerp
+    if !cfg.remember_addr.is_empty() { cfg.remember_addr = r.addr.text() }
+    cfg.saved_route = .None
+    if cfg.calibrate is .None && !cfg.config_dir.is_empty() {
+        if (try planck.config.load_client_config(cfg.config_dir)) is .Ok(stored) {
+            cfg.saved_route = stored.calibration(cfg.host_key, r.kind.as_str())
+        }
+    }
+    cfg
+}
