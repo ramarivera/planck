@@ -20,8 +20,9 @@
 #endif
 extern int memfd_create(const char *name, unsigned flags);
 
-// Stands for a picture in a memfd rather than on the GPU (DRM_FORMAT_MOD_INVALID).
-#define IN_MEMORY 0x00ffffffffffffffull
+// Stands for a picture in a memfd rather than on the GPU. No driver has a
+// layout by this name. DRM_FORMAT_MOD_INVALID is one: the GPU knows, unsaid.
+#define IN_MEMORY 0xffffffffffffffffull
 
 enum { MAX_IMPORTS = 64, MAX_EVENTS = 64, MAX_MODIFIERS = 512, FOURCC_XRGB = 0x34325258,
     FOURCC_NV12 = 0x3231564e, FOURCC_P010 = 0x30313050 };
