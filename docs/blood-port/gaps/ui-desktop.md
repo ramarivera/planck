@@ -267,7 +267,7 @@ Blood's `UiBackend` trait is pure. The live window calls `update_with` and dispa
 
 Pairing verifies the advertised certificate during a real control and media handshake. Tailnet trust also requires a fresh same-user WhoIs result. The host still decides whether it already trusts this client. When it refuses, the GUI offers PIN pairing. The client stores a pin only after successful authentication.
 
-Connect and Quick Connect keep a pinned session open in the native window. The client decodes on VA-API, VideoToolbox or D3D11 and uploads an RGBA image to the toolkit. This copies pixels through CPU memory. Headless checks and pairing still use short network probes. The timing overlay measures through decode, excluding window presentation. Live calibrated display timing, HDR presentation and zero-copy texture import remain open.
+Connect and Quick Connect keep a pinned session open in the native window. The client decodes on VA-API, NVDEC, VideoToolbox or D3D11 and shows the decoder's own surface under the toolkit's window. NVDEC copies its pictures into memory the compositor shares. Where neither works, an RGBA image goes to the toolkit through CPU memory, and the diagnostics say why. Headless checks and pairing still use short network probes. HDR presentation remains open.
 
 ### macOS QUIC dependencies
 

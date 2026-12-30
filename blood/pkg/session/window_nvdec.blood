@@ -1,0 +1,57 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+// NVDEC's pictures in a Wayland window. It leaves them in memory, which the
+// compositor maps: as they are, or converted where it reads no YUV there.
+namespace planck.session
+
+/// Gives back the buffers the compositor is done with.
+fn WindowVideo.reap_nvdec(mut v: WindowVideo, mut dec: planck.decode_nvdec.Decoder) needs {
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native,
+} {
+    let done = match v.wayland {
+        .Some(w) => {
+            w.read()
+            v.pictures.queue.reap(|serial| w.busy(serial))
+        }
+        .None => v.pictures.queue.reap(|_| false)
+    }
+    for p in done { if p.nvdec is .Some(f) { dec.release(f) } }
+}
+
+priv fn WindowVideo.hold_nvdec(
+    mut v: WindowVideo, mut dec: planck.decode_nvdec.Decoder, f: planck.decode_nvdec.DecodedFrame, w: planck.decode_vaapi.WaylandVideo,
+) -> HeldPicture needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native } fails { planck.decode_nvdec.Error } {
+    let own = dec.export_dmabuf(f)?
+    if w.takes(own) {
+        v.path = .Memory
+        return HeldPicture { buf: own, id: f.pts, nvdec: .Some(f) }
+    }
+    let .Some(target) = v.pictures.queue.free_target() else {
+        fail planck.decode_nvdec.Error { kind: .PoolExhausted, detail: "every converted picture is still in use" }
+    }
+    let buf = dec.convert_rgb(f, target)?
+    v.path = .MemoryRgb
+    HeldPicture { buf, id: f.pts, target }
+}
+
+/// Takes a decoded picture for the window, as `submit_vaapi` does.
+fn WindowVideo.submit_nvdec(
+    mut v: WindowVideo, mut dec: planck.decode_nvdec.Decoder, f: planck.decode_nvdec.DecodedFrame,
+) -> bool needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.transport_core.Native } {
+    let .Some(w) = v.wayland.take() else {
+        v.path = .Copied
+        return false
+    }
+    match try v.hold_nvdec(mut dec, f, w) {
+        .Ok(held) => {
+            v.pictures.queue.push(held, v.smooth, planck.transport_core.mono_ns().to_i64())
+            close_wayland(std.mem.replace(mut v.wayland, .Some(move w)))
+            if held.nvdec.is_none() { dec.release(f) }
+            v.pending = .Some((f.width, f.height))
+            true
+        }
+        .Err(e) => {
+            v.copy_from_now(move w, e.detail)
+            false
+        }
+    }
+}

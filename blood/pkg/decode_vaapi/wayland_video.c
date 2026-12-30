@@ -20,7 +20,12 @@
 #endif
 extern int memfd_create(const char *name, unsigned flags);
 
-enum { MAX_IMPORTS = 64, MAX_EVENTS = 64, MAX_MODIFIERS = 512, FOURCC_XRGB = 0x34325258 };
+// Stands for a picture in a memfd rather than on the GPU. No driver has a
+// layout by this name. DRM_FORMAT_MOD_INVALID is one: the GPU knows, unsaid.
+#define IN_MEMORY 0xffffffffffffffffull
+
+enum { MAX_IMPORTS = 64, MAX_EVENTS = 64, MAX_MODIFIERS = 512, FOURCC_XRGB = 0x34325258,
+    FOURCC_NV12 = 0x3231564e, FOURCC_P010 = 0x30313050 };
 
 typedef struct {
     uint64_t serial;
@@ -62,7 +67,7 @@ typedef struct Video {
     unsigned first, count;
     int32_t area_w, area_h, picture_w, picture_h;
     clockid_t clock;
-    bool bt709, told, transparent;
+    bool bt709, told, transparent, shm_nv12, shm_p010;
 } Video;
 
 static int64_t clock_ns(clockid_t id) {
@@ -90,6 +95,12 @@ static void on_modifier(void *data, struct wl_proxy *p, uint32_t fourcc, uint32_
     v->modifiers[v->modifier_count].fourcc = fourcc;
     v->modifiers[v->modifier_count++].modifier = (uint64_t)hi << 32 | lo;
 }
+static void on_shm_format(void *data, struct wl_shm *shm, uint32_t fourcc) {
+    (void)shm;
+    if (fourcc == FOURCC_NV12) ((Video *)data)->shm_nv12 = true;
+    if (fourcc == FOURCC_P010) ((Video *)data)->shm_p010 = true;
+}
+static const struct wl_shm_listener shm_events = {on_shm_format};
 static void on_format(void *data, struct wl_proxy *p, uint32_t fourcc) { (void)data; (void)p; (void)fourcc; }
 static void (*const dmabuf_events[])(void) = {(void (*)(void))on_format, (void (*)(void))on_modifier};
 
@@ -117,6 +128,7 @@ static void on_global(void *data, struct wl_registry *r, uint32_t name, const ch
         v->subcompositor = wl_registry_bind(r, name, &wl_subcompositor_interface, 1);
     } else if (!strcmp(iface, "wl_shm") && !v->shm) {
         v->shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
+        if (v->shm) wl_shm_add_listener(v->shm, &shm_events, v);
     } else if (!strcmp(iface, wv_viewporter.name) && !v->viewporter) {
         v->viewporter = wl_registry_bind(r, name, &wv_viewporter, 1);
     } else if (!strcmp(iface, wv_dmabuf.name) && version >= 3 && !v->dmabuf) {
@@ -303,8 +315,8 @@ uint64_t planck_wayvideo_open(uint64_t window, uint8_t *why, size_t cap) {
     bool answered = v->registry && roundtrip(v, wrapped) && roundtrip(v, wrapped);
     wl_proxy_wrapper_destroy(wrapped);
     if (!answered) goto fail;
-    problem = "the compositor has no subsurfaces, wp_viewporter or linux-dmabuf";
-    if (!v->compositor || !v->subcompositor || !v->shm || !v->viewporter || !v->modifier_count) goto fail;
+    problem = "the compositor has no subsurfaces or wp_viewporter";
+    if (!v->compositor || !v->subcompositor || !v->shm || !v->viewporter) goto fail;
     problem = "the window cannot show what is under it";
     if (!(v->transparent = w->see_through(w->shell, true))) goto fail;
     problem = "the compositor made no surface for the picture";
@@ -331,6 +343,10 @@ fail:
 int32_t planck_wayvideo_takes(uint64_t handle, uint32_t fourcc, uint64_t modifier) {
     const Video *v = (const Video *)(uintptr_t)handle;
     if (fourcc != FOURCC_XRGB && !v->colour) return 0;
+    if (modifier == IN_MEMORY) {
+        // Every compositor reads RGB from memory.
+        return fourcc == FOURCC_XRGB || (fourcc == FOURCC_NV12 && v->shm_nv12) || (fourcc == FOURCC_P010 && v->shm_p010);
+    }
     for (unsigned i = 0; i < v->modifier_count; i++) {
         if (v->modifiers[i].fourcc == fourcc && v->modifiers[i].modifier == modifier) return 1;
     }
@@ -361,6 +377,27 @@ static struct wl_buffer *import_planes(Video *v, uint32_t fourcc, uint64_t modif
     drop(p);
     if (answer.buffer) wl_buffer_add_listener(answer.buffer, &buffer_events, v);
     return answer.buffer;
+}
+
+// A memfd's picture, laid out as wl_shm has it: the chroma right after the
+// luma, at its pitch. The compositor maps the memory and sees later pictures in it.
+static struct wl_buffer *import_memory(Video *v, uint32_t fourcc, uint32_t w, uint32_t h,
+    uint32_t planes, const int32_t *fds, const uint32_t *offsets, const uint32_t *pitches) {
+    uint64_t rows = h;
+    if (planes > 2) return NULL;
+    if (planes == 2) {
+        if (pitches[1] != pitches[0] || offsets[1] != (uint64_t)offsets[0] + (uint64_t)pitches[0] * h) return NULL;
+        rows += (h + 1) / 2;
+    }
+    uint64_t size = offsets[0] + pitches[0] * rows;
+    if (size > INT32_MAX) return NULL;
+    struct wl_shm_pool *pool = wl_shm_create_pool(v->shm, fds[0], (int32_t)size);
+    if (!pool) return NULL;
+    uint32_t format = fourcc == FOURCC_XRGB ? WL_SHM_FORMAT_XRGB8888 : fourcc;
+    struct wl_buffer *b = wl_shm_pool_create_buffer(pool, (int32_t)offsets[0], (int32_t)w, (int32_t)h, (int32_t)pitches[0], format);
+    wl_shm_pool_destroy(pool);
+    if (b) wl_buffer_add_listener(b, &buffer_events, v);
+    return b;
 }
 
 static Import *slot_for(Video *v, uint64_t serial) {
@@ -426,7 +463,8 @@ int32_t planck_wayvideo_present(uint64_t handle, uint32_t fourcc, uint64_t modif
     if (!m) return 1;
     if (!m->serial) {
         m->serial = serial;
-        m->buffer = import_planes(v, fourcc, modifier, w, h, planes, fds, offsets, pitches);
+        m->buffer = modifier == IN_MEMORY ? import_memory(v, fourcc, w, h, planes, fds, offsets, pitches)
+            : import_planes(v, fourcc, modifier, w, h, planes, fds, offsets, pitches);
     }
     if (!m->buffer) return 1;
     bool moved = layout(v);
