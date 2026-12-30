@@ -137,7 +137,11 @@ int32_t planck_amf_probe_codec(
     uint8_t *err_buf,
     size_t err_len
 ) {
-    amf_gate_take();
+    if (!amf_gate_take()) {
+        if (status_out) *status_out = 0;
+        write_err(err_buf, err_len, AMF_NO_GATE);
+        return PLANCK_AMF_ERR_NOT_AVAILABLE;
+    }
     int32_t rc = amf_probe_codec_unlocked(
         d3d11_device, codec_id, accel_out, max_bitrate_out, max_profile_out, streams_out, hw_instances_out,
         max_throughput_out, slice_output_out, min_w_out, max_w_out, min_h_out, max_h_out, formats_out,

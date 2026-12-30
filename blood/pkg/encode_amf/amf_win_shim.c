@@ -148,8 +148,11 @@ static HANDLE amf_gate(void) {
     }
     return (HANDLE)gate;
 }
-static void amf_gate_take(void) { (void)WaitForSingleObject(amf_gate(), INFINITE); }
+// False without the gate, when Windows couldn't make it or something else has its name. Then nobody may
+// call into the driver, nor leave the gate. The next call tries to make it again.
+static BOOL amf_gate_take(void) { return WaitForSingleObject(amf_gate(), INFINITE) == WAIT_OBJECT_0; }
 static void amf_gate_leave(void) { (void)ReleaseSemaphore(amf_gate(), 1, NULL); }
+static const char AMF_NO_GATE[] = "amf: the lock that keeps AMD's driver from crashing is not available";
 
 static void write_err(uint8_t *buf, size_t cap, const char *msg) {
     if (!buf || cap == 0 || !msg) return;
@@ -471,7 +474,12 @@ int32_t planck_amf_open(
     uint8_t *err_buf,
     size_t err_len
 ) {
-    amf_gate_take();
+    if (!amf_gate_take()) {
+        if (handle_out) *handle_out = 0;
+        if (status_out) *status_out = 0;
+        write_err(err_buf, err_len, AMF_NO_GATE);
+        return PLANCK_AMF_ERR_NOT_AVAILABLE;
+    }
     int32_t rc = amf_open_unlocked(
         d3d11_device, codec_id, surface_format, width, height, names, names_len, kinds, kinds_len, values,
         values_len, handle_out, status_out, err_buf, err_len
@@ -661,18 +669,19 @@ int32_t planck_amf_set_bitrate(
 void planck_amf_close(uint64_t handle) {
     amf_encoder_state *st = (amf_encoder_state *)(uintptr_t)handle;
     if (!st) return;
-    amf_gate_take();
-    if (st->comp) {
+    // Without the gate the encoder stays open until the program ends. Its owner is done with it.
+    BOOL gate = amf_gate_take();
+    if (gate && st->comp) {
         typedef int32_t (WINAPI *pfn_term)(amf_iface *);
         (void)((pfn_term)st->comp->vtbl[VT_COMP_TERMINATE])(st->comp);
         amf_release(st->comp);
         st->comp = NULL;
     }
-    if (st->ctx) {
+    if (gate && st->ctx) {
         close_amf_context(st->ctx);
         st->ctx = NULL;
     }
-    amf_gate_leave();
+    if (gate) amf_gate_leave();
     free(st->last_coded);
     free(st);
 }
