@@ -496,6 +496,13 @@ int32_t planck_darwin_present_iosurface(
     uint8_t *err_ptr,
     size_t err_len);
 
+int32_t planck_darwin_present_texture(
+    void *ctx, uint64_t texture, int64_t tag,
+    int64_t *submitted_ns_out, int64_t *encoded_ns_out,
+    uint8_t *err_ptr, size_t err_len);
+
+int32_t planck_darwin_present_follow(void *ctx);
+
 int32_t planck_darwin_present_drain_events(
     void *ctx,
     planck_darwin_present_event_t *events_ptr,
