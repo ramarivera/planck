@@ -7,35 +7,39 @@ priv linear struct NativeBoard {
     windows: Vec<planck.win_io.WinClipboard> = std.Vec.new_linear<planck.win_io.WinClipboard>(),
 }
 
-priv fn clipboard_tools() -> Option<planck.clipboard.ToolChoice> needs { std.sys.Env, std.sys.Fs } {
+/// The tools a Linux desktop's clipboard takes, or why there are none.
+priv fn clipboard_tools() -> Result<planck.clipboard.ToolChoice, str> needs { std.sys.Env, std.sys.Fs } {
     let env = planck.clipboard.SessionEnv {
         wayland: std.sys.Env.var("WAYLAND_DISPLAY") ?? "",
         display: std.sys.Env.var("DISPLAY") ?? "",
     }
     provide { planck.clipboard.LiveToolLookup } {
-        let tools = planck.clipboard.choose_tools(env) catch { _ => return .None }
-        .Some(tools)
+        match try planck.clipboard.choose_tools(env) {
+            .Ok(tools) => .Ok(tools)
+            .Err(.Unsupported { msg }) => .Err(msg.clone())
+            .Err(_) => .Err("no clipboard tool")
+        }
     }
 }
 
-priv fn open_board(tools: Option<planck.clipboard.ToolChoice>) -> Option<NativeBoard> needs {
+priv fn open_board(tools: Result<planck.clipboard.ToolChoice, str>) -> Result<NativeBoard, str> needs {
     planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
 } {
     if planck.encode_vt.is_darwin() {
-        let pb = planck.darwin_io.DarwinPasteboard.open_general() catch { _ => return .None }
+        let pb = planck.darwin_io.DarwinPasteboard.open_general() catch { e => return .Err("$e") }
         let board = NativeBoard {}
         std.Vec.push_linear(mut board.mac, move pb)
-        return .Some(move board)
+        return .Ok(move board)
     }
     if planck.win_io.is_windows() {
-        let win = planck.win_io.WinClipboard.open() catch { _ => return .None }
+        let win = planck.win_io.WinClipboard.open() catch { e => return .Err("$e") }
         let board = NativeBoard {}
         std.Vec.push_linear(mut board.windows, move win)
-        return .Some(move board)
+        return .Ok(move board)
     }
-    let .Some(choice) = tools else { return .None }
+    let choice = match tools { .Ok(c) => c, .Err(why) => return .Err(why.clone()) }
     let board = planck.clipboard.CmdBoard.with_tools(choice, planck.clipboard.CMD_POLL_INTERVAL_MS)
-    .Some(NativeBoard { linux: [move board] })
+    .Ok(NativeBoard { linux: [move board] })
 }
 
 priv fn NativeBoard.close(move board: NativeBoard) needs { planck.darwin_io.Native, planck.win_io.Native } {
@@ -109,12 +113,19 @@ priv fn ChangeWatcher.poll(mut w: ChangeWatcher, board: NativeBoard) -> Option<p
 }
 
 priv fn ClipboardPump.serve(
-    p: ClipboardPump, tools: Option<planck.clipboard.ToolChoice>, rev: u64, fp: [u8; 32], cfg: planck.clipboard.ClipboardConfig,
+    p: ClipboardPump, tools: Result<planck.clipboard.ToolChoice, str>, rev: u64, fp: [u8; 32], cfg: planck.clipboard.ClipboardConfig,
 ) needs {
     std.sys.Clock, std.sys.Random, planck.encode_vt.Native,
     planck.win_io.Native, planck.darwin_io.Native, planck.clipboard.CmdRunner,
 } {
-    let .Some(board) = open_board(tools) else { return }
+    let board = match move (open_board(tools)) {
+        .Ok(b) => b
+        .Err(why) => {
+            // Once. It is the same for every client.
+            std.sync.Shared.with_mutex(p.state) { mut s => if !s.told { s.told = true; s.note("clipboard sharing unavailable: $why") } }
+            return
+        }
+    }
     defer board.close()
     let local = cfg
     // xsel can't enumerate targets, so it can't rule out password-manager hints.
@@ -125,20 +136,44 @@ priv fn ClipboardPump.serve(
     let watch = ChangeWatcher {}
     std.sync.Shared.with_mutex(p.state) { mut s =>
         if s.revision == rev { s.available = local }
+        s.unsent = .None
     }
+    let live = rev
+    // Set while the peer is gone and may come back.
+    let until: Option<u64> = .None
     loop {
-        let (done, allowed, incoming) = std.sync.Shared.with_mutex(p.state) { mut s =>
-            let done = s.stop || s.revision != rev
-            let incoming: Option<planck.wire.Clip> = if done { .None } else { s.incoming.take() }
-            (done, s.allowed, move incoming)
+        let now = std.sys.Clock.now()
+        let (done, back, gone, allowed, incoming) = std.sync.Shared.with_mutex(p.state) { mut s =>
+            let back = false
+            let other = s.revision != live
+            let done = s.stop || s.ended || s.requested != cfg || (s.peer is .Some(now_fp) && now_fp != fp)
+                || (until is .Some(end) && now >= end)
+            if !done && other && s.peer.is_some() {
+                // The same peer on another connection, which gets what the last one did not.
+                live = s.revision
+                back = true
+                s.available = local
+                s.outgoing = s.unsent.take()
+            }
+            if done { s.unsent = .None }
+            let incoming: Option<planck.wire.Clip> = if done || s.revision != live { .None } else { s.incoming.take() }
+            (done, back, s.peer.is_none(), if s.revision == live { s.allowed } else { planck.clipboard.ClipboardConfig {} }, move incoming)
         }
         if done { return }
+        if back {
+            until = .None
+            sync.connected(fp)
+        } else if gone && until.is_none() {
+            until = .Some(now + planck.clipboard.RECONNECT_GRACE_NS)
+            sync.disconnected(true, now)
+        }
         if incoming is .Some(clip) && allowed.receive {
             let applied = try sync.apply_incoming(clip) { item => board.write(mut watch, item)? }
             std.sync.Shared.with_mutex(p.state) { mut s =>
-                if s.revision == rev {
-                    if applied is .Ok(true) { s.stats.received += 1 }
-                    if applied.is_err() { s.stats.skipped += 1 }
+                if s.revision == live && applied is .Ok(true) { s.stats.received += 1 }
+                if applied is .Err(e) {
+                    s.stats.skipped += 1
+                    s.note("clipboard not applied: ${e.detail}")
                 }
             }
         }
@@ -153,7 +188,7 @@ priv fn ClipboardPump.serve(
             let next = sync.take_outgoing(fp, allowed.send)
             if oversize.is_some() || next.is_some() {
                 std.sync.Shared.with_mutex(p.state) { mut s =>
-                    if s.revision == rev && s.incoming.is_none() {
+                    if s.revision == live && s.incoming.is_none() {
                         if oversize is .Some(size) { s.too_large(size) }
                         if next.is_some() { s.outgoing = move next }
                     }
@@ -166,7 +201,7 @@ priv fn ClipboardPump.serve(
 
 /// Run inside a scoped fork. Opening a clipboard, reading it, hashing data and
 /// applying remote items can block on another process, so none run in pump_once.
-priv fn ClipboardPump.run(p: ClipboardPump, tools: Option<planck.clipboard.ToolChoice>) needs {
+priv fn ClipboardPump.run(p: ClipboardPump, tools: Result<planck.clipboard.ToolChoice, str>) needs {
     std.sys.Clock, std.sys.Random, planck.clipboard.CmdRunner, planck.encode_vt.Native,
     planck.win_io.Native, planck.darwin_io.Native,
 } {
@@ -177,8 +212,9 @@ priv fn ClipboardPump.run(p: ClipboardPump, tools: Option<planck.clipboard.ToolC
         }
         if stop { break }
         if rev != last && peer is .Some(fp) && cfg.any() {
-            last = rev
             p.serve(tools, rev, fp, cfg)
+            // It may have gone on through later connections of the same peer.
+            last = std.sync.Shared.with_mutex(p.state) { mut s => if s.peer == .Some(fp) && s.requested == cfg { s.revision } else { rev } }
         } else {
             std.sys.Clock.sleep(std.time.millis(30))
         }
@@ -192,6 +228,14 @@ pub fn ClipboardPump.with_worker<R>(p: ClipboardPump, stream: () -> R) -> R need
     planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
 } {
     let tools = clipboard_tools()
+    p.with_tools(tools) { stream() }
+}
+
+@inline
+fn ClipboardPump.with_tools<R>(p: ClipboardPump, tools: Result<planck.clipboard.ToolChoice, str>, stream: () -> R) -> R needs {
+    std.tasks.Tasks, std.sys.Clock, std.sys.Random, planck.clipboard.CmdRunner,
+    planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
+} {
     let state = std.sync.Shared.share(p.state)
     defer std.sync.Shared.release_mutex(move state)
     scope {

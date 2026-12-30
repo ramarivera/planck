@@ -6,6 +6,8 @@ namespace planck.session
 struct ClipExchange {
     revision: u64 = 0,
     peer: Option<[u8; 32]> = .None,
+    /// The last one there was, for the time after it left.
+    last: Option<[u8; 32]> = .None,
     requested: planck.clipboard.ClipboardConfig,
     available: planck.clipboard.ClipboardConfig = planck.clipboard.ClipboardConfig {},
     advertised: Option<planck.wire.PeerState> = .None,
@@ -14,15 +16,27 @@ struct ClipExchange {
     outgoing: Option<planck.wire.Clip> = .None,
     stats: planck.clipboard.ClipboardStats = planck.clipboard.ClipboardStats {},
     stop: bool = false,
-    /// The size of an item that was too large to share, until someone is told.
-    oversize: Option<u64> = .None,
+    /// The log heard why there is no clipboard.
+    told: bool = false,
+    /// The peer was sent away, so nothing waits for it to come back.
+    ended: bool = false,
+    /// The item on its way to the peer, and one that a connection ended before it got there.
+    sending: Option<planck.wire.Clip> = .None,
+    unsent: Option<planck.wire.Clip> = .None,
+    /// What the log should say, never with what the clipboard holds.
+    notes: Vec<str> = [],
 }
 
 /// Counts an item that is too large and drops what it replaced.
 fn ClipExchange.too_large(mut s: ClipExchange, size: u64) {
     s.stats.skipped += 1
     s.outgoing = .None
-    s.oversize = .Some(size)
+    s.note("clipboard item of ${size >> 20u64} MiB not shared (the limit is ${planck.clipboard.MAX_SIZE >> 20u64} MiB)")
+}
+
+/// A client has no log for these, so only a few are kept.
+fn ClipExchange.note(mut s: ClipExchange, text: str) {
+    if s.notes.len() < 8u64 { s.notes.push(text.clone()) }
 }
 
 pub linear struct ClipboardPump {
@@ -42,10 +56,9 @@ pub fn ClipboardPump.close(move p: ClipboardPump) {
     std.sync.Shared.release_mutex(move state)
 }
 
-/// What to tell the user of an item that was not shared, once. Its size alone.
-fn ClipboardPump.take_note(p: ClipboardPump) -> Option<str> {
-    let .Some(size) = std.sync.Shared.with_mutex(p.state) { mut s => s.oversize.take() } else { return .None }
-    .Some("clipboard item of ${size >> 20u64} MiB not shared (the limit is ${planck.clipboard.MAX_SIZE >> 20u64} MiB)")
+/// What the log should say of the clipboard, each once.
+fn ClipboardPump.take_notes(p: ClipboardPump) -> Vec<str> {
+    std.sync.Shared.with_mutex(p.state) { mut s => std.mem.replace(mut s.notes, []) }
 }
 
 pub fn ClipboardPump.stop(p: ClipboardPump) {
@@ -61,13 +74,19 @@ priv fn ClipExchange.restart(mut s: ClipExchange) {
     s.available = planck.clipboard.ClipboardConfig {}
     s.allowed = planck.clipboard.ClipboardConfig {}
     s.incoming = .None
-    s.outgoing = .None
+    // The newest that did not get there. The same peer gets it if it comes back soon.
+    let sending = s.sending.take()
+    let waiting = s.outgoing.take()
+    if waiting.is_some() { s.unsent = move waiting } else if sending.is_some() { s.unsent = move sending }
 }
 
 fn ClipboardPump.connected(p: ClipboardPump, fp: [u8; 32]) {
     std.sync.Shared.with_mutex(p.state) { mut s =>
         s.restart()
+        if s.peer != .Some(fp) && s.last != .Some(fp) { s.unsent = .None }
         s.peer = .Some(fp)
+        s.last = .Some(fp)
+        s.ended = false
         s.advertised = .None
         s.stats = planck.clipboard.ClipboardStats {}
     }
@@ -81,10 +100,14 @@ fn ClipboardPump.rerouted(p: ClipboardPump) {
     }
 }
 
-fn ClipboardPump.disconnected(p: ClipboardPump) {
+/// The connection is over. As in Go, a copy made just before or after waits ten seconds for
+/// the same peer, unless it was sent away `for_good`.
+fn ClipboardPump.disconnected(p: ClipboardPump, for_good: bool) {
     std.sync.Shared.with_mutex(p.state) { mut s =>
         s.restart()
         s.peer = .None
+        s.ended = for_good
+        if for_good { s.unsent = .None }
     }
 }
 
@@ -98,6 +121,7 @@ fn ClipboardPump.configure(p: ClipboardPump, cfg: planck.clipboard.ClipboardConf
         if s.requested != cfg {
             s.restart()
             s.requested = cfg
+            s.unsent = .None
         }
     }
 }
@@ -152,13 +176,18 @@ fn ClipboardPump.exchange(
         } else if incoming.is_some() {
             s.incoming = incoming.take()
             s.outgoing = .None
+            s.sending = .None
         }
         let next: Option<planck.wire.Clip> = if busy || !permissions.send { .None } else { s.outgoing.take() }
+        if next.is_some() { s.sending = next.clone() }
         let advertise = s.changed_state(local, mic)
         (advertise, permissions.send, move next)
     }
     incoming = .None
-    if !send { sess.cancel_clipboard() }
+    if !send {
+        sess.cancel_clipboard()
+        std.sync.Shared.with_mutex(p.state) { mut s => s.sending = .None }
+    }
     if advertise is .Some(msg) {
         if (try sess.send_control(.PeerState(msg.clone()))) is .Ok(_) {
             std.sync.Shared.with_mutex(p.state) { mut s => s.advertised = .Some(move msg) }
@@ -174,7 +203,14 @@ fn ClipboardPump.exchange(
     }
     if !sess.clipboard_busy() {
         std.sync.Shared.with_mutex(p.state) { mut s =>
-            if result.is_ok() { s.stats.sent += 1 } else { s.stats.skipped += 1 }
+            if result is .Err(e) {
+                // The route may have closed. It is sent again to the same peer.
+                s.note("clipboard not shared: ${err_from_transport(e).detail}")
+                if s.outgoing.is_none() { s.unsent = s.sending.take() }
+            } else {
+                s.stats.sent += 1
+            }
+            s.sending = .None
         }
     }
 }
