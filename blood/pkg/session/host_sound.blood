@@ -1,0 +1,75 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// The desktop's sound on a thread of its own: it opens the device, reads it, encodes and closes
+/// it. The session's thread only sends what is ready, so a sound server that takes its time holds
+/// up neither input nor pictures. Port of Go `internal/session/stream.go` (`audioLoop`).
+namespace planck.session
+
+/// The longest wait for samples, and so for the thread to notice that the stream is over.
+const SOUND_WAIT_MS: u32 = 20u32
+/// Packets of 10 ms kept for a session thread that is busy. Older sound is of no use to anyone.
+priv const SOUND_QUEUED: u64 = 20u64
+
+struct SoundPacket { at_ns: i64, opus: Vec<u8> }
+
+struct SoundExchange {
+    packets: Vec<SoundPacket> = [],
+    /// Why there is no sound, once.
+    trouble: str = "",
+    stop: bool = false,
+}
+
+fn SoundExchange.add(mut x: SoundExchange, move p: SoundPacket) {
+    if x.packets.len() >= SOUND_QUEUED { let _ = try x.packets.remove(0u64) }
+    x.packets.push(move p)
+}
+
+/// Runs until `stop`. Without a device the pictures go on alone.
+fn run_sound(cfg: HostConfig, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native, planck.win.Native,
+    planck.transport_core.Native, SessionObserver,
+} {
+    let raised = MediaThread.raise()
+    defer raised.restore()
+    let ended: Result<(), SessionError> = match move (try AudioSender.open(cfg)) {
+        .Ok(sender) => {
+            let r = try sender.send_until_stopped(sound)
+            sender.close()
+            move r
+        }
+        .Err(e) => .Err(move e)
+    }
+    if ended is .Err(e) {
+        SessionObserver.on_note("audio unavailable: ${e.detail}")
+        std.sync.Shared.with_mutex(sound) { mut x => x.trouble = e.detail.clone() }
+    }
+}
+
+priv fn AudioSender.send_until_stopped(mut a: AudioSender, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.transport_core.Native,
+} fails { SessionError } {
+    let samples = [0i16; 3840]
+    let packet = [0u8; 1275]
+    while !(std.sync.Shared.with_mutex(sound) { mut x => x.stop }) {
+        for i in 0u64..a.read(mut samples)? {
+            if !a.fill_with(samples[i]) { continue }
+            let size = a.encoder.encode(a.pcm, mut packet) catch { e => fail err(.Audio, "$e") }
+            let ready = SoundPacket { at_ns: planck.transport_core.mono_ns().to_i64(), opus: packet[0..size].to_vec() }
+            std.sync.Shared.with_mutex(sound) { mut x => x.add(move ready) }
+        }
+    }
+}
+
+/// Sends what the sound's thread has ready.
+fn PacketWork.send_sound(mut w: PacketWork, mut sess: planck.transport.Session, mut count: u64) needs {
+    planck.transport_core.Native, std.sys.Net,
+} fails { SessionError } {
+    let ready: Vec<SoundPacket> = std.sync.Shared.with_mutex(w.sound) { mut x =>
+        if !x.trouble.is_empty() { w.audio_error = std.mem.replace(mut x.trouble, "") }
+        std.mem.replace(mut x.packets, [])
+    }
+    for p in ready {
+        sess.send_audio(.Desktop, .Opus, 0u8, p.at_ns, p.opus.view_of()) catch { e => fail err_from_transport(e) }
+        count += 1u64
+    }
+}
