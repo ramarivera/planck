@@ -55,34 +55,36 @@ mkdir -p "$deps_root" "$work/scratch"
 # Fetch the locked packages here, so the container needs no Git credentials.
 blood pkg fetch
 # BLOOD_NO_RELR: the packed relocations of newer linkers need glibc 2.36.
-# BLOOD_CPU: Blood compiles for AVX2 unless told otherwise. What needs it for speed
-# looks for it at run time (blood/pkg/transport_core/gf256_shim.c).
-compile=(env BLOOD_NO_RELR=1 PLANCK_STAMP="$commit $build_date" BLOOD_JOBS="${BLOOD_JOBS:-4}")
-[[ "$arch" != x86_64 ]] || compile+=(BLOOD_CPU=x86-64)
+# BLOOD_CPU: without it Blood compiles for AVX2, or for ARMv8.2, which a Raspberry Pi 4
+# lacks. What needs more for speed looks for it at run time.
+case "$arch" in x86_64) cpu=x86-64 old=qemu64 ;; *) cpu=generic old=cortex-a53 ;; esac
+compile=(env BLOOD_NO_RELR=1 PLANCK_STAMP="$commit $build_date" BLOOD_JOBS="${BLOOD_JOBS:-4}" BLOOD_CPU="$cpu")
 # shellcheck disable=SC2016
 steps='set -e; PLANCK_DEPS=$(scripts/build-blood-deps.sh); export PLANCK_DEPS
   scripts/build-blood-gui-linux.sh "$1/planck-client"; cp "$PLANCK_DEPS"/licenses/* "$2/"'
+# The programs must also start on the oldest CPU of their kind. A container's own
+# libraries run there. This machine's may not.
+if [[ $native -eq 0 || -e /.dockerenv || -e /run/.containerenv ]]; then
+  steps+='
+  for run in "planck-host -version" "planck-client -version" "planck-client -headless-smoke"; do
+    "qemu-$3" -cpu "$4" "$1/${run% *}" "${run#* }" > /dev/null || { echo "error: $run does not run on a $4 CPU" >&2; exit 1; }
+  done; echo "==> both programs start on a $4 CPU"'
+fi
 if [[ $native -eq 1 ]]; then
   PLANCK_DEPS_ROOT="$deps_root" BLOOD_GUI_SCRATCH="$work/scratch" PLANCK_HOST_OUT="$root/bin/planck-host" \
-    "${compile[@]}" bash -c "$steps" bash "$root/bin" "$root/licenses"
+    "${compile[@]}" bash -c "$steps" bash "$root/bin" "$root/licenses" "$arch" "$old"
 else
   engine=$(command -v podman || command -v docker) || die "podman or docker is needed to build for other machines; --native builds without it"
   "$engine" build -q -t planck-blood-build -f packaging/linux/blood-build.Dockerfile packaging/linux >/dev/null
   # Rootless podman maps the container's root to this user; docker needs --user.
   user=()
   [[ "$engine" == *docker ]] && user=(--user "$(id -u):$(id -g)")
-  # The programs must also start on a CPU from before AVX2. The container's own
-  # libraries run there. This machine's may not.
-  [[ "$arch" != x86_64 ]] || steps+='
-  for run in "planck-host -version" "planck-client -version" "planck-client -headless-smoke"; do
-    qemu-x86_64 -cpu qemu64 "$1/${run% *}" "${run#* }" > /dev/null || { echo "error: $run does not run on a CPU without AVX2" >&2; exit 1; }
-  done; echo "==> both programs start on an x86-64 CPU without AVX2"'
   "$engine" run --rm --memory "${PLANCK_BUILD_MEMORY:-12g}" "${user[@]}" \
     -v "$repo:/src" -v "$toolchain:/blood:ro" -v "$deps_root:/deps" -v "$work:/work" -w /src \
     -e PLANCK_TELEMETRY_APP_ID -e PLANCK_OFFICIAL_BUILD \
     -e HOME=/work/scratch -e PATH=/blood:/usr/bin:/bin -e BLOOD_TOOLCHAIN=local -e PLANCK_DEPS_ROOT=/deps \
     -e BLOOD_GUI_SCRATCH=/work/scratch -e PLANCK_HOST_OUT="/work/$name/bin/planck-host" \
-    planck-blood-build "${compile[@]}" bash -c "$steps" bash "/work/$name/bin" "/work/$name/licenses"
+    planck-blood-build "${compile[@]}" bash -c "$steps" bash "/work/$name/bin" "/work/$name/licenses" "$arch" "$old"
 fi
 
 echo "==> check what the programs load"
