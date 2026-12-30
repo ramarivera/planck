@@ -171,6 +171,27 @@ static void read_client_wh(HWND hwnd, uint32_t *w_out, uint32_t *h_out) {
     }
 }
 
+// How long making a swap chain waits for AMD's encoder to open, which takes 20 ms a codec, and how
+// long resizing one does, which is tried again with the next picture.
+#define SWAP_CHAIN_WAIT_MS 3000u
+#define RESIZE_WAIT_MS 100u
+// `resize_buffers` waited in vain.
+#define STILL_OPENING (-200)
+
+// The lock of amf_gate in encode_amf/amf_win_shim.c, by its name: AMD's driver crashes the program if
+// a swap chain is made or resized while another thread opens AMD's encoder, for the app's check or
+// for a host.
+static HANDLE swap_chain_gate(void) {
+    static PVOID volatile gate;
+    if (!gate) {
+        wchar_t name[48];
+        (void)swprintf(name, 48, L"Local\\PlanckSwapChain-%lu", GetCurrentProcessId());
+        HANDLE made = CreateSemaphoreW(NULL, 1, 1, name);
+        if (InterlockedCompareExchangePointer(&gate, made, NULL) && made) CloseHandle(made);
+    }
+    return (HANDLE)gate;
+}
+
 static void *open_player(
     uint64_t hwnd_u64, uint32_t composite, planck_winio_player_info_t *info_out,
     int32_t *err_code_out, uint32_t *hr_out, uint8_t *err_ptr, size_t err_len,
@@ -290,8 +311,20 @@ static void *open_player(
     scd.alpha_mode = p->composite && !decoder_device ? 1u /* PREMULTIPLIED */ : 3u /* IGNORE */;
     scd.flags = p->swap_flags;
 
+    // Bounded, so that a driver that never answers doesn't hold the stream: its pictures go through
+    // memory then.
+    HANDLE gate = swap_chain_gate();
+    if (WaitForSingleObject(gate, SWAP_CHAIN_WAIT_MS) != WAIT_OBJECT_0) {
+        c_rel(&factory);
+        c_rel(&dxgi_dev);
+        if (err_ptr && err_len > 0) {
+            (void)snprintf((char *)err_ptr, err_len, "AMD's encoder kept the driver busy");
+        }
+        goto fail_open;
+    }
     if (p->composite) {
         if (!g_papi.dcomp_create) {
+            (void)ReleaseSemaphore(gate, 1, NULL);
             c_rel(&factory);
             c_rel(&dxgi_dev);
             if (err_ptr && err_len > 0) {
@@ -329,6 +362,7 @@ static void *open_player(
         hr = ((pfn_csh)factory->vtbl[VT_FAC_CREATE_SC_HWND])(factory, p->device, p->hwnd, &scd, NULL, NULL, &p->swapchain);
         (void)((pfn_mwa)factory->vtbl[VT_FAC_MAKE_WIN_ASSOC])(factory, p->hwnd, MWA_NO_ALT_ENTER);
     }
+    (void)ReleaseSemaphore(gate, 1, NULL);
     c_rel(&factory);
     c_rel(&dxgi_dev);
     if (hr_is_err(hr) || !p->swapchain || (p->composite && !p->dcomp_visual)) {
@@ -378,11 +412,14 @@ static int32_t resize_buffers(
     if (w == 0 || h == 0) {
         read_client_wh(p->hwnd, &w, &h);
     }
+    HANDLE gate = swap_chain_gate();
+    if (WaitForSingleObject(gate, RESIZE_WAIT_MS) != WAIT_OBJECT_0) return STILL_OPENING;
     p_fb_invalidate(&p->feedback);
     player_reset_processor(&p->video);
     player_drop_target(&p->shader, (ID3D11DeviceContext *)p->context);
     typedef uint32_t (WINAPI *pfn_rb)(com_obj *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     uint32_t hr = ((pfn_rb)p->swapchain->vtbl[VT_SC_RESIZE_BUFFERS])(p->swapchain, 0u, w, h, FMT_BGRA8, p->swap_flags);
+    (void)ReleaseSemaphore(gate, 1, NULL);
     if (hr_is_err(hr)) {
         p_set_hr(hr_out, err_ptr, err_len, "ResizeBuffers", hr);
         return PLANCK_WIN_ERR_HRESULT;
@@ -506,6 +543,8 @@ static int32_t fit_window(win_player_ctx *p, UINT w, UINT h, BOOL redraw,
     if (w != p->width || h != p->height) {
         p->dirty = TRUE;
         int32_t rc = resize_buffers(p, w, h, hr, err, len);
+        /* The old size serves until the next picture. */
+        if (rc == STILL_OPENING) return PLANCK_WIN_OK;
         if (rc != PLANCK_WIN_OK) return rc;
     }
     if (!redraw) {
