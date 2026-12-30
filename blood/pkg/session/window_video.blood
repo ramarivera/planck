@@ -1,29 +1,44 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.session
 
-linear struct WindowVideo {
+/// Where a client's pictures go: a window's own surface, or none.
+pub linear struct WindowVideo {
     hwnd: u64 = 0u64,
     device: u64 = 0u64,
     surface: Option<planck.win_io.WinPlayerSurface> = .None,
     pending: Option<(u32, u32)> = .None,
     history: DisplayHistory = DisplayHistory {},
+    /// The profile's VSync: each picture waits for its refresh.
+    smooth: bool = false,
+    path: PicturePath = .None,
+    /// Why pictures go through memory, for the diagnostics report.
+    why: str = "",
+    wayland: Option<planck.decode_vaapi.WaylandVideo> = .None,
+    wayland_state: WaylandPictures = WaylandPictures {},
 }
 
 fn close_window_surface(move slot: Option<planck.win_io.WinPlayerSurface>) needs { planck.win_io.Native } {
     match move slot { .Some(s) => s.close(), .None => {} }
 }
 
-fn WindowVideo.close(move v: WindowVideo) needs { planck.win_io.Native } {
-    let WindowVideo { surface, .. } = move v
+pub fn WindowVideo.close(move v: WindowVideo) needs { planck.win_io.Native, planck.decode_vaapi.Native } {
+    let WindowVideo { surface, wayland, .. } = move v
     close_window_surface(move surface)
+    close_wayland(move wayland)
 }
 
+/// Names the window the next pictures go to. One that kept its last picture
+/// from another stream goes on showing it until then.
 fn WindowVideo.attach(mut v: WindowVideo, hwnd: u64) needs { planck.win_io.Native } {
+    if v.wayland.is_some() && v.hwnd == hwnd { return }
     close_window_surface(v.surface.take())
     v.hwnd = hwnd
     v.device = 0u64
     v.pending = .None
     v.history.clear()
+    v.wayland_state.tried = false
+    v.path = .None
+    v.why = ""
 }
 
 fn WindowVideo.prepare(mut v: WindowVideo, device: u64) needs {
@@ -45,7 +60,11 @@ fn WindowVideo.prepare(mut v: WindowVideo, device: u64) needs {
 fn WindowVideo.submit(
     mut v: WindowVideo, frame: planck.decode.DecodedFrame, mut call: PresentCall,
 ) -> bool needs { planck.win_io.Native } {
-    let .Some(s) = v.surface.take() else { return false }
+    let .Some(s) = v.surface.take() else {
+        v.path = .Copied
+        v.why = "this window has no composition surface"
+        return false
+    }
     let tracked = v.history.ready(frame.pts)
     let start = planck.transport_core.mono_ns().to_i64()
     let ok = if tracked {
@@ -58,10 +77,13 @@ fn WindowVideo.submit(
         if tracked { call = PresentCall { id: frame.pts, start, end_ns } }
         close_window_surface(std.mem.replace(mut v.surface, .Some(move s)))
         v.pending = .Some((frame.width, frame.height))
+        v.path = .Direct
         return true
     }
     // Fall back for this device. A replacement decoder can try again.
     s.close()
+    v.path = .Copied
+    v.why = "the swapchain refused the picture"
     v.pending = .None
     v.history.clear()
     false

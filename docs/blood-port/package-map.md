@@ -17,7 +17,6 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 
 ### What doesn't work yet
 
-- **Some Wayland hosts.** Pictures the desktop shares in plain memory instead of GPU memory, as some GNOME setups and virtual machines do, can't be encoded.
 - **PyroWave from Linux and macOS hosts.** Only Windows hosts stream it.
 - **The viewer decodes no PyroWave**, doesn't use NVIDIA's decoder on Linux, shows HDR10 only on macOS, and on Linux copies every picture through main memory.
 - **The stream has no window of its own.** It shows in the app's window, so "Open all host displays" shows one display and offers the rest in the stream menu.

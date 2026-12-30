@@ -67,6 +67,11 @@ int main(void) {
         { WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, 4, MK_XBUTTON1 },
         { WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON2, 5, MK_XBUTTON2 },
     };
+    // With the launcher in front, the stream's window takes no keys, pointer or cursor.
+    focus = front = (HWND)(uintptr_t)99;
+    double dx, dy;
+    CHECK(planck_gui_pointer(9, 1, &dx, &dy) == 0 && planck_gui_cursor(9, 1, 1, 0, 0, 0, 0, NULL, 0) == 0);
+    CHECK(planck_gui_keys_enable(9, 1) == 0 && edge_mode == 2 && planck_gui_keys_enable(9, 0) == 1 && subclasses == 0);
     focus = front = viewer;
     CHECK(planck_gui_keys_enable(9, 1) == 1 && subclasses == 1);
     CHECK(planck_gui_keys_enable(9, 1) == 1 && subclasses == 1);

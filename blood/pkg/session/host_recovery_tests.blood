@@ -50,9 +50,9 @@ priv fn receive_through(
 }
 
 // Thirty pictures: the capture is lost after ten and cannot open at first, and
-// the encoder dies after twenty.
+// the encoder dies after twenty. `video` may still wait for its first opening.
 priv fn stream_through_losses(
-    move host: planck.transport.Session, move video: HostVideoPipeline,
+    move host: planck.transport.Session, move video: HostVideoPipeline, good: HostVideoParams,
 ) -> bool needs {
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native,
@@ -62,8 +62,8 @@ priv fn stream_through_losses(
     defer host.close(.Normal, "streamed")
     defer video.close()
     let display = SessionDisplay {}
-    let good = video.params.clone()
     let failed = 0u64
+    let failing = if video.loss.lost { 2u64 } else { 1u64 }
     let deadline = planck.transport_core.mono_ns() + 15_000_000_000u64
     let lost = [false, false]
     while video.frames_encoded < 30u64 && planck.transport_core.mono_ns() < deadline {
@@ -93,11 +93,46 @@ priv fn stream_through_losses(
     video.finish_frame(mut host)?
     // VideoToolbox has no GPU to pick, so its first attempt succeeds.
     video.frames_encoded == 30u64 && video.keyframes == 3u64
-        && failed == (if planck.encode_vt.is_darwin() { 0u64 } else { 1u64 })
+        && failed == (if planck.encode_vt.is_darwin() { 0u64 } else { failing })
         && video.last_bitrate_kbps == 9_000u32 && video.params.width == good.width
 }
 
-test "a client keeps its session through a lost capture and a dead encoder" {
+/// Neither Wayland nor X11.
+priv layer NoDesktop: std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+// What a client gets that connects while its host has no display. The pictures
+// come from the generator once one can open.
+priv fn before_the_display(
+    mut host: planck.transport.Session, params: HostVideoParams,
+) -> HostVideoPipeline needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} fails { SessionError } {
+    let none = HostVideoParams { adapter_match: "no such GPU", ..params.clone() }
+    if !(std.os.target() is .Linux) { return HostVideoPipeline.waiting(none, "", "no display", 0u64) }
+    let display = SessionDisplay {}
+    let active: Option<planck.defaults.ResolvedProfile> = .None
+    let live = HostVideoParams { source: .LiveDisplay { display_id: "" }, ..params.clone() }
+    let video = provide { NoDesktop, SessionObserver.None } {
+        display.first_video(
+            HostConfig {}, planck.defaults.HostCapabilities {}, live, 1.0, false, "", mut active, mut host,
+        )?
+    }
+    assert video.loss.lost && video.loss.why.contains("no graphical session") && video.encoder is .Closed
+    video.params = move none
+    move video
+}
+
+test "a client keeps its session without a display at first, through a lost capture and a dead encoder" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
         planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native, planck.win.Native,
@@ -110,38 +145,57 @@ test "a client keeps its session through a lost capture and a dead encoder" {
             // No hardware encoder on this machine.
             .Err(_) => return
         }
-        let host_id = planck.quic_mtls.Identity.generate("recovery-host")?
-        let client_id = planck.quic_mtls.Identity.generate("recovery-client")?
-        let host_fp = host_id.fingerprint()
-        let server = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig {
-            identity: host_id, trusted_fingerprints: [client_id.fingerprint()], lan_path: false,
-        })?
-        defer server.close()
-        let addr = server.local_addr()
-        let seen = scope {
-            let client = fork {
-                let res: Result<SeenFrames, planck.transport.Error> = match move (try planck.transport.dial(addr, planck.transport.ClientConfig {
-                    identity: client_id.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp), lan_path: false,
-                })) {
-                    .Ok(sess) => try receive_through(move sess, 30u32)
-                    .Err(e) => .Err(e.clone())
+        for waits in [false, true] {
+            let host_id = planck.quic_mtls.Identity.generate("recovery-host")?
+            let client_id = planck.quic_mtls.Identity.generate("recovery-client")?
+            let host_fp = host_id.fingerprint()
+            let server = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig {
+                identity: host_id, trusted_fingerprints: [client_id.fingerprint()], lan_path: false,
+            })?
+            defer server.close()
+            let addr = server.local_addr()
+            let seen = scope {
+                let client = fork {
+                    let res: Result<SeenFrames, planck.transport.Error> = match move (try planck.transport.dial(addr, planck.transport.ClientConfig {
+                        identity: client_id.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp), lan_path: false,
+                    })) {
+                        .Ok(sess) => try receive_through(move sess, 30u32)
+                        .Err(e) => .Err(e.clone())
+                    }
+                    move res
                 }
-                move res
+                errdefer { let _ = client.join_ok() }
+                let host = server.accept(5_000u64)?
+                let video = if waits {
+                    before_the_display(mut host, params) catch {
+                        e => { host.close(.Normal, "ended"); fail move e }
+                    }
+                } else {
+                    HostVideoPipeline.open_synth(params, "") catch {
+                        e => { host.close(.Normal, "no encoder"); fail move e }
+                    }
+                }
+                let streamed = try stream_through_losses(move host, move video, params)
+                let seen = client.join_ok()
+                assert streamed is .Ok(true)
+                move seen
             }
-            errdefer { let _ = client.join_ok() }
-            let host = server.accept(5_000u64)?
-            let video = HostVideoPipeline.open_synth(params, "") catch {
-                e => { host.close(.Normal, "no encoder"); fail move e }
-            }
-            let streamed = try stream_through_losses(move host, move video)
-            let seen = client.join_ok()
-            assert streamed is .Ok(true)
-            move seen
+            let .Ok(got) = seen else { std.test.fail_msg("the client lost its session"); return }
+            // One session, one run of frame IDs, and a keyframe to start on after each loss.
+            assert got.ids.len() == 30u64
+            for i in 0u64..30u64 { assert got.ids[i] == i.to_u32() + 1u32 }
+            assert got.keys.len() == 3u64 && got.keys[0u64] == 1u32 && got.keys[1u64] == 11u32 && got.keys[2u64] == 21u32
         }
-        let .Ok(got) = seen else { std.test.fail_msg("the client lost its session"); return }
-        // One session, one run of frame IDs, and a keyframe to start on after each loss.
-        assert got.ids.len() == 30u64
-        for i in 0u64..30u64 { assert got.ids[i] == i.to_u32() + 1u32 }
-        assert got.keys.len() == 3u64 && got.keys[0u64] == 1u32 && got.keys[1u64] == 11u32 && got.keys[2u64] == 21u32
     }
+}
+
+test "a client waits only for a display it may see" {
+    let cfg = HostConfig {}
+    let display = SessionDisplay {}
+    assert display.may_wait(cfg, .None)
+    assert display.may_wait(cfg, .Some(planck.defaults.ResolvedProfile {}))
+    // Waiting would end on the desktop instead of the virtual display it was promised.
+    assert !display.may_wait(cfg, .Some(planck.defaults.ResolvedProfile { virtual_display: true }))
+    cfg.privacy_mode = true
+    assert !display.may_wait(cfg, .None)
 }
