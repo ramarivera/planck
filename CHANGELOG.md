@@ -22,6 +22,8 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: Auto-tune's result shows what the Go build's does: the gain and what it measures, the whole route, and each candidate's network time, bitrate, bad frames and score. On Windows it no longer reports packet loss that isn't there.
 - Blood port: the main window has a smallest size, Settings shows this computer's name, each GPU is one choice beside Automatic and can be measured again on Windows, and a screen reader hears which setting a choice belongs to.
 - Blood port: on Windows the stream's own window opens sooner after a click on Connect, because the app keeps one ready while it is idle.
+- Blood port: on Windows a stream keeps playing while its window or the main window is dragged to another size, and both windows keep drawing. Until now the picture froze until the mouse button was up. On Linux with X11, sound and input no longer wait for the window either.
+- Blood port: the app takes 10-bit HEVC and AV1 streams on Windows.
 - Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
 - Blood port: a host takes in mouse, keyboard and gamepad input at once, also while it waits for the display or encodes a picture. On Windows that wait was about 8 ms on a still desktop.
 - Blood port: the mouse and keyboard work as soon as a stream starts, not only once the host's capture and encoder are open, which took up to a second.

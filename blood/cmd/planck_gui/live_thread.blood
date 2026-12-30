@@ -1,0 +1,207 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Sessions on threads of their own, so that nothing that holds a window holds its stream. Orders go
+/// one way and views the other, through a post box that either side holds for a moment only.
+namespace planck.gui_cli
+
+/// The session's timers need a look this often even if nothing comes.
+priv const SESSION_WAIT_MS: u64 = 2u64
+/// A session that ended only waits for the window to close it.
+priv const ENDED_WAIT_MS: i64 = 10i64
+
+struct StreamPost {
+    /// From the window.
+    orders: Vec<StreamOrder> = [],
+    wishes: Option<StreamWishes> = .None,
+    /// Close, and whether to hand the picture over.
+    finish: Option<bool> = .None,
+    /// From the session, until the window takes it.
+    view: StreamView = StreamView {},
+    pixels: std.bytes.Bytes = std.bytes.Bytes.new(),
+    news: bool = false,
+    /// Ends the session's wait. It is there while the session is.
+    wake: Option<planck.transport_core.Waker> = .None,
+}
+
+/// The window's hold on a session elsewhere.
+linear struct StreamThread {
+    priv post: std.sync.Shared<std.sync.Mutex<StreamPost>>,
+    /// The wishes last passed on.
+    priv wished: Option<StreamWishes> = .None,
+}
+
+linear struct StreamJob {
+    session: StreamSession,
+    post: std.sync.Shared<std.sync.Mutex<StreamPost>>,
+    /// The window to wake.
+    window: u64,
+}
+
+/// A session is gone and has let go of `window`. If the window wanted its picture, here it is.
+linear struct StreamDone {
+    window: u64,
+    picture: Option<planck.session.WindowVideo>,
+}
+
+fn StreamJob.close(move j: StreamJob) needs {
+    planck.gamepad.EvdevSys, std.sys.Fs,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    let StreamJob { session, post, window: _ } = move j
+    drop_held(session.close(false))
+    std.sync.Shared.release_mutex(move post)
+}
+
+/// The threads for sessions, as the window's thread sees them.
+linear struct StreamPool {
+    priv jobs: std.sync.Sink<StreamJob>,
+    done: std.sync.Channel<StreamDone>,
+    /// The windows that sessions still use.
+    priv windows: Vec<u64> = [],
+}
+
+fn StreamPool.new(jobs: std.sync.Channel<StreamJob>) -> StreamPool {
+    StreamPool { jobs: jobs.sink(), done: std.sync.Channel.unbounded<StreamDone>() }
+}
+
+/// Whether a session on a thread of its own still draws into `window`.
+fn StreamPool.uses(p: StreamPool, window: u64) -> bool {
+    for w in p.windows { if w == window { return true } }
+    false
+}
+
+fn StreamPool.idle(p: StreamPool) -> bool { p.windows.is_empty() }
+
+fn StreamPool.start(mut p: StreamPool, move session: StreamSession, window: u64) -> StreamThread needs {
+    planck.gamepad.EvdevSys, std.sys.Fs,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    let post = std.sync.Shared.new_mutex(StreamPost {})
+    match p.jobs.try_send(StreamJob { session: move session, post: post.share(), window }) {
+        .Ok(()) => p.windows.push(window)
+        .Err(e) => match move e { .Full { item } => item.close(), .Closed { item } => item.close() }
+    }
+    StreamThread { post: move post }
+}
+
+/// The next session that is gone.
+fn StreamPool.next_done(mut p: StreamPool) -> Option<StreamDone> {
+    let .Ok(d) = p.done.try_recv() else { return .None }
+    for i in 0u64..p.windows.len() {
+        if p.windows[i] == d.window { let _ = try p.windows.swap_remove(i); break }
+    }
+    .Some(move d)
+}
+
+/// Lets the threads end. Join them before `close`.
+fn StreamPool.stop(p: StreamPool) { p.jobs.close() }
+
+fn StreamPool.close(move p: StreamPool) needs { planck.darwin_io.Native, planck.win_io.Native, planck.decode_vaapi.Native } {
+    let StreamPool { jobs, done, .. } = move p
+    jobs.release()
+    for d in move done.into_vec() {
+        let StreamDone { picture, .. } = move d
+        drop_held(move picture)
+    }
+}
+
+/// Passes orders and wishes to the session, and takes in what it has seen since.
+fn StreamThread.exchange(mut t: StreamThread, mut desk: StreamDesk) needs { planck.transport_core.Native } {
+    let wishes: Option<StreamWishes> = if t.wished is .Some(w) && w == desk.wishes { .None } else { .Some(desk.wishes.clone()) }
+    if wishes.is_some() { t.wished = wishes.clone() }
+    let tells = !desk.orders.is_empty() || wishes.is_some()
+    let orders = std.mem.take(mut desk.orders)
+    std.sync.Shared.with_mutex(t.post) { mut p =>
+        for o in orders { p.orders.push(o.clone()) }
+        if wishes is .Some(w) { p.wishes = .Some(w.clone()) }
+        if p.news {
+            p.news = false
+            if p.view.picture is .Some(pic) && !pic.native { std.mem.swap(mut desk.pixels, mut p.pixels) }
+            desk.view.take_in(mut p.view)
+        }
+        if tells && p.wake is .Some(w) { w.fire() }
+    }
+}
+
+/// Has the session carry out what is left and close.
+fn StreamThread.finish(move t: StreamThread, desk: StreamDesk, keep_picture: bool) needs { planck.transport_core.Native } {
+    let StreamThread { post, wished: _ } = move t
+    std.sync.Shared.with_mutex(post) { mut p =>
+        for o in desk.orders { p.orders.push(o.clone()) }
+        p.finish = .Some(keep_picture)
+        if p.wake is .Some(w) { w.fire() }
+    }
+    std.sync.Shared.release_mutex(move post)
+}
+
+/// Runs one session after another until the window's loop ends.
+fn stream_worker(jobs: std.sync.Channel<StreamJob>, done: std.sync.Sink<StreamDone>) needs {
+    WindowWake,
+    planck.gamepad.EvdevSys, std.sys.Fs, planck.gpu.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    loop {
+        let .Ok(job) = (try jobs.recv()) else { return }
+        let window = job.window
+        let picture = run_stream(move job)
+        match done.try_send(StreamDone { window, picture: move picture }) {
+            .Ok(()) => {}
+            .Err(e) => {
+                let unsent = match move e { .Full { item } => move item, .Closed { item } => move item }
+                let StreamDone { picture, .. } = move unsent
+                drop_held(move picture)
+            }
+        }
+    }
+}
+
+priv fn run_stream(move job: StreamJob) -> Option<planck.session.WindowVideo> needs {
+    WindowWake,
+    planck.gamepad.EvdevSys, std.sys.Fs, planck.gpu.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    let raised = planck.session.MediaThread.raise()
+    defer raised.restore()
+    let StreamJob { session, post, window } = move job
+    let wake = planck.transport_core.Waker.open()
+    if wake is .Some(w) { session.wake_by(w) }
+    std.sync.Shared.with_mutex(post) { mut p => p.wake = wake }
+    let desk = StreamDesk {}
+    // What the window knows of the view already.
+    let known = StreamView {}
+    let finish: Option<bool> = .None
+    // Before the first wishes the session would run with settings nobody chose.
+    let wished = false
+    loop {
+        std.sync.Shared.with_mutex(post) { mut p =>
+            for o in std.mem.take(mut p.orders) { desk.orders.push(o.clone()) }
+            if p.wishes.take() is .Some(w) { desk.wishes = move w; wished = true }
+            finish = p.finish
+        }
+        if finish.is_some() { break }
+        if !wished { session.wait(SESSION_WAIT_MS); continue }
+        session.turn(mut desk)
+        if desk.view.has_news(known) {
+            known = desk.view.remembered()
+            let native = desk.view.picture is .Some(pic) && pic.native
+            std.sync.Shared.with_mutex(post) { mut p =>
+                if desk.view.picture.is_some() && !native { std.mem.swap(mut desk.pixels, mut p.pixels) }
+                p.view.take_in(mut desk.view)
+                p.news = true
+            }
+            let _ = WindowWake.wake(window)
+        }
+        if desk.view.ended.is_some() { std.sys.Clock.sleep(std.time.millis(ENDED_WAIT_MS)) } else { session.wait(SESSION_WAIT_MS) }
+    }
+    // Keys the window let go of last.
+    if desk.view.ended.is_none() { let _ = try session.carry_out(mut desk) }
+    std.sync.Shared.with_mutex(post) { mut p => p.wake = .None }
+    let picture = session.close(finish == .Some(true))
+    if wake is .Some(w) { w.close() }
+    std.sync.Shared.release_mutex(move post)
+    move picture
+}
