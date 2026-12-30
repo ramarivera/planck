@@ -27,6 +27,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: the headless client's report has the same lines as the Go build's, and the round trip no longer starts out seconds too high.
 - Blood port: changing the host name, file transfers, the clipboard, stay awake, lock, mute, privacy mode or the idle limit while hosting, or rotating the PIN, no longer disconnects the device that is streaming.
 - Blood port: Settings sets a bitrate up to 1000 Mbps, leaves out apps that aren't running by name, and shows every left-out app and never-sent key when there are many.
+- Blood port: the pairing panel takes the code in its six cells, says by which route it reaches the host and what a different fingerprint means, and a host shows its whole fingerprint to compare.
 
 ## [0.2.1]
 
