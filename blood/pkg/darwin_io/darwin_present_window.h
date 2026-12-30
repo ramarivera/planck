@@ -34,6 +34,12 @@ static BOOL redraw_last(PlanckPresentCtx *ctx) {
     return ctx.lastA && !ctx.redraw;
 }
 
+// Draws it at the window's new size, unless pictures come by themselves: a window that is dragged
+// larger changes with every step, and drawing between the pictures would take their drawables.
+static BOOL redraw_if_still(PlanckPresentCtx *ctx) {
+    return ctx.redraw && mach_now_ns_internal() - ctx->lastPresent > 25000000 && redraw_last(ctx);
+}
+
 static CGSize screen_pixels(NSScreen *screen) {
     CGFloat scale = screen.backingScaleFactor;
     return CGSizeMake(round(screen.frame.size.width * scale), round(screen.frame.size.height * scale));
@@ -67,7 +73,7 @@ static BOOL follow_window(PlanckPresentCtx *ctx) {
             ctx.redraw = YES;
         }
     }
-    return ctx.redraw && redraw_last(ctx);
+    return redraw_if_still(ctx);
 }
 
 // Puts the layer into the window.
@@ -208,6 +214,6 @@ int32_t planck_darwin_present_follow(void *raw_ctx) {
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
         if (NSThread.isMainThread) return follow_window(ctx);
         WORK(ctx);
-        return ctx.redraw && redraw_last(ctx);
+        return redraw_if_still(ctx);
     }
 }
