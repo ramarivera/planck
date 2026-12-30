@@ -19,9 +19,8 @@ Install for your user, to ~/.local:
   ./install.sh --systemd    also a systemd user service for the host
   ./install.sh --prefix DIR install under DIR instead of ~/.local
 
-Needs. glibc __GLIBC__ or later, on x86_64 a CPU with AVX2 (Intel Haswell or
-AMD Zen, or newer), and these libraries of your system. Both programs need
-the first group to start, planck-client all of them:
+Needs. glibc __GLIBC__ or later and these libraries of your system. Both programs
+need the first group to start, planck-client all of them:
 
   Debian, Ubuntu:  libdbus-1-3 libdrm2 libegl1 libgbm1 libgles2
                    libpipewire-0.3-0 (0.3-0t64) libpulse0 libva2 libva-drm2
