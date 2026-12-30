@@ -146,6 +146,12 @@ void *planck_darwin_pyro_open(
     return NULL;
 }
 
+int32_t planck_darwin_pyro_aim(void *ctx, uint64_t mtl_queue, uint32_t busy, uint64_t *texture_out) {
+    (void)ctx; (void)mtl_queue; (void)busy;
+    if (texture_out) *texture_out = 0;
+    return PLANCK_DARWIN_ERR_UNSUPPORTED;
+}
+
 int32_t planck_darwin_pyro_decode(
     void *ctx, const uint8_t *up_ptr, size_t up_len,
     const planck_darwin_pyro_rec_t *recs_ptr, size_t recs_len,
@@ -166,6 +172,11 @@ int32_t planck_darwin_pyro_wait(
     (void)ctx; (void)slot;
     if (gpu_secs_out) *gpu_secs_out = 0.0;
     set_unsup(err_ptr, err_len, "pyro_wait");
+    return PLANCK_DARWIN_ERR_UNSUPPORTED;
+}
+
+int32_t planck_darwin_pyro_read(void *ctx, uint32_t slot, uint8_t *out, size_t cap) {
+    (void)ctx; (void)slot; (void)out; (void)cap;
     return PLANCK_DARWIN_ERR_UNSUPPORTED;
 }
 
