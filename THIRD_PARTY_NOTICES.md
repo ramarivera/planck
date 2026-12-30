@@ -31,7 +31,7 @@ distributions of the Microsoft-derived files keep the MS-PL text and their
 notices, and that binary distributions be under a license that complies with
 MS-PL.
 
-The Linux and macOS programs of the Blood port contain these libraries. Their
+The release programs of the Blood port contain these libraries. Their
 bundles carry the licence texts in `licenses/` (`Contents/Resources/licenses`
 in Planck.app), next to those of Blood, MyGo and the fonts:
 
