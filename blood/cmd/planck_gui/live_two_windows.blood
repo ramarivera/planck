@@ -1,0 +1,217 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Runs the launcher and the stream's window in one loop, a turn each. Port of the wiring in
+/// cmd/planck-client/gui.go.
+namespace planck.gui_cli
+
+priv const STREAM_WIDTH: f32 = 1280.0
+priv const STREAM_HEIGHT: f32 = 800.0
+
+/// How often the launcher is drawn for what the stream alone changes, such as its readings.
+priv const LAUNCHER_REDRAW_NS: u64 = 250_000_000u64
+
+/// The window the loop isn't in, and what it needs to change places with the one it is in.
+/// `AppState.stream_window.pane` says which is which.
+struct TwoWindows {
+    sh: ui.Window,
+    scene: ui.Scene<planck.ui_app.Msg>,
+    input: StreamInput,
+    plan: StreamWindows = StreamWindows {},
+    /// The other window has something new to show.
+    dirty: bool = false,
+    /// The stream changed something the launcher may show. It waits its turn until `due_ns`.
+    slow: bool = false,
+    due_ns: u64 = 0u64,
+    /// The launcher doesn't wait for the display while a stream shares its thread.
+    hurried: bool = false,
+    /// It opened for Auto-tune's display phase alone.
+    lent: bool = false,
+}
+
+fn fresh_input() -> StreamInput needs { planck.encode_vt.Native, planck.win_io.Native } {
+    StreamInput { mac: planck.encode_vt.is_darwin(), windows: planck.win_io.is_windows() }
+}
+
+fn TwoWindows.new() -> TwoWindows needs { planck.encode_vt.Native, planck.win_io.Native } {
+    TwoWindows {
+        sh: ui.Window.headless(ui.tokens.Theme.Dark),
+        scene: ui.Scene.open<planck.ui_app.Msg>(16u64, STREAM_WIDTH, STREAM_HEIGHT),
+        input: fresh_input(),
+    }
+}
+
+/// Whether the stream's window exists.
+fn TwoWindows.exists(t: TwoWindows) -> bool { !(t.plan.state is .None) }
+
+/// Whether this turn is the launcher's. With one window every turn is.
+fn launcher_turn(app: LiveApp) -> bool { !app.ui.stream_window.split || app.ui.stream_window.pane is .Launcher }
+
+/// Whether this turn serves the stream: in its window, or in the launcher while it has none.
+fn TwoWindows.stream_turn(t: TwoWindows, app: LiveApp) -> bool { !launcher_turn(app) || !t.exists() }
+
+/// Whether this window hears the physical keys. The system hands them to one at a time: to the
+/// launcher while Settings records a shortcut, and to the stream otherwise.
+fn TwoWindows.owns_keys(t: TwoWindows, app: LiveApp) -> bool {
+    !t.exists() || launcher_turn(app) == app.ui.recording_chord()
+}
+
+/// Draws this window again, and the other one too.
+fn TwoWindows.touch(mut t: TwoWindows, mut scene: ui.Scene<planck.ui_app.Msg>) {
+    scene.invalidate()
+    t.dirty = true
+}
+
+/// Draws the stream's window again. The launcher follows when it is due.
+fn TwoWindows.flow(mut t: TwoWindows, mut scene: ui.Scene<planck.ui_app.Msg>) {
+    scene.invalidate()
+    t.slow = true
+}
+
+/// Makes `sh`, `scene` and `input` the other window's.
+fn TwoWindows.turn(
+    mut t: TwoWindows, mut sh: ui.Window, mut scene: ui.Scene<planck.ui_app.Msg>, mut input: StreamInput,
+    mut app: LiveApp, now_ns: u64,
+) {
+    std.mem.swap(mut t.sh, mut sh)
+    std.mem.swap(mut t.scene, mut scene)
+    std.mem.swap(mut t.input, mut input)
+    let launcher = !launcher_turn(app)
+    app.ui.stream_window.pane = if launcher { .Launcher } else { .Stream }
+    if t.dirty { t.dirty = false; scene.invalidate() }
+    if launcher && t.slow && now_ns >= t.due_ns {
+        t.slow = false
+        t.due_ns = now_ns + LAUNCHER_REDRAW_NS
+        scene.invalidate()
+    }
+}
+
+/// Who the stream's window shows, for its title.
+priv fn stream_host(app: LiveApp) -> str {
+    if !app.ui.telemetry.host_name.is_empty() { return app.ui.telemetry.host_name.clone() }
+    if app.ui.calibration.open { app.ui.calibration.host_name.clone() } else { "" }
+}
+
+/// Opens, raises or closes the stream's window as asked. The turn must be the launcher's.
+/// `video` says a session still draws into it.
+fn TwoWindows.manage(
+    mut t: TwoWindows, launcher: ui.Window, mut app: LiveApp, mut drops: DropTarget, video: bool, now_ns: u64,
+) needs {
+    ui.WindowHost, NativeWindows, NativeVideoWindow, NativePointer, planck.encode_vt.Native, planck.win_io.Native,
+} {
+    let host = t.sh.host_handle()
+    let now = StreamWindowNow { video }
+    // Asking an X server costs a round trip, so only while the answer matters.
+    if t.plan.entering || t.plan.state is .Closing {
+        now.full = NativeVideoWindow.fullscreen(host) == 1
+        now.moving = t.sh.core.fullscreen || NativeWindows.moving(host) != 0
+    }
+    match t.plan.next(app.ui.stream_window, stream_host(app), now, now_ns) {
+        .None => {}
+        .Create => t.create(launcher, mut app, now_ns)
+        .Title => { let _ = t.sh.set_title(t.plan.title) }
+        .Raise => {
+            let _ = t.sh.set_title(t.plan.title)
+            let _ = NativeWindows.raise(host, launcher.host_handle())
+        }
+        .LeaveFullscreen => {
+            ui.engine.Backend.fullscreen(mut t.sh)
+            t.dirty = true
+        }
+        .Destroy => {
+            drops.detach(host)
+            t.let_go()
+            t.sh.close()
+            app.ui.bridge.fullscreen = false
+            app.backend.pacing = .Smooth
+        }
+    }
+    app.backend.window_ready = t.plan.ready(now_ns)
+    let hurry = video && t.exists()
+    if hurry != t.hurried {
+        t.hurried = hurry
+        let _ = NativeVideoWindow.present_now(launcher.host_handle(), if hurry { 1 } else { 0 })
+    }
+}
+
+priv fn TwoWindows.create(mut t: TwoWindows, launcher: ui.Window, mut app: LiveApp, now_ns: u64) needs {
+    ui.WindowHost, NativeWindows, NativeVideoWindow, planck.encode_vt.Native, planck.win_io.Native,
+} {
+    let theme = if app.ui.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    t.sh = ui.Window.open(STREAM_WIDTH, STREAM_HEIGHT, t.plan.title, theme, ui.SurfaceMode.Standard {})
+    if !t.sh.is_open() { t.give_up(mut app, "the system refused a second window"); return }
+    let host = t.sh.host_handle()
+    t.scene = ui.Scene.open<planck.ui_app.Msg>(2048u64, STREAM_WIDTH, STREAM_HEIGHT)
+    t.input = fresh_input()
+    // The system says when it gets the focus, which it need not.
+    t.input.focused = false
+    let _ = t.sh.set_min_size(640.0, 360.0)
+    let _ = NativeVideoWindow.icon(host)
+    let _ = NativeWindows.place(host, launcher.host_handle())
+    // From here on it hears of every full-screen move.
+    let _ = NativeWindows.moving(host)
+    app.backend.pacing = .Smooth
+    let full = app.ui.client_settings.fullscreen_on_connect
+    if full { ui.engine.Backend.fullscreen(mut t.sh) }
+    app.ui.bridge.fullscreen = full
+    t.plan.made(full, now_ns)
+}
+
+/// Shows streams in the launcher's window from now on, and says why in the diagnostics.
+fn TwoWindows.give_up(mut t: TwoWindows, mut app: LiveApp, why: str) {
+    // Auto-tune shows its streams over the launcher by itself.
+    let asked = app.ui.stream_window.open && !t.lent
+    t.lent = false
+    t.plan = StreamWindows {}
+    app.ui.stream_window = planck.ui_app.StreamWindow {}
+    if asked { app.ui.open_stream() }
+    app.backend.one_window = why.clone()
+    app.backend.window_ready = true
+}
+
+/// Gives back what the stream's window took from the system.
+priv fn TwoWindows.let_go(mut t: TwoWindows) needs { NativePointer } {
+    let host = t.sh.host_handle()
+    t.input.drop_pointer(host)
+    restore_cursor(host)
+    t.input.release_system_keys(host)
+    let _ = NativePointer.keys_enable(host, 0)
+}
+
+/// The launcher is closing. The turn must be the launcher's, and nothing may draw into the
+/// stream's window any more.
+fn TwoWindows.close(mut t: TwoWindows, mut app: LiveApp, mut drops: DropTarget) needs {
+    ui.WindowHost, NativeVideoWindow, NativePointer,
+} {
+    if !t.exists() { return }
+    drops.detach(t.sh.host_handle())
+    t.let_go()
+    t.sh.release_image(app.ui.bridge.video.image)
+    app.ui.bridge.video = planck.ui_app.VideoSurfaceBridge {}
+    t.sh.close()
+    t.plan = StreamWindows {}
+}
+
+/// Opens the window for the stream Auto-tune wants to show, and closes it after the last.
+/// Returns whether that stream can have it now.
+fn TwoWindows.lend(mut t: TwoWindows, mut app: LiveApp, wanted: bool, idle: bool) -> bool {
+    if !app.ui.stream_window.split { return true }
+    if wanted && !app.ui.stream_window.open {
+        app.ui.open_stream()
+        t.lent = true
+    } else if !wanted && t.lent {
+        t.lent = false
+        if idle { app.ui.leave_stream(false) }
+    }
+    !wanted || app.backend.window_ready
+}
+
+/// The user closed the stream's window: the stream ends, or the connect, or the Auto-tune run
+/// that shows there. Quitting is the launcher's to hear.
+fn TwoWindows.closed_by_user(t: TwoWindows, ev: ui.engine.HostEvent, mut app: LiveApp, measuring: bool) -> bool {
+    if ev.kind != ui.engine.EV_QUIT || launcher_turn(app) { return false }
+    if (ev.mods & ui.QUIT_APP) == 0u32 && t.plan.state is .Open {
+        let msg: planck.ui_app.Msg = if measuring { .CloseCalibration } else { .Disconnect }
+        let _ = live_on(mut app, move msg, ui.Cmds.new<planck.ui_app.Msg>())
+    }
+    true
+}
