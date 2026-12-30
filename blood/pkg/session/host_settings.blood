@@ -1,0 +1,156 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// The settings a running host takes without a restart, so the client that
+/// streams stays. Port of Go `Host.SetName`, `SetFileTransfer`,
+/// `SetClipboard` and `SetSessionSettings`.
+namespace planck.session
+
+@derive(Eq)
+pub struct LiveHostSettings {
+    pub name: str = "",
+    pub file_transfer: bool = false,
+    pub clipboard: planck.clipboard.ClipboardConfig = planck.clipboard.ClipboardConfig {},
+    pub stay_awake: bool = false,
+    pub lock_on_disconnect: bool = false,
+    pub mute_speakers: bool = false,
+    pub privacy_mode: bool = false,
+    /// 0 never disconnects.
+    pub idle_timeout_ns: u64 = 0u64,
+}
+
+pub struct SettingsExchange {
+    priv set: Option<LiveHostSettings> = .None,
+    priv revision: u64 = 0u64,
+    /// A new pairing PIN, and the run of the host it is for.
+    priv pin: Option<(u64, str)> = .None,
+}
+
+/// A settings window and the host it runs share one. The window sets the
+/// saved values, the host looks for newer ones on every turn of its loops.
+pub linear struct HostSettingsExchange {
+    state: std.sync.Shared<std.sync.Mutex<SettingsExchange>>,
+}
+
+pub fn HostSettingsExchange.new() -> HostSettingsExchange {
+    HostSettingsExchange { state: std.sync.Shared.new_mutex(SettingsExchange {}) }
+}
+
+/// A scoped fork can capture the shared mutex directly, but not a linear wrapper.
+pub fn HostSettingsExchange.worker_state(x: HostSettingsExchange) -> std.sync.Shared<std.sync.Mutex<SettingsExchange>> {
+    x.state.share()
+}
+
+pub fn HostSettingsExchange.from_worker(state: std.sync.Shared<std.sync.Mutex<SettingsExchange>>) -> HostSettingsExchange {
+    HostSettingsExchange { state: state.share() }
+}
+
+pub fn HostSettingsExchange.share(x: HostSettingsExchange) -> HostSettingsExchange {
+    HostSettingsExchange { state: x.state.share() }
+}
+
+pub fn HostSettingsExchange.close(move x: HostSettingsExchange) {
+    let HostSettingsExchange { state } = move x
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn HostSettingsExchange.set(x: HostSettingsExchange, next: LiveHostSettings) {
+    x.state.with_mutex { mut s =>
+        if s.set is .Some(now) && now == next { return }
+        s.set = .Some(next.clone())
+        s.revision += 1u64
+    }
+}
+
+/// Asks the host's run `run` for a new pairing PIN. The host reports it with
+/// `SessionObserver.on_pin_change` once it counts, and keeps its client.
+pub fn HostSettingsExchange.set_pin(x: HostSettingsExchange, run: u64, pin: str) {
+    x.state.with_mutex { mut s => s.pin = .Some((run, pin.clone())) }
+}
+
+fn HostSettingsExchange.take_pin(x: HostSettingsExchange, run: u64) -> Option<str> {
+    x.state.with_mutex { mut s =>
+        // Left for a host that is still to start, or by one that is gone.
+        if !(s.pin is .Some(asked) && asked.0 == run) { return .None }
+        let .Some(asked) = s.pin.take() else { return .None }
+        .Some(asked.1)
+    }
+}
+
+/// What the host started with, unless a window already said otherwise.
+pub fn HostSettingsExchange.start_from(x: HostSettingsExchange, first: LiveHostSettings) {
+    x.state.with_mutex { mut s =>
+        if s.set.is_none() {
+            s.set = .Some(first.clone())
+            s.revision += 1u64
+        }
+    }
+}
+
+pub fn HostSettingsExchange.current(x: HostSettingsExchange) -> LiveHostSettings {
+    x.state.with_mutex { mut s => s.set.clone() ?? LiveHostSettings {} }
+}
+
+fn HostSettingsExchange.newer_than(x: HostSettingsExchange, seen: u64) -> Option<(u64, LiveHostSettings)> {
+    x.state.with_mutex { mut s =>
+        if s.revision == seen { return .None }
+        let .Some(now) = s.set.clone() else { return .None }
+        .Some((s.revision, now))
+    }
+}
+
+/// The name a beacon carries now.
+fn live_beacon(
+    state: std.sync.Shared<std.sync.Mutex<SettingsExchange>>, beacon: planck.discovery.Beacon,
+) -> planck.discovery.Beacon {
+    let b = beacon.clone()
+    state.with_mutex { mut s => if s.set is .Some(now) { b.name = now.name.clone() } }
+    b
+}
+
+/// Supply the window's exchange before accepting the first client. `run`
+/// tells this host's PINs from those of one that hosted before it.
+pub fn Host.attach_settings(mut h: Host, x: HostSettingsExchange, run: u64) {
+    std.mem.replace(mut h.settings, x.share()).close()
+    h.settings_run = run
+    h.settings_seen = 0u64
+}
+
+/// Takes over what changed since the last look. Later handshakes, the
+/// clipboard and the idle timeout follow at once. The stream that runs does
+/// the rest, and privacy mode waits for the next one.
+fn Host.take_settings(mut h: Host) -> bool needs { SessionObserver } {
+    if h.settings.take_pin(h.settings_run) is .Some(pin) {
+        std.sync.Shared.with_mutex(h.trust) { mut t => t.pin = pin.clone() }
+        SessionObserver.on_pin_change(pin)
+    }
+    let .Some((revision, next)) = h.settings.newer_than(h.settings_seen) else { return false }
+    h.settings_seen = revision
+    h.cfg.name = next.name.clone()
+    h.cfg.file_transfer = next.file_transfer
+    h.cfg.clipboard = next.clipboard
+    h.cfg.mute_speakers = next.mute_speakers
+    h.idle_timeout_ns = next.idle_timeout_ns
+    h.clipboard.configure(next.clipboard)
+    let turned_private = std.sync.Shared.with_mutex(h.trust) { mut t =>
+        let before = t.privacy_mode
+        t.privacy_mode = next.privacy_mode
+        t.greeting = .Some(planck.transport.HostGreeting {
+            name: next.name.clone(), disable_files: !next.file_transfer,
+        })
+        next.privacy_mode && !before
+    }
+    if turned_private && privacy_conflict(h.cfg, h.capabilities) { SessionObserver.on_problem(PRIVACY_CONFLICT) }
+    true
+}
+
+/// Privacy mode is fixed for as long as a stream runs.
+fn Host.settle_privacy(mut h: Host) {
+    h.cfg.privacy_mode = std.sync.Shared.with_mutex(h.trust) { mut t => t.privacy_mode }
+}
+
+/// Turning files off ends the transfer that runs.
+fn HostSessionEvents.allow_files(mut ev: HostSessionEvents, allow: bool) {
+    if ev.files.allowed == allow { return }
+    ev.files.set_allowed(allow)
+    if !allow { ev.file_wait_ns = .None }
+}
