@@ -52,6 +52,17 @@ int32_t planck_disc_enable_reuse(uint64_t fd) {
     return 0;
 }
 
+/* Windows only. Here SO_REUSEADDR and SO_REUSEPORT precede an ordinary bind. */
+int32_t planck_disc_bind_shared(uint64_t fd, const uint8_t *ip, size_t ip_len, uint32_t port, uint32_t scope) {
+    (void)fd;
+    (void)ip;
+    (void)ip_len;
+    (void)port;
+    (void)scope;
+    errno = ENOTSUP;
+    return -1;
+}
+
 static uint8_t mask_prefix_bits(uint32_t mask_host_order) {
     uint8_t bits = 0;
     while ((mask_host_order & 0x80000000u) != 0u) {
