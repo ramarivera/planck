@@ -134,10 +134,25 @@ static pfn_amf_init g_amf_init = NULL;
 static pfn_amf_query_version g_amf_query_version = NULL;
 static INIT_ONCE g_amf_once = INIT_ONCE_STATIC_INIT;
 
-// Held while AMF opens or closes an encoder, and by a thread that makes a window meanwhile. AMD's
-// driver (amfrtdrv64.dll) hooks the making of a swap chain, and calls address 0 if one is made
-// while AMF opens.
-static SRWLOCK g_amf_opening = SRWLOCK_INIT;
+// Taken while AMF opens or closes an encoder, and by a thread that makes a swap chain meanwhile, for
+// a window or for a stream's pictures. AMD's driver (amfrtdrv64.dll) hooks that, and calls address 0
+// if one is made while AMF opens. It has a name so that win_io/win_player_shim.c, in another
+// package, can take the same one.
+static HANDLE amf_gate(void) {
+    static PVOID volatile gate;
+    if (!gate) {
+        wchar_t name[48];
+        (void)swprintf(name, 48, L"Local\\PlanckSwapChain-%lu", GetCurrentProcessId());
+        HANDLE made = CreateSemaphoreW(NULL, 1, 1, name);
+        if (InterlockedCompareExchangePointer(&gate, made, NULL) && made) CloseHandle(made);
+    }
+    return (HANDLE)gate;
+}
+// False without the gate, when Windows couldn't make it or something else has its name. Then nobody may
+// call into the driver, nor leave the gate. The next call tries to make it again.
+static BOOL amf_gate_take(void) { return WaitForSingleObject(amf_gate(), INFINITE) == WAIT_OBJECT_0; }
+static void amf_gate_leave(void) { (void)ReleaseSemaphore(amf_gate(), 1, NULL); }
+static const char AMF_NO_GATE[] = "amf: the lock that keeps AMD's driver from crashing is not available";
 
 static void write_err(uint8_t *buf, size_t cap, const char *msg) {
     if (!buf || cap == 0 || !msg) return;
@@ -459,12 +474,17 @@ int32_t planck_amf_open(
     uint8_t *err_buf,
     size_t err_len
 ) {
-    AcquireSRWLockExclusive(&g_amf_opening);
+    if (!amf_gate_take()) {
+        if (handle_out) *handle_out = 0;
+        if (status_out) *status_out = 0;
+        write_err(err_buf, err_len, AMF_NO_GATE);
+        return PLANCK_AMF_ERR_NOT_AVAILABLE;
+    }
     int32_t rc = amf_open_unlocked(
         d3d11_device, codec_id, surface_format, width, height, names, names_len, kinds, kinds_len, values,
         values_len, handle_out, status_out, err_buf, err_len
     );
-    ReleaseSRWLockExclusive(&g_amf_opening);
+    amf_gate_leave();
     return rc;
 }
 
@@ -649,26 +669,27 @@ int32_t planck_amf_set_bitrate(
 void planck_amf_close(uint64_t handle) {
     amf_encoder_state *st = (amf_encoder_state *)(uintptr_t)handle;
     if (!st) return;
-    AcquireSRWLockExclusive(&g_amf_opening);
-    if (st->comp) {
+    // Without the gate the encoder stays open until the program ends. Its owner is done with it.
+    BOOL gate = amf_gate_take();
+    if (gate && st->comp) {
         typedef int32_t (WINAPI *pfn_term)(amf_iface *);
         (void)((pfn_term)st->comp->vtbl[VT_COMP_TERMINATE])(st->comp);
         amf_release(st->comp);
         st->comp = NULL;
     }
-    if (st->ctx) {
+    if (gate && st->ctx) {
         close_amf_context(st->ctx);
         st->ctx = NULL;
     }
-    ReleaseSRWLockExclusive(&g_amf_opening);
+    if (gate) amf_gate_leave();
     free(st->last_coded);
     free(st);
 }
 
 int32_t planck_amf_pause_opening(void) {
-    return TryAcquireSRWLockExclusive(&g_amf_opening) ? 1 : 0;
+    return WaitForSingleObject(amf_gate(), 0) == WAIT_OBJECT_0;
 }
 
 void planck_amf_resume_opening(void) {
-    ReleaseSRWLockExclusive(&g_amf_opening);
+    amf_gate_leave();
 }
