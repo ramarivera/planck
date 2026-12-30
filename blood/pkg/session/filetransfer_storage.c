@@ -140,7 +140,8 @@ static int identity(HANDLE h, uint64_t *id) {
     if (!GetFileInformationByHandle(h, &info)) return 0;
     id[0] = info.dwVolumeSerialNumber;
     id[1] = (uint64_t)info.nFileIndexHigh << 32 | info.nFileIndexLow;
-    return 1;
+    id[2] = (uint64_t)info.ftCreationTime.dwHighDateTime << 32 | info.ftCreationTime.dwLowDateTime;
+    return id[2] != 0;
 }
 
 static int discard(Dir d, const char *tmp, const uint64_t *made) {
@@ -149,8 +150,8 @@ static int discard(Dir d, const char *tmp, const uint64_t *made) {
     CloseHandle(there);
     HANDLE h = relative(d, tmp, FILE_OPEN, FILE_NON_DIRECTORY_FILE, FILE_READ_ATTRIBUTES | DELETE);
     if (!h) return -1;
-    uint64_t id[2];
-    if (!identity(h, id) || id[0] != made[0] || id[1] != made[1]) { CloseHandle(h); return -1; }
+    uint64_t id[3];
+    if (!identity(h, id) || id[0] != made[0] || id[1] != made[1] || id[2] != made[2]) { CloseHandle(h); return -1; }
     FILE_DISPOSITION_INFO gone = {TRUE};
     int ok = SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof(gone)) != 0;
     CloseHandle(h);
@@ -216,10 +217,25 @@ static void finish(Dir d, Output file, const char *tmp, int saved) {
     free(file);
 }
 
+// A number is given again once its file is gone, so when the file was made belongs to it. 0 where
+// the file system doesn't say, and then nothing may be deleted by it later.
+static uint64_t born(int fd) {
+#ifdef __APPLE__
+    struct stat it;
+    if (fstat(fd, &it) || it.st_birthtimespec.tv_sec <= 0) return 0;
+    return (uint64_t)it.st_birthtimespec.tv_sec * 1000000000u + (uint64_t)it.st_birthtimespec.tv_nsec;
+#else
+    struct statx it;
+    if (statx(fd, "", AT_EMPTY_PATH, STATX_BTIME, &it) || !(it.stx_mask & STATX_BTIME) || it.stx_btime.tv_sec <= 0) return 0;
+    return (uint64_t)it.stx_btime.tv_sec * 1000000000u + it.stx_btime.tv_nsec;
+#endif
+}
+
 static int identity(Output file, uint64_t *id) {
     id[0] = (uint64_t)file->info.st_dev;
     id[1] = (uint64_t)file->info.st_ino;
-    return 1;
+    id[2] = born(file->fd);
+    return id[2] != 0;
 }
 
 // The same plain file of this user, and nobody has locked it. Whoever writes it has.
@@ -228,7 +244,7 @@ static int discard(Dir d, const char *tmp, const uint64_t *made) {
     if (fd < 0) return -1;
     struct stat it, now;
     int ok = !fstat(fd, &it) && S_ISREG(it.st_mode) && it.st_uid == geteuid() &&
-             (uint64_t)it.st_dev == made[0] && (uint64_t)it.st_ino == made[1] && !flock(fd, LOCK_EX | LOCK_NB) &&
+             (uint64_t)it.st_dev == made[0] && (uint64_t)it.st_ino == made[1] && born(fd) == made[2] && !flock(fd, LOCK_EX | LOCK_NB) &&
              !fstatat(d, tmp, &now, AT_SYMLINK_NOFOLLOW) && now.st_dev == it.st_dev && now.st_ino == it.st_ino &&
              !unlinkat(d, tmp, 0);
     close(fd);
@@ -521,22 +537,23 @@ int32_t planck_file_finish(void *ptr, int32_t commit) {
     return saved;
 }
 
-int32_t planck_file_identity(void *ptr, uint64_t *volume, uint64_t *number) {
+int32_t planck_file_identity(void *ptr, uint64_t *volume, uint64_t *number, uint64_t *when) {
     Staging *out = ptr;
-    uint64_t id[2];
+    uint64_t id[3];
     if (!identity(out->file, id)) return 0;
     *volume = id[0];
     *number = id[1];
+    *when = id[2];
     return 1;
 }
 
 /* Removes the part of a file that `begin` with the same arguments left behind, if it is still the
    one with that identity. 1 when it did, 0 when there was none, -1 when it left one alone. Makes no folder and follows no link. */
 int32_t planck_file_discard(const uint8_t *dir, size_t dn, const uint8_t *name, size_t nn,
-                            const uint8_t *temp, size_t tn, uint64_t volume, uint64_t number) {
+                            const uint8_t *temp, size_t tn, uint64_t volume, uint64_t number, uint64_t when) {
     char tmp[64] = {0};
-    const uint64_t made[2] = {volume, number};
-    if (!nn || !tn || tn >= sizeof(tmp) || (dn && memchr(dir, 0, dn)) || memchr(name, 0, nn) || memchr(temp, 0, tn))
+    const uint64_t made[3] = {volume, number, when};
+    if (!when || !nn || !tn || tn >= sizeof(tmp) || (dn && memchr(dir, 0, dn)) || memchr(name, 0, nn) || memchr(temp, 0, tn))
         return -1;
     memcpy(tmp, temp, tn);
     char *root = calloc(dn+1, 1), *path = calloc(nn+1, 1);
