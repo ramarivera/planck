@@ -8,8 +8,11 @@
 
 static uint64_t edge_time_ns(void) { return mono_ns(); }
 
-static void side_button(uint32_t button, bool down, double x, double y) {
-    if (edge_mode) button_edge(button, down, clamp_fp16(x), clamp_fp16(y));
+// The window whose buttons are wanted. Another of ours may be clicked meanwhile.
+static const LinuxShell *edge_shell;
+
+static void side_button(const LinuxShell *s, uint32_t button, bool down, double x, double y) {
+    if (edge_mode && s == edge_shell) button_edge(button, down, clamp_fp16(x), clamp_fp16(y));
 }
 
 // 1 << planck.input.Button for each button down on this window's wl_pointer.
@@ -21,12 +24,12 @@ static void wayland_button(const LinuxShell *s, uint32_t code, bool down) {
     uint32_t button = code - 0x110u + 1u;
     if (down) wayland_buttons |= 1u << button;
     else wayland_buttons &= ~(1u << button);
-    if (button > 3u) side_button(button, down, s->ptr_x, s->ptr_y);
+    if (button > 3u) side_button(s, button, down, s->ptr_x, s->ptr_y);
 }
 
 static void x11_side_button(const LinuxShell *s, const xcb_button_press_event_t *e, bool down) {
     if (e->detail != 8 && e->detail != 9) return;
-    side_button(e->detail - 4u, down, e->event_x / effective_scale(s), e->event_y / effective_scale(s));
+    side_button(s, e->detail - 4u, down, e->event_x / effective_scale(s), e->event_y / effective_scale(s));
 }
 
 static int32_t x11_buttons_down(LinuxShell *s) {
