@@ -151,6 +151,8 @@ try {
             if (-not $text.Contains($e[1])) { throw "$file has no '$($e[1])' to replace" }
             [IO.File]::WriteAllText($file, $text.Replace($e[1], $e[2]))
         }
+        # Nothing comes from the store any more.
+        Remove-Item (Join-Path $src 'package.lock')
     }
 
     # The linker reads extra options from _LINK_; Blood takes none for them.
