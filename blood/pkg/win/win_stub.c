@@ -477,6 +477,10 @@ int32_t planck_win_svc_lock_dir_sddl(
 int32_t planck_win_svc_prepare_programdata(
     const uint8_t *sddl,
     size_t sddl_len,
+    const uint8_t *parent,
+    size_t parent_len,
+    const uint8_t *child,
+    size_t child_len,
     uint8_t *dir_out,
     size_t dir_cap,
     size_t *dir_len_out,
@@ -484,6 +488,10 @@ int32_t planck_win_svc_prepare_programdata(
 ) {
     (void)sddl;
     (void)sddl_len;
+    (void)parent;
+    (void)parent_len;
+    (void)child;
+    (void)child_len;
     (void)dir_out;
     (void)dir_cap;
     if (dir_len_out) *dir_len_out = 0;
