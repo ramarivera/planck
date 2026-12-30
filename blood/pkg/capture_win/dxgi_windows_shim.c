@@ -359,43 +359,6 @@ int32_t planck_dxgi_copy_staging(
     return map_dxgi_hr(S_OK, hr_out);
 }
 
-int32_t planck_dxgi_save_frame(uint64_t source, uint64_t *saved) {
-    if (!source || !saved) return PLANCK_DXGI_ERR_INVALID_ARG;
-    ID3D11Texture2D *src = (ID3D11Texture2D *)(uintptr_t)source;
-    ID3D11Texture2D *dst = (ID3D11Texture2D *)(uintptr_t)*saved;
-    D3D11_TEXTURE2D_DESC desc;
-    ID3D11Texture2D_GetDesc(src, &desc);
-    ID3D11Device *device = NULL;
-    ID3D11Texture2D_GetDevice(src, &device);
-    if (dst) {
-        D3D11_TEXTURE2D_DESC old;
-        ID3D11Texture2D_GetDesc(dst, &old);
-        if (old.Width != desc.Width || old.Height != desc.Height || old.Format != desc.Format) {
-            ID3D11Texture2D_Release(dst);
-            *saved = 0;
-            dst = NULL;
-        }
-    }
-    if (!dst) {
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.CPUAccessFlags = 0;
-        desc.MiscFlags = 0;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        HRESULT hr = ID3D11Device_CreateTexture2D(device, &desc, NULL, &dst);
-        if (FAILED(hr)) {
-            ID3D11Device_Release(device);
-            return (int32_t)hr;
-        }
-        *saved = (uint64_t)(uintptr_t)dst;
-    }
-    ID3D11DeviceContext *ctx = NULL;
-    ID3D11Device_GetImmediateContext(device, &ctx);
-    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)dst, (ID3D11Resource *)src);
-    ID3D11DeviceContext_Release(ctx);
-    ID3D11Device_Release(device);
-    return 0;
-}
-
 #else
 
 #include "dxgi_stub.c"

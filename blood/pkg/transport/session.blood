@@ -144,6 +144,8 @@ pub linear struct Session {
 
     priv media_sock: planck.transport_core.MediaUdpSocket,
     priv media_poller: Option<std.sys.Poller>,
+    /// In place of the poller on Windows.
+    priv media_waiter: Option<planck.transport_core.MediaWaiter>,
     priv media_poll_events: Vec<std.sys.PollEvent>,
     priv sealer: planck.transport_core.Sealer,
     priv opener: planck.transport_core.Opener,
@@ -247,7 +249,7 @@ priv fn open_media_poller(sock: planck.transport_core.MediaUdpSocket) -> Option<
     }
 }
 
-priv fn session_from_init(move init: SessionInit) -> Session needs { std.sys.Poll } {
+priv fn session_from_init(move init: SessionInit) -> Session needs { planck.transport_core.Native, std.sys.Poll } {
     let SessionInit {
         session_id,
         role,
@@ -287,7 +289,8 @@ priv fn session_from_init(move init: SessionInit) -> Session needs { std.sys.Pol
     rc.set_path(path)
 
     let max_pkt = max_datagram + 64u64
-    let media_poller = open_media_poller(media_sock)
+    let media_waiter = media_sock.waiter()
+    let media_poller: Option<std.sys.Poller> = if media_waiter.is_some() { .None } else { open_media_poller(media_sock) }
     Session {
         session_id,
         role,
@@ -309,6 +312,7 @@ priv fn session_from_init(move init: SessionInit) -> Session needs { std.sys.Pol
 
         media_sock: move media_sock,
         media_poller: move media_poller,
+        media_waiter: move media_waiter,
         media_poll_events: Vec.with_capacity(4u64),
         sealer: move sealer,
         opener: move opener,
@@ -484,18 +488,28 @@ pub fn Session.stats(s: Session) -> SessionStats {
 pub fn Session.wait_media_readable(
     mut s: Session,
     timeout_ms: u64,
-) needs { std.sys.Poll, std.sys.Clock } {
+) needs { planck.transport_core.Native, std.sys.Poll, std.sys.Clock } {
     s.wait_media_readable_ns(timeout_ms * 1_000_000u64)
+}
+
+/// Waits up to `wait_ns` for a datagram or a message to this thread's window.
+/// `false` without waiting where the window's own wait ends on time.
+pub fn Session.wait_in_window(s: Session, wait_ns: u64) -> bool needs { planck.transport_core.Native } {
+    let .Some(w) = s.media_waiter else { return false }
+    let _ = w.wait_window(wait_ns)
+    true
 }
 
 fn Session.wait_media_readable_ns(
     mut s: Session,
     wait_ns: u64,
-) needs { std.sys.Poll, std.sys.Clock } {
+) needs { planck.transport_core.Native, std.sys.Poll, std.sys.Clock } {
     if wait_ns == 0u64 {
         return
     }
-    if s.media_poller.is_some() {
+    if s.media_waiter is .Some(w) {
+        let _ = w.wait(wait_ns, false)
+    } else if s.media_poller.is_some() {
         let .Some(poller) = s.media_poller.take() else { return }
         s.media_poll_events.clear()
         match try std.sys.Poll.wait(mut poller, mut s.media_poll_events, .Some(wait_ns)) {
@@ -556,7 +570,7 @@ pub fn Session.ended_by_peer(s: Session) -> bool {
 
 /// Releases a client session whose route may be dead. It says goodbye if that
 /// takes no waiting, and leaves the rest to the host.
-pub fn Session.abandon(move s: Session) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+pub fn Session.abandon(move s: Session) needs { planck.transport_core.Native, planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
     if !s.closed {
         let _ = try s.queue_client_control(.Goodbye(planck.wire.Goodbye { reason: .Normal, message: "client moved" }))
         let _ = try s.control.drive_once(0u64)
@@ -571,14 +585,15 @@ pub fn Session.close(
     move s: Session,
     reason: planck.wire.GoodbyeReason,
     message: str,
-) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+) needs { planck.transport_core.Native, planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
     s.begin_close(reason, message)
-    let Session { media_sock, media_poller, sealer, opener, control, video_tx, .. } = move s
+    let Session { media_sock, media_poller, media_waiter, sealer, opener, control, video_tx, .. } = move s
     match move video_tx {
         .Some(tx) => tx.close()
         .None => {}
     }
     close_media_poller_quiet(move media_poller)
+    if move media_waiter is .Some(w) { w.close() }
     sealer.wipe()
     opener.wipe()
     media_sock.close()
