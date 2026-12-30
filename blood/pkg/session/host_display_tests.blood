@@ -39,30 +39,56 @@ test "host pins and forced display policy survive client selection" {
     assert (try display_target(caps, live, "B")) is .Err(_)
 }
 
-test "switch requires live capture on the active GPU and compatible negotiated format" {
-    let live = HostVideoParams { encoder_luid: 8u64 }
+/// GPU 7 drives "A" in HDR and encodes HEVC. GPU 8 drives "B" without HDR and encodes H.264.
+priv fn two_gpus() -> (planck.defaults.HostCapabilities, ClientCapsEnvelope) {
     let caps = switch_caps()
-    assert (try display_target(caps, live, "B")) is .Err(_)
-    live.source = .LiveDisplay { display_id: "A" }
-    assert (try display_target(caps, live, "B")) is .Err(_)
-    live.encoder_luid = 7u64
-    live.hdr10 = true
-    assert (try display_target(caps, live, "B")) is .Err(_)
-    live.hdr10 = false
+    caps.displays[0].adapter = 7u64
+    caps.displays[0].hdr = true
+    caps.displays[1].adapter = 8u64
+    caps.encoders = [
+        planck.defaults.EncoderCap {
+            adapter: planck.defaults.Adapter { luid: 7u64, vendor: planck.defaults.VENDOR_AMD, name: "Radeon" },
+            api: planck.defaults.API_AMF, codecs: [planck.defaults.CodecCap { codec: .HEVC, ten_bit: true }], engines: 1,
+        },
+        planck.defaults.EncoderCap {
+            adapter: planck.defaults.Adapter { luid: 8u64, vendor: planck.defaults.VENDOR_INTEL, name: "Arc" },
+            api: planck.defaults.API_ONEVPL, codecs: [planck.defaults.CodecCap { codec: .H264 }], engines: 1,
+        },
+    ]
+    let env = ClientCapsEnvelope {}
+    env.client.decoders = [planck.defaults.CodecCap { codec: .HEVC, ten_bit: true }, planck.defaults.CodecCap { codec: .H264 }]
+    env.client.present_10bit = true
+    env.client.present_hdr10 = true
+    env.client.display = planck.defaults.ClientDisplay { width_px: 1920, height_px: 1080, max_hz: 60, scale: 1.0, hdr: true }
+    env.route.kind = .LAN
+    (caps, env)
+}
+
+test "a switch may change the codec, the GPU and HDR, and back" {
+    let (caps, env) = two_gpus()
+    let live = HostVideoParams { source: .LiveDisplay { display_id: "A" }, encoder_luid: 7u64, codec: .Hevc, hdr10: true }
+    let to_b = settle_display(caps, env, display_target(caps, live, "B")?)?
+    assert to_b.capture_display == "B" && to_b.codec == .H264 && to_b.encode_adapter.luid == 8u64 && !to_b.hdr10
+    assert to_b.width == 1280 && to_b.height == 720
+
+    let next = resolve_video_params(HostConfig {}, planck.transport.session_config_from_profile(to_b, planck.wire.SessionConfig {}), .Some(to_b.clone()), false)
+    assert next.codec == .H264 && next.encoder_luid == 8u64 && !next.hdr10 && next.source == .LiveDisplay { display_id: "B" }
+    let to_a = settle_display(caps, env, display_target(caps, next, "A")?)?
+    assert to_a.codec == .HEVC && to_a.encode_adapter.luid == 7u64 && to_a.hdr10
+}
+
+test "a switch needs live capture and an encoder on the display's own GPU" {
+    let (caps, env) = two_gpus()
+    assert (try display_target(caps, HostVideoParams { encoder_luid: 7u64 }, "B")) is .Err(_)
+    let live = HostVideoParams { source: .LiveDisplay { display_id: "A" }, encoder_luid: 7u64 }
     let d = display_target(caps, live, "B")?
-    let p = planck.defaults.ResolvedProfile {
-        capture_display: "B", width: 1280, height: 720, fps: 60, codec: .HEVC,
-        encode_adapter: planck.defaults.Adapter { luid: 7u64 },
-    }
-    check_display_profile(d, live, p)?
-    p.codec = .H264
-    assert (try check_display_profile(d, live, p)) is .Err(_)
-    p.codec = .HEVC
-    p.virtual_display = true
-    assert (try check_display_profile(d, live, p)) is .Err(_)
-    p.virtual_display = false
-    p.capture_display = "A"
-    assert (try check_display_profile(d, live, p)) is .Err(_)
+    let _ = settle_display(caps, env, d)?
+    let _ = caps.encoders.pop()?
+    let refused = try settle_display(caps, env, d)
+    assert refused is .Err(e) && e.detail.contains("no encoder on the GPU")
+    // Elsewhere any GPU encodes any display.
+    caps.os = "linux"
+    assert settle_display(caps, env, d)?.encode_adapter.luid == 7u64
 }
 
 test "failed replacement reports the unchanged profile without a stream epoch" {
