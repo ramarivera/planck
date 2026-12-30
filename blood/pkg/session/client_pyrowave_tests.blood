@@ -1,0 +1,100 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// A picture as a host sends it, coded on the CPU.
+priv fn coded_picture(
+    w: u64, h: u64, full: bool, chunk_len: u64, frame: u64,
+) -> std.bytes.Bytes fails { planck.pyrowave.Error } {
+    let px = planck.synth.make_bgra(w, h, frame)
+    let img = planck.pyrowave.Image.from_bgra8(px.view_of(), w, h, !full, planck.pyrowave.BT709)
+    let enc = planck.pyrowave.Encoder.new(w, h, !full)?
+    let records = enc.encode(img, w * h / 2u64)
+    let packer = planck.pyrowave.Packer.new(planck.pyrowave.Layout.new(w, h, !full)?, chunk_len)?
+    let out = std.bytes.Bytes.new()
+    let seq = planck.pyrowave.SequenceHeader {
+        width: w, height: h, sequence: (frame % 8u64).to_u8(),
+        chroma: if full { planck.pyrowave.CHROMA_RES_444 } else { planck.pyrowave.CHROMA_RES_420 },
+    }
+    let _ = packer.pack_into(mut out, seq, records.view_of())?
+    out
+}
+
+test "pure: PyroWave never waits for a keyframe or asks for one, unless the user does" {
+    let v = ClientVideoDecoder.open_null(.PyroWave, .Nv12, 640u32, 360u32, 60u32)
+    v.on_frame_stats(planck.fec.FrameStats { frame_id: 3u32, sent_shards: 9u64, recv_shards: 1u64 })
+    v.lost_reference()
+    assert v.frames_lost == 1u64 && !v.need_pli && !v.loss_pli
+    assert !v.take_pli(1_000_000_000u64, true)
+    v.need_pli = true
+    assert v.take_pli(1_000_000_000u64, false)
+    let torn = planck.transport.VideoFrameMeta { partial: true }
+    assert v.admit_video(torn, true, 0i64) == FrameAdmission { decode: true }
+
+    let other = ClientVideoDecoder.open_null(.Hevc, .Nv12, 640u32, 360u32, 60u32)
+    assert other.take_pli(1_000_000_000u64, true)
+    provide {
+        std.sys.Host, planck.decode_vaapi.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+        planck.win.Native, planck.win_io.Native,
+    } {
+        v.close()
+        other.close()
+    }
+}
+
+test "pure: a new route must carry PyroWave's size and chunks, and any size of the others" {
+    let pyro = StreamFormat { codec: .PyroWave, chroma: .Nv12, width: 1920u32, height: 1080u32, chunk_len: 1391u32 }
+    assert pyro.fits(1920u32, 1080u32, 1391u64)
+    assert !pyro.fits(1280u32, 720u32, 1391u64) && !pyro.fits(1920u32, 1080u32, 1200u64)
+    assert StreamFormat { codec: .Hevc, chroma: .Nv12, ..pyro }.fits(1280u32, 720u32, 1200u64)
+}
+
+test "every Windows GPU shows PyroWave pictures as far as they arrived" {
+    provide {
+        std.sys.Host, planck.gpu.Native, planck.transport_core.Native, planck.decode_vaapi.Native,
+        planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.win_io.Native,
+    } {
+        if !planck.decode_d3d11.is_windows() { return }
+        let chunk = 1200u64
+        for a in planck.capture_win.adapters()? {
+            for (w, h, full) in [(1280u32, 720u32, false), (854u32, 480u32, true)] {
+                let chroma: planck.encode.Chroma = if full { .Yuv444 } else { .Nv12 }
+                let v = ClientVideoDecoder.open(.PyroWave, chroma, w, h, 60u32, a.name, "", chunk.to_u32())?
+                defer v.close()
+                let cpu = planck.pyrowave.Decoder.new(w.to_u64(), h.to_u64(), !full, chunk)?
+                for i in 0u64..4u64 {
+                    // The second half has no window, and hands over its pixels.
+                    v.desktop = i >= 2u64
+                    let au = coded_picture(w.to_u64(), h.to_u64(), full, chunk, i)?
+                    let torn = i % 2u64 == 1u64
+                    if torn {
+                        let c = 3u64
+                        while (c + 1u64) * chunk < au.len() {
+                            for at in (c * chunk)..((c + 1u64) * chunk) { au.set(at, 0u8) }
+                            c += 5u64
+                        }
+                    }
+                    let meta = planck.transport.VideoFrameMeta {
+                        info: planck.wire.VideoInfo { frame_id: (i + 1u64).to_u32() * 3u32 }, partial: torn, bytes: au.len(),
+                    }
+                    v.decode_frame(meta, au.view_of(), 0i64, false, 0i64, 0i64)
+                    assert v.frames_decoded == i + 1u64 && v.sink_errors == 0u64 && v.width == w && v.height == h
+                    if !v.desktop { continue }
+                    assert v.picture_ready && !v.picture_failed
+                    let want = cpu.decode(au.view_of())?.to_bgra8(planck.pyrowave.BT709)
+                    // The picture is RGBA.
+                    let shown = v.rgba.view_of()
+                    let got: Vec<u8> = Vec.with_capacity(want.len())
+                    for p in 0u64..(want.len() / 4u64) {
+                        for c in [2u64, 1u64, 0u64, 3u64] { got.push(shown[4u64 * p + c]) }
+                    }
+                    assert planck.pyrowave.psnr_bgra8(want.view_of(), got.view_of()) > 50.0
+                }
+                assert v.frames_partial == 2u64 && !v.need_pli && !v.has_pending_inv && v.frames_dropped == 0u64
+
+                // Something else entirely is an error, and asks for nothing either.
+                v.decode_frame(planck.transport.VideoFrameMeta {}, coded_picture(640u64, 360u64, full, chunk, 0u64)?.view_of(), 0i64, false, 0i64, 0i64)
+                assert v.sink_errors == 1u64 && !v.need_pli && !v.loss_pli
+            }
+        }
+    }
+}

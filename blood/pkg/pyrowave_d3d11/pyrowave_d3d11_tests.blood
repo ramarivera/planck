@@ -93,3 +93,104 @@ test "every GPU codes pictures the reference decoder reads back" {
         }
     }
 }
+
+test "no decoder opens without a device, a size or whole chunks" {
+    provide { planck.decode_d3d11.Native, planck.win.Native } {
+        let cfg = planck.decode.Config { codec: .PyroWave, width: 640u32, height: 360u32, chunk_len: 1200u32 }
+        for (bad, kind) in [
+            (cfg, Error.Kind.InvalidConfig),
+            (planck.decode.Config { chunk_len: 0u32, ..cfg }, Error.Kind.InvalidConfig),
+            (planck.decode.Config { width: 641u32, ..cfg }, Error.Kind.InvalidConfig),
+            (planck.decode.Config { codec: .Hevc, ..cfg }, Error.Kind.Unsupported),
+        ] {
+            match try Decoder.open(0u64, bad) {
+                .Ok(d) => { d.close(); std.test.fail_msg("opened without a device") }
+                // Off Windows the first of them is unsupported.
+                .Err(x) => assert x.kind == kind || !planck.win.is_windows()
+            }
+        }
+    }
+}
+
+priv fn swap_red_blue(rgba: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(rgba.len())
+    for i in 0u64..(rgba.len() / 4u64) {
+        for c in [2u64, 1u64, 0u64, 3u64] { out.push(rgba[4u64 * i + c]) }
+    }
+    out
+}
+
+// The reference decoder on the CPU is the measure, whole pictures and torn ones.
+test "every GPU decodes what the reference decoder does, lost chunks included" {
+    provide { Native, planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native } {
+        if !planck.capture_win.is_windows() { return }
+        let chunk = 1200u64
+        for a in planck.capture_win.adapters()? {
+            let dev = planck.capture_win.open_device(a.luid)?
+            defer dev.close()
+            for (w, h, chroma) in [
+                (1280u32, 720u32, planck.encode.Chroma.Nv12), (1280u32, 720u32, planck.encode.Chroma.Yuv444),
+                (1366u32, 768u32, planck.encode.Chroma.Nv12), (1366u32, 768u32, planck.encode.Chroma.Yuv444P10),
+            ] {
+                let ten = chroma.is_ten_bit()
+                let e = Encoder.open(dev.d3d, planck.encode.Config {
+                    codec: .PyroWave, chroma, source: .Some(if ten { .Rgb10A2 } else { .Bgra8 }),
+                    width: w, height: h, fps: 60u32, bitrate_kbps: 300_000u32, chunk_len: chunk.to_u32(),
+                })?
+                defer e.close()
+                let d = Decoder.open(dev.d3d, planck.decode.Config {
+                    codec: .PyroWave, width: w, height: h, fps: 60u32, chroma, chunk_len: chunk.to_u32(),
+                })?
+                defer d.close()
+                let cpu = planck.pyrowave.Decoder.new(w.to_u64(), h.to_u64(), !chroma.is_full(), chunk)?
+                let matrix = planck.pyrowave.matrix_of(if ten { planck.pyrowave.MATRIX_BT2020 } else { planck.pyrowave.MATRIX_BT709 })
+                let coded = std.bytes.Bytes.new()
+                let rgba = std.bytes.Bytes.new()
+                let seen: Vec<u64> = []
+                let whole = std.bytes.Bytes.new()
+                for i in 0u64..5u64 {
+                    let px = std.bytes.Bytes.zeroed(w.to_u64() * h.to_u64() * 4u64)
+                    let into = px.slice_mut(0u64, px.len())
+                    if ten { planck.synth.rgb10a2(mut into, w.to_u64(), h.to_u64(), i * 8u64) }
+                    else { planck.synth.bgra(mut into, w.to_u64(), h.to_u64(), i * 8u64) }
+                    let texture = planck.win.create_texture2d_init(dev.d3d, planck.win.Texture2DDesc {
+                        width: w, height: h,
+                        format: if ten { planck.win.DXGI_FORMAT_R10G10B10A2_UNORM } else { planck.win.DXGI_FORMAT_B8G8R8A8_UNORM },
+                        usage: planck.win.D3D11_USAGE_DEFAULT, bind_flags: planck.win.D3D11_BIND_SHADER_RESOURCE,
+                    }, px.view_of(), w * 4u32)?
+                    let res = try e.encode_into(planck.capture.Frame {
+                        surface: texture, adapter: a.luid, format: if ten { .Rgb10A2 } else { .Bgra8 }, width: w, height: h,
+                        hdr: ten, presented_ns: 0u64, acquired_ns: 0u64, dirty: [],
+                    }, mut coded)
+                    planck.win.com_release(texture)?
+                    let _ = res?
+                    if i == 0u64 { whole.push_bytes(coded.view_of()) }
+                    if i >= 3u64 {
+                        // A lost shard arrives as zeros. The last picture lost its first one, header and all.
+                        let from = if i == 4u64 { 0u64 } else { 5u64 }
+                        let c = from
+                        while c * chunk < coded.len() {
+                            let end = std.num.min((c + 1u64) * chunk, coded.len())
+                            for at in (c * chunk)..end { coded.set(at, 0u8) }
+                            c += 6u64
+                        }
+                    }
+                    let f = d.decode(coded.view_of(), i.to_i64())?
+                    assert f.width == w && f.height == h && f.pts == i.to_i64() && f.format == (if ten { .Rgb10A2 } else { .Bgra8 })
+                    if i < 3u64 { assert !seen.contains(f.surface); seen.push(f.surface) } else { assert f.surface == seen[i - 3u64] }
+                    assert d.read_rgba(f, mut rgba)
+                    let want = cpu.decode(coded.view_of())?.to_bgra8(matrix)
+                    let psnr = planck.pyrowave.psnr_bgra8(want.view_of(), swap_red_blue(rgba.view_of()).view_of())
+                    if psnr < 50.0 { std.test.fail_msg("${a.name} ${chroma.label()} ${w}x$h picture $i: $psnr dB from the reference") }
+                }
+                // Without one whole chunk there is no picture, nor in another stream's.
+                assert (try d.decode([], 9i64)) is .Err(_) && (try d.decode([0u8; 2400], 9i64)) is .Err(_)
+                let other = Decoder.open(dev.d3d, planck.decode.Config {
+                    codec: .PyroWave, width: 640u32, height: 360u32, chroma, chunk_len: chunk.to_u32(),
+                })?
+                defer other.close()
+                assert (try other.decode(whole.view_of(), 0i64)) is .Err(x) && x.kind is .InvalidConfig
+            }
+        }
+    }
+}

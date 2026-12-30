@@ -1,0 +1,120 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.pyrowave_d3d11
+
+/// Decodes on the device that shows the pictures, into three textures used in turn. Nothing but
+/// the coded bytes crosses to the GPU, and nothing comes back.
+pub linear struct Decoder {
+    priv handle: u64,
+    priv plan: planck.pyrowave.Plan,
+    priv parser: planck.pyrowave.Parser,
+    /// The inverse transforms, coarsest first, 7 words each.
+    priv passes: Vec<u32>,
+    priv upload: std.bytes.Bytes,
+    priv recs: std.bytes.Bytes,
+    priv format: planck.capture.Format,
+}
+
+/// The kernels in the order the shim counts them.
+priv const DECODE_ENTRIES: [str; 4] = ["clear", "dequant", "idwt", "yuv2rgb"]
+
+/// Opens a decoder on `device`. `cfg.chunk_len` is the transport's shard size. A 10-bit chroma
+/// makes R10G10B10A2 pictures, the others BGRA8.
+pub fn Decoder.open(
+    device: u64, cfg: planck.decode.Config,
+) -> Decoder needs { planck.decode_d3d11.Native, planck.win.Native } fails { Error } {
+    if !(cfg.codec is .PyroWave) {
+        fail Error { kind: .Unsupported, detail: "pyrowave: ${cfg.codec.label()} is another decoder's" }
+    }
+    let chunk_len = cfg.chunk_len.to_u64()
+    if chunk_len < planck.pyrowave.MIN_CHUNK_LEN { fail format_error(.ChunkTooSmall { chunk_len }) }
+    let layout = planck.pyrowave.Layout.new(cfg.width.to_u64(), cfg.height.to_u64(), !cfg.chroma.is_full()) catch {
+        e => fail format_error(e)
+    }
+    let ten_bit = cfg.chroma.is_ten_bit()
+    let parser = planck.pyrowave.Parser.new(layout.clone(), chunk_len)
+    let plan = planck.pyrowave.Plan.new(move layout)
+    let passes: Vec<u32> = Vec.with_capacity(plan.passes.len() * 7u64)
+    for i in 0u64..plan.passes.len() {
+        let p = plan.passes[plan.passes.len() - 1u64 - i]
+        passes.push(p.in_off)
+        passes.push(p.width.to_u32())
+        passes.push(p.height.to_u32())
+        for o in p.out_off { passes.push(o) }
+    }
+    let table = std.bytes.Bytes.with_capacity(plan.table.len() * 4u64)
+    for v in plan.table { table.push_u32_le(v) }
+    let max_frame = planck.pyrowave.MAX_SLICES * planck.pyrowave.MAX_SHARDS * chunk_len
+    let max_recs = 16u64 * 16u64 * plan.layout.total_blocks
+    let sizes: [u32; 3] = [4u32 * plan.total, max_recs.to_u32(), max_frame.to_u32()]
+    let handle = 0u64
+    let hr = 0u32
+    let rc = planck.decode_d3d11.Native.pyro_open(
+        device, cfg.width, cfg.height, if ten_bit { 1u32 } else { 0u32 }, table.view_of(), sizes, mut handle, mut hr,
+    )
+    if rc != 0i32 { fail d3d_error("open the decoder", rc, hr) }
+    errdefer planck.decode_d3d11.Native.pyro_close(handle)
+    let source = "$COMMON_HLSL$DECODE_HLSL"
+    for i in 0u64..DECODE_ENTRIES.len() {
+        let code = planck.win.compile_hlsl("pyrowave.hlsl", source, DECODE_ENTRIES[i]) catch {
+            e => fail Error { kind: .D3D11, detail: "pyrowave: ${DECODE_ENTRIES[i]}: ${e.detail}" }
+        }
+        let made = planck.decode_d3d11.Native.pyro_shader(handle, i.to_u32(), code.view_of(), mut hr)
+        if made != 0i32 { fail d3d_error(DECODE_ENTRIES[i], made, hr) }
+    }
+    Decoder {
+        handle, plan: move plan, parser: move parser, passes: move passes,
+        upload: std.bytes.Bytes.zeroed(max_frame), recs: std.bytes.Bytes.zeroed(max_recs),
+        format: if ten_bit { .Rgb10A2 } else { .Bgra8 },
+    }
+}
+
+/// Decodes a picture as far as it arrived: a lost chunk's coefficients are zero, which blurs its
+/// part. Returns before the GPU is done. What shows the texture on the same device comes after.
+pub fn Decoder.decode(
+    mut d: Decoder, au: [u8], pts: i64,
+) -> planck.decode.DecodedFrame needs { planck.decode_d3d11.Native } fails { Error } {
+    if au.len() > d.upload.len() {
+        fail Error { kind: .InvalidConfig, detail: "pyrowave: ${au.len()} bytes are more than a picture has" }
+    }
+    let parsed = d.parser.parse(au, mut d.upload.slice_mut(0u64, d.upload.len())) catch { e => fail format_error(e) }
+    let n = d.parser.recs.len()
+    let recs = d.recs.slice_mut(0u64, d.recs.len())
+    for i in 0u64..n {
+        let r = d.parser.recs[i]
+        std.bytes.store_u32_le_slice(mut recs, 16u64 * i, r.word)
+        std.bytes.store_u32_le_slice(mut recs, 16u64 * i + 4u64, r.words)
+        std.bytes.store_u32_le_slice(mut recs, 16u64 * i + 8u64, r.block)
+        std.bytes.store_u32_le_slice(mut recs, 16u64 * i + 12u64, r.band)
+    }
+    let p = d.plan.base_params()
+    let (kr, kb) = planck.pyrowave.matrix_weights(parsed.header.matrix)
+    p.kr = kr
+    p.kb = kb
+    let texture = 0u64
+    let rc = planck.decode_d3d11.Native.pyro_decode(
+        d.handle, d.upload.view_range(0u64, parsed.used), d.recs.view_range(0u64, 16u64 * n), params_block(p).view_of(),
+        d.plan.coded, d.passes.view_of(), mut texture,
+    )
+    if rc != 0i32 { fail d3d_error("decode", rc, 0u32) }
+    planck.decode.DecodedFrame {
+        surface: texture, slice: 0u32, pool_idx: 0u32, slot: 0u32, format: d.format,
+        width: d.plan.layout.width.to_u32(), height: d.plan.layout.height.to_u32(),
+        pts, latency_ns: 0u64, ref_id: 0u64, finished: false,
+    }
+}
+
+/// Waits until the GPU has written every picture decoded so far.
+pub fn Decoder.finish(d: Decoder) needs { planck.decode_d3d11.Native } { let _ = planck.decode_d3d11.Native.pyro_wait(d.handle) }
+
+/// Copies one of the last three pictures out as opaque RGBA, 8 bits each.
+pub fn Decoder.read_rgba(d: Decoder, f: planck.decode.DecodedFrame, mut out: std.bytes.Bytes) -> bool needs { planck.decode_d3d11.Native } {
+    let len = f.width.to_u64() * f.height.to_u64() * 4u64
+    out.resize(len, 0u8)
+    let hr = 0u32
+    planck.decode_d3d11.Native.pyro_read(d.handle, f.surface, mut out.slice_mut(0u64, len), mut hr) == 0i32
+}
+
+pub fn Decoder.close(move d: Decoder) needs { planck.decode_d3d11.Native } {
+    let Decoder { handle, plan: _, parser: _, passes: _, upload: _, recs: _, format: _ } = move d
+    planck.decode_d3d11.Native.pyro_close(handle)
+}
