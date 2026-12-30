@@ -62,3 +62,26 @@ int32_t planck_gui_window_monitor(uint64_t host, uint32_t *width, uint32_t *heig
     return 0;
 #endif
 }
+
+// Give the window the program's own icon, resource 1, as Go's toolkit does:
+// Blood's window class has none, so the taskbar would show a blank one.
+// Returns 1 when set, 0 for a build without the resource or another system.
+int32_t planck_gui_window_icon(uint64_t host) {
+#ifdef _WIN32
+    HWND hwnd = host ? (HWND)ui_win_hwnd_for_host(host) : NULL;
+    if (!hwnd) return 0;
+    UINT dpi = GetDpiForWindow(hwnd);
+    HINSTANCE self = GetModuleHandleW(NULL);
+    HICON big = (HICON)LoadImageW(self, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetricsForDpi(SM_CXICON, dpi),
+                                  GetSystemMetricsForDpi(SM_CYICON, dpi), LR_SHARED);
+    HICON small = (HICON)LoadImageW(self, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+                                    GetSystemMetricsForDpi(SM_CYSMICON, dpi), LR_SHARED);
+    if (!big || !small) return 0;
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)big);
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)small);
+    return 1;
+#else
+    (void)host;
+    return 0;
+#endif
+}

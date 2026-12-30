@@ -1,4 +1,6 @@
 # Installs and removes the release packages on a disposable GitHub runner only.
+# -Dist dist\blood -WixArgs '-d','LicensesDir=licenses' tests the Blood build's.
+param([string]$Dist = 'dist', [string[]]$WixArgs = @())
 $ErrorActionPreference = 'Stop'
 $dir = Join-Path $env:ProgramFiles 'Planck'
 $config = Join-Path $env:ProgramData 'Planck\host'
@@ -46,8 +48,8 @@ function Assert-StoppedHost($path) {
     }
 }
 
-$setup = (Get-Item dist\*-windows-x64-setup.exe).FullName
-$msi = (Get-Item dist\*-windows-x64.msi).FullName
+$setup = (Get-Item "$Dist\*-windows-x64-setup.exe").FullName
+$msi = (Get-Item "$Dist\*-windows-x64.msi").FullName
 $silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
 # Match the old conhost task, including the idle /End case.
 $legacy = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'Planck legacy')
@@ -81,8 +83,8 @@ Assert-HostService $false
 Run-Installer msiexec.exe "/x `"$msi`" /qn /norestart"
 # Exercise major upgrade sequencing with a separate product code.
 $old = Join-Path $env:RUNNER_TEMP 'planck-previous.msi'
-$app = (Get-Item dist\windows-x64\Planck).FullName
-wix build -arch x64 -pdbtype none -d AppVersionNumeric=0.0.1 -d "SourceDir=$app" -o $old packaging\windows\Planck.wxs
+$app = (Get-Item "$Dist\windows-x64\Planck").FullName
+wix build -arch x64 -pdbtype none -d AppVersionNumeric=0.0.1 -d "SourceDir=$app" @WixArgs -o $old packaging\windows\Planck.wxs
 if ($LASTEXITCODE) { throw 'Could not build previous MSI fixture' }
 Run-Installer msiexec.exe "/i `"$old`" /qn /norestart"
 Assert-HostService $true

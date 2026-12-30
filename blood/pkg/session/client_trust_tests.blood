@@ -1,0 +1,91 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// A host that trusts its own Tailscale user's devices and remembers them.
+@derive(Copy)
+priv struct TrustingHost { asked: u64 = 0u64, paired: u64 = 0u64, trusts: bool = true }
+
+impl planck.transport.ServerHooks for TrustingHost {
+    fn authorize(
+        mut h: TrustingHost, _fingerprint: [u8; 32], method: planck.wire.AuthMethod, _device_name: str, _pin_valid: bool,
+    ) -> planck.transport.AuthDecision {
+        if method is .Tailscale {
+            h.asked += 1u64
+            return planck.transport.AuthDecision { ok: h.trusts, identity: "user@example.com", message: "Not this user's device" }
+        }
+        if method is .Paired && h.asked > 0u64 {
+            h.paired += 1u64
+            return planck.transport.AuthDecision { ok: true, identity: "paired", message: "" }
+        }
+        planck.transport.AuthDecision { ok: false, identity: "", message: "PIN required" }
+    }
+}
+
+priv fn serve_trusting(
+    host: planck.quic_mtls.Identity, port: std.sync.Channel<u16>, trusts: bool, sessions: u64, done: std.tasks.CancelSource,
+) -> TrustingHost needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+} fails { planck.transport.Error } {
+    let server = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig { identity: host.clone() })?
+    defer server.close()
+    let _ = port.try_send(server.local_addr().port())
+    let hooks = TrustingHost { trusts }
+    let noop = planck.transport.NoopHandler {}
+    let served = 0u64
+    while served < sessions && !done.is_cancelled() {
+        let .Ok(s) = (try server.accept_with(mut hooks, 100u64)) else { continue }
+        served += 1u64
+        while !s.is_closed() && !done.is_cancelled() { let _ = try s.pump(mut noop, 2u64) }
+        s.close(.Normal, "")
+    }
+    hooks
+}
+
+test "an unpaired client asks the host to trust its tailnet user, and is paired from then on" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.linkinfo.RouteSys, planck.gpu.Native, planck.audio.Native,
+        planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+        planck.darwin_io.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+        planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("planck-trust-")?
+        defer { let _ = try dir.close() }
+        let host = planck.quic_mtls.Identity.generate("trust-host")?
+        let ports = std.sync.Channel.new<u16>(1u64)
+        defer ports.release()
+        for trusts in [true, false] {
+            let done = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move done)
+            let (asked, first, saved, second) = scope {
+                let serving = fork { try serve_trusting(host, ports, trusts, 2u64, done) }
+                errdefer { done.cancel(); let _ = serving.join_ok() }
+                let addr = std.sys.SocketAddr.localhost(ports.recv()?)
+                let cfg = ClientConfig {
+                    config_dir: std.path.join(dir.path(), if trusts { "yes" } else { "no" }), host_key: "studio", remember_addr: addr.text(),
+                    host_policy: planck.quic_mtls.HostPolicy.pinned(host.fingerprint()),
+                    calibrate: .Network, no_audio: true, trust_tailnet: true, handshake_timeout_ms: 5_000u64,
+                }
+                let first = match try Client.connect(addr, cfg) {
+                    .Ok(c) => { c.close(); "in" }
+                    .Err(e) => if e.kind is .AuthDenied { "denied" } else { e.detail.clone() }
+                }
+                let saved = planck.config.load_client_config(cfg.config_dir)?.pinned_hosts.contains("studio")
+                cfg.trust_tailnet = false
+                let second = match try Client.connect(addr, cfg) {
+                    .Ok(c) => { c.close(); "in" }
+                    .Err(_) => "refused"
+                }
+                done.cancel()
+                (serving.join_ok(), first, saved, second)
+            }
+            let hooks = asked?
+            assert hooks.asked == 1u64
+            if trusts {
+                assert first == "in" && saved && second == "in" && hooks.paired == 1u64
+            } else {
+                assert first == "denied" && !saved
+            }
+        }
+    }
+}

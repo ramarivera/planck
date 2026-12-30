@@ -196,3 +196,31 @@ int32_t planck_win_svc_end_image(const uint8_t *path, size_t path_len, uint32_t 
     (void)winerr_out;
     return PLANCK_WIN_ERR_UNSUPPORTED;
 }
+
+int32_t planck_win_res_begin(const uint8_t *path, size_t path_len, uint64_t *update_out, uint32_t *winerr_out) {
+    (void)path;
+    (void)path_len;
+    (void)update_out;
+    (void)winerr_out;
+    return PLANCK_WIN_ERR_UNSUPPORTED;
+}
+
+int32_t planck_win_res_set(
+    uint64_t update, uint32_t type, uint32_t id, uint32_t lang, const uint8_t *data, size_t len, uint32_t *winerr_out
+) {
+    (void)update;
+    (void)type;
+    (void)id;
+    (void)lang;
+    (void)data;
+    (void)len;
+    (void)winerr_out;
+    return PLANCK_WIN_ERR_UNSUPPORTED;
+}
+
+int32_t planck_win_res_end(uint64_t update, int32_t discard, uint32_t *winerr_out) {
+    (void)update;
+    (void)discard;
+    (void)winerr_out;
+    return PLANCK_WIN_ERR_UNSUPPORTED;
+}
