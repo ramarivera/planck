@@ -250,6 +250,112 @@ test "whatever is lost, late, refused or repaired, a picture is decoded only wit
     }
 }
 
+/// When it asks between two times, in milliseconds since the first.
+priv fn asked_between(mut v: ClientVideoDecoder, from: u64, to: u64, heard: u64) -> Vec<u64> {
+    let at: Vec<u64> = []
+    for t in from..to { if v.take_pli(t * 1_000_000u64, heard * 1_000_000u64) { at.push(t - from) } }
+    at
+}
+
+test "a viewer that needs a keyframe asks again though nothing comes, ever more rarely" {
+    provide {
+        std.sys.Host, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.darwin_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.win_io.Native,
+    } {
+        let v = ClientVideoDecoder.open_null(.Hevc, .Nv12, 640u32, 384u32, 60u32)
+        defer v.close()
+        let h = ClientSessionEvents.new()
+        let ms = 1_000_000u64
+        let gap = CLIENT_PLI_MIN_INTERVAL_NS / ms
+        // The first keyframe of a stream never comes, and nothing follows it. It wasn't asked for, so it gets its time.
+        let first = asked_between(mut v, 1000u64, 6000u64, 0u64)
+        assert first[0u64] == gap && first[1u64] == 3u64 * gap && first.len() >= 5u64
+        assert first[first.len() - 1u64] - first[first.len() - 2u64] == 1000u64
+        // Parts of one are coming, so another would only be in their way.
+        assert asked_between(mut v, 6000u64, 6000u64 + gap, 6000u64).is_empty()
+        // The stream runs, and a picture is refused. The keyframe that is asked for gets lost as well.
+        arrive(mut h, arriving(1u32, true))
+        v.take_in(mut h, 1i64)
+        assert asked_between(mut v, 7000u64, 9000u64, 0u64).is_empty()
+        let _ = decode_one(mut v, true)
+        let again = asked_between(mut v, 9000u64, 11_000u64, 0u64)
+        assert again[0u64] == 0u64 && again[1u64] == gap && again[2u64] == 3u64 * gap
+        // The same for a repaired picture: after the usual time it takes a keyframe.
+        arrive(mut h, arriving(2u32, true))
+        arrive(mut h, arriving(4u32))
+        v.take_in(mut h, (11_000u64 * ms).to_i64())
+        assert v.recovery.waiting && !v.recovery.expire((11_100u64 * ms).to_i64()) && asked_between(mut v, 11_000u64, 11_100u64, 0u64).is_empty()
+        assert v.recovery.expire((11_101u64 * ms).to_i64()) && v.recovery.needs_key && !v.recovery.expire((11_102u64 * ms).to_i64())
+        assert !asked_between(mut v, 11_101u64, 13_000u64, 0u64).is_empty()
+        // Another stream begins with a keyframe of its own.
+        v.restart_pictures()
+        assert asked_between(mut v, 20_000u64, 20_000u64 + gap, 0u64).is_empty() && asked_between(mut v, 20_000u64 + gap, 20_001u64 + gap, 0u64).len() == 1u64
+    }
+}
+
+/// A host on a still desktop: it sends one picture for each request, and the network loses all
+/// but the third. Says how many requests came.
+priv fn still_host(
+    host: planck.quic_mtls.Identity, port: std.sync.Channel<u16>, done: std.tasks.CancelSource,
+) -> u64 needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+} fails { planck.transport.Error } {
+    let server = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig { identity: host.clone(), allow_all: true })?
+    defer server.close()
+    let _ = port.try_send(server.local_addr().port())
+    let sess = server.accept(5_000u64)?
+    let events = HostSessionEvents.new(false, "", GamepadHostSettings {}, "")
+    sess.set_impairment(planck.transport.Impairment { loss_rate: 1.0 })
+    let sent = 0u32
+    while !done.is_cancelled() {
+        let _ = try sess.pump(mut events, 2u64)
+        // The first one goes out by itself.
+        if events.plis < sent.to_u64() { continue }
+        sent += 1u32
+        if sent == 3u32 { sess.set_impairment(planck.transport.Impairment {}) }
+        let _ = try sess.send_video_frame(planck.wire.VideoInfo { frame_id: sent, keyframe: true, slice_count: 1u8 }, b"a picture that only has to arrive")
+    }
+    let asked = events.plis
+    sess.close(.Normal, "")
+    asked
+}
+
+test "a stream whose first keyframes are lost on a still desktop gets one in the end" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+        planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+        planck.encode_vaapi.Native, planck.encode_nvenc.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+        planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.vdd.Native, planck.capture_win.Native,
+        planck.darwin_io.Native, planck.win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+        planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live,
+    } {
+        if !hw_video_available(.Hevc) { return }
+        let host = planck.quic_mtls.Identity.generate("still-host")?
+        let ports = std.sync.Channel.new<u16>(1u64)
+        defer ports.release()
+        let done = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move done)
+        let (served, got, waited) = scope {
+            let serving = fork { try still_host(host, ports, done) }
+            errdefer { done.cancel(); let _ = serving.join_ok() }
+            let client = Client.connect(std.sys.SocketAddr.localhost(ports.recv()?), ClientConfig {
+                identity: .Some(planck.quic_mtls.Identity.generate("still-client")?), no_audio: true,
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host.fingerprint()),
+            })?
+            let start = planck.transport_core.mono_ns()
+            while client.video.frames_received == 0u64 && planck.transport_core.mono_ns() - start < 5_000_000_000u64 {
+                if !((try client.pump_once(2u64)) is .Ok(true)) { break }
+            }
+            let waited = planck.transport_core.mono_ns() - start
+            let got = client.video.frames_received
+            done.cancel()
+            client.close()
+            (serving.join_ok(), got, waited)
+        }
+        assert got == 1u64 && served is .Ok(asked) && asked >= 2u64
+        assert waited < 2_000_000_000u64
+    }
+}
+
 test "a stream whose decoder stood still goes on with what is new instead of all it missed" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
