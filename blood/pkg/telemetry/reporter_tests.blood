@@ -1,0 +1,159 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.telemetry
+
+// Every address here is this machine's own. Nothing may reach the real service.
+priv fn local_options(dir: str, port: u16) -> Options {
+    Options {
+        app_id: "APP", endpoint: "http://127.0.0.1:$port/v2/", test_mode: true, state_file: std.path.join(dir, "telemetry.json"),
+        app_version: "0.2.1", channel: CHANNEL_DEV, mode: MODE_HOST, retry_after_ns: 3_600_000_000_000i64,
+    }
+}
+
+priv const STREAM: Session = Session { mode: "host", codec: "HEVC", transport: "tailscale-derp" }
+
+/// Takes requests until `until` says so. Answers each, or keeps the caller waiting.
+priv fn take_requests(listener: std.os.Fd, done: std.sync.Atomic<bool>, answer: bool) -> Vec<str> needs {
+    std.sys.Net, std.sys.Clock,
+} {
+    let got: Vec<str> = []
+    while !done.load(.Acquire) {
+        let conn = std.sys.Net.accept_nonblocking(listener) catch { _ => { std.sys.Clock.sleep(std.time.millis(2i64)); continue } }
+        let _ = try std.sys.Net.set_nonblocking(conn, false)
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        while !buf.view_of().ends_with(std.bytes.of_str("}}]").view_of()) {
+            let n = std.sys.Net.recv_upto(conn, mut buf, 4096u64) catch { _ => 0u64 }
+            if n == 0u64 { break }
+        }
+        got.push(buf.into_str_lossy())
+        if answer {
+            let reply: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+            let _ = try std.sys.Net.send(conn, reply)
+        } else {
+            while !done.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(5i64)) }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+    got
+}
+
+struct ServerSaw { requests: Vec<str>, took_ns: u64 }
+
+/// Runs a program's telemetry against a server here. `quit_after` requests, or a
+/// second without that many, the program ends.
+priv fn run_program(
+    o: Options, listener: std.os.Fd, enabled: bool, rereads: bool, answer: bool, sends: [Event], turn_off: bool,
+) -> ServerSaw needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, EnabledCheck, Native,
+} {
+    let done = std.sync.Atomic.new(false)
+    let r = Reporter.new(o, enabled, rereads)
+    let took_ns = 0u64
+    let requests: Vec<str> = []
+    scope {
+        let server = fork { take_requests(listener, done, answer) }
+        let quit_from = r.with_worker() {
+            for e in sends {
+                count(r.events, e.clone())
+                std.sys.Clock.sleep(std.time.millis(120i64))
+            }
+            if turn_off { r.set_enabled(false) }
+            std.sys.Clock.now()
+        }
+        took_ns = std.sys.Clock.now() - quit_from
+        done.store(true, .Release)
+        requests = server.join_ok()
+    }
+    r.close()
+    ServerSaw { requests: move requests, took_ns }
+}
+
+// The signals of every request, in the order they came.
+fn signals(requests: [str]) -> Vec<std.json.Value> fails { NotFound, std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    for r in requests {
+        let at = r.find("\r\n\r\n")? + 4u64
+        let batch = std.json.Value.parse(r[at..r.len()])?
+        for i in 0u64..batch.len() { if batch.at_view(i) is .Some(v) { out.push(v.to_owned()) } }
+    }
+    out
+}
+
+fn kinds(all: [std.json.Value]) -> str {
+    let out = ""
+    for v in all { if v.get_view("type") is .Some(t) { out.push("${t.as_str() ?? ""} ") } }
+    out
+}
+
+test "a host counts its launch and its streams, with nothing of who they were for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, EnabledCheck.Always } {
+        let dir = std.r#test.TempDir.with_prefix("planck-usage-")?
+        defer { let _ = try dir.close() }
+        let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move ln)
+        std.sys.Net.set_nonblocking(ln, true)?
+        let o = local_options(dir.path(), std.sys.Net.local_port(ln)?)
+        let saw = run_program(o, ln, true, true, true, [.Launched, .SessionStarted(STREAM), .SessionEnded(STREAM)], false)
+        let all = signals(saw.requests)?
+        assert kinds(all) == "app.installed app.launched session.started session.ended "
+        let user = client_user(load_state(o.state_file).install_id)
+        for v in all {
+            assert v.get_view("appID") is .Some(a) && a.as_str() == .Some("APP") && v.get_view("isTestMode") is .Some(t) && t.as_bool() == .Some(true)
+            assert v.get_view("clientUser") is .Some(u) && u.as_str() == .Some(user.clone())
+        }
+        assert all[2].get_view("payload") is .Some(p) && std.json.encode(p) == "{\"os\":\"${platform_os()}\",\"arch\":\"${platform_arch()}\",\"appVersion\":\"0.2.1\",\"buildChannel\":\"dev\",\"platform\":\"desktop\",\"mode\":\"host\",\"codec\":\"hevc\",\"transportKind\":\"tailscale_relay\"}"
+        // The install counts once, whatever runs later.
+        let again = run_program(o, ln, true, true, true, [.Launched], false)
+        assert kinds(signals(again.requests)?) == "app.launched "
+    }
+}
+
+test "without an App ID, or turned off, nothing is sent and no file is made" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, EnabledCheck.Always } {
+        let dir = std.r#test.TempDir.with_prefix("planck-usage-off-")?
+        defer { let _ = try dir.close() }
+        let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move ln)
+        std.sys.Net.set_nonblocking(ln, true)?
+        let events: [Event; 3] = [.Launched, .SessionStarted(STREAM), .SessionEnded(STREAM)]
+        let source = local_options(dir.path(), std.sys.Net.local_port(ln)?)
+        source.app_id = ""
+        assert run_program(source, ln, true, false, true, events, false).requests.is_empty()
+        let off = local_options(dir.path(), std.sys.Net.local_port(ln)?)
+        assert run_program(off, ln, false, false, true, events, false).requests.is_empty()
+        assert !std.sys.Fs.exists(off.state_file)?
+        // This is how a source build comes out, whatever its version says.
+        assert options_for_this_build(dir.path(), "0.2.1", false, MODE_CLIENT).app_id.is_empty()
+    }
+}
+
+priv layer SwitchedOff: EnabledCheck { fn is_enabled() -> bool { false } }
+
+test "a host obeys the switch another program turned off, for every event" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, SwitchedOff } {
+        let dir = std.r#test.TempDir.with_prefix("planck-usage-switch-")?
+        defer { let _ = try dir.close() }
+        let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move ln)
+        std.sys.Net.set_nonblocking(ln, true)?
+        let o = local_options(dir.path(), std.sys.Net.local_port(ln)?)
+        // It was on when the host started.
+        assert run_program(o, ln, true, true, true, [.Launched, .SessionStarted(STREAM)], false).requests.is_empty()
+        assert !std.sys.Fs.exists(o.state_file)?
+    }
+}
+
+test "a silent server holds up neither the switch nor quitting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, EnabledCheck.Always } {
+        let dir = std.r#test.TempDir.with_prefix("planck-usage-hung-")?
+        defer { let _ = try dir.close() }
+        let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move ln)
+        std.sys.Net.set_nonblocking(ln, true)?
+        let o = local_options(dir.path(), std.sys.Net.local_port(ln)?)
+        let off = run_program(o, ln, true, false, false, [.Launched], true)
+        assert off.requests.len() == 1u64 && off.took_ns < 1_000_000_000u64
+        // Two seconds for the last signals, as in Go.
+        let quit = run_program(o, ln, true, false, false, [.Launched], false)
+        assert quit.requests.len() == 1u64 && quit.took_ns >= 1_500_000_000u64 && quit.took_ns < 3_500_000_000u64
+    }
+}
