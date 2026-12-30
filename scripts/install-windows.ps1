@@ -191,14 +191,20 @@ function Remove-HostService {
 
 # The licence files of scripts\bundle-blood-windows.ps1, of any version.
 $bloodLicense = '^((OpenSSL|ngtcp2|Opus)-\d+(\.\d+)+|Blood|Blood-Unicode|MyGo|Archivo-font|Martian-Mono-font)\.txt$|^Blood-third-party-notices\.md$'
+# And its typefaces.
+$bloodFont = '^(Archivo-(Regular|Medium|SemiBold|ExpandedSemiBold)|MartianMono-SemiCondensed(Medium)?)\.ttf$|^PlanckIcons\.otf$'
+$bloodFiles = @{ licenses = $bloodLicense; fonts = $bloodFont }
 
-# Remove-BloodLicenses removes those files and nothing else: -InstallDir can be
-# any folder, and its licenses folder may hold files that are not Planck's.
-function Remove-BloodLicenses {
-    $dir = Join-Path $InstallDir 'licenses'
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return }
-    Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $_.Name -match $bloodLicense } | Remove-Item -Force -ErrorAction SilentlyContinue
-    if (-not (Get-ChildItem -LiteralPath $dir -Force)) { Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue }
+# Remove-BloodFiles removes those files and nothing else: -InstallDir can be
+# any folder, and its licenses and fonts folders may hold files that are not
+# Planck's.
+function Remove-BloodFiles {
+    foreach ($folder in $bloodFiles.Keys) {
+        $dir = Join-Path $InstallDir $folder
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $_.Name -match $bloodFiles[$folder] } | Remove-Item -Force -ErrorAction SilentlyContinue
+        if (-not (Get-ChildItem -LiteralPath $dir -Force)) { Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 if ($NoHostTask) { $HostMode = 'none' }
@@ -217,7 +223,7 @@ if ($Uninstall) {
     foreach ($f in @('planck-client.exe', 'planck-host.exe', 'run-host.cmd', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.md')) {
         Remove-Item (Join-Path $InstallDir $f) -Force -ErrorAction SilentlyContinue
     }
-    Remove-BloodLicenses
+    Remove-BloodFiles
     if (Test-Path $ServiceDir) {
         Remove-Item (Join-Path $ServiceDir 'planck-host.exe') -Force -ErrorAction SilentlyContinue
         if (-not (Get-ChildItem $ServiceDir -Force)) { Remove-Item $ServiceDir -Force }
@@ -276,8 +282,10 @@ try {
     $client = Join-Path $stage 'planck-client.exe'
     $hostExe = Join-Path $stage 'planck-host.exe'
     if ($prebuilt) {
-        $unknown = Get-ChildItem (Join-Path $prebuilt 'licenses') | Where-Object { $_.Name -notmatch $bloodLicense }
-        if ($unknown) { throw "$($unknown.Name -join ', '): not a licence this script knows, so it could not remove it again" }
+        foreach ($folder in $bloodFiles.Keys) {
+            $unknown = Get-ChildItem (Join-Path $prebuilt $folder) | Where-Object { $_.Name -notmatch $bloodFiles[$folder] }
+            if ($unknown) { throw "$folder\$($unknown.Name -join ', '): not a file this script knows, so it could not remove it again" }
+        }
         Copy-Item (Join-Path $prebuilt 'planck-client.exe') $client
         Copy-Item (Join-Path $prebuilt 'planck-host.exe') $hostExe
     } else {
@@ -309,10 +317,12 @@ try {
     Copy-Item LICENSE (Join-Path $InstallDir 'LICENSE.txt') -Force
     Copy-Item THIRD_PARTY_NOTICES.md $InstallDir -Force
     # Go's programs come without these; do not leave a Blood build's behind.
-    Remove-BloodLicenses
+    Remove-BloodFiles
     if ($prebuilt) {
-        New-Item -ItemType Directory -Force (Join-Path $InstallDir 'licenses') | Out-Null
-        Copy-Item (Join-Path $prebuilt 'licenses\*') (Join-Path $InstallDir 'licenses') -Force
+        foreach ($folder in $bloodFiles.Keys) {
+            New-Item -ItemType Directory -Force (Join-Path $InstallDir $folder) | Out-Null
+            Copy-Item (Join-Path $prebuilt "$folder\*") (Join-Path $InstallDir $folder) -Force
+        }
     }
 
     if ($HostMode -eq 'service') {

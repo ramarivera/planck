@@ -11,6 +11,7 @@
 #   <prefix>/bin/planck-client, planck-host      (default prefix ~/.local)
 #   <prefix>/share/applications/planck.desktop
 #   <prefix>/share/icons/hicolor/*/apps/planck.png
+#   <prefix>/share/planck/fonts/                 the window's typefaces and icons
 #   <prefix>/share/doc/planck/                   licences
 #   ~/.config/systemd/user/planck-host.service   with --systemd
 #
@@ -106,6 +107,12 @@ else
     cp "$png" "$prefix/share/icons/hicolor/${size}x${size}/apps/planck.png"
   done
 fi
+
+echo "==> typefaces"
+fonts=$src/assets/fonts
+[[ "$mode" != archive ]] || fonts=$src/share/planck/fonts
+mkdir -p "$prefix/share/planck/fonts"
+cp "$fonts"/*.ttf "$fonts"/*.otf "$prefix/share/planck/fonts/"
 
 echo "==> licences"
 doc=$prefix/share/doc/planck
