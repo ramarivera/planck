@@ -157,6 +157,25 @@ uint8_t *planck_portal_screencast_start(
 
 void planck_portal_screencast_close(uint8_t *sess) { (void)sess; }
 
+int32_t planck_portal_ask(const uint8_t *token, size_t token_len, uint32_t timeout_ms) {
+    (void)token; (void)token_len; (void)timeout_ms;
+    return 0;
+}
+
+uint8_t *planck_portal_answer(
+    int32_t *asked, uint32_t *node_out, int32_t *fd_out, int32_t *geom_out, size_t geom_len,
+    uint8_t *token_out, size_t token_cap, size_t *token_len_out, uint8_t *err_out, size_t err_cap
+) {
+    (void)node_out; (void)fd_out; (void)geom_out; (void)geom_len; (void)token_out; (void)token_cap;
+    (void)token_len_out; (void)err_out; (void)err_cap;
+    if (asked) *asked = 0;
+    return NULL;
+}
+
+void planck_portal_drop(void) {}
+void planck_portal_ask_anew(void) {}
+int32_t planck_portal_screencast_ended(uint8_t *sess, uint32_t wait_ms) { (void)sess; (void)wait_ms; return 0; }
+
 int32_t planck_pw_available(uint8_t *ver_out, size_t ver_cap, size_t *ver_len_out) {
     (void)ver_out; (void)ver_cap;
     if (ver_len_out) *ver_len_out = 0u;
