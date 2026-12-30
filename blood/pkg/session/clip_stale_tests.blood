@@ -1,0 +1,239 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// A copy waits for `peer`, which left without being sent away.
+fn leave_waiting(p: ClipboardPump, peer: [u8; 32]) needs { std.sys.Clock } {
+    p.connected(peer)
+    let item = planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("waits"))
+    std.sync.Shared.with_mutex(p.state) { mut s => s.sending = .Some(item.clone()) }
+    p.disconnected(false)
+}
+
+fn still_waits(p: ClipboardPump) -> bool { std.sync.Shared.with_mutex(p.state) { mut s => s.unsent.is_some() } }
+
+test "a viewer without a clipboard ends what waits for the viewer before it" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+        planck.encode_vaapi.Native, planck.encode_nvenc.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+        planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.audio.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+        planck.capture_win.Native, planck.input.XTestFFI, planck.input.PortalFFI, planck.darwin_io.Native,
+        planck.win.Native, FileStorageNative, planck.vdd.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+        planck.gamepad.EvdevFFI,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("host")?
+        let host_fp = host_id.fingerprint()
+        let laptop = planck.quic_mtls.Identity.generate("laptop")?
+        let phone = planck.quic_mtls.Identity.generate("phone")?
+        let (laptop_fp, phone_fp) = (laptop.fingerprint(), phone.fingerprint())
+        let env = std.sys.Env.snapshot()
+        // Another viewer that only measures the network, and then the same one doing so.
+        for (viewer, kept) in [(phone.clone(), false), (laptop.clone(), true)] {
+            let ports = std.sync.Channel.new<u16>(1u64)
+            defer ports.release()
+            let stop = std.sync.Atomic.new(false)
+            let (served, waits, back) = scope {
+                let server = fork {
+                    let started = try Host.start_synth(HostConfig {
+                        name: "host", listen_addr: std.sys.SocketAddr.localhost(0u16), synth: true, clipboard: CLIP_BOTH,
+                        identity: .Some(host_id.clone()), trusted_fingerprints: [laptop_fp, phone_fp],
+                        capabilities_override: .Some(planck.defaults.HostCapabilities { os: "linux" }),
+                        handshake_timeout_ms: 4_000u64, media_timeout_ms: 4_000u64,
+                    })
+                    match move started {
+                        .Err(_) => {
+                            let _ = ports.try_send(0u16)
+                            (0u64, false, false)
+                        }
+                        .Ok(host) => {
+                            leave_waiting(host.clipboard, laptop_fp)
+                            let _ = ports.try_send(host.local_addr().port())
+                            while !stop.load(.Acquire) {
+                                let _ = provide { std.sys.Env.Fixed(env.clone()), StopFlag.Never, KickFlag.Never, SessionObserver.None } { try host.serve_next(50u64, true) }
+                            }
+                            let waits = still_waits(host.clipboard)
+                            // Its owner is back within the ten seconds.
+                            host.clipboard.arrived(laptop_fp)
+                            host.clipboard.connected(laptop_fp)
+                            let back = still_waits(host.clipboard)
+                            let n = host.sessions_served
+                            host.stop()
+                            (n, waits, back)
+                        }
+                    }
+                }
+                errdefer {
+                    stop.store(true, .Release)
+                    let _ = server.join_ok()
+                }
+                let port = ports.recv()?
+                assert port != 0u16
+                let sess = dial_probe(std.sys.SocketAddr.localhost(port), viewer, host_fp, "viewer", "")?
+                let watch = GoodbyeWatch {}
+                pump_for(mut sess, mut watch, 100u64)
+                sess.close(.Normal, "")
+                std.sys.Clock.sleep(std.time.millis(200i64))
+                stop.store(true, .Release)
+                server.join_ok()
+            }
+            assert served == 1u64 && waits == kept && back == kept
+        }
+    }
+}
+
+test "copies made while a viewer without a clipboard is there are for nobody" {
+    if std.os.windows() || std.os.macos() { return }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
+    } {
+        let board = std.sync.Shared.new_mutex(PaperBoard {})
+        defer std.sync.Shared.release_mutex(move board)
+        let pump = ClipboardPump.new(CLIP_BOTH)
+        defer pump.close()
+        let got = provide { PaperTools(board) } {
+            pump.with_tools(.Ok(planck.clipboard.ToolChoice { wayland: true })) {
+                pump.connected([1u8; 32])
+                let _ = first_clip(pump)
+                pump.disconnected(false)
+                pump.arrived([2u8; 32])
+                std.sync.Shared.with_mutex(board) { mut b => b.text = "while the other was there" }
+                std.sys.Clock.sleep(std.time.millis(400i64))
+                pump.arrived([1u8; 32])
+                pump.connected([1u8; 32])
+                first_clip(pump)
+            }
+        }
+        assert got.is_empty()
+    }
+}
+
+test "a route that comes back within ten seconds brings the copy it cut short, and a later one only new copies" {
+    if std.os.windows() || std.os.macos() { return }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
+    } {
+        // On another session, or on the old one after all.
+        for (late, same, want) in [(false, false, "cut short"), (true, false, ""), (true, true, "")] {
+            let board = std.sync.Shared.new_mutex(PaperBoard {})
+            defer std.sync.Shared.release_mutex(move board)
+            let pump = ClipboardPump.new(CLIP_BOTH)
+            defer pump.close()
+            let (got, looked, next) = provide { PaperTools(board) } {
+                pump.with_tools(.Ok(planck.clipboard.ToolChoice { wayland: true })) {
+                    pump.connected([1u8; 32])
+                    let _ = first_clip(pump)
+                    std.sync.Shared.with_mutex(pump.state) { mut s => s.sending = .Some(planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("cut short"))) }
+                    if same { pump.expire() } else { pump.rerouted(late) }
+                    let got = first_clip(pump)
+                    let looked = copy_text(board, "copied since")
+                    (got, looked, first_clip(pump))
+                }
+            }
+            assert got == want && looked && next == "copied since"
+        }
+    }
+}
+
+/// Answers one viewer until `done`.
+fn answer_viewer(id: planck.quic_mtls.Identity, port: std.sync.Channel<u16>, done: std.sync.Atomic<bool>) needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+} fails { planck.transport.Error } {
+    let server = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig { identity: id.clone(), allow_all: true })?
+    defer server.close()
+    let _ = port.try_send(server.local_addr().port())
+    let sess = server.accept(5_000u64)?
+    let noop = planck.transport.NoopHandler {}
+    while !done.load(.Acquire) { let _ = try sess.pump(mut noop, 2u64) }
+    sess.close(.Normal, "")
+}
+
+test "a copy from the other side ends the older one that waits here" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native } {
+        let id = planck.quic_mtls.Identity.generate("host")?
+        let ports = std.sync.Channel.new<u16>(1u64)
+        defer ports.release()
+        let done = std.sync.Atomic.new(false)
+        let pump = ClipboardPump.new(CLIP_BOTH)
+        defer pump.close()
+        let (before, after, theirs, back) = scope {
+            let server = fork { try answer_viewer(id, ports, done) }
+            errdefer {
+                done.store(true, .Release)
+                let _ = server.join_ok()
+            }
+            let sess = planck.transport.dial(std.sys.SocketAddr.localhost(ports.recv()?), planck.transport.ClientConfig {
+                identity: planck.quic_mtls.Identity.generate("viewer")?, host_policy: planck.quic_mtls.HostPolicy.pinned(id.fingerprint()),
+                name: "viewer", handshake_timeout_ms: 4_000u64, media_timeout_ms: 4_000u64,
+            })?
+            pump.connected([1u8; 32])
+            // Sending the older one failed, and the connection goes on.
+            let older = planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("older"))
+            std.sync.Shared.with_mutex(pump.state) { mut s => { s.available = CLIP_BOTH; s.unsent = .Some(older.clone()) } }
+            let remote = planck.wire.PeerState { clipboard_send: true, clipboard_recv: true }
+            let none: Option<planck.wire.Clip> = .None
+            pump.exchange(mut sess, remote, mut none, MicStats {})
+            let before = still_waits(pump)
+            let newer: Option<planck.wire.Clip> = .Some(planck.wire.Clip.new(.Text, [8u8; 16], std.bytes.of_str("newer")))
+            pump.exchange(mut sess, remote, mut newer, MicStats {})
+            let after = still_waits(pump)
+            let theirs = std.sync.Shared.with_mutex(pump.state) { mut s => s.incoming.take() }
+            pump.disconnected(false)
+            pump.connected([1u8; 32])
+            let back = still_waits(pump)
+            sess.close(.Normal, "")
+            done.store(true, .Release)
+            let _ = server.join_ok()
+            (before, after, theirs is .Some(c) && std.text.from_utf8_lossy(c.data.view_of()) == "newer", back)
+        }
+        assert before && theirs && !after && !back
+    }
+}
+
+test "a write that fails after its viewer left isn't counted for the next one, and the log has it" {
+    if std.os.windows() || std.os.macos() { return }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.encode_vt.Native, planck.win_io.Native, planck.darwin_io.Native,
+    } {
+        for (leaves, skipped) in [(false, 1u64), (true, 0u64)] {
+            let board = std.sync.Shared.new_mutex(PaperBoard { refuses: true, holds: true })
+            defer std.sync.Shared.release_mutex(move board)
+            let pump = ClipboardPump.new(CLIP_BOTH)
+            defer pump.close()
+            let (writing, told) = provide { PaperTools(board) } {
+                pump.with_tools(.Ok(planck.clipboard.ToolChoice { wayland: true })) {
+                    pump.connected([1u8; 32])
+                    let _ = clip_waits(pump) { mut s => s.available.receive }
+                    std.sync.Shared.with_mutex(pump.state) { mut s => {
+                        s.allowed = CLIP_BOTH
+                        s.incoming = .Some(planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("theirs")))
+                    } }
+                    let writing = false
+                    for _ in 0u64..1_000u64 {
+                        writing = std.sync.Shared.with_mutex(board) { mut b => b.writing }
+                        if writing { break }
+                        std.sys.Clock.sleep(std.time.millis(2i64))
+                    }
+                    if leaves { pump.disconnected(false); pump.connected([2u8; 32]) }
+                    std.sync.Shared.with_mutex(board) { mut b => b.holds = false }
+                    (writing, clip_waits(pump) { mut s => !s.notes.is_empty() })
+                }
+            }
+            assert writing && told && pump.stats().skipped == skipped
+            assert pump.take_notes() == ["clipboard not applied: Clipboard write failed"]
+        }
+    }
+}
+
+test "ten seconds without a word end what waits once, and once more when the host is back" {
+    let grace = planck.clipboard.RECONNECT_GRACE_NS
+    let from = 5_000_000_000u64
+    let s = ClipSilence {}
+    assert !s.expired(1u64, from) && !s.expired(2u64, from + 1u64)
+    // A working route, a short gap, and a packet just in time.
+    assert !s.expired(2u64, from + grace) && !s.expired(3u64, from + grace)
+    // It goes on hearing nothing.
+    let at = from + grace
+    assert s.expired(3u64, at + grace) && !s.expired(3u64, at + grace + 1u64) && s.is_late(at + grace + 1u64)
+    // Back, in the pump that brings the packet and not the one after it.
+    assert s.expired(4u64, at + 2u64 * grace) && !s.expired(4u64, at + 2u64 * grace + 1u64)
+    assert !s.expired(5u64, at + 2u64 * grace + 2u64) && !s.is_late(at + 2u64 * grace + 2u64)
+}
