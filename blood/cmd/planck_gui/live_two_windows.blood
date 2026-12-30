@@ -10,6 +10,10 @@ priv const STREAM_HEIGHT: f32 = 800.0
 /// How often the launcher is drawn for what the stream alone changes, such as its readings.
 priv const LAUNCHER_REDRAW_NS: u64 = 250_000_000u64
 
+/// How long the launcher is left alone, after it first showed and after a stream's window closed,
+/// before the next one is made ready.
+priv const SPARE_AFTER_NS: u64 = 700_000_000u64
+
 /// The window the loop isn't in, and what it needs to change places with the one it is in.
 /// `AppState.stream_window.pane` says which is which.
 struct TwoWindows {
@@ -26,6 +30,11 @@ struct TwoWindows {
     hurried: bool = false,
     /// It opened for Auto-tune's display phase alone.
     lent: bool = false,
+    /// The next stream's window, made ready out of sight. Windows takes 30 ms to make one, and
+    /// a click on Connect must not wait for that.
+    spare: ui.Window,
+    spare_due_ns: u64 = 0u64,
+    ready: bool = false,
 }
 
 fn fresh_input() -> StreamInput needs { planck.encode_vt.Native, planck.win_io.Native } {
@@ -37,8 +46,34 @@ fn TwoWindows.new() -> TwoWindows needs { planck.encode_vt.Native, planck.win_io
         sh: ui.Window.headless(ui.tokens.Theme.Dark),
         scene: ui.Scene.open<planck.ui_app.Msg>(16u64, STREAM_WIDTH, STREAM_HEIGHT),
         input: fresh_input(),
+        spare: ui.Window.headless(ui.tokens.Theme.Dark),
     }
 }
+
+/// Whether the stream's window was asked for and is still to be made. Whatever else this pass
+/// of the loop would do, such as draw the launcher or wait for a message, only delays it.
+fn TwoWindows.due(t: TwoWindows, app: LiveApp) -> bool {
+    app.ui.stream_window.split && app.ui.stream_window.open && !t.exists()
+}
+
+/// Whether to make the next window ready now: the launcher has been quiet for a while.
+fn TwoWindows.wants_spare(mut t: TwoWindows, app: LiveApp, now_ns: u64) -> bool {
+    if !t.input.windows || !app.ui.stream_window.split || t.exists() || t.ready { t.spare_due_ns = 0u64; return false }
+    if t.spare_due_ns == 0u64 { t.spare_due_ns = now_ns + SPARE_AFTER_NS }
+    now_ns >= t.spare_due_ns
+}
+
+/// Makes the next stream's window ready, out of sight.
+fn TwoWindows.prepare(mut t: TwoWindows, app: LiveApp, now_ns: u64) needs {
+    ui.WindowHost, std.sys.Fs, std.sys.Stdio, ProgramFiles,
+} {
+    if !t.wants_spare(app, now_ns) { return }
+    t.spare = open_window(STREAM_WIDTH, STREAM_HEIGHT, "Planck", app_theme(app), ui.SurfaceMode.Standard { start_hidden: true })
+    // Refused, it is made when it is needed, as elsewhere. Asking again would not help.
+    t.ready = true
+}
+
+fn app_theme(app: LiveApp) -> ui.tokens.Theme { if app.ui.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light } }
 
 /// Whether the stream's window exists.
 fn TwoWindows.exists(t: TwoWindows) -> bool { !(t.plan.state is .None) }
@@ -147,8 +182,15 @@ priv fn TwoWindows.create(mut t: TwoWindows, launcher: ui.Window, mut app: LiveA
     ui.WindowHost, NativeWindows, NativeVideoWindow, planck.encode_vt.Native, planck.win_io.Native,
     std.sys.Fs, std.sys.Stdio, ProgramFiles,
 } {
-    let theme = if app.ui.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
-    t.sh = open_window(STREAM_WIDTH, STREAM_HEIGHT, t.plan.title, theme, ui.SurfaceMode.Standard {})
+    let spare = t.spare.is_open()
+    t.ready = false
+    if spare {
+        std.mem.swap(mut t.sh, mut t.spare)
+        let _ = t.sh.set_theme(app_theme(app))
+        let _ = t.sh.set_title(t.plan.title)
+    } else {
+        t.sh = open_window(STREAM_WIDTH, STREAM_HEIGHT, t.plan.title, app_theme(app), ui.SurfaceMode.Standard {})
+    }
     if !t.sh.is_open() { t.give_up(mut app, "the system refused a second window"); return }
     let host = t.sh.host_handle()
     t.scene = ui.Scene.open<planck.ui_app.Msg>(2048u64, STREAM_WIDTH, STREAM_HEIGHT)
@@ -158,6 +200,7 @@ priv fn TwoWindows.create(mut t: TwoWindows, launcher: ui.Window, mut app: LiveA
     let _ = t.sh.set_min_size(640.0, 360.0)
     let _ = NativeVideoWindow.icon(host)
     let _ = NativeWindows.place(host, launcher.host_handle())
+    if spare { let _ = t.sh.set_visible(true) }
     // From here on it hears of every full-screen move.
     let _ = NativeWindows.moving(host)
     app.backend.pacing = .Smooth
@@ -193,6 +236,7 @@ priv fn TwoWindows.let_go(mut t: TwoWindows) needs { NativePointer } {
 fn TwoWindows.close(mut t: TwoWindows, mut app: LiveApp, mut drops: DropTarget) needs {
     ui.WindowHost, NativeVideoWindow, NativePointer,
 } {
+    if t.spare.is_open() { t.spare.close() }
     if !t.exists() { return }
     drops.detach(t.sh.host_handle())
     t.let_go()
