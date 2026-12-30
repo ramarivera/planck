@@ -1,0 +1,112 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+test "HDR follows the desktop only for a client that follows a new stream" {
+    for (follows, told, desktop, want) in [
+        (true, false, true, true), (true, true, false, false), (true, true, true, true), (true, false, false, false),
+        // It decodes what it was told at the start, so the pictures are converted to that.
+        (false, true, false, true), (false, false, true, false),
+    ] {
+        assert win_use_hdr10_pq(true, HostVideoParams { hdr10: told, hdr_follows: follows }, desktop) == want
+        assert !win_use_hdr10_pq(false, HostVideoParams { hdr10: told, hdr_follows: follows }, desktop)
+    }
+}
+
+test "a pipeline may open in HDR or out of it only where the client follows" {
+    let asked = HostVideoParams { hdr10: true, chroma: .P010 }
+    let sdr = HostVideoParams { hdr10: false, ..asked.clone() }
+    assert asked.opened_as(asked) && !sdr.opened_as(asked)
+    asked.hdr_follows = true
+    sdr.hdr_follows = true
+    assert sdr.opened_as(asked) && !HostVideoParams { width: 640u32, ..sdr.clone() }.opened_as(asked)
+}
+
+/// The streams a client was switched to.
+struct SwitchedStreams { epochs: Vec<u8> = [], hdr: Vec<bool> = [], why: str = "" }
+
+impl planck.transport.SessionHandler for SwitchedStreams {
+    fn on_stream_switch(mut h: Self, stream: planck.wire.Stream) {
+        if (try parse_profile(stream.profile.view_of())) is .Ok(.Some(p)) {
+            h.epochs.push(stream.epoch)
+            h.hdr.push(p.hdr10)
+            for d in p.decisions { if d.knob == "hdr10" { h.why = "${d.value}: ${d.why}" } }
+        }
+    }
+}
+
+fn hear_switches(move client: planck.transport.Session, count: u64) -> SwitchedStreams needs {
+    planck.transport_core.Native, planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    let heard = SwitchedStreams {}
+    let end = planck.transport_core.mono_ns() + 5_000_000_000u64
+    while heard.epochs.len() < count && planck.transport_core.mono_ns() < end {
+        if (try client.pump(mut heard, 2u64)) is .Err(_) { break }
+    }
+    client.close(.Normal, "heard")
+    heard
+}
+
+/// The desktop goes into HDR and out of it. Whether each step told the client.
+fn toggle_hdr(mut host: planck.transport.Session, follows: bool) -> Vec<bool> needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.capture_linux.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+    planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} fails { SessionError } {
+    let video = HostVideoPipeline.unopened(HostVideoParams { chroma: .P010, hdr_follows: follows }, "")
+    defer video.close()
+    let active: Option<planck.defaults.ResolvedProfile> = .Some(planck.defaults.ResolvedProfile {
+        codec: .HEVC, width: 1920, height: 1080, fps: 60, bit_depth: 10, hdr10_allowed: true,
+        decisions: [planck.defaults.Decision { knob: "hdr10", value: "off", why: "the host desktop is not in HDR" }],
+    })
+    let told: Vec<bool> = []
+    // Nothing is captured yet, so nothing is known.
+    video.params.hdr10 = true
+    for (lost, hdr10) in [(true, true), (false, true), (false, true), (false, false)] {
+        video.loss.lost = lost
+        video.params.hdr10 = hdr10
+        let before = host.stream_epoch
+        follow_hdr(mut active, mut video, mut host)?
+        told.push(host.stream_epoch != before)
+        if !lost && follows { assert active is .Some(p) && p.hdr10 == hdr10 }
+    }
+    told
+}
+
+test "the client is told once of each change of the desktop's HDR" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.win.Native,
+        planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("hdr-host")?
+        let client_id = planck.quic_mtls.Identity.generate("hdr-client")?
+        let host_fp = host_id.fingerprint()
+        let server = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig {
+            identity: host_id, trusted_fingerprints: [client_id.fingerprint()], lan_path: false,
+        })?
+        defer server.close()
+        let addr = server.local_addr()
+        let (kept, told, heard) = scope {
+            let client = fork {
+                match move (try planck.transport.dial(addr, planck.transport.ClientConfig {
+                    identity: client_id.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp), lan_path: false,
+                })) {
+                    .Ok(sess) => hear_switches(move sess, 2u64)
+                    .Err(_) => SwitchedStreams {}
+                }
+            }
+            errdefer { let _ = client.join_ok() }
+            let host = server.accept(5_000u64)?
+            let kept = try toggle_hdr(mut host, false)
+            let told = try toggle_hdr(mut host, true)
+            let heard = client.join_ok()
+            host.close(.Normal, "")
+            (kept, told, heard)
+        }
+        // Nothing for one that can't follow, and once for each change for one that can.
+        assert kept is .Ok(k) && k == [false, false, false, false]
+        assert told is .Ok(t) && t == [false, true, false, true]
+        assert heard.epochs == [1u8, 2u8] && heard.hdr == [true, false]
+        assert heard.why == "off: the host desktop is not in HDR now"
+    }
+}
