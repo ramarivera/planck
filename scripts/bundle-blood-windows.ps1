@@ -81,7 +81,7 @@ $dist = (Resolve-Path $dist).Path
 $stage = Join-Path $dist 'windows-x64'
 $app = Join-Path $stage 'Planck'
 if (Test-Path $app) { Remove-Item -Recurse -Force $app }
-New-Item -ItemType Directory -Force $app, "$app\licenses" | Out-Null
+New-Item -ItemType Directory -Force $app, "$app\licenses", "$app\fonts" | Out-Null
 $work = Join-Path $dist ('.windows-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory $work, "$work\crt" | Out-Null
 
@@ -158,6 +158,7 @@ try {
 
 Copy-Item LICENSE (Join-Path $app 'LICENSE.txt')
 Copy-Item THIRD_PARTY_NOTICES.md $app
+Copy-Item assets\fonts\*.ttf, assets\fonts\*.otf "$app\fonts"
 # The twin of scripts/blood-licenses.sh.
 Copy-Item "$deps\licenses\*" "$app\licenses"
 foreach ($pair in @(
