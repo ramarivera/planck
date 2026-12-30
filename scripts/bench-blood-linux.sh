@@ -63,9 +63,9 @@ for i in range(6):
         os.remove(ready_file)
     t0 = time.perf_counter_ns()
     p = subprocess.Popen(
-        [host_bin, "-synth", "-clipboard", "off", "-width", "1920", "-height", "1080", "-fps", "60",
+        [host_bin, "-synth", "-no-tailscale", "-clipboard", "off", "-width", "1920", "-height", "1080", "-fps", "60",
          "-listen", "127.0.0.1:41390", "-media-port", "41391", "-discovery-port", "0",
-         "-no-audio", "-no-input", "-no-telemetry", "-pin", "123456", "-config", cfg],
+         "-no-audio", "-no-input", "-mic-device", "off", "-no-telemetry", "-pin", "123456", "-config", cfg],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
     deadline = time.perf_counter() + 30.0
@@ -126,10 +126,10 @@ for label, w, h, fps, kbps, dur, qport, mport in scenarios:
     h_t0 = time.perf_counter()
     with open(hlog, "wb") as hf:
         hp = subprocess.Popen(
-            [host_bin, "-synth", "-clipboard", "off", "-width", str(w), "-height", str(h), "-fps", str(fps),
+            [host_bin, "-synth", "-no-tailscale", "-clipboard", "off", "-width", str(w), "-height", str(h), "-fps", str(fps),
              "-codec", "hevc", "-chroma", "nv12", "-bitrate", str(kbps),
              "-listen", f"127.0.0.1:{qport}", "-media-port", str(mport), "-discovery-port", "0",
-             "-no-audio", "-no-input", "-no-telemetry", "-pin", "123456", "-config", hcfg],
+             "-no-audio", "-no-input", "-mic-device", "off", "-no-telemetry", "-pin", "123456", "-config", hcfg],
             stdout=hf, stderr=subprocess.STDOUT, env=henv
         )
     ready_file = os.path.join(hcfg, "host.ready")
@@ -147,7 +147,7 @@ for label, w, h, fps, kbps, dur, qport, mport in scenarios:
     c_t0 = time.perf_counter()
     with open(cjson, "wb") as cf_out, open(clog, "wb") as cf_err:
         cp = subprocess.Popen(
-            [client_bin, "-headless", "-json",
+            [client_bin, "-headless", "-no-tailscale", "-clipboard", "off", "-json",
              "-connect", f"127.0.0.1:{qport}", "-pin", "123456",
              "-codec", "hevc", "-chroma", "nv12", "-fps", str(fps), "-bitrate", str(kbps),
              "-duration", dur, "-no-audio", "-config", ccfg],
