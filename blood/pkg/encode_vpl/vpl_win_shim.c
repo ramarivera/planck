@@ -22,8 +22,6 @@ enum {
     PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM = -100,
 };
 
-#ifdef _WIN32
-
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
 #endif
@@ -82,6 +80,26 @@ enum {
     VPL_ID_API_VERSION = 12,
     VPL_ID_IMPL_NAME = 16,
     VPL_ID_VENDOR_ID = 304,
+    VPL_ID_ENC_NUM_CODECS = 520,
+    VPL_ID_ENC_CODECS = 528,
+
+    // The encoder description's codecs, their profiles and memory types.
+    VPL_ENC_SIZE = 32,
+    VPL_ENC_NUM_PROFILES = 22,
+    VPL_ENC_PROFILES = 24,
+    VPL_PROF_SIZE = 32,
+    VPL_PROF_NUM_MEM = 18,
+    VPL_PROF_MEM_DESC = 24,
+    VPL_MEM_SIZE = 56,
+    VPL_MEM_WIDTH_MAX = 8,
+    VPL_MEM_HEIGHT_MAX = 20,
+    VPL_CODEC_HEVC = 1129727304,
+
+    // mfxExtendedDeviceId, asked for with its own delivery format.
+    VPL_IMPLCAPS_DEVICE_ID_EXTENDED = 4,
+    VPL_DEV_LUID = 24,
+    VPL_DEV_LUID_VALID = 36,
+    VPL_ERR_NOT_FOUND = -9,
 };
 
 typedef struct com_obj {
@@ -260,6 +278,8 @@ static int32_t ensure_vpl_loaded(uint8_t *err_buf, size_t err_len) {
     return PLANCK_VPL_OK;
 }
 
+#include "vpl_win_impl.h"
+
 static int32_t set_filter_u32(void *loader, const char *name, uint32_t val, int32_t *st_out, uint8_t *err_buf, size_t err_len) {
     void *cfg = g_vpl.create_cfg(loader);
     if (!cfg) {
@@ -361,8 +381,46 @@ int32_t planck_vpl_probe_summary(
     return PLANCK_VPL_OK;
 }
 
+// caps: found, 10-bit, 4:4:4, max width, max height. Found only when a session
+// opens too, which proves that the runtime behind the description loads.
+int32_t planck_vpl_probe_hevc(
+    uint64_t adapter_luid,
+    uint32_t *caps,
+    size_t caps_len,
+    int32_t *status_out,
+    uint8_t *err_buf,
+    size_t err_len
+) {
+    if (status_out) *status_out = 0;
+    if (!caps || caps_len < 5) {
+        return PLANCK_VPL_ERR_INVALID_ARG;
+    }
+    memset(caps, 0, sizeof(uint32_t) * 5);
+    int32_t rc = ensure_vpl_loaded(err_buf, err_len);
+    if (rc != PLANCK_VPL_OK) return rc;
+    void *loader = g_vpl.load();
+    if (!loader || !g_vpl.enum_impl || !g_vpl.release_desc) {
+        if (loader) g_vpl.unload(loader);
+        write_err(err_buf, err_len, "vpl: the dispatcher lists no implementations");
+        return PLANCK_VPL_ERR_VPL;
+    }
+    for (uint32_t i = 0; !caps[0] && next_impl(loader, adapter_luid, &i, caps); i++) {
+        void *session = NULL;
+        int32_t st = caps[0] ? g_vpl.create_session(loader, i, &session) : 0;
+        if (session) {
+            (void)g_vpl.close(session);
+        } else {
+            if (status_out) *status_out = st;
+            memset(caps, 0, sizeof(uint32_t) * 5);
+        }
+    }
+    g_vpl.unload(loader);
+    return PLANCK_VPL_OK;
+}
+
 int32_t planck_vpl_open(
     uint64_t d3d11_device,
+    uint64_t adapter_luid,
     const uint8_t *video_param,
     size_t video_param_len,
     const uint8_t *ext_co,
@@ -406,8 +464,12 @@ int32_t planck_vpl_open(
         return rc;
     }
 
+    // The first implementation can be another Intel GPU's.
     void *session = NULL;
-    int32_t st = g_vpl.create_session(loader, 0u, &session);
+    int32_t st = VPL_ERR_NOT_FOUND;
+    for (uint32_t i = 0; !session && g_vpl.enum_impl && g_vpl.release_desc && next_impl(loader, adapter_luid, &i, NULL); i++) {
+        st = g_vpl.create_session(loader, i, &session);
+    }
     if (st < 0 || !session) {
         g_vpl.unload(loader);
         if (status_out) *status_out = st;
@@ -678,53 +740,3 @@ void planck_vpl_close(uint64_t handle) {
     free(enc->bs_data);
     free(enc);
 }
-
-#else
-
-int32_t planck_vpl_is_windows(void) { return 0; }
-int32_t planck_vpl_runtime_available(void) { return 0; }
-int32_t planck_vpl_probe_summary(uint8_t *ob, size_t oc, size_t *ol, int32_t *st, uint8_t *e, size_t el) {
-    (void)ob; (void)oc;
-    if (ol) { *ol = 0; }
-    if (st) { *st = 0; }
-    if (e && el > 0) { e[0] = 0; }
-    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_vpl_open(
-    uint64_t d, const uint8_t *vp, size_t vpl, const uint8_t *co, size_t col,
-    const uint8_t *co3, size_t co3l, const uint8_t *vsi, size_t vsil,
-    uint32_t w, uint32_t h, uint32_t *bm, uint64_t *ho, int32_t *st, uint8_t *e, size_t el
-) {
-    (void)d; (void)vp; (void)vpl; (void)co; (void)col; (void)co3; (void)co3l;
-    (void)vsi; (void)vsil; (void)w; (void)h;
-    if (bm) { *bm = 0; }
-    if (ho) { *ho = 0; }
-    if (st) { *st = 0; }
-    if (e && el > 0) { e[0] = 0; }
-    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_vpl_encode_surface(
-    uint64_t h, uint64_t t, int64_t pts, uint32_t fk, uint32_t *kf, int64_t *op,
-    size_t *cl, int32_t *st, uint8_t *e, size_t el
-) {
-    (void)h; (void)t; (void)pts; (void)fk;
-    if (kf) { *kf = 0; }
-    if (op) { *op = 0; }
-    if (cl) { *cl = 0; }
-    if (st) { *st = 0; }
-    if (e && el > 0) { e[0] = 0; }
-    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_vpl_copy_output(uint64_t h, uint8_t *d, size_t n) {
-    (void)h; (void)d; (void)n;
-    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_vpl_set_bitrate(uint64_t h, uint32_t br, int32_t *st, uint8_t *e, size_t el) {
-    (void)h; (void)br;
-    if (st) { *st = 0; }
-    if (e && el > 0) { e[0] = 0; }
-    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
-}
-void planck_vpl_close(uint64_t h) { (void)h; }
-
-#endif

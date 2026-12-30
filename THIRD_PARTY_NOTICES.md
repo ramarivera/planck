@@ -11,11 +11,13 @@ fetched by the Go toolchain and carry their licenses with them.
 | `third_party/mygo/` | [egoist/mygo](https://github.com/egoist/mygo) | MIT |
 | `blood/cmd/planck_gui/hotkey_portal_linux.c`, `blood/cmd/planck_gui/hotkeys_linux.h` (ported from MyGo) | [egoist/mygo](https://github.com/egoist/mygo) | MIT |
 | `blood/` (Blood stdlib/packages & patterns adapted from Blood) | [anomalyco/blood](https://github.com/anomalyco/blood) at `v0.0.22` | MIT |
+| `pkg/pyrowave/`, `blood/pkg/pyrowave/`, `blood/pkg/pyrowave_d3d11/` (codec and shaders ported from PyroWave) | [Themaister/pyrowave](https://github.com/Themaister/pyrowave) at `a32b05e0`, by Hans-Kristian Arntzen | MIT |
 | `assets/fonts/Archivo*` | Archivo | SIL Open Font License 1.1 |
 | `assets/fonts/MartianMono*` | Martian Mono | SIL Open Font License 1.1 |
 
 The full license texts are in `drivers/audio/windows/LICENSE` (MIT and MS-PL),
-`third_party/mygo/LICENSE`, and `assets/fonts/OFL-*.txt`.
+`third_party/mygo/LICENSE`, `pkg/pyrowave/LICENSE.pyrowave`, and
+`assets/fonts/OFL-*.txt`.
 
 `drivers/audio/darwin/` (the macOS Planck Virtual Audio plug-in) is Planck's
 own code under Apache-2.0 and contains no third-party code. Planck does not
