@@ -13,6 +13,10 @@ struct VideoDial {
     host_id: str,
     address: std.sys.SocketAddr,
     cfg: planck.session.ClientConfig,
+    /// Every route to the host, for a stream that loses this one, and the
+    /// user's settings without what a calibration of this route adds.
+    target: planck.session.RouteTarget = planck.session.RouteTarget {},
+    overrides: planck.defaults.UserOverrides = planck.defaults.UserOverrides {},
 }
 
 fn stop_picture(mut sh: ui.Window, mut app: LiveApp, reason: str) needs { ui.WindowHost, NativeVideoWindow } {
@@ -49,6 +53,7 @@ priv fn clear_picture(mut sh: ui.Window, mut app: LiveApp, reason: str) needs { 
     app.backend.attention_pending = false
     app.backend.mic_pending = .None
     install_displays(mut app, planck.session.DisplaySelection {})
+    app.backend.display_picked = false
 }
 
 fn first_picture(mut sh: ui.Window, mut app: LiveApp) {
@@ -122,6 +127,17 @@ fn show_picture(
     client.cfg.audio_volume = if settings.muted { 0.0 } else { settings.volume_pct.to_f64() / 100.0 }
     if client.cfg.audio_device != settings.output_device { client.cfg.audio_device = settings.output_device.clone() }
     if !client.pump_once(0u64)? { fail planck.session.err(.Closed, "Host disconnected") }
+    if client.route_switches() != app.backend.video_switches {
+        app.backend.video_switches = client.route_switches()
+        app.backend.remember_route(client.remote_addr)
+    }
+    let reconnecting = client.reconnecting()
+    if app.ui.telemetry.connected && app.ui.telemetry.reconnecting != reconnecting {
+        app.ui.telemetry.reconnecting = reconnecting
+        if reconnecting { app.ui.stream_menu_open = false }
+        app.ui.bridge.overlay_rest = app.ui.compute_overlay_rest()
+        return true
+    }
     let preview = sync_gamepads(mut app, mut client.pads, client.cfg.gamepad)
     update_capture(mut app, client.cursor_state())
     if client.take_cursor_shape() is .Some(shape) { app.backend.cursor.replace(move shape) }
@@ -155,7 +171,7 @@ fn show_picture(
         first_picture(mut sh, mut app)
     }
     let next = planck.ui_app.Telemetry {
-        connected: true, host_id: stats.host_id.clone(), host_name: stats.host_name.clone(),
+        connected: true, reconnecting, host_id: stats.host_id.clone(), host_name: stats.host_name.clone(),
         address: stats.addr.clone(), codec: stats.codec.clone(), chroma: stats.chroma.clone(),
         width: size.0.to_i64(), height: size.1.to_i64(), fps: stats.fps, rtt_ms: stats.rtt_ms,
         path: route_path(stats.path), elapsed_secs: (now - app.backend.video_started_ns) / 1_000_000_000u64,
@@ -198,12 +214,30 @@ fn close_video(move slot: Option<planck.session.Client>) needs {
 // address and pinned policy when the user requests audio for the first time.
 fn audio_redial(
     enabled: bool, host_id: str, address: std.sys.SocketAddr, cfg: planck.session.ClientConfig,
+    target: planck.session.RouteTarget, overrides: planck.defaults.UserOverrides,
 ) -> Option<VideoDial> {
     if !enabled || !cfg.no_audio { return .None }
     let next = cfg.clone()
     next.no_audio = false
     next.silent_audio = false
-    .Some(VideoDial { host_id: host_id.clone(), address, cfg: move next })
+    .Some(VideoDial {
+        host_id: host_id.clone(), address, cfg: move next, target: target.clone(), overrides: overrides.clone(),
+    })
+}
+
+/// The host rebuilds the stream. The picture holds until the new one starts,
+/// and nothing of the old session may reach the new one.
+fn hold_picture(mut app: LiveApp) {
+    app.ui.telemetry.reconnecting = true
+    app.ui.stream_menu_open = false
+    app.ui.bridge.cursor_lock = .Released
+    reset_viewer_files(mut app)
+    app.backend.cursor = RemoteCursor {}
+    app.backend.pointer_captured = false
+    app.backend.keyframe_pending = false
+    app.backend.attention_pending = false
+    app.backend.mic_pending = .None
+    app.backend.video_started_ns = 0u64
 }
 
 // Renegotiating the same session clears its picture but keeps window ownership.
@@ -227,7 +261,8 @@ fn tick_video(
 } {
     let .Some(client) = slot.take() else { return false }
     if audio_redial(app.ui.client_settings.audio_enabled, app.backend.video_host_id,
-        client.remote_addr, client.cfg) is .Some(dial) {
+        client.remote_addr, client.cfg, app.backend.video_target, app.backend.video_overrides) is .Some(dial) {
+        app.backend.keep_display(mut dial)
         app.backend.video_dial = .Some(move dial)
         close_video(std.mem.replace(mut slot, .Some(move client)))
         return true
@@ -235,7 +270,8 @@ fn tick_video(
     let was_connected = app.ui.telemetry.connected
     match try show_picture(mut sh, mut app, mut client, mut pixels) {
         .Ok(updated) => {
-            let display_changed = apply_display_controls(mut app, mut client, sh, viewport)
+            // The new route takes the window's size as it dials.
+            let display_changed = !client.reconnecting() && apply_display_controls(mut app, mut client, sh, viewport)
             let files_changed = target.poll(sh.host_handle(), mut app, mut client)
             if files_changed || display_changed { app.ui.bridge.overlay_rest = app.ui.compute_overlay_rest() }
             close_video(std.mem.replace(mut slot, .Some(move client)))

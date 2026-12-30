@@ -1,0 +1,225 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// The part of route failover that waits: racing routes, dialing and closing
+/// what did not fit. The stream's thread keeps pumping and swaps in a session
+/// that is already up. Port of Go `reroute`, `switchRoute` and `probeLAN`.
+namespace planck.session
+
+/// How long a stream that lost its route tries the others before it ends.
+priv const REROUTE_FOR_NS: u64 = 20_000_000_000u64
+/// Bounds one dial of a stream that moves.
+priv const SWITCH_TIMEOUT_MS: u64 = 5_000u64
+priv const REROUTE_PAUSE_MS: i64 = 250i64
+
+/// What the open decoder takes. A new route must carry the same, since the
+/// host has given up the old session by the time the client could refuse.
+struct StreamFormat {
+    codec: planck.encode.Codec,
+    chroma: planck.encode.Chroma,
+}
+
+fn StreamFormat.refuses(f: StreamFormat, r: ClientRoute) -> Option<str> {
+    let codec = codec_from_wire(r.session.config.codec)
+    let chroma = match r.profile {
+        .Some(p) => stream_chroma(p)
+        .None => f.chroma
+    }
+    if codec == f.codec && chroma == f.chroma { return .None }
+    .Some("session: the host changed the stream to ${codec.label()} ${chroma.label()} on ${discovery_path_str(r.session.path)}")
+}
+
+/// The overrides that make a host resolve `p`'s codec, chroma, bit depth and
+/// display again.
+fn decoder_format(p: planck.defaults.ResolvedProfile) -> planck.defaults.UserOverrides {
+    let o = planck.defaults.UserOverrides {
+        codec: p.codec.as_str(), chroma: if p.chroma444 { "444" } else { "420" },
+    }
+    if p.bit_depth == 8i64 || p.bit_depth == 10i64 { o.bit_depth = "${p.bit_depth}" }
+    if !p.virtual_display { o.display = p.capture_display.clone() }
+    o
+}
+
+enum RouteTask {
+    /// Whether the LAN answers, asked from a tailnet route.
+    ProbeLan { within_ns: u64 }
+    Move(ResolvedRoute)
+    Reroute { dead: planck.discovery.PathKind }
+}
+
+linear enum RouteReply {
+    Lan(Option<ResolvedRoute>),
+    Moved { route: ClientRoute, kind: planck.discovery.PathKind },
+    Failed(SessionError),
+}
+
+fn RouteReply.close(move r: RouteReply) needs {
+    planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    match move r {
+        .Moved { route, .. } => route.close()
+        .Lan(_) | .Failed(_) => {}
+    }
+}
+
+linear struct RouteJob {
+    task: RouteTask,
+    target: RouteTarget,
+    cfg: ClientConfig,
+    format: StreamFormat,
+    cancel: std.tasks.CancelSource,
+    output: std.sync.Sink<RouteReply>,
+}
+
+fn RouteJob.close(move job: RouteJob) {
+    let RouteJob { cancel, output, .. } = move job
+    std.tasks.CancelSource.close(move cancel)
+    output.release()
+}
+
+priv fn RouteJob.switch(job: RouteJob, r: ResolvedRoute) -> ClientRoute needs {
+    planck.linkinfo.RouteSys, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+    planck.darwin_io.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+} fails { SessionError } {
+    let cfg = job.cfg.on_route(r)
+    cfg.handshake_timeout_ms = std.num.min(cfg.handshake_timeout_ms, SWITCH_TIMEOUT_MS)
+    cfg.media_timeout_ms = std.num.min(cfg.media_timeout_ms, SWITCH_TIMEOUT_MS)
+    let route = ClientRoute.dial(r.addr, cfg, job.cancel)?
+    if job.format.refuses(route) is .Some(why) {
+        route.close()
+        fail err(.Unsupported, why)
+    }
+    move route
+}
+
+// What to race next: the routes that have not failed, or all of them anew.
+fn next_pass(all: RouteTarget, mut failed: Vec<ResolvedRoute>) -> RouteTarget {
+    if all.without(failed.clone()) is .Some(rest) { return rest }
+    failed.clear()
+    all.clone()
+}
+
+/// Tries routes of another kind first, then every route again until one
+/// takes the stream or the time is up.
+priv fn RouteJob.reroute(job: RouteJob, dead: planck.discovery.PathKind) -> RouteReply needs {
+    std.tasks.Tasks, std.sys.Unix, planck.tailscale.LocalApiNative,
+    planck.linkinfo.RouteSys, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+    planck.darwin_io.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+} {
+    let deadline = planck.transport_core.mono_ns() + REROUTE_FOR_NS
+    let others = RouteTarget {
+        candidates: job.target.of_kind(|kind| -> bool { kind != dead }),
+        addr: job.target.addr, host_id: job.target.host_id.clone(),
+    }
+    let target = if others.candidates.is_empty() { job.target.clone() } else { move others }
+    let last = ""
+    // A host can answer discovery on a route that takes no connection. It would
+    // win every race, so a route that failed sits out until all of them had a turn.
+    let failed: Vec<ResolvedRoute> = []
+    while planck.transport_core.mono_ns() < deadline && !job.cancel.is_cancelled() {
+        match try target.resolve(job.cancel) {
+            .Ok(r) => match try job.switch(r) {
+                .Ok(route) => return .Moved { route: move route, kind: r.kind }
+                .Err(e) => {
+                    last = e.detail.clone()
+                    failed.push(r)
+                }
+            }
+            .Err(e) => {
+                last = e.detail.clone()
+                failed.clear()
+            }
+        }
+        target = next_pass(job.target, mut failed)
+        if !job.cancel.is_cancelled() { std.sys.Clock.sleep(std.time.millis(REROUTE_PAUSE_MS)) }
+    }
+    .Failed(err(.Closed, "no route to the host: $last"))
+}
+
+priv fn RouteJob.run(job: RouteJob) -> RouteReply needs {
+    std.tasks.Tasks, std.sys.Unix, planck.tailscale.LocalApiNative,
+    planck.linkinfo.RouteSys, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+    planck.darwin_io.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+} {
+    match job.task {
+        .ProbeLan { within_ns } => {
+            let lan = job.target.of_kind(|kind| -> bool { kind is .LanDirect })
+            let race = provide { planck.discovery.Prober.Udp } {
+                try planck.discovery.Racer {}.race(lan.view_of(), within_ns, job.cancel)
+            }
+            .Lan(match race { .Ok(won) => .Some(ResolvedRoute.won(won)), .Err(_) => .None })
+        }
+        .Move(r) => match try job.switch(r) {
+            .Ok(route) => .Moved { route: move route, kind: r.kind }
+            .Err(e) => .Failed(move e)
+        }
+        .Reroute { dead } => job.reroute(dead)
+    }
+}
+
+/// Runs beside the stream's loop, and keeps one queue across reconnects.
+pub linear struct RouteWorker {
+    priv requests: std.sync.Channel<RouteJob>,
+    priv keep: std.sync.Sink<RouteJob>,
+}
+
+pub fn RouteWorker.new() -> RouteWorker {
+    let requests = std.sync.Channel.new<RouteJob>(0u64)
+    let keep = requests.sink()
+    RouteWorker { requests: move requests, keep: move keep }
+}
+
+pub fn RouteWorker.close(move worker: RouteWorker) {
+    let RouteWorker { requests, keep } = move worker
+    keep.release()
+    requests.close_drain { move job => job.close() }
+}
+
+priv fn serve_routes(requests: std.sync.Receiver<RouteJob>) needs {
+    std.tasks.Tasks, std.sys.Unix, planck.tailscale.LocalApiNative,
+    planck.linkinfo.RouteSys, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+    planck.darwin_io.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+} {
+    loop {
+        let job = requests.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if !job.cancel.is_cancelled() {
+            match job.output.try_send(job.run()) {
+                .Ok(()) => {}
+                .Err(e) => {
+                    let unsent = match move e { .Full { item } => move item, .Closed { item } => move item }
+                    unsent.close()
+                }
+            }
+        }
+        job.close()
+    }
+}
+
+/// Runs `stream` with the worker beside it. The stream must have closed its
+/// client, or stopped its routes, by the time it returns.
+@inline
+pub fn RouteWorker.with_worker<R>(worker: RouteWorker, stream: () -> R) -> R needs {
+    std.tasks.Tasks, std.sys.Unix, planck.tailscale.LocalApiNative,
+    planck.linkinfo.RouteSys, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native,
+    planck.darwin_io.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
+} {
+    let rx = worker.requests.with_receiver { r => r.share() }
+    defer rx.release()
+    let env = std.sys.Env.snapshot()
+    scope {
+        let task = fork { provide { std.sys.Env.Fixed(env.clone()) } { serve_routes(rx) } }
+        let result = stream()
+        worker.requests.close()
+        task.join_ok()
+        move result
+    }
+}

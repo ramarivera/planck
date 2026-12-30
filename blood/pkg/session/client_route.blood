@@ -1,0 +1,324 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Follows a stream's route until the stream ends: off a route that stalls or
+/// drops, and back to the LAN when it answers. Port of Go `watchRoutes`. Each
+/// move dials the host again, while the decoder, the last picture and the
+/// audio output carry on.
+namespace planck.session
+
+/// Silence shown as reconnecting, before the route counts as stalled.
+priv const QUIET_NS: u64 = 1_000_000_000u64
+/// Answers in a row before a stream moves to the LAN.
+priv const LAN_UPGRADE_AFTER: u64 = 2u64
+
+/// Tunes the route monitor (Go `RouteConfig`).
+@derive(Copy)
+pub struct RouteOptions {
+    pub prefer_lan: bool = true,
+    /// How often the LAN is probed from a tailnet route.
+    pub probe_interval_ns: u64 = 4_000_000_000u64,
+    /// How long a route may deliver nothing. The host pings four times a
+    /// second, so a live route is never quiet this long.
+    pub stall_timeout_ns: u64 = 2_500_000_000u64,
+}
+
+@derive(Copy, Eq, Show)
+enum RouteState { Alive, Quiet, Stalled }
+
+@derive(Copy)
+struct RouteHealth {
+    kind: planck.discovery.PathKind,
+    heard: u64 = 0u64,
+    heard_ns: u64,
+    probed_ns: u64,
+    lan_answers: u64 = 0u64,
+}
+
+fn RouteHealth.new(kind: planck.discovery.PathKind, now: u64) -> RouteHealth {
+    RouteHealth { kind, heard_ns: now, probed_ns: now }
+}
+
+fn RouteHealth.observe(mut h: RouteHealth, packets: u64, opts: RouteOptions, now: u64) -> RouteState {
+    if packets != h.heard {
+        h.heard = packets
+        h.heard_ns = now
+        return .Alive
+    }
+    let silent = now - h.heard_ns
+    if silent >= opts.stall_timeout_ns { return .Stalled }
+    if silent >= QUIET_NS { .Quiet } else { .Alive }
+}
+
+/// False when packets came in that `observe` has not counted yet, as when the
+/// route comes back in the very pump that brings a failed reroute.
+fn RouteHealth.still_silent(h: RouteHealth, packets: u64) -> bool { packets == h.heard }
+
+fn RouteHealth.probe_due(mut h: RouteHealth, opts: RouteOptions, now: u64) -> bool {
+    if !opts.prefer_lan || h.kind is .LanDirect || now - h.probed_ns < opts.probe_interval_ns { return false }
+    h.probed_ns = now
+    true
+}
+
+/// True once the LAN answered often enough to move there.
+fn RouteHealth.lan_answered(mut h: RouteHealth, answered: bool) -> bool {
+    h.lan_answers = if answered { h.lan_answers + 1u64 } else { 0u64 }
+    h.lan_answers >= LAN_UPGRADE_AFTER
+}
+
+@derive(Copy, Eq)
+priv enum RouteWait { Probe, Move, Reroute }
+
+priv linear struct PendingRoute {
+    wait: RouteWait,
+    cancel: std.tasks.CancelSource,
+    replies: std.sync.Channel<RouteReply>,
+}
+
+priv fn PendingRoute.close(move p: PendingRoute) needs {
+    planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    let PendingRoute { cancel, replies, .. } = move p
+    cancel.cancel()
+    std.tasks.CancelSource.close(move cancel)
+    replies.close()
+    replies.close_drain { move reply => reply.close() }
+}
+
+priv fn close_pending(move p: Option<PendingRoute>) needs {
+    planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    match move p { .Some(job) => job.close(), .None => {} }
+}
+
+linear struct RouteWatch {
+    opts: RouteOptions,
+    target: RouteTarget,
+    overrides: planck.defaults.UserOverrides,
+    health: RouteHealth,
+    requests: std.sync.Sink<RouteJob>,
+    pending: Option<PendingRoute>,
+    reconnecting: bool = false,
+    switches: u64 = 0u64,
+}
+
+fn close_routes(move w: Option<RouteWatch>) needs {
+    planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    match move w {
+        .Some(watch) => {
+            let RouteWatch { requests, pending, .. } = move watch
+            close_pending(move pending)
+            requests.release()
+        }
+        .None => {}
+    }
+}
+
+/// Starts following routes. `overrides` are the user's own, without what a
+/// calibration of this route added. Call it before the first pump.
+pub fn Client.attach_routes(
+    mut c: Client, worker: RouteWorker, target: RouteTarget, overrides: planck.defaults.UserOverrides, opts: RouteOptions,
+) needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let kind = match c.session.path {
+        .TailscaleDirect => planck.discovery.PathKind.TailscaleDirect
+        .TailscaleRelay => planck.discovery.PathKind.TailscaleDerp
+        .LAN | .Unknown => planck.discovery.PathKind.LanDirect
+    }
+    close_routes(std.mem.replace(mut c.routes, .Some(RouteWatch {
+        opts, target: target.clone(), overrides: overrides.clone(),
+        health: RouteHealth.new(kind, planck.transport_core.mono_ns()),
+        requests: worker.keep.share(), pending: .None,
+    })))
+}
+
+/// Gives up on any other route, as when the client is about to close.
+pub fn Client.stop_routes(mut c: Client) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    close_routes(c.routes.take())
+}
+
+/// Whether to move to the LAN when it answers, from now on.
+pub fn Client.set_prefer_lan(mut c: Client, on: bool) needs {
+    planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    let .Some(watch) = c.routes.take() else { return }
+    watch.opts.prefer_lan = on
+    close_routes(std.mem.replace(mut c.routes, .Some(move watch)))
+}
+
+/// The route went silent or is being replaced. The last picture stands, and
+/// input would only reach the host late.
+pub fn Client.reconnecting(c: Client) -> bool { c.routes is .Some(w) && w.reconnecting }
+
+/// How often the stream moved to another route.
+pub fn Client.route_switches(c: Client) -> u64 { if c.routes is .Some(w) { w.switches } else { 0u64 } }
+
+// Only a lost connection is worth another dial. A decoder that failed would
+// fail there too.
+priv fn SessionError.lost_route(e: SessionError) -> bool {
+    e.kind is .Transport || e.kind is .Timeout || e.kind is .Closed || e.kind is .Io
+}
+
+priv fn RouteWatch.submit(mut w: RouteWatch, c: Client, move task: RouteTask, wait: RouteWait) needs {
+    planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    let cfg = c.cfg.clone()
+    cfg.pin = ""
+    cfg.overrides = w.overrides.clone()
+    if c.profile is .Some(p) { cfg.overrides = planck.defaults.merge(w.overrides, decoder_format(p)) }
+    cfg.window = .Some(c.last_offer)
+    cfg.host_policy = planck.quic_mtls.HostPolicy.pinned(c.session.peer_fingerprint)
+    let cancel = std.tasks.CancelSource.new()
+    let replies = std.sync.Channel.new<RouteReply>(1u64)
+    let job = RouteJob {
+        task: move task, target: w.target.clone(), cfg: move cfg,
+        format: StreamFormat { codec: c.video.codec, chroma: c.video.chroma },
+        cancel: cancel.share(), output: replies.sink(),
+    }
+    match w.requests.try_send(move job) {
+        .Ok(()) => {}
+        .Err(e) => {
+            let unsent = match move e { .Full { item } => move item, .Closed { item } => move item }
+            unsent.close()
+        }
+    }
+    close_pending(std.mem.replace(mut w.pending, .Some(PendingRoute { wait, cancel: move cancel, replies: move replies })))
+}
+
+/// Takes what one pump of the session gave, and answers whether the stream
+/// goes on. Without a route worker that is the pump's own answer.
+fn Client.follow_route(mut c: Client, move step: Result<bool, SessionError>) -> bool needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} fails { SessionError } {
+    if c.routes.is_none() { return step? }
+    if step is .Err(e) && !e.lost_route() { return step? }
+    let .Some(watch) = c.routes.take() else { return step? }
+    let result = try watch.follow(mut c, step)
+    close_routes(std.mem.replace(mut c.routes, .Some(move watch)))
+    result?
+}
+
+priv fn RouteWatch.follow(mut w: RouteWatch, mut c: Client, step: Result<bool, SessionError>) -> bool needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} fails { SessionError } {
+    let now = planck.transport_core.mono_ns()
+    let lost = !(step is .Ok(true))
+    if w.take_reply(mut c, now)? { return true }
+
+    // While a dial is out, the host may already have closed the old session
+    // in favour of the new one. Only the reply says how it went.
+    // A route that comes back meanwhile carries the stream until then.
+    if w.pending is .Some(p) && !(p.wait is .Probe) {
+        w.reconnecting = lost || !(w.health.observe(c.session.packets_received(), w.opts, now) is .Alive)
+        return true
+    }
+
+    if lost {
+        if c.events.peer_closed || c.session.ended_by_peer() {
+            return match step { .Ok(on) => on, .Err(e) => fail e.clone() }
+        }
+        w.reconnecting = true
+        w.submit(c, .Reroute { dead: w.health.kind }, .Reroute)
+        return true
+    }
+    match w.health.observe(c.session.packets_received(), w.opts, now) {
+        .Alive => w.reconnecting = false
+        .Quiet => w.reconnecting = true
+        .Stalled => {
+            w.reconnecting = true
+            w.submit(c, .Reroute { dead: w.health.kind }, .Reroute)
+            return true
+        }
+    }
+    let has_lan = for cand in w.target.candidates { if cand.kind is .LanDirect { break true } } else { false }
+    if w.pending.is_none() && has_lan && w.health.probe_due(w.opts, now) {
+        w.submit(c, .ProbeLan { within_ns: std.num.min(1_000_000_000u64, w.opts.probe_interval_ns) }, .Probe)
+    }
+    true
+}
+
+/// True when a reply changed the route or asked for the next step.
+priv fn RouteWatch.take_reply(mut w: RouteWatch, mut c: Client, now: u64) -> bool needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} fails { SessionError } {
+    let .Some(job) = w.pending.take() else { return false }
+    let polled = job.replies.try_recv()
+    let reply = match move polled {
+        .Ok(r) => move r
+        .Err(_) => {
+            close_pending(std.mem.replace(mut w.pending, .Some(move job)))
+            return false
+        }
+    }
+    let wait = job.wait
+    job.close()
+    match move reply {
+        .Lan(answer) => {
+            if !w.health.lan_answered(answer.is_some()) { return false }
+            let .Some(r) = answer else { return false }
+            w.submit(c, .Move(r), .Move)
+            true
+        }
+        .Moved { route, kind } => {
+            c.take_route(move route)
+            w.health = RouteHealth.new(kind, now)
+            w.reconnecting = false
+            w.switches += 1u64
+            true
+        }
+        .Failed(e) => {
+            // No other route took the stream, but the old one may be back.
+            let gone = c.session.is_closed() || w.reconnecting && w.health.still_silent(c.session.packets_received())
+            if wait is .Reroute && gone { fail move e }
+            w.health.lan_answers = 0u64
+            false
+        }
+    }
+}
+
+/// Moves the stream onto a session that is already up. The decoder waits for
+/// its first keyframe, and the host hears what is held now.
+fn Client.take_route(mut c: Client, move route: ClientRoute) needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} {
+    let ClientRoute { cfg, remote_addr, profile, session, last_offer } = move route
+    c.cancel_files()
+    c.session.cancel_file()
+    let old = std.mem.replace(mut c.session, move session)
+    c.cfg.lan_path = cfg.lan_path
+    c.cfg.tailscale_relay = cfg.tailscale_relay
+    c.cfg.saved_route = cfg.saved_route.clone()
+    c.remote_addr = remote_addr
+    c.last_offer = last_offer
+    if profile.is_some() { c.profile = move profile }
+    c.events.start_route()
+    c.video.start_route(!c.session.negotiated_feature(planck.wire.FEATURE_REF_INVALIDATE))
+    c.clipboard.rerouted()
+    // A lost message here is made good by the next one: held input repeats.
+    c.input_sync.due_ns = 1u64
+    old.abandon()
+}
+
+/// Forgets what the old session was in the middle of, and keeps the counts.
+fn ClientSessionEvents.start_route(mut h: ClientSessionEvents) {
+    h.discard_video()
+    h.pending_frame_stats.clear()
+    h.old_frame_stats = 0u64
+    h.pending_stream = .None
+    h.resized_profile = .None
+    h.video_epoch = .Some(0u8)
+    h.waiting_key = true
+    h.peer_closed = false
+    h.goodbye_reason = ""
+    h.peer_state = planck.wire.PeerState {}
+    h.cursor_cache = ShapeCache.new()
+    h.gamepads = GamepadClientState.new()
+    h.audio_queue.restart()
+}
+
+fn ClientVideoDecoder.start_route(mut v: ClientVideoDecoder, key_only: bool) {
+    v.key_only = key_only
+    v.recovery = RefRecovery.new()
+    v.loss_pli = false
+    v.need_pli = false
+    v.has_pending_inv = false
+}
