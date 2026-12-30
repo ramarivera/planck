@@ -1,5 +1,54 @@
 # Head-to-Head Linux Performance: Go (`4b022cd`) vs Blood (`0.0.22`)
 
+## Linux loopback on December 30, 2026
+
+Blood `955b9db7` and Go `4b022cd` both sustained the requested frame rates
+without losing or dropping a picture in the first pass. Blood used less CPU
+and memory in each case. The headless client measures delay from the generated
+frame to the end of decoding. These numbers exclude display scanout and the
+time a desktop compositor takes to show a frame.
+
+We ran the three 12-second HEVC NV12 cases below on arch-cachy's AMD GPU,
+Go first, then Blood. Both processes used a private network namespace with
+loopback and access to the same VA-API render node. The workloads are in
+[`bench-go-linux.sh`](../../scripts/bench-go-linux.sh) and
+[`bench-blood-linux.sh`](../../scripts/bench-blood-linux.sh). We built the
+Go commands from a source archive with `CGO_ENABLED=0` and Go 1.27.4, and the
+Blood commands with 0.0.22 and `--release`. We also passed `-mic-device off`
+to the Go host. Blood's commands disable Tailscale and clipboard sharing
+on both ends and disable the host's virtual microphone. Both hosts had
+audio, input, discovery and telemetry off.
+
+Encode and decode are medians. Delay gives p50, p95 and p99 in milliseconds.
+CPU and peak RSS list the host first and client second. CPU is a percentage
+of one core. The two encoders reached slightly different bitrates at the
+same target.
+
+| Target | Build | FPS | Mbps | Encode ms | Decode ms | Delay ms | CPU % | Peak RSS MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1080p60, 20 Mbps | Go | 60.1 | 21.2 | 4.68 | 2.65 | 7.64 / 9.87 / 10.16 | 9.5 / 3.6 | 155.7 / 96.5 |
+| 1080p60, 20 Mbps | Blood | 60.0 | 19.8 | 4.16 | 2.41 | 6.91 / 7.20 / 7.58 | 6.7 / 2.5 | 92.0 / 64.3 |
+| 1080p120, 50 Mbps | Go | 120.2 | 53.5 | 3.57 | 2.34 | 6.44 / 8.92 / 9.44 | 19.9 / 6.1 | 154.5 / 96.9 |
+| 1080p120, 50 Mbps | Blood | 120.1 | 49.9 | 3.25 | 2.40 | 6.16 / 7.47 / 9.97 | 13.1 / 4.9 | 88.1 / 64.9 |
+| 1440p120, 80 Mbps | Go | 120.3 | 83.6 | 4.94 | 2.69 | 8.63 / 12.45 / 14.34 | 30.9 / 7.4 | 207.1 / 101.9 |
+| 1440p120, 80 Mbps | Blood | 120.1 | 77.1 | 4.66 | 2.91 | 8.34 / 9.15 / 10.37 | 17.3 / 6.1 | 107.9 / 65.6 |
+
+At 1080p120 Blood's p99 was 0.53 ms higher on the first pass. Repeating
+in the order Blood, Go, Go, Blood gave 7.14, 9.45, 9.79 and 7.06 ms.
+Go dropped one frame on its first repeat. Neither build lost any.
+
+Warm host startup to `host.ready` took 26.52 ms for Blood and 69.51 ms for
+Go at the median of five starts. Cold starts varied across the three rounds,
+31.97 to 330.17 ms for Blood and 91.51 to 121.57 ms for Go. The Blood host
+and headless client were 4,330,280 and 3,588,984 bytes. The Go binaries were
+27,724,230 and 39,110,605 bytes.
+
+Mixing the builds at 1080p60 gave 712 decoded pictures on the Go client
+with a Blood host and 709 on the Blood client with a Go host. Neither run
+lost or dropped any pictures.
+
+## December 25 baseline
+
 Measured live on `arch-cachy` (`2026-12-25`) comparing the fixed Go baseline (`4b022cd0c32214cead3e8aa4e5930dfa8708c31a`, Go `1.27.4`, `CGO_ENABLED=0`) from [blood-port-baseline.md](blood-port-baseline.md) against the Blood v0.0.22 port (`blood 0.0.22 (#22a8a91f)`, `--release`) built from `feat/blood-cmds-bench`.
 
 ## Hardware & Reproducible Commands

@@ -61,7 +61,7 @@ for i in range(6):
     p = subprocess.Popen(
         [host_bin, "-synth", "-clipboard", "off", "-width", "1920", "-height", "1080", "-fps", "60",
          "-listen", "127.0.0.1:41390", "-media-port", "41391", "-discovery-port", "0",
-         "-no-audio", "-no-input", "-no-telemetry", "-pin", "123456", "-config", cfg],
+         "-no-audio", "-no-input", "-mic-device", "off", "-no-telemetry", "-pin", "123456", "-config", cfg],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
     deadline = time.perf_counter() + 30.0
@@ -121,7 +121,7 @@ for label, w, h, fps, kbps, dur, qport, mport in scenarios:
             [host_bin, "-synth", "-clipboard", "off", "-width", str(w), "-height", str(h), "-fps", str(fps),
              "-codec", "hevc", "-chroma", "nv12", "-bitrate", str(kbps),
              "-listen", f"127.0.0.1:{qport}", "-media-port", str(mport), "-discovery-port", "0",
-             "-no-audio", "-no-input", "-no-telemetry", "-pin", "123456", "-config", hcfg],
+             "-no-audio", "-no-input", "-mic-device", "off", "-no-telemetry", "-pin", "123456", "-config", hcfg],
             stdout=hf, stderr=subprocess.STDOUT, env=henv
         )
     ready_file = os.path.join(hcfg, "host.ready")

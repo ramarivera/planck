@@ -1,0 +1,81 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Remembers the file that is being received, so that a host that was killed meanwhile can
+/// remove what is left of it when it starts again. Go looks for such files by their name in
+/// the whole folder. A user may point that at a drive full of other things, so this host
+/// removes only files it wrote down when it made them, and only while they are the same.
+namespace planck.session
+
+priv const PARTS_FOLDER: str = "unfinished-files"
+/// More records than this were not made by a host that is interrupted now and then.
+priv const MAX_PARTS: u64 = 1_000u64
+
+/// A record of any other version means something this host doesn't know.
+priv const RECORD_VERSION: u32 = 1u32
+
+/// One file in the making: where it was to go, and which file it is on the disk.
+@derive(Eq, Show, std.Json)
+struct FilePart {
+    version: u32 = 0u32,
+    dir: str = "",
+    path: str = "",
+    transfer_id: u64 = 0u64,
+    file_index: u32 = 0u32,
+    volume: u64 = 0u64,
+    number: u64 = 0u64,
+    /// When the file was made. Another file may get its number once it is gone.
+    born: u64 = 0u64,
+}
+
+/// Each part has a record of its own, also when a client uses a transfer's number again while a
+/// slow disk still works on the first.
+fn FilePart.record(p: FilePart) -> str { "${p.transfer_id}-${p.file_index}-${p.volume}-${p.number}-${p.born}.json" }
+
+/// After the part was made, which locks it. Where its record is. Without one, "", the part only
+/// stays if the host is killed.
+fn note_part(config_dir: str, file: StagedFile, dir: str, path: str, header: planck.wire.FileHeader) -> str needs { std.sys.Fs, FileStorageNative } {
+    if config_dir.is_empty() { return "" }
+    let .Some((volume, number, born)) = file.identity() else { return "" }
+    let part = FilePart { version: RECORD_VERSION, dir: dir.clone(), path: path.clone(), transfer_id: header.transfer_id, file_index: header.file_index, volume, number, born }
+    let folder = std.path.join(config_dir, PARTS_FOLDER)
+    let record = std.path.join(folder, part.record())
+    let _ = try {
+        planck.config.make_private_dir(folder)?
+        std.sys.Fs.write(record, std.bytes.of_str(std.json.encode(part)))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    record
+}
+
+fn forget_part(record: str) needs { std.sys.Fs } {
+    if record.is_empty() { return }
+    let _ = try std.sys.Fs.remove(record)
+}
+
+/// Removes what a killed host left. How many parts went.
+fn remove_old_parts(config_dir: str) -> u64 needs { std.sys.Fs, FileStorageNative } {
+    if config_dir.is_empty() { return 0u64 }
+    let folder = std.path.join(config_dir, PARTS_FOLDER)
+    let .Ok(entries) = (try std.sys.Fs.list(folder)) else { return 0u64 }
+    let gone = 0u64
+    for i in 0u64..std.num.min(entries.len(), MAX_PARTS) {
+        let record = std.path.join(folder, entries[i].name)
+        let .Ok(text) = (try std.sys.Fs.read(record)) else { continue }
+        let at = 0u64
+        let .Ok(part) = (try std.Json.from_json_at<FilePart>(text.view_of(), mut at, 0u64)) else { continue }
+        // Damaged, cut short or of another version: whatever it means, nothing is removed.
+        if part.version != RECORD_VERSION || at != text.len() { continue }
+        // Not one that this program names so.
+        if entries[i].name != part.record() || !valid_file_path(part.path) { continue }
+        match FileStorageNative.discard(
+            std.bytes.of_str(part.dir), std.bytes.of_str(part.path), std.bytes.of_str(part_name(part.transfer_id, part.file_index)),
+            part.volume, part.number, part.born,
+        ) {
+            1i32 => { gone += 1u64; let _ = try std.sys.Fs.remove(record) }
+            0i32 => { let _ = try std.sys.Fs.remove(record) }
+            // Another host still writes it, or it isn't the same file any more.
+            _ => {}
+        }
+    }
+    gone
+}

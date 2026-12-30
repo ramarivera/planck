@@ -36,7 +36,7 @@ echo "$smoke"
 port=$((42000 + RANDOM % 8000))
 pin=$(printf '%06d' $((RANDOM * 32768 % 1000000 + RANDOM % 30)))
 "$bin/planck-host" -synth -width 1280 -height 720 -fps 60 -codec "$codec" -listen "127.0.0.1:$port" \
-  -media-port $((port + 1)) -discovery-port 0 -no-audio -no-input -no-telemetry -clipboard off -pin "$pin" \
+  -media-port $((port + 1)) -discovery-port 0 -no-audio -no-input -no-tailscale -mic-device off -no-telemetry -clipboard off -pin "$pin" \
   -config "$work/host" > "$work/host.log" 2>&1 &
 host=$!
 for _ in $(seq 1 100); do
@@ -46,7 +46,7 @@ for _ in $(seq 1 100); do
 done
 status=0
 [[ -e "$work/host/host.ready" ]] &&
-  "$bin/planck-client" -headless -json -connect "127.0.0.1:$port" -pin "$pin" -codec "$codec" -no-audio \
+  "$bin/planck-client" -headless -no-tailscale -clipboard off -json -connect "127.0.0.1:$port" -pin "$pin" -codec "$codec" -no-audio \
     -duration 5s -config "$work/client" > "$work/client.json" 2> "$work/client.log" || status=$?
 stop_host
 if [[ $status -ne 0 || ! -s "$work/client.json" ]]; then

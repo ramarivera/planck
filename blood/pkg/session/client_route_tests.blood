@@ -120,17 +120,25 @@ priv fn two_routes(
     2u64
 }
 
+/// How long the host had said nothing before the route goes dark, for the clipboard, and whether
+/// the old session is heard again while another is dialled.
+@derive(Copy)
+struct ClipGap { silent_ns: u64 = 0u64, recovers: bool = false }
+
 priv struct Ride {
     hidden: u64 = 0u64,
     shown: u64 = 0u64,
     moved_ns: u64 = 0u64,
     went_on: bool = true,
     ended: bool = false,
+    /// Clipboard items sent on the old session, and whether one still waits on the new one.
+    sent: u64 = 0u64,
+    kept: bool = false,
     said: Vec<str> = [],
 }
 
 priv fn Client.ride_two_routes(
-    mut c: Client, quiet: std.tasks.CancelSource, finish: std.tasks.CancelSource,
+    mut c: Client, quiet: std.tasks.CancelSource, finish: std.tasks.CancelSource, gap: ClipGap,
 ) -> Ride needs {
     planck.gamepad.EvdevSys, std.sys.Fs, planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
     std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
@@ -143,10 +151,49 @@ priv fn Client.ride_two_routes(
         if !c.pump_once(2u64)? { r.went_on = false }
         if c.reconnecting() { r.hidden += 1u64 }
     }
+    let item = planck.wire.Clip.new(.Text, [7u8; 16], std.bytes.of_str("waits"))
+    std.sync.Shared.with_mutex(c.clipboard.state) { mut s => s.outgoing = .Some(item.clone()) }
+    let both = planck.wire.PeerState { clipboard_send: true, clipboard_recv: true }
+    // As if nothing had come for that long, up to this pump.
+    if gap.recovers { c.clip_silence.heard_ns = planck.transport_core.mono_ns() - gap.silent_ns }
+    if gap.recovers {
+        // The other side takes a copy again, and the client dials all the same.
+        c.events.peer_state = both
+        std.sync.Shared.with_mutex(c.clipboard.state) { mut s => s.available = CLIP_BOTH }
+        for _ in 0u64..200u64 {
+            if c.routes is .Some(w) && w.pending.is_some() { break }
+            let .Some(watch) = c.routes.take() else { return r }
+            watch.health.heard = c.session.packets_received()
+            watch.health.heard_ns = planck.transport_core.mono_ns() - 1_000u64 * MS
+            close_routes(std.mem.replace(mut c.routes, .Some(move watch)))
+            if !c.pump_once(2u64)? { r.went_on = false }
+        }
+        let back = planck.transport_core.mono_ns()
+        while planck.transport_core.mono_ns() - back < 300u64 * MS {
+            if !c.pump_once(2u64)? || c.route_switches() != 0u64 { r.went_on = false }
+        }
+        // The old one is heard again while the dial is out.
+        if c.reconnecting() || !(c.routes is .Some(w) && w.pending.is_some()) { r.went_on = false }
+        r.sent = c.clipboard.stats().sent
+    }
     quiet.cancel()
     let dark = planck.transport_core.mono_ns()
+    let step = if gap.silent_ns > 0u64 && !gap.recovers { 0u64 } else { 2u64 }
     while c.route_switches() == 0u64 && planck.transport_core.mono_ns() - dark < 5_000u64 * MS {
         if !c.pump_once(2u64)? { r.went_on = false; break }
+        if step == 0u64 && planck.transport_core.mono_ns() - dark >= 100u64 * MS {
+            c.clip_silence.heard_ns = planck.transport_core.mono_ns() - gap.silent_ns
+            step = 1u64
+        } else if step == 1u64 {
+            // What waited is gone by now. Something else is copied, and the silence goes on.
+            let gone = std.sync.Shared.with_mutex(c.clipboard.state) { mut s => {
+                let gone = s.outgoing.is_none()
+                s.outgoing = .Some(item.clone())
+                gone
+            } }
+            if !gone { r.went_on = false }
+            step = 2u64
+        }
         if c.reconnecting() {
             r.shown += 1u64
             // Letting go of the keys must not touch the silent route.
@@ -155,6 +202,7 @@ priv fn Client.ride_two_routes(
         }
     }
     r.moved_ns = planck.transport_core.mono_ns() - dark
+    r.kept = std.sync.Shared.with_mutex(c.clipboard.state) { mut s => s.unsent.is_some() || s.outgoing.is_some() }
     if c.video.chunk_len.to_u64() != c.session.shard_size { r.went_on = false }
     // The new session is live: it hears the host for longer than a stall.
     let live = planck.transport_core.mono_ns()
@@ -172,7 +220,7 @@ priv fn Client.ride_two_routes(
 
 priv fn ride_routes(
     routes: RouteWorker, addr: std.sys.SocketAddr, cfg: ClientConfig,
-    quiet: std.tasks.CancelSource, finish: std.tasks.CancelSource,
+    quiet: std.tasks.CancelSource, finish: std.tasks.CancelSource, gap: ClipGap,
 ) -> Ride needs {
     planck.linkinfo.RouteSys, planck.gamepad.EvdevSys, std.sys.Fs, std.sys.Env, std.sys.Random,
     planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
@@ -183,7 +231,7 @@ priv fn ride_routes(
     let client = Client.connect(addr, cfg)?
     client.attach_routes(routes, RouteTarget { addr: .Some(addr) }, planck.defaults.UserOverrides {},
         RouteOptions { stall_timeout_ns: 300u64 * MS })
-    let ride = try client.ride_two_routes(quiet, finish)
+    let ride = try client.ride_two_routes(quiet, finish, gap)
     client.close()
     ride?
 }
@@ -202,35 +250,44 @@ test "a stream whose route goes silent moves to a new session, and ends when the
         planck.darwin_io.Native, planck.win.Native, planck.capture_win.Native, planck.win_io.Native,
         planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live,
     } {
-        let host = planck.quic_mtls.Identity.generate("route-host")?
-        let ports = std.sync.Channel.new<u16>(1u64)
-        defer ports.release()
-        let quiet = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move quiet)
-        let finish = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move finish)
-        let routes = RouteWorker.new()
-        defer routes.close()
-        let cfg = ClientConfig {
-            identity: .Some(planck.quic_mtls.Identity.generate("route-client")?),
-            host_policy: planck.quic_mtls.HostPolicy.pinned(host.fingerprint()),
-            calibrate: .Network, no_audio: true, handshake_timeout_ms: 5_000u64,
+        let grace = planck.clipboard.RECONNECT_GRACE_NS
+        // What waits goes along to the new session, or over the old one if that is back first,
+        // unless ten seconds passed without a word. Then it goes nowhere.
+        for (gap, kept, sent) in [
+            (ClipGap {}, true, 0u64), (ClipGap { silent_ns: grace }, false, 0u64),
+            (ClipGap { silent_ns: grace - 2_000u64 * MS, recovers: true }, false, 1u64), (ClipGap { silent_ns: grace, recovers: true }, false, 0u64),
+        ] {
+            let host = planck.quic_mtls.Identity.generate("route-host")?
+            let ports = std.sync.Channel.new<u16>(1u64)
+            defer ports.release()
+            let quiet = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move quiet)
+            let finish = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move finish)
+            let routes = RouteWorker.new()
+            defer routes.close()
+            let cfg = ClientConfig {
+                identity: .Some(planck.quic_mtls.Identity.generate("route-client")?),
+                host_policy: planck.quic_mtls.HostPolicy.pinned(host.fingerprint()),
+                calibrate: .Network, no_audio: true, handshake_timeout_ms: 5_000u64,
+            }
+            let (served, ride) = scope {
+                let serving = fork { try two_routes(host, ports, quiet, finish) }
+                errdefer { let _ = serving.join_ok() }
+                let addr = std.sys.SocketAddr.localhost(ports.recv()?)
+                let ride = routes.with_worker() { try ride_routes(routes, addr, cfg, quiet, finish, gap) }
+                (serving.join_ok(), move ride)
+            }
+            assert served is .Ok(n) && n == 2u64
+            let ride = ride?
+            assert ride.hidden == 0u64 && (gap.recovers || ride.shown > 0u64) && ride.went_on
+            assert (gap.recovers || ride.moved_ns >= 250u64 * MS) && ride.moved_ns < 4_000u64 * MS
+            assert ride.ended
+            assert ride.kept == kept && ride.sent == sent
+            // The log has the whole way: both dials, the stall and the move, and nothing twice.
+            assert told(ride.said.view_of(), "route to 127.0.0.1: wired") == 2u64 && told(ride.said.view_of(), "media socket buffers") == 2u64
+            assert told(ride.said.view_of(), "lan route to 127.0.0.1:") == 1u64 && told(ride.said.view_of(), " stalled for ") == 1u64
+            assert told(ride.said.view_of(), "stream moved from lan 127.0.0.1:") == 1u64 && told(ride.said.view_of(), "-byte datagrams)") == 1u64
         }
-        let (served, ride) = scope {
-            let serving = fork { try two_routes(host, ports, quiet, finish) }
-            errdefer { let _ = serving.join_ok() }
-            let addr = std.sys.SocketAddr.localhost(ports.recv()?)
-            let ride = routes.with_worker() { try ride_routes(routes, addr, cfg, quiet, finish) }
-            (serving.join_ok(), move ride)
-        }
-        assert served is .Ok(n) && n == 2u64
-        let ride = ride?
-        assert ride.hidden == 0u64 && ride.shown > 0u64 && ride.went_on
-        assert ride.moved_ns >= 250u64 * MS && ride.moved_ns < 4_000u64 * MS
-        assert ride.ended
-        // The log has the whole way: both dials, the stall and the move, and nothing twice.
-        assert told(ride.said.view_of(), "route to 127.0.0.1: wired") == 2u64 && told(ride.said.view_of(), "media socket buffers") == 2u64
-        assert told(ride.said.view_of(), "lan route to 127.0.0.1:") == 1u64 && told(ride.said.view_of(), " stalled for ") == 1u64
-        assert told(ride.said.view_of(), "stream moved from lan 127.0.0.1:") == 1u64 && told(ride.said.view_of(), "-byte datagrams)") == 1u64
     }
 }
