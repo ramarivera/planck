@@ -1,0 +1,80 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// What a host asks its sound server, off the session's thread, so that a server that takes its
+/// time holds up neither input nor pictures: the desktop's sound, which one thread opens, reads,
+/// encodes and closes, and the search for the virtual microphone. The session's thread sends the
+/// packets that are ready. Port of Go `internal/session/stream.go` (`audioLoop`).
+namespace planck.session
+
+/// The longest wait for samples, and so for the thread to notice that the stream is over.
+const SOUND_WAIT_MS: u32 = 20u32
+/// Packets of 10 ms kept for a session thread that is busy. Older sound is of no use to anyone.
+priv const SOUND_QUEUED: u64 = 20u64
+
+struct SoundPacket { at_ns: i64, opus: Vec<u8> }
+
+/// The virtual microphone a client's voice plays into, or why there is none.
+struct FoundMic { dev: planck.audio.VirtualMic, stats: MicStats }
+
+struct SoundExchange {
+    mic: Option<FoundMic> = .None,
+    packets: Vec<SoundPacket> = [],
+    /// Why there is no sound, once.
+    trouble: str = "",
+    stop: bool = false,
+}
+
+fn SoundExchange.add(mut x: SoundExchange, move p: SoundPacket) {
+    if x.packets.len() >= SOUND_QUEUED { let _ = try x.packets.remove(0u64) }
+    x.packets.push(move p)
+}
+
+/// Runs until `stop`. Without a device the pictures go on alone.
+fn run_sound(cfg: HostConfig, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native, planck.win.Native,
+    planck.transport_core.Native, SessionObserver,
+} {
+    let raised = MediaThread.raise()
+    defer raised.restore()
+    let ended: Result<(), SessionError> = match move (try AudioSender.open(cfg)) {
+        .Ok(sender) => {
+            let r = try sender.send_until_stopped(sound)
+            sender.close()
+            move r
+        }
+        .Err(e) => .Err(move e)
+    }
+    if ended is .Err(e) {
+        SessionObserver.on_note("audio unavailable: ${e.detail}")
+        std.sync.Shared.with_mutex(sound) { mut x => x.trouble = e.detail.clone() }
+    }
+}
+
+/// Looks for the microphone once. The client hears of it with the next state it is sent.
+fn run_mic_search(setting: str, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native,
+} {
+    let stats = MicStats {}
+    let dev = host_mic_device(true, setting, mut stats)
+    std.sync.Shared.with_mutex(sound) { mut x => x.mic = .Some(FoundMic { dev: move dev, stats: move stats }) }
+}
+
+/// Takes over what the sound's threads have ready.
+fn PacketWork.send_sound(mut w: PacketWork, mut sess: planck.transport.Session, mut events: HostSessionEvents) needs {
+    planck.transport_core.Native, std.sys.Net, planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
+} fails { SessionError } {
+    let (ready, trouble, mic) = std.sync.Shared.with_mutex(w.sound) { mut x =>
+        (std.mem.replace(mut x.packets, []), std.mem.replace(mut x.trouble, ""), x.mic.take())
+    }
+    if !trouble.is_empty() { w.audio_error = trouble }
+    if move mic is .Some(found) {
+        let FoundMic { dev, stats } = move found
+        let none = std.mem.replace(mut w.receiver, MicReceiver.new(move dev))
+        none.close()
+        events.mic = move stats
+    }
+    for p in ready {
+        sess.send_audio(.Desktop, .Opus, 0u8, p.at_ns, p.opus.view_of()) catch { e => fail err_from_transport(e) }
+        events.audio_packets += 1u64
+    }
+}
