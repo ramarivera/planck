@@ -18,8 +18,10 @@ static NSData *planckPaths(id<NSDraggingInfo> drag) {
             ![s.lowercaseString hasPrefix:@"file:/"]) return nil;
         NSURLComponents *url = [NSURLComponents componentsWithString:s];
         NSString *host = url.percentEncodedHost;
+        // macOS 27 leaves %00 in a decoded path, so look for it before that.
+        NSString *raw = url.percentEncodedPath.lowercaseString;
         if (!url.URL.isFileURL || url.user || url.password || url.port ||
-            url.query || url.fragment || [url.percentEncodedPath.lowercaseString containsString:@"%2f"] ||
+            url.query || url.fragment || [raw containsString:@"%2f"] || [raw containsString:@"%00"] ||
             (host.length && ![host.lowercaseString isEqual:@"localhost"])) return nil;
         NSString *path = url.path;
         if (![path hasPrefix:@"/"] || [path hasPrefix:@"//"]) return nil;

@@ -5,7 +5,7 @@ namespace planck.gui_cli
 pub enum DialOutcome {
     Error(str)
     OpenPair(planck.ui_app.PairState)
-    Verified(str)
+    Verified(planck.session.ClientStats)
     Stream(VideoDial)
 }
 
@@ -51,13 +51,13 @@ fn dial_options(
         mic_device: b.client.mic_device.clone(),
         audio_volume: if b.client.audio_muted { 0.0 } else { b.client.audio_volume ?? 1.0 },
         host_policy: policy, lan_path: lan, tailscale_relay: route == "tailscale-derp", overrides: move overrides,
-        handshake_timeout_ms: 1_200u64, media_timeout_ms: 800u64, disable_files: true,
+        handshake_timeout_ms: b.handshake_ms, media_timeout_ms: std.num.min(b.handshake_ms, 5_000u64), disable_files: true,
     }
 }
 
 /// Probe identity without opening a decoder for PIN pairing and headless checks.
 fn verify_session(
-    target: std.sys.SocketAddr, cfg: planck.session.ClientConfig,
+    target: std.sys.SocketAddr, cfg: planck.session.ClientConfig, cancel: std.tasks.CancelSource,
 ) -> planck.session.ClientStats needs {
     planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
     planck.gamepad.EvdevSys,
@@ -67,38 +67,47 @@ fn verify_session(
 } fails { planck.session.SessionError } {
     let opts = cfg.clone()
     opts.calibrate = .Network
-    let client = planck.session.Client.connect(target, opts)?
+    let client = planck.session.Client.connect_until(target, opts, cancel)?
     let stats = client.stats()
     client.close()
     stats
 }
 
-fn check_connection(mut b: LiveBackend, raw: str, id: str) -> DialOutcome needs {
-    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
-    planck.gamepad.EvdevSys,
-    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
-    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native,
-} {
-    b.last_probe = .None
-    let .Some(addr) = planck.session.resolve_socket_address(raw) else {
-        return .Error("Enter an IP address or hostname with an optional control port")
-    }
+// The saved host a target means, or "" when it was never paired.
+priv fn connection_key(b: LiveBackend, raw: str, id: str, addr: std.sys.SocketAddr) -> str fails { planck.config.ConfigError } {
     let key = id.clone()
     if key.is_empty() {
         for h in b.hosts {
             if h.paired && planck.session.socket_address(h.address) == .Some(addr) { key = h.id.clone(); break }
         }
     }
-    key = planck.session.saved_host_key(b.client, key, planck.session.target_address(raw, addr), addr, "") catch {
-        e => return .Error(e.format_message())
+    planck.session.saved_host_key(b.client, key, planck.session.target_address(raw, addr), addr, "")?
+}
+
+/// A name to look up or a certificate to fetch. Both can take seconds, so
+/// the window leaves them to its dial worker.
+fn needs_network(b: LiveBackend, raw: str, id: str) -> bool {
+    let .Some(addr) = planck.session.socket_address(raw) else { return true }
+    (try connection_key(b, raw, id, addr)) is .Ok(key) && key.is_empty()
+}
+
+fn check_connection(b: LiveBackend, raw: str, id: str, cancel: std.tasks.CancelSource) -> DialOutcome needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native,
+} {
+    let .Some(addr) = planck.session.resolve_socket_address(raw) else {
+        return .Error("Enter an IP address or hostname with an optional control port")
     }
+    let key = connection_key(b, raw, id, addr) catch { e => return .Error(e.format_message()) }
     if key.is_empty() {
         // Manual Quick Connect to an unpinned address: probe its leaf TLS
         // certificate and Hello name so the user can explicitly confirm the
         // fingerprint and complete a pinned 6-digit PIN handshake.
         let client_name = b.client.viewer_name() catch { e => return .Error(e.format_message()) }
-        let (probed_name, fp_hex) = planck.session.probe_host_identity(addr, b.config_dir, client_name, 1_200u64) catch {
+        let (probed_name, fp_hex) = planck.session.probe_host_identity(addr, b.config_dir, client_name, b.handshake_ms, cancel) catch {
             e => return .Error("${addr.text()}: ${e.detail}")
         }
         for saved_id in b.client.pinned_hosts.keys_view() {
@@ -130,9 +139,8 @@ fn check_connection(mut b: LiveBackend, raw: str, id: str) -> DialOutcome needs 
         cfg.disable_files = false
         return .Stream(VideoDial { host_id: key.clone(), address: addr, cfg: move cfg })
     }
-    let stats = verify_session(addr, cfg) catch { e => return .Error("${addr.text()}: ${e.detail}") }
-    b.last_probe = .Some(move stats)
-    .Verified("Handshake verified and closed.")
+    let stats = verify_session(addr, cfg, cancel) catch { e => return .Error("${addr.text()}: ${e.detail}") }
+    .Verified(move stats)
 }
 
 fn begin_pair(b: LiveBackend, id: str) -> planck.ui_app.PairState {
@@ -152,35 +160,46 @@ fn begin_pair(b: LiveBackend, id: str) -> planck.ui_app.PairState {
     p
 }
 
-fn pair_session(mut b: LiveBackend, p: planck.ui_app.PairState, pin: str, trust: bool) -> Option<str> needs {
+/// Pairs with the host and closes again. Saving the pin is left to the
+/// window, which owns client.json.
+fn pair_session(
+    b: LiveBackend, p: planck.ui_app.PairState, pin: str, trust: bool, cancel: std.tasks.CancelSource,
+) -> Result<planck.session.ClientStats, str> needs {
     planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
     planck.gamepad.EvdevSys,
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
     planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix, planck.tailscale.LocalApiNative,
 } {
-    let .Some(target) = planck.session.socket_address(p.address) else { return .Some("No pairing address") }
+    let .Some(target) = planck.session.socket_address(p.address) else { return .Err("No pairing address") }
     if trust {
-        if !p.same_tailnet_user || !(p.status is .WaitingTrust) { return .Some("Same-user tailnet required") }
+        if !p.same_tailnet_user || !(p.status is .WaitingTrust) { return .Err("Same-user tailnet required") }
         let .Ok(peer) = (try planck.tailscale.Client.new().with_timeout_ms(250u64).whois(p.address)) else {
-            return .Some("Can't verify tailnet identity. Enter the host PIN.")
+            return .Err("Can't verify tailnet identity. Enter the host PIN.")
         }
-        if !peer.is_same_user { return .Some("Tailnet user changed. Enter the host PIN.") }
+        if !peer.is_same_user { return .Err("Tailnet user changed. Enter the host PIN.") }
     } else if pin.len() != 6u64 || planck.ui_app.clean_pin(pin) != pin {
-        return .Some("Enter the six-digit host PIN")
+        return .Err("Enter the six-digit host PIN")
     }
     let cfg = dial_options(b, target, p.host_id, p.fingerprint) catch {
-        CliError { message } => return .Some(message)
+        CliError { message } => return .Err(message)
     }
     cfg.pin = pin.clone()
     // Tailnet identity never overrides an authentication refusal from the host.
-    let stats = verify_session(target, cfg) catch { e => return .Some(e.detail) }
+    let stats = verify_session(target, cfg, cancel) catch { e => return .Err(e.detail) }
+    .Ok(move stats)
+}
+
+priv fn save_pair(
+    mut b: LiveBackend, p: planck.ui_app.PairState, stats: planck.session.ClientStats,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(target) = planck.session.socket_address(p.address) else { return .Some("No pairing address") }
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
     let addr = target.text()
     // The Go host sends an authentication description such as "pin:device"
     // in the handshake. Keep the ID of the host the user actually approved.
     let host_id = p.host_id.clone()
-    let err = b.edit_client() { mut c =>
+    b.edit_client() { mut c =>
         let h = c.pinned_hosts.lookup(host_id) ?? planck.config.PinnedHost {}
         if !h.cert_fingerprint.is_empty() && (try c.check_pin(host_id, stats.identity)) is .Err(_) {
             return .Some("Host certificate changed. Verify the fingerprint and pair again.")
@@ -190,28 +209,27 @@ fn pair_session(mut b: LiveBackend, p: planck.ui_app.PairState, pin: str, trust:
         h.name = if !stats.host_name.is_empty() { stats.host_name.clone() } else { p.host_name.clone() }
         h.paired_at = now.clone()
         h.last_addr = addr.clone()
-        if cfg.lan_path { h.last_lan_addr = addr.clone() } else { h.last_tailscale_addr = addr.clone() }
+        if planck.session.is_lan_addr(target.ip()) { h.last_lan_addr = addr.clone() } else { h.last_tailscale_addr = addr.clone() }
         if (try c.pin(h)) is .Err(e) { return .Some(e.format_message()) }
         .None
     }
-    b.last_probe = .Some(move stats)
-    err
 }
 
-fn finish_pair(mut b: LiveBackend, pin: str, trust: bool) -> planck.ui_app.PairState needs {
-    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
-    planck.gamepad.EvdevSys,
-    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
-    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix, planck.tailscale.LocalApiNative,
-} {
+/// Saves the host a finished pairing approved, or keeps the panel open with
+/// what went wrong.
+fn LiveBackend.finish_pair(
+    mut b: LiveBackend, move result: Result<planck.session.ClientStats, str>,
+) -> planck.ui_app.PairState needs { std.sys.Fs, std.sys.Clock } {
     let p = b.pairing.clone()
-    if !(p.status is .WaitingTrust || p.status is .WaitingPin) {
-        p.status = .Failed
-        p.error = "Start pairing first"
-        return p
+    let failed: Option<str> = match move result {
+        .Ok(stats) => {
+            let refused = save_pair(mut b, p, stats)
+            b.last_probe = .Some(move stats)
+            move refused
+        }
+        .Err(e) => .Some(move e)
     }
-    if pair_session(mut b, p, pin, trust) is .Some(e) {
+    if failed is .Some(e) {
         p.status = .WaitingPin
         p.error = e.clone()
     } else {

@@ -18,11 +18,14 @@ priv struct PendingHandshake {
     peer_addr: std.sys.SocketAddr,
     peer_fp: [u8; 32],
     deadline_ns: u64,
+    auth_deadline_ns: u64,
     stage: HandshakeStage,
     stream_id: Option<planck.quic_mtls.StreamId>,
     buf: ControlBuf,
     client_hello: planck.wire.Hello,
     peer_identity: str,
+    /// A sign-in whose decision is still out.
+    asked: Option<AuthInfo>,
     with_caps: bool,
     peer_caps: Vec<u8>,
 }
@@ -67,6 +70,7 @@ priv fn Server.reject_conn(
 
 /// Schedules a graceful post-FIN close so a rejected client reliably receives its
 /// `AuthResponse` / `Goodbye` stream frame before QUIC `CONNECTION_CLOSE` arrives.
+/// Go's `lingerClose` waits a second too, which covers a slow relayed route.
 priv fn Server.drain_reject_conn(
     mut s: Server,
     conn_id: u64,
@@ -74,7 +78,7 @@ priv fn Server.drain_reject_conn(
 ) {
     s.draining.push(DrainingConn {
         conn_id,
-        close_at_ns: std.u64.saturating_add(now_ns, 150_000_000u64),
+        close_at_ns: std.u64.saturating_add(now_ns, 1_000_000_000u64),
     })
 }
 
@@ -175,11 +179,13 @@ priv fn server_admit_new_peers(
             peer_addr: peer.peer_addr,
             peer_fp,
             deadline_ns: deadline,
+            auth_deadline_ns: std.num.min(deadline, std.u64.saturating_add(now_ns, AUTH_TIMEOUT_NS)),
             stage: .WaitStream,
             stream_id: .None,
             buf: ControlBuf.new(),
             client_hello: planck.wire.Hello {},
             peer_identity: "",
+            asked: .None,
             with_caps: false,
             peer_caps: [],
         })
@@ -221,14 +227,62 @@ priv fn random_session_id() -> u64 needs { std.sys.Random } {
     if id == 0u64 { 1u64 } else { id }
 }
 
+@derive(Copy)
+priv enum AuthStep { Settled, Waiting, Refused }
+
+/// Asks the host about one sign-in and tells the client the outcome.
+priv fn server_answer_auth<H: ServerHooks>(
+    mut s: Server, idx: u64, sid: planck.quic_mtls.StreamId, info: AuthInfo, host_proof: [u8; 32],
+    mut hooks: H, now_ns: u64,
+) -> AuthStep needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, SessionGate } {
+    let conn_id = info.conn_id
+    let dec = match SessionGate.authorize(info) {
+        .Some(d) => d
+        .None => hooks.authorize(info.fingerprint, info.method, info.device_name, info.pin_valid)
+    }
+    if dec.next_pin is .Some(pin) { s.set_pin(pin) }
+    if dec.wait && !dec.ok && !(info.method is .Pin) {
+        s.pending[idx].asked = .Some(info.clone())
+        return .Waiting
+    }
+    if !dec.ok {
+        let status: planck.wire.AuthStatus = if info.method is .Paired { .PinRequired } else { .Denied }
+        s.send_hs_msg_best_effort(conn_id, sid, .AuthResponse(planck.wire.AuthResponse {
+            status, identity: "", pin_proof: [0u8; 32], message: dec.message,
+        }), true)
+        s.drain_reject_conn(conn_id, now_ns)
+        return .Refused
+    }
+    let resp_id = if dec.identity.len() > 0u64 { dec.identity } else { s.host_identity.clone() }
+    s.pending[idx].peer_identity = resp_id.clone()
+    if (try s.send_hs_msg(conn_id, sid, .AuthResponse(planck.wire.AuthResponse {
+        status: .Ok, identity: resp_id, pin_proof: host_proof, message: dec.message,
+    }), false)) is .Err(_) {
+        s.reject_conn(conn_id, "failed to send auth response")
+        return .Refused
+    }
+    let with_caps = has_feature(s.local_features, planck.wire.FEATURE_CAPABILITIES)
+        && has_feature(s.pending[idx].client_hello.features, planck.wire.FEATURE_CAPABILITIES)
+    s.pending[idx].with_caps = with_caps
+    s.pending[idx].stage = if with_caps { .WaitCaps } else { .WaitSessionConfig }
+    if with_caps && (try s.send_hs_msg(conn_id, sid, .Capabilities(planck.wire.Capabilities {
+        role: .Host, json: s.capabilities_json.clone(),
+    }), false)) is .Err(_) {
+        s.reject_conn(conn_id, "failed to send host capabilities")
+        return .Refused
+    }
+    .Settled
+}
+
 priv fn server_step_pending<H: ServerHooks>(
     mut s: Server,
     idx: u64,
     mut hooks: H,
     now_ns: u64,
-) -> StepOutcome needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+) -> StepOutcome needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, SessionGate } {
     let conn_id = s.pending[idx].conn_id
-    if now_ns >= s.pending[idx].deadline_ns {
+    let authenticating = s.pending[idx].stage is .WaitStream | .WaitHello | .WaitAuth
+    if now_ns >= s.pending[idx].deadline_ns || (authenticating && now_ns >= s.pending[idx].auth_deadline_ns) {
         s.reject_conn(conn_id, "handshake timeout")
         return .Drop
     }
@@ -250,6 +304,16 @@ priv fn server_step_pending<H: ServerHooks>(
     }
 
     let .Some(sid) = s.pending[idx].stream_id else { return .Pending }
+
+    // Read nothing more until the host made up its mind.
+    if s.pending[idx].asked.take() is .Some(info) {
+        // A PIN is always settled at once, so there is no proof to return.
+        match server_answer_auth(mut s, idx, sid, info, [0u8; 32], mut hooks, now_ns) {
+            .Settled => ()
+            .Waiting => return .Pending
+            .Refused => return .Drop
+        }
+    }
 
     // Pump bytes from QUIC stream into ControlBuf
     loop {
@@ -337,43 +401,14 @@ priv fn server_step_pending<H: ServerHooks>(
                                 }
                             }
                         }
-                        let dec = hooks.authorize(s.pending[idx].peer_fp, ar.method, ar.device_name, pin_valid)
-                        if !dec.ok {
-                            let status: planck.wire.AuthStatus = if ar.method is .Paired { .PinRequired } else { .Denied }
-                            s.send_hs_msg_best_effort(conn_id, sid, .AuthResponse(planck.wire.AuthResponse {
-                                status,
-                                identity: "",
-                                pin_proof: [0u8; 32],
-                                message: dec.message,
-                            }), true)
-                            s.drain_reject_conn(conn_id, now_ns)
-                            return .Drop
+                        let info = AuthInfo {
+                            conn_id, method: ar.method, device_name: ar.device_name.clone(),
+                            fingerprint: s.pending[idx].peer_fp, peer_addr: s.pending[idx].peer_addr, pin_valid,
                         }
-                        let resp_id = if dec.identity.len() > 0u64 { dec.identity } else { s.host_identity.clone() }
-                        s.pending[idx].peer_identity = resp_id.clone()
-                        if (try s.send_hs_msg(conn_id, sid, .AuthResponse(planck.wire.AuthResponse {
-                            status: .Ok,
-                            identity: resp_id,
-                            pin_proof: host_proof,
-                            message: dec.message,
-                        }), false)) is .Err(_) {
-                            s.reject_conn(conn_id, "failed to send auth response")
-                            return .Drop
-                        }
-                        let with_caps = has_feature(s.local_features, planck.wire.FEATURE_CAPABILITIES)
-                            && has_feature(s.pending[idx].client_hello.features, planck.wire.FEATURE_CAPABILITIES)
-                        s.pending[idx].with_caps = with_caps
-                        if with_caps {
-                            if (try s.send_hs_msg(conn_id, sid, .Capabilities(planck.wire.Capabilities {
-                                role: .Host,
-                                json: s.capabilities_json.clone(),
-                            }), false)) is .Err(_) {
-                                s.reject_conn(conn_id, "failed to send host capabilities")
-                                return .Drop
-                            }
-                            s.pending[idx].stage = .WaitCaps
-                        } else {
-                            s.pending[idx].stage = .WaitSessionConfig
+                        match server_answer_auth(mut s, idx, sid, info, host_proof, mut hooks, now_ns) {
+                            .Settled => ()
+                            .Waiting => return .Pending
+                            .Refused => return .Drop
                         }
                     }
                     .Goodbye(_) => {
@@ -431,11 +466,13 @@ priv fn server_remove_pending(mut s: Server, idx: u64) -> PendingHandshake {
             peer_addr: s.local_addr,
             peer_fp: [0u8; 32],
             deadline_ns: 0u64,
+            auth_deadline_ns: 0u64,
             stage: .WaitStream,
             stream_id: .None,
             buf: ControlBuf.new(),
             client_hello: planck.wire.Hello {},
             peer_identity: "",
+            asked: .None,
             with_caps: false,
             peer_caps: [],
         }
@@ -452,7 +489,7 @@ priv fn server_finish_session<H: ServerHooks>(
     move hs: PendingHandshake,
     req: planck.wire.SessionConfig,
     mut hooks: H,
-) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, PeerLink } fails { Error } {
+) -> Session needs { planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, PeerLink, SessionGate } fails { Error } {
     let conn_id = hs.conn_id
     let .Some(sid) = hs.stream_id else {
         s.reject_conn(conn_id, "missing control stream")
@@ -531,6 +568,12 @@ priv fn server_finish_session<H: ServerHooks>(
         if max_bitrate_kbps <= 0i64 || accepted_cap < max_bitrate_kbps {
             max_bitrate_kbps = accepted_cap
         }
+    }
+
+    // Nothing before this point may disturb a stream that is running.
+    if !SessionGate.before_media(hs.peer_fp, hs.client_hello.name) {
+        s.drain_reject_conn(conn_id, planck.transport_core.mono_ns())
+        fail Error.AuthDenied { message: "device not paired" }
     }
 
     // Bind dedicated per-session UDP media socket
@@ -645,16 +688,6 @@ priv fn server_finish_session<H: ServerHooks>(
         control_stream: sid,
         control_buf: move hs.buf,
     })
-
-    // Run BeforeMedia hook before waiting for client's first UDP media packet
-    let bm: Result<(), Error> = try {
-        hooks.before_media(mut sess)?
-        .Ok(())
-    } catch { e => .Err(move e) }
-    if bm is .Err(e) {
-        sess.close(.ProtocolError, "before_media failed")
-        fail move e
-    }
 
     if !s.skip_wait_media {
         let wm: Result<(), Error> = try {
