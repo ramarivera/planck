@@ -17,6 +17,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a computer can stop answering LAN discovery while it hosts (Settings, Network), metrics can start compact or full, and shortcuts on a Mac show as ⌃⌥O.
 - Blood port: the Audio page says where a client's microphone plays on this computer, and the General page where the input trace is written.
 - Blood port: in full screen, a game that hides the cursor without capturing the mouse turns its camera without stopping at the screen's edge. Locking the mouse on a desktop keeps the cursor visible and on the picture. Coming back to the stream waits for a click before it locks the mouse again.
+- Blood port: errors from audio, the clipboard, controllers, the network and the graphics card read as sentences on screen and in the log, and `planck-host -synth` streams the codec the client picks unless `-codec` names one.
 - Blood port: messages over the stream go away by themselves, and hiding the overlay hides the metrics too.
 - Blood port: a host takes in mouse, keyboard and gamepad input at once, also while it waits for the display or encodes a picture. On Windows that wait was about 8 ms on a still desktop.
 - Blood port: the mouse and keyboard work as soon as a stream starts, not only once the host's capture and encoder are open, which took up to a second.
