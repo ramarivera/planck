@@ -194,6 +194,46 @@ static void test_layout(void) {
     xkb_context_unref(ctx);
 }
 
+// What the toolkit made of one press: its own quit or full screen, or a key for everyone else.
+static uint32_t own_chord(bool ctrl, xkb_keycode_t key, int32_t *code) {
+    shell.head = shell.tail;
+    bool full = shell.fullscreen;
+    if (ctrl) xkb_state_update_key(shell.xkb_st, 37, XKB_KEY_DOWN);
+    key_down(&shell, key);
+    if (ctrl) xkb_state_update_key(shell.xkb_st, 37, XKB_KEY_UP);
+    if (shell.fullscreen != full) return 100;
+    assert(shell.head != shell.tail);
+    HostEvent e = shell.inbox[shell.head];
+    shell.head = shell.tail;
+    *code = e.a;
+    return e.kind;
+}
+
+static void test_own_chords(void) {
+    enum { Q = 24, F11 = 95 };
+    struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    struct xkb_rule_names names = { .rules = "evdev", .model = "pc105", .layout = "us" };
+    shell.xkb_map = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    shell.xkb_st = xkb_state_new(shell.xkb_map);
+    int32_t code = 0;
+    // 0 is a plain window, 1 immersive mode, 2 a chord being recorded.
+    for (int kept = 0; kept < 4; kept++) {
+        inhibit.owner = kept == 1 ? &shell : NULL;
+        shell.focused = true;
+        assert(planck_gui_keys_enable(host, kept == 2 ? 3 : 1) == 1);
+        bool ours = kept == 0 || kept == 3;
+        assert(own_chord(true, Q, &code) == (ours ? EV_QUIT : EV_KEY) && (ours || code == 'q'));
+        assert(own_chord(false, F11, &code) == (ours ? 100 : EV_KEY) && (ours || code == UI_KEY_F11));
+    }
+    inhibit.owner = NULL;
+    planck_gui_keys_enable(host, 0);
+    xkb_state_unref(shell.xkb_st);
+    xkb_keymap_unref(shell.xkb_map);
+    xkb_context_unref(ctx);
+    shell.xkb_st = NULL;
+    shell.xkb_map = NULL;
+}
+
 static struct wl_display *server;
 static atomic_int inhibitors;
 
@@ -315,6 +355,8 @@ int main(void) {
     open_shell(display);
     test_x11(crashed);
     puts("Xvfb system keys passed: Alt+Tab, off, focus loss, focus under a grab, crash, hang and back, keyboard taken");
+    test_own_chords();
+    puts("Ctrl+Q and F11 passed: the window's own, but not in immersive mode or while recording");
     test_layout();
     puts("Layouts passed: US, French, Russian");
     xcb_connection_t *ours = shell.xcb;
