@@ -10,7 +10,7 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 
 - **Streaming in both directions with Go.** Pairing by PIN or Tailscale identity, video, audio, microphone, keyboard, mouse, controllers, clipboard and sending files to the host.
 - **Hosts.** Linux on AMD, with X11 or Wayland (#119). macOS with VideoToolbox. Windows on AMD with HEVC, AV1 and H.264 (#118), on NVIDIA (#116) and with PyroWave on either (#121), with SudoVDA virtual displays, as an app or as the Planck Host service (#105).
-- **The viewer app.** Hosts list that keeps itself current (#113), background connecting (#107), switching routes without losing the stream (#110, #112), video changes on a running stream (#111), immersive mode (#102), Auto-tune, settings and statistics. The stream has a window of its own (#139), which on Windows opens as fast as Go's (#173).
+- **The viewer app.** Hosts list that keeps itself current (#113), background connecting (#107), switching routes without losing the stream (#110, #112), video changes on a running stream (#111), immersive mode (#102), Auto-tune, settings and statistics. The stream has a window of its own (#139). Auto-tune shows where a run stopped. Statistics names the host's encoder and display (#201).
 - **Go's look.** The stream button (#156), the stream menu (#159), the metrics window and Statistics (#160), the Hosts page (#162) and Settings (#163) follow Go's layout, with Planck's icons and typefaces (#150).
 - **10-bit streams on Windows**, HEVC and AV1, shown in SDR as in Go (#174).
 - **PyroWave in the viewer** on Windows (#141) and macOS (#142), not on Linux.
@@ -19,19 +19,23 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 - **The command line.** `-headless`, `-calibrate` and `-reset` in the same `planck-client` program as the window (#100), with Go's calibration report (#169).
 - **Recovery.** A host whose display or encoder stops keeps its client and brings the picture back (#119).
 - **Release files and installers** for Linux on x86-64 and ARM (#145), macOS on Apple silicon (#100) and Windows (#122), under Go's names. macOS files are unsigned.
-- **Speed level with Go.** On Zeph's real display (Radeon 780M, 2560x1600 at 165 Hz) a change on screen reaches the viewer, decoded, in 4.61 to 4.65 ms at the median, against Go's 4.57 to 4.64 ms, and the slowest 1% take 6.22 to 6.37 ms against 6.28 to 6.50 ms. The host reads input as fast as Go's (#147). It reads input from the start of a stream (#158) and while it changes displays (#170). With generated pictures the Radeon is still about 0.2 ms behind at the median. On Linux with VA-API it is as fast or faster: [measurements](../perf/blood-port-comparison.md).
+- **Capture through decode.** On Zeph's real display (Radeon 780M, 2560x1600 at 165 Hz) a change on screen reaches the viewer, decoded, in 4.61 to 4.65 ms at the median, against Go's 4.57 to 4.64 ms, and the slowest 1% take 6.22 to 6.37 ms against 6.28 to 6.50 ms. The host reads input as fast as Go's (#147). It reads input from the start of a stream (#158) and while it changes displays (#170). With generated pictures the Radeon is still about 0.2 ms behind at the median. On Linux with VA-API it is as fast or faster: [measurements](../perf/blood-port-comparison.md).
 
-### What doesn't work yet
+### Platform limits
 
-- **PyroWave from Linux and macOS hosts.** Only Windows hosts stream it.
-- **The viewer** shows HDR10 only on macOS, and on X11 copies every picture through main memory.
+Go and Blood both offer PyroWave encoding only on Windows and show HDR10 only on macOS. The Windows viewer shows 10-bit streams in SDR. Its shader clips the edges to the visible picture even when the decoder allocated extra rows (#193).
+
+### What still differs from Go
+
+- **Windows startup and presentation.** A later comparison found slow stream-window openings and a hang when creating a window during the graphics probe (planck-ibu, planck-h8j). On Zeph the 95th percentile from the last packet to presentation remained slower than Go in the shader trials (#193, planck-aex).
+- **X11 presentation.** The viewer copies each picture through main memory.
 - **Holding the stream's window on X11.** Each stream runs on a thread of its own (#172, #178), so it goes on while its window is moved, resized or held. On X11 the window still draws the picture, so whatever keeps the window busy keeps the picture, not the sound.
-- **Auto-tune measures full screen without "Direct to display".** Only a normal stream takes that path on macOS, so the result holds for the slower one.
-- **Smaller differences from Go's app**, found by reading both on 2026-12-30: the pairing panel says less (planck-u8j, #177), and a few small states are missing (planck-ymt, #179).
 
 ### What is unproven
 
-Written and tested in parts, but never seen working in full:
+These still need a live check on the relevant hardware.
+
+- Full-screen Auto-tune on macOS now follows each trial's Direct to display setting. The caption yields to the picture when Metal takes over. A real display must confirm the switch and the return to the launcher.
 
 - PyroWave from a Windows host to a Mac. The Mac decoded pictures those hosts had coded, but no live stream (#142).
 - NVIDIA encoding on Linux, and Intel encoding on Windows (#120). We have no such machines. The Intel encoder ran against a stand-in.
