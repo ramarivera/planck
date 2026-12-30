@@ -24,6 +24,25 @@ static SHORT physical[256];
 void *ui_win_hwnd_for_host(uint64_t host) { return host == 9 ? viewer : NULL; }
 float blood_ui_ui_scale(uint64_t host) { CHECK(host == 9); return ui_scale; }
 
+static POINT mouse;
+static RECT clip;
+static int clipped, raw_on, client_x = 100, client_y = 50;
+
+// As Windows does, a clip takes the cursor into itself and keeps it there.
+static BOOL move_to(LONG x, LONG y) {
+    if (clipped) {
+        x = x < clip.left ? clip.left : x >= clip.right ? clip.right - 1 : x;
+        y = y < clip.top ? clip.top : y >= clip.bottom ? clip.bottom - 1 : y;
+    }
+    mouse = (POINT){x, y};
+    return TRUE;
+}
+static BOOL clip_to(const RECT *r) {
+    clipped = r != NULL;
+    if (r) clip = *r;
+    return move_to(mouse.x, mouse.y);
+}
+
 static BOOL let_go(void) { capture = NULL; return TRUE; }
 
 // The toolkit's own procedure takes the capture for the left button alone.
@@ -48,6 +67,13 @@ static LRESULT toolkit(UINT msg) {
 #define SetWindowSubclass(h, f, i, d) ((void)(f), subclasses++, TRUE)
 #define RemoveWindowSubclass(h, f, i) ((void)(f), subclasses--, TRUE)
 #define DefSubclassProc(h, m, w, l) toolkit(m)
+#define GetCursorPos(p) (*(p) = mouse, TRUE)
+#define SetCursorPos(x, y) move_to(x, y)
+#define ClipCursor(r) clip_to(r)
+#define SetCursor(c) ((HCURSOR)NULL)
+#define GetClientRect(h, r) (*(r) = (RECT){0, 0, 1200, 800}, TRUE)
+#define ClientToScreen(h, p) ((p)->x += client_x, (p)->y += client_y, TRUE)
+#define RegisterRawInputDevices(d, n, s) (raw_on = !((d)->dwFlags & RIDEV_REMOVE), TRUE)
 #include "../cmd/planck_gui/pointer_win.c"
 
 static LRESULT post(UINT msg, WPARAM wp, int px, int py) {
@@ -72,7 +98,18 @@ int main(void) {
     double dx, dy;
     CHECK(planck_gui_pointer(9, 1, &dx, &dy) == 0 && planck_gui_cursor(9, 1, 1, 0, 0, 0, 0, NULL, 0) == 0);
     CHECK(planck_gui_keys_enable(9, 1) == 0 && edge_mode == 2 && planck_gui_keys_enable(9, 0) == 1 && subclasses == 0);
+    CHECK(planck_gui_pointer_place(9, 600, 400, 1, 1) == 0);
     focus = front = viewer;
+    // A hold keeps the cursor where it is, and takes it along when it is put elsewhere.
+    mouse = (POINT){700, 300};
+    CHECK(planck_gui_pointer(9, 1, &dx, &dy) == 1 && raw_on && mouse.x == 700 && mouse.y == 300);
+    move_to(5, 5);
+    CHECK(mouse.x == 700 && mouse.y == 300);
+    CHECK(planck_gui_pointer_place(9, 600, 400, 300, 200) == 1 && mouse.x == 700 && mouse.y == 450);
+    CHECK(planck_gui_pointer_place(9, 600, 400, 600, 400) == 1 && mouse.x == 1299 && mouse.y == 849);
+    CHECK(planck_gui_pointer_place(9, 600, 400, 601, 0) == 0);
+    CHECK(planck_gui_pointer(9, 0, &dx, &dy) == 0 && !clipped && !raw_on && subclasses == 0 && mouse.x == 1299);
+    CHECK(planck_gui_pointer_place(9, 600, 400, 0, 0) == 1 && mouse.x == 100 && mouse.y == 50 && !clipped);
     CHECK(planck_gui_keys_enable(9, 1) == 1 && subclasses == 1);
     CHECK(planck_gui_keys_enable(9, 1) == 1 && subclasses == 1);
     for (int i = 0; i < 4; i++) {
