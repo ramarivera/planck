@@ -15,7 +15,7 @@ static SRWLOCK lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE changed = CONDITION_VARIABLE_INIT;
 static void take(void) { AcquireSRWLockExclusive(&lock); }
 static void give(void) { ReleaseSRWLockExclusive(&lock); }
-static void tell(void) { WakeAllConditionVariable(&changed); }
+static void wake(void) { WakeAllConditionVariable(&changed); }
 static void await(uint32_t ms) { SleepConditionVariableSRW(&changed, &lock, ms, 0); }
 static uint64_t now_ms(void) { return GetTickCount64(); }
 #else
@@ -28,7 +28,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static void take(void) { pthread_mutex_lock(&lock); }
 static void give(void) { pthread_mutex_unlock(&lock); }
-static void tell(void) { pthread_cond_broadcast(&changed); }
+static void wake(void) { pthread_cond_broadcast(&changed); }
 static void await(uint32_t ms) {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
@@ -98,7 +98,7 @@ static void run(void) {
             q.len[q.head] = (size_t)m;
             q.count = 1;
         }
-        tell();
+        wake();
     }
 }
 
@@ -139,7 +139,7 @@ int32_t planck_gui_log_line(const uint8_t *text, size_t n) {
         q.text[at][n] = '\n';
         q.len[at] = n + 1;
         q.count++;
-        tell();
+        wake();
     } else {
         q.lost++;
     }

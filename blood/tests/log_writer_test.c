@@ -18,6 +18,7 @@ static void new_pipe(End *r, End *w) { CHECK(CreatePipe(r, w, NULL, 4096)); }
 static void as_stderr(End w) { SetStdHandle(STD_ERROR_HANDLE, w); }
 static size_t get(End r, char *p, size_t n) { DWORD d = 0; return ReadFile(r, p, (DWORD)n, &d, NULL) ? d : 0; }
 static void shut(End e) { CloseHandle(e); }
+static FILE *opened(const char *name, const char *mode) { FILE *f = NULL; return fopen_s(&f, name, mode) ? NULL : f; }
 #else
 #include <pty.h>
 #include <termios.h>
@@ -26,6 +27,7 @@ static void new_pipe(End *r, End *w) { int p[2]; CHECK(pipe(p) == 0); *r = p[0];
 static void as_stderr(End w) { CHECK(dup2(w, 2) == 2); }
 static size_t get(End r, char *p, size_t n) { ssize_t d = read(r, p, n); return d > 0 ? (size_t)d : 0; }
 static void shut(End e) { close(e); }
+static FILE *opened(const char *name, const char *mode) { return fopen(name, mode); }
 #endif
 
 /* The next whole line, without its break. */
@@ -88,13 +90,28 @@ int main(int argc, char **argv) {
     CHECK(tcflow(term, TCOON) == 0 && planck_gui_log_finish(1000));
     CHECK(get(host, line, WIDTH) >= 8 && !strncmp(line, "stopped", 7));
     as_stderr(w);
+#else
+    /* A console, in a buffer of its own that is never shown. It takes characters, not bytes. */
+    HANDLE console = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+    if (console != INVALID_HANDLE_VALUE) {
+        WCHAR seen[4] = {0};
+        DWORD got = 0;
+        COORD top = {0, 0};
+        CHECK(planck_gui_log_finish(1000));
+        as_stderr(console);
+        CHECK(put("caf\xC3\xA9") && planck_gui_log_finish(1000));
+        CHECK(ReadConsoleOutputCharacterW(console, seen, 4, top, &got) && got == 4 && !memcmp(seen, L"caf\u00E9", sizeof seen));
+        as_stderr(w);
+        CloseHandle(console);
+        puts("console: ok");
+    } else printf("console: none here, error %lu\n", GetLastError());
 #endif
     /* Its reader has gone. Lines are lost, the program goes on. */
     CHECK(planck_gui_log_finish(1000));
     shut(r);
     CHECK(put("nobody") && put("there") && planck_gui_log_finish(1000));
 
-    FILE *f = fopen("log_writer_test.txt", "wb");
+    FILE *f = opened("log_writer_test.txt", "wb");
     CHECK(f);
 #ifdef _WIN32
     as_stderr((HANDLE)_get_osfhandle(_fileno(f)));
@@ -103,7 +120,7 @@ int main(int argc, char **argv) {
 #endif
     CHECK(put("caf\xC3\xA9") && planck_gui_log_finish(1000));
     fclose(f);
-    CHECK((f = fopen("log_writer_test.txt", "rb")) && fread(line, 1, WIDTH, f) == 6 && !memcmp(line, "caf\xC3\xA9\n", 6));
+    CHECK((f = opened("log_writer_test.txt", "rb")) && fread(line, 1, WIDTH, f) == 6 && !memcmp(line, "caf\xC3\xA9\n", 6));
     fclose(f);
     remove("log_writer_test.txt");
     puts("log_writer_test: ok");
