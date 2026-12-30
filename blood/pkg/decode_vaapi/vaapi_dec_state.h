@@ -25,6 +25,20 @@
 #include <va/va_drmcommon.h>
 #include <va/va_vpp.h>
 
+enum {
+    DEC_PROFILE_HEVC_MAIN = 1,
+    DEC_PROFILE_HEVC_MAIN10 = 2,
+    DEC_PROFILE_H264_CONSTRAINED_BASELINE = 3,
+    DEC_PROFILE_H264_MAIN = 4,
+    DEC_PROFILE_H264_HIGH = 5,
+};
+
+enum {
+    DEC_PROBE_HEVC_MAIN = 1u << 0,
+    DEC_PROBE_HEVC_MAIN10 = 1u << 1,
+    DEC_PROBE_H264 = 1u << 2,
+};
+
 #define MAX_DEC_SURFACES 32
 #define MAX_DEC_VA_BUFS 512
 #define MAX_RGB_SURFACES 8
@@ -122,6 +136,24 @@ static inline size_t copy_cstr(const char *src, uint8_t *dst, size_t cap) {
     }
     memcpy(dst, src, n);
     return n;
+}
+
+static inline bool has_vld(VADisplay dpy, VAProfile profile) {
+    int max_ep = vaMaxNumEntrypoints(dpy);
+    if (max_ep <= 0 || max_ep > 64) {
+        return false;
+    }
+    VAEntrypoint eps[64];
+    int got = 0;
+    if (vaQueryConfigEntrypoints(dpy, profile, eps, &got) != VA_STATUS_SUCCESS) {
+        return false;
+    }
+    for (int i = 0; i < got; i++) {
+        if (eps[i] == VAEntrypointVLD) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void va_close_slot_fds(SurfaceSlot *sl);

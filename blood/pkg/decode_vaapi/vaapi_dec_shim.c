@@ -3,38 +3,6 @@
 
 #include "vaapi_dec_state.h"
 
-enum {
-    DEC_PROFILE_HEVC_MAIN = 1,
-    DEC_PROFILE_HEVC_MAIN10 = 2,
-    DEC_PROFILE_H264_CONSTRAINED_BASELINE = 3,
-    DEC_PROFILE_H264_MAIN = 4,
-    DEC_PROFILE_H264_HIGH = 5,
-};
-
-enum {
-    DEC_PROBE_HEVC_MAIN = 1u << 0,
-    DEC_PROBE_HEVC_MAIN10 = 1u << 1,
-    DEC_PROBE_H264 = 1u << 2,
-};
-
-static bool has_vld(VADisplay dpy, VAProfile profile) {
-    int max_ep = vaMaxNumEntrypoints(dpy);
-    if (max_ep <= 0 || max_ep > 64) {
-        return false;
-    }
-    VAEntrypoint eps[64];
-    int got = 0;
-    if (vaQueryConfigEntrypoints(dpy, profile, eps, &got) != VA_STATUS_SUCCESS) {
-        return false;
-    }
-    for (int i = 0; i < got; i++) {
-        if (eps[i] == VAEntrypointVLD) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static int open_display(const char *cpath, int *out_fd, VADisplay *out_dpy, uint8_t *err_buf, size_t err_cap) {
     int fd = open(cpath, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
