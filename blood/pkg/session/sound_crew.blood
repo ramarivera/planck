@@ -1,0 +1,139 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// The host's sound threads. Like the picture threads they belong to the host and not to one
+/// stream, so a sound server that never answers keeps its thread and nobody else.
+namespace planck.session
+
+/// What a stream asks of a sound server. Tests stand in for one that never answers.
+shareable service SoundServer {
+    /// Sends the desktop's sound until the stream stops.
+    fn listen(cfg: HostConfig, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>);
+    fn find_mic(setting: str, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>);
+}
+
+layer SoundServer.System: SoundServer needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.encode_vt.Native, planck.win.Native,
+    planck.transport_core.Native,
+} {
+    fn listen(cfg: HostConfig, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) { run_sound(cfg, sound) }
+    fn find_mic(setting: str, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) { run_mic_search(setting, sound) }
+}
+
+enum SoundWork { Listen(HostConfig), FindMic(str) }
+
+/// One piece of a stream's sound work. It holds all the thread uses, so one that comes back
+/// late finds nothing of a later stream.
+linear struct SoundSeat {
+    work: SoundWork,
+    sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>,
+    done: std.sync.Sink<bool>,
+}
+
+fn SoundSeat.close(move s: SoundSeat) {
+    let SoundSeat { work: _, sound, done } = move s
+    std.sync.Shared.release_mutex(move sound)
+    done.release()
+}
+
+/// The stream's end of its sound threads.
+linear struct SoundThreads {
+    priv done: std.sync.Channel<bool>,
+    /// Threads at work for the stream.
+    priv busy: u64,
+    /// Whether they are the host's, which can go on without them.
+    priv hosted: bool,
+    priv desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>,
+}
+
+/// Hands out the work. What finds no thread of the host's goes to `own`, for threads that
+/// the caller brings.
+fn SoundThreads.start(
+    desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>,
+    work: Vec<SoundWork>, own: std.sync.Channel<SoundSeat>,
+) -> SoundThreads {
+    let done = std.sync.Channel.unbounded<bool>()
+    let hosted = true
+    for w in work {
+        let seat = SoundSeat { work: w.clone(), sound: std.sync.Shared.share(sound), done: done.sink() }
+        let left = std.sync.Shared.with_mutex(desk) { mut d => d.sound_seat(move seat) }
+        if move left is .Some(mine) {
+            hosted = false
+            match own.send(move mine) {
+                .Ok(()) => {}
+                .Err(e) => match move e { .Closed { item } => item.close(), .Full { item } => item.close() }
+            }
+        }
+    }
+    SoundThreads { done: move done, busy: work.len(), hosted, desk: std.sync.Shared.share(desk) }
+}
+
+/// Waits for the threads of a stream that stopped at `stopped_ns`. False when a sound server
+/// still keeps one: it is the host's problem from then on, and another takes its place.
+fn SoundThreads.finish(mut t: SoundThreads, stopped_ns: u64) -> bool needs { planck.transport_core.Native } {
+    let until = stopped_ns + STOP_WITHIN_NS
+    while t.busy > 0u64 {
+        if !t.hosted {
+            if (try t.done.recv()) is .Err(_) { break }
+            t.busy -= 1u64
+            continue
+        }
+        let now = planck.transport_core.mono_ns()
+        if t.done.recv_timeout(if until > now { until - now } else { 0u64 }).is_err() { break }
+        t.busy -= 1u64
+    }
+    if t.busy == 0u64 { return true }
+    let missing = t.busy
+    std.sync.Shared.with_mutex(t.desk) { mut d => d.hung += missing }
+    // From here on none can say that it is done, so both ends agree on which are kept.
+    t.done.close()
+    while t.done.try_recv().is_ok() { t.busy -= 1u64 }
+    std.sync.Shared.with_mutex(t.desk) { mut d =>
+        d.hung -= missing - t.busy
+        if d.sound_calls is .Some(calls) { for _ in 0u64..t.busy { let _ = calls.send(true) } }
+    }
+    t.busy == 0u64
+}
+
+fn SoundThreads.close(move t: SoundThreads) {
+    let SoundThreads { done, desk, .. } = move t
+    done.release()
+    std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
+}
+
+/// Gives the work to one of the host's threads, or gives it back if they don't run.
+fn CrewDesk.sound_seat(mut d: CrewDesk, move seat: SoundSeat) -> Option<SoundSeat> {
+    match d.sounds {
+        .None => .Some(move seat)
+        .Some(sink) => match move (sink.send(move seat)) {
+            .Ok(()) => .None
+            .Err(e) => match move e { .Closed { item } => .Some(move item), .Full { item } => .Some(move item) }
+        }
+    }
+}
+
+/// One thread, and one more for each call: one at the start, since a stream has work for two,
+/// and one for each that a sound server keeps.
+fn run_sound_crew(
+    seats: std.sync.Channel<SoundSeat>, calls: std.sync.Channel<bool>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>,
+) needs { std.tasks.Tasks, SoundServer } {
+    scope {
+        let thread = fork { take_sounds(seats, desk) }
+        if (try calls.recv()) is .Ok(_) { run_sound_crew(seats, calls, desk) }
+        thread.join_ok()
+    }
+}
+
+/// Works for one stream after another, until there are none or one went on without it.
+fn take_sounds(seats: std.sync.Channel<SoundSeat>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) needs { SoundServer } {
+    loop {
+        let .Ok(seat) = (try seats.recv()) else { return }
+        match seat.work {
+            .Listen(cfg) => SoundServer.listen(cfg, seat.sound)
+            .FindMic(setting) => SoundServer.find_mic(setting, seat.sound)
+        }
+        let kept = seat.done.send(true).is_err()
+        seat.close()
+        // Another thread serves by now.
+        if kept { std.sync.Shared.with_mutex(desk) { mut d => d.hung -= 1u64 }; return }
+    }
+}
