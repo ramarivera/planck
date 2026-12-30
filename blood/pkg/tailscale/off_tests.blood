@@ -1,0 +1,108 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+namespace planck.tailscale
+
+priv fn hit(n: std.sync.Shared<std.sync.Atomic<u64>>) { n.with { a => { let _ = a.fetch_add(1u64, .AcqRel) } } }
+
+priv fn hits(n: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { n.with { a => a.load(.Acquire) } }
+
+priv fn gone() -> std.sys.IoError { std.sys.IoError { kind: .NotFound, path: "" } }
+
+// What lies under the layers. Each counts what gets through to it and goes nowhere.
+priv layer SeenNet(n: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        hit(n)
+        fail gone()
+    }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        hit(n)
+        bytes.len()
+    }
+    ..
+}
+
+priv layer SeenUnix(n: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Unix needs { std.sys.Unix } {
+    fn connect(_path: str) -> std.os.Fd fails { std.sys.IoError } {
+        hit(n)
+        fail gone()
+    }
+    ..
+}
+
+priv layer SeenProgram(n: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        hit(n)
+        fail gone()
+    }
+    ..
+}
+
+// The app's port is found, so that a macOS client goes on to ask there.
+priv layer SeenNative(n: std.sync.Shared<std.sync.Atomic<u64>>): LocalApiNative {
+    fn open(mut _handle: u64, _ms: u32) -> i32 { hit(n); -1i32 }
+    fn close(_handle: u64) {}
+    fn io(_handle: u64, mut _buf: [u8], _writing: i32, _ms: u32) -> i32 { hit(n); -1i32 }
+    fn discover(mut buf: [u8], mut port: u32, _ms: u32) -> i32 { hit(n); buf[0] = 'x'; port = 41112u32; 1i32 }
+}
+
+test "with -no-tailscale nothing asks the daemon or runs the tailscale program, on any system" {
+    let n = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move n)
+    provide { std.sys.Host } {
+        provide { SeenNet(n), SeenUnix(n), SeenProgram(n), SeenNative(n) } {
+            let systems: [Endpoint; 3] = [.WindowsPipe, .Darwin, .Unix { path: DEFAULT_SOCKET }]
+            for e in systems {
+                for off in [true, false] {
+                    let before = hits(n)
+                    provide { NoTailnet(off), NoDaemonSocket(off), NoDaemonNative(off), NoTailscaleProgram(off) } {
+                        let c = Client { endpoint: e.clone(), timeout_ns: 200_000_000u64, cli_fallback: true }
+                        assert (try c.status_or_cli()).is_err()
+                        assert (try c.whois("100.64.0.9")).is_err()
+                        assert (try c.path_info(std.sys.SocketAddr.localhost(1u16).ip())).is_err()
+                    }
+                    // Without it the same client asks each time, so the counters see every way there is.
+                    assert if off { hits(n) == before } else { hits(n) >= before + 4u64 }
+                }
+            }
+        }
+    }
+}
+
+test "with -no-tailscale nothing is sent to a tailnet address, and everything else is" {
+    let n = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move n)
+    provide { std.sys.Host } {
+        provide { SeenNet(n) } {
+            for off in [true, false] {
+                provide { NoTailnet(off) } {
+                    let fd = std.sys.Net.socket(.V4, .Datagram)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    for to in ["100.64.0.9:41000", "100.127.255.254:41000", "[fd7a:115c:a1e0::9]:41000", "[::ffff:100.100.1.2]:41000"] {
+                        let addr = std.sys.SocketAddr.parse(to)?
+                        let before = hits(n)
+                        let sent = try std.sys.Net.send_to(fd, addr, [1u8])
+                        assert sent.is_ok() == !off
+                        match move (try std.sys.Net.connect(addr, .None)) {
+                            .Ok(open) => { std.sys.Net.close_quiet(move open); assert false }
+                            .Err(e) => assert (e.kind is .Denied) == off
+                        }
+                        assert hits(n) == before + (if off { 0u64 } else { 2u64 })
+                        if off { assert (try std.sys.Net.connect_fd(fd, addr)) is .Err(e) && e.kind is .Denied }
+                    }
+                    for to in ["127.0.0.1:41000", "192.168.1.5:41000", "100.63.255.255:41000", "100.128.0.1:41000", "[fd7a:115c:a1e1::9]:41000"] {
+                        assert (try std.sys.Net.send_to(fd, std.sys.SocketAddr.parse(to)?, [1u8])) is .Ok(1u64)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the program's arguments turn Tailscale off in every spelling the parsers take" {
+    assert !turned_off([]) && !turned_off(["-no-telemetry", "-name", "no-tailscale"])
+    for a in ["-no-tailscale", "--no-tailscale", "-no-tailscale=true", "--no-tailscale=1", "-no-tailscale=YES"] {
+        assert turned_off(["-headless", a.clone(), "-json"])
+    }
+    for a in ["-no-tailscale=false", "--no-tailscale=0", "-no-tailscale=No"] { assert !turned_off([a.clone()]) }
+    assert names_tailscale("tailscale") && names_tailscale(r"C:\Program Files\Tailscale\tailscale.exe")
+    assert !names_tailscale("/opt/tailscale/other") && !names_tailscale("ip")
+}
