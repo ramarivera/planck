@@ -22,6 +22,8 @@ enum {
 
 // System cursor state and owned bitmap copies. Positive bitmap result is required capacity.
 int32_t planck_dxgi_cursor_read(int32_t *state, size_t count, uint64_t *handle);
+// The foreground window, its process and the DPI at a desktop point. Zero off Windows.
+void planck_dxgi_cursor_context(int32_t x, int32_t y, uint64_t *hwnd, uint32_t *pid, int32_t *dpi);
 int32_t planck_dxgi_cursor_bitmap(uint64_t handle, int32_t x, int32_t y,
                                   int32_t *meta, size_t count, uint8_t *buf, size_t cap);
 
