@@ -22,12 +22,17 @@ int32_t planck_ui_warm_hardware(int32_t begin) {
     return hardware;
 }
 
+// The fence value of a frame of the window that moved last, 0 until it has one. One window moves at a
+// time, all on their own thread.
+static uint64_t planck_moved_frame;
+
 // Moves a window from the software renderer to the graphics card, as after a lost device. Its next
 // frame draws there, and until then the last one stays on screen.
 bool planck_ui_gpu_to_hardware(UiGpu *g) {
     if (!g->surf.prefer_warp) return true;
     UiWinShared *hw = shared_acquire(false), *old = g->shared;
     if (!hw) return false;
+    planck_moved_frame = 0uLL;
     release_gpu_objects(g, false);
     shared_release(old, true);
     g->surf.prefer_warp = false;
@@ -44,9 +49,14 @@ bool planck_ui_gpu_to_hardware(UiGpu *g) {
     return false;
 }
 
-// Whether the graphics card is done with a frame for the window's swap chain.
+// Whether the graphics card is done with a frame for the swap chain of the window that moved. It waits
+// for the first one it sees: a window that keeps drawing always has a newer one that isn't done.
 bool planck_ui_gpu_drawn(UiGpu *g) {
     UINT frames = 0u;
-    return g->swapchain && SUCCEEDED(IDXGISwapChain3_GetLastPresentCount(g->swapchain, &frames)) && frames > 0u
-        && !ui_gpu_pending_fence(g, 0uLL);
+    if (!g->swapchain || !g->fence) return false;
+    if (!planck_moved_frame) {
+        if (FAILED(IDXGISwapChain3_GetLastPresentCount(g->swapchain, &frames)) || !frames) return false;
+        planck_moved_frame = g->fence_next;
+    }
+    return ID3D12Fence_GetCompletedValue(g->fence) >= planck_moved_frame;
 }
