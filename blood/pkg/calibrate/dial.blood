@@ -171,12 +171,8 @@ pub fn run(
     progress(make_progress(res, .Codec, "compared", 75i64))
 
     // Phase 3: Display
-    if !o.display {
-        res.display.status = .Skipped
-        res.display.note = "headless: no window shows the stream, so present to glass was not measured"
-    } else if res.best < 0i64 {
-        res.display.status = .Skipped
-        res.display.note = "no candidate streamed to show"
+    if !o.display || res.best < 0i64 {
+        skip_display(mut res, o.display)
     } else {
         let pick_ov = res.candidates[res.best.to_u64()].overrides.clone()
         let vs = display_variants(o.user)
@@ -199,17 +195,7 @@ pub fn run(
             }
             res.display.variants.push(move v)
         }
-        res.display.best = pick_display_variant(res.display.variants)
-        if res.display.best < 0i64 {
-            res.display.status = .Unavailable
-            res.display.note = "this window does not report when pictures reach the screen"
-        } else {
-            res.display.status = .Measured
-            let best_v = res.display.variants[res.display.best.to_u64()].clone()
-            for w in display_warnings(best_v, best_v.hints) {
-                res.warnings.push(w.clone())
-            }
-        }
+        settle_display(mut res)
     }
 
     let elapsed_s = (std.sys.Clock.now() - start_ns).to_f64() / 1_000_000_000.0
@@ -391,14 +377,64 @@ priv fn SessionDialer.measure_live_video(
     }
 }
 
-/// Runs full live calibration against `d.target` using real `planck.session.Client`
-/// sessions (Phase 1 network probe trains, Phase 2 synthetic codec candidates, and
-/// Phase 3 display phase when `o.display == true`).
+// The dial can take seconds, so it stays off the window's thread.
+priv fn SessionDialer.measure_shown(
+    mut d: SessionDialer,
+    overrides: planck.defaults.UserOverrides,
+    client_caps: planck.defaults.ClientCapabilities,
+    timing: Timing,
+) -> Shown needs {
+    DisplayWindow,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native,
+    planck.decode_vt.Native, planck.decode_d3d11.Native, planck.darwin_io.Native,
+    planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys,
+    planck.win_io.Native, planck.gamepad.EvdevSys, planck.session.StopFlag,
+} fails { CalibrateError } {
+    if planck.session.StopFlag.is_stopped() { fail .Cancelled }
+    let c = d.connect_one(.Video, overrides, client_caps)?
+    DisplayWindow.show(move c, timing)?
+}
+
+/// Runs full live calibration against `d.target` without a window: Phase 1 network
+/// probe trains and Phase 2 synthetic codec candidates. Phase 3 is skipped.
 pub fn SessionDialer.run(
     mut d: SessionDialer,
     o: Options,
     progress: (Progress) -> (),
 ) -> CalibrationResult needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native,
+    planck.audio.Native, planck.decode_vt.Native,
+    planck.decode_d3d11.Native,
+    planck.darwin_io.Native,
+    planck.win.Native,
+    planck.capture_win.Native,
+    planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.gamepad.EvdevSys,
+    planck.session.StopFlag,
+} fails { CalibrateError } {
+    let r = d.measure_streams(o, progress)?
+    skip_display(mut r.res, o.display)
+    r.finish(progress)
+}
+
+// Phases 1 and 2, which need no window.
+priv fn SessionDialer.measure_streams(
+    mut d: SessionDialer,
+    o: Options,
+    progress: (Progress) -> (),
+) -> LiveRun needs {
     std.sys.Fs,
     std.sys.Env,
     std.sys.Net,
@@ -518,50 +554,78 @@ pub fn SessionDialer.run(
     res.best = pick(res.candidates)
     progress(make_progress(res, .Codec, "compared", 75i64))
 
-    // Phase 3: Display (skipped in headless mode)
-    if !o.display {
-        res.display.status = .Skipped
-        res.display.note = "headless: no window shows the stream, so present to glass was not measured"
-    } else if res.best < 0i64 {
-        res.display.status = .Skipped
-        res.display.note = "no candidate streamed to show"
-    } else {
-        let pick_ov = res.candidates[res.best.to_u64()].overrides.clone()
-        let vs = display_variants(o.user)
-        let n_vs = vs.len().to_i64()
-        for i in 0u64..vs.len() {
-            let pct = 75i64 + (25i64 * i.to_i64()) / std.num.max(n_vs, 1i64)
-            progress(make_progress(res, .Display, vs[i].name.clone(), pct))
-            let v = vs[i].clone()
-            let merged = planck.defaults.merge(planck.defaults.merge(pick_ov, v.overrides), o.user)
-            match try d.measure_live_video(merged, o.client, timing, timing.display_measure_ms) {
-                .Ok(st) => {
-                    v.fill(st, .None)
-                }
-                .Err(ce) => {
-                    if should_abort_err(ce) {
-                        fail move ce
-                    }
-                    v.err = ce.message()
-                }
-            }
-            res.display.variants.push(move v)
-        }
-        res.display.best = pick_display_variant(res.display.variants)
-        if res.display.best < 0i64 {
-            res.display.status = .Unavailable
-            res.display.note = "this window does not report when pictures reach the screen"
-        } else {
-            res.display.status = .Measured
-            let best_v = res.display.variants[res.display.best.to_u64()].clone()
-            for w in display_warnings(best_v, best_v.hints) {
-                res.warnings.push(w.clone())
-            }
-        }
-    }
+    LiveRun { res: move res, timing, start_ns }
+}
 
-    let elapsed_s = (std.sys.Clock.now() - start_ns).to_f64() / 1_000_000_000.0
-    finish_result(mut res, elapsed_s)
-    progress(make_progress(res, .Done, "done", 100i64))
-    res
+/// `run`, with Phase 3 in the `DisplayWindow` when `o.display` is set.
+pub fn SessionDialer.run_shown(
+    mut d: SessionDialer,
+    o: Options,
+    progress: (Progress) -> (),
+) -> CalibrationResult needs {
+    DisplayWindow,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native,
+    planck.decode_vt.Native, planck.decode_d3d11.Native, planck.darwin_io.Native,
+    planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys,
+    planck.win_io.Native, planck.gamepad.EvdevSys, planck.session.StopFlag,
+} fails { CalibrateError } {
+    let r = d.measure_streams(o, progress)?
+    if !o.display || r.res.best < 0i64 {
+        skip_display(mut r.res, o.display)
+        return r.finish(progress)
+    }
+    let pick_ov = r.res.candidates[r.res.best.to_u64()].overrides.clone()
+    let vs = display_variants(o.user)
+    let n_vs = vs.len().to_i64()
+    for i in 0u64..vs.len() {
+        let pct = 75i64 + (25i64 * i.to_i64()) / std.num.max(n_vs, 1i64)
+        progress(make_progress(r.res, .Display, vs[i].name.clone(), pct))
+        let v = vs[i].clone()
+        let merged = planck.defaults.merge(planck.defaults.merge(pick_ov, v.overrides), o.user)
+        match try d.measure_shown(merged, o.client, r.timing) {
+            .Ok(shown) => v.fill(shown.stats, .Some(shown.hints))
+            .Err(ce) => {
+                if should_abort_err(ce) { fail move ce }
+                v.err = ce.message()
+            }
+        }
+        r.res.display.variants.push(move v)
+    }
+    settle_display(mut r.res)
+    r.finish(progress)
+}
+
+struct LiveRun {
+    res: CalibrationResult,
+    timing: Timing,
+    start_ns: u64,
+}
+
+priv fn LiveRun.finish(mut r: LiveRun, progress: (Progress) -> ()) -> CalibrationResult needs { std.sys.Clock } {
+    finish_result(mut r.res, (std.sys.Clock.now() - r.start_ns).to_f64() / 1_000_000_000.0)
+    progress(make_progress(r.res, .Done, "done", 100i64))
+    r.res.clone()
+}
+
+priv fn skip_display(mut res: CalibrationResult, wanted: bool) {
+    res.display.status = .Skipped
+    res.display.note = if wanted && res.best < 0i64 {
+        "no candidate streamed to show"
+    } else {
+        "headless: no window shows the stream, so present to glass was not measured"
+    }
+}
+
+priv fn settle_display(mut res: CalibrationResult) {
+    res.display.best = pick_display_variant(res.display.variants)
+    if res.display.best < 0i64 {
+        res.display.status = .Unavailable
+        res.display.note = "this window does not report when pictures reach the screen"
+        return
+    }
+    res.display.status = .Measured
+    let best_v = res.display.variants[res.display.best.to_u64()].clone()
+    for w in display_warnings(best_v, best_v.hints) { res.warnings.push(w.clone()) }
 }

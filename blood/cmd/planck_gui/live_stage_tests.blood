@@ -1,0 +1,73 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+const QUICK_CALIBRATION: planck.calibrate.Timing = planck.calibrate.Timing {
+    warmup_ms: 1_500u64, measure_ms: 400u64, display_measure_ms: 400u64, ramp_up_ms: 100u64,
+}
+
+/// Runs one queued calibration as the desktop does: the worker on its own
+/// thread, the display phase in a window here. Returns the progress events.
+fn calibrate_in_window(
+    mut app: LiveApp, jobs: std.sync.Channel<CalibrationJob>, generation: std.sync.Atomic<u64>, events: std.sync.Channel<WorkerEvent>,
+) -> u64 needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native,
+    ui.WindowHost, NativeVideoWindow, std.tasks.Tasks,
+} {
+    let win = ui.Window.headless(ui.tokens.Theme.Dark)
+    defer win.close()
+    let stage_jobs = std.sync.Channel.new<StageJob>(1u64)
+    let stage_replies = std.sync.Channel.unbounded<StageReply>()
+    defer stage_jobs.close_drain { move job => job.close() }
+    defer stage_replies.release()
+    let pixels = std.bytes.Bytes.new()
+    let stage = Stage {}
+    defer stage.close()
+    let env = std.sys.Env.snapshot()
+    let steps = 0u64
+    let shown: Map<str, Pacing> = Map.new()
+    let deadline = planck.transport_core.mono_ns() + 90_000_000_000u64
+    scope {
+        let worker = fork {
+            provide { std.sys.Env.Fixed(env.clone()) } { calibration_worker(jobs, stage_jobs, stage_replies, generation, events) }
+        }
+        while app.ui.calibration.running() && planck.transport_core.mono_ns() < deadline {
+            while events.try_recv() is .Ok(ev) {
+                if ev is .Progress { .. } { steps += 1u64 }
+                let _ = apply_event(mut app, move ev)
+            }
+            let _ = stage.tick(mut win, mut app, stage_jobs, stage_replies, mut pixels)
+            if stage.client.is_some() && app.ui.bridge.video.frame_width > 0u32 {
+                shown.insert(app.ui.calibration.showing.clone(), app.backend.pacing)
+            }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        if app.ui.calibration.running() { generation.store(std.u64.MAX, .Release) }
+        let _ = worker.join_ok()
+    }
+    assert !app.ui.calibration.running()
+    let .Some(r) = app.ui.calibration.result.clone() else { return steps }
+    let _ = stage.tick(mut win, mut app, stage_jobs, stage_replies, mut pixels)
+    // Without a codec this machine can stream there is nothing to show.
+    if r.chips.is_empty() {
+        assert r.display.status is .Skipped && shown.len() == 0u64
+        return steps
+    }
+    let names: Vec<str> = []
+    for v in r.display.variants {
+        assert v.error == ""
+        names.push(v.name.clone())
+    }
+    assert names == ["Default", "VSync on", "Phase lock off"]
+    // Each variant is paced by the profile its session got.
+    assert shown.lookup("Default") == .Some(.LowestLatency)
+    assert shown.lookup("VSync on") == .Some(.Smooth)
+    // A window off screen has no refresh to time.
+    assert r.display.status is .Failed && r.display.note.contains("does not report")
+    // The launcher has its window back.
+    assert app.ui.calibration.showing.is_empty() && app.ui.bridge.video.frame_width == 0u32 && app.backend.pacing == .Smooth
+    steps
+}

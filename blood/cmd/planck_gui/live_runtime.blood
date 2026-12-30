@@ -19,6 +19,7 @@ struct CalibrationJob {
     target: std.sys.SocketAddr,
     route: str,
     cfg: planck.session.ClientConfig,
+    timing: Option<planck.calibrate.Timing> = .None,
 }
 
 enum WorkerEvent {
@@ -45,7 +46,9 @@ fn LiveApp.run_pending(mut app: LiveApp) needs {
     app.backend = move b
 }
 
-fn schedule_calibration(mut app: LiveApp, jobs: std.sync.Channel<CalibrationJob>) needs { std.sys.Fs, std.sys.Env } {
+fn schedule_calibration(
+    mut app: LiveApp, jobs: std.sync.Channel<CalibrationJob>, window: planck.defaults.ClientDisplay,
+) needs { std.sys.Fs, std.sys.Env } {
     let id = app.backend.calibration_id.clone()
     if id.is_empty() { return }
     let s = app.ui.calibration.clone()
@@ -61,7 +64,9 @@ fn schedule_calibration(mut app: LiveApp, jobs: std.sync.Channel<CalibrationJob>
             .Ok(cfg) => {
                 // Re-measure auto choices instead of forcing the previous recommendation.
                 cfg.overrides = app.backend.client.overrides_for(id)
-                let _ = jobs.try_send(CalibrationJob { revision: app.backend.calibration_revision, target: at, route, cfg })
+                // As in Go, the host learns the display, not the window's size.
+                cfg.window = .Some(planck.defaults.ClientDisplay { view_width_px: 0, view_height_px: 0, ..window })
+                let _ = jobs.try_send(CalibrationJob { revision: app.backend.calibration_revision, target: at, route, cfg, timing: app.backend.calibration_timing })
                 return
             }
             .Err(e) => s.error = e.message
@@ -144,7 +149,8 @@ fn apply_event(mut app: LiveApp, move ev: WorkerEvent) -> bool needs { std.sys.F
 }
 
 fn calibration_worker(
-    jobs: std.sync.Channel<CalibrationJob>, generation: std.sync.Atomic<u64>, events: std.sync.Channel<WorkerEvent>,
+    jobs: std.sync.Channel<CalibrationJob>, stage: std.sync.Channel<StageJob>, shown: std.sync.Channel<StageReply>,
+    generation: std.sync.Atomic<u64>, events: std.sync.Channel<WorkerEvent>,
 ) needs {
     planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
     planck.gamepad.EvdevSys,
@@ -158,11 +164,11 @@ fn calibration_worker(
         if rev != generation.load(.Acquire) { continue }
         let opts = planck.calibrate.Options {
             client: planck.session.probe_client_capabilities(),
-            user: job.cfg.overrides.clone(),
+            user: job.cfg.overrides.clone(), display: true, timing: job.timing,
         }
         let dialer = planck.calibrate.SessionDialer { config: job.cfg.clone(), target: job.target }
-        let result = provide { RevisionStop(generation, rev) } {
-            try dialer.run(opts) { p =>
+        let result = provide { RevisionStop(generation, rev), StageWindow(stage, shown, rev) } {
+            try dialer.run_shown(opts) { p =>
                 let _ = events.try_send(calibration_progress_event(rev, job.route, p))
             }
         }
@@ -237,6 +243,10 @@ fn run_live_window(
     let events = std.sync.Channel.unbounded<WorkerEvent>()
     defer hosts.release()
     defer calibrations.release()
+    let stage_jobs = std.sync.Channel.new<StageJob>(1u64)
+    let stage_replies = std.sync.Channel.unbounded<StageReply>()
+    defer stage_jobs.close_drain { move job => job.close() }
+    defer stage_replies.release()
     defer events.release()
     let hgen = std.sync.Atomic.new(0u64)
     let kgen = std.sync.Atomic.new(0u64)
@@ -277,7 +287,7 @@ fn run_live_window(
             }
         }
         let calibrating = fork {
-            provide { std.sys.Env.Fixed(env.clone()) } { calibration_worker(calibrations, cgen, events) }
+            provide { std.sys.Env.Fixed(env.clone()) } { calibration_worker(calibrations, stage_jobs, stage_replies, cgen, events) }
         }
         let enumerating = fork {
             provide { std.sys.Env.Fixed(env.clone()) } { audio_worker(audio_jobs, audio_replies) }
@@ -288,6 +298,7 @@ fn run_live_window(
         let enabled = app.backend.client.input_trace
         trace.configure(mut app, enabled, 0u64)
         let active: Option<planck.session.Client> = .None
+        let stage = Stage {}
         let input = StreamInput { mac: planck.encode_vt.is_darwin(), windows: planck.win_io.is_windows() }
         let window = sh.host_handle()
         let drops = DropTarget { native_paths: input.mac || input.windows }
@@ -354,6 +365,7 @@ fn run_live_window(
             if tick_video(mut sh, mut app, mut active, mut pixels, mut drops, scene.vp()) {
                 scene.invalidate()
             }
+            if stage.tick(mut sh, mut app, stage_jobs, stage_replies, mut pixels) { scene.invalidate() }
             // A held key must not stay down on a host that stopped hearing us.
             if app.ui.drop_active || app.ui.telemetry.reconnecting { input.pause() }
             if active.is_none() {
@@ -391,7 +403,7 @@ fn run_live_window(
             remote_applied = app.backend.cursor.apply(window, target, remote_applied)
             if NativePointer.keys_enable(window, input.edge_mode(app, active.is_some())) == 0 { input.pause() }
             if input.sync_system_keys(window, mut app, active.is_some(), shortcuts.chords(app.backend.client)) { scene.invalidate() }
-            let count = sh.poll_window(if active.is_some() { 2u64 } else { 16u64 }, mut ev, mut scene, ui.OutlineText {})
+            let count = sh.poll_window(if active.is_some() || stage.client.is_some() { 2u64 } else { 16u64 }, mut ev, mut scene, ui.OutlineText {})
             if count < ev.len() && input.system.fired is .Some(i) {
                 // The capture kept a hosting shortcut from the desktop, so stand in for it.
                 input.system.fired = .None
@@ -460,7 +472,7 @@ fn run_live_window(
                 }
                 if cgen.load(.Acquire) != app.backend.calibration_revision {
                     cgen.store(app.backend.calibration_revision, .Release)
-                    schedule_calibration(mut app, calibrations)
+                    schedule_calibration(mut app, calibrations, window_display(sh, scene.vp(), app.ui.displays))
                 }
             }
             // A full toolkit batch may leave earlier pointer events for
@@ -483,6 +495,7 @@ fn run_live_window(
         }
         input.drop_pointer(window)
         close_video(move active)
+        stage.close()
         sh.release_image(app.ui.bridge.video.image)
         hgen.store(std.u64.MAX, .Release)
         cgen.store(std.u64.MAX, .Release)

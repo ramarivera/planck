@@ -1,0 +1,180 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Auto-tune's display phase in this window (Go's calibrationHints and
+/// SessionDialer.DisplaySink in cmd/planck-client). The worker dials each
+/// variant and lends its session to the window, which shows it, times it and
+/// closes it.
+namespace planck.gui_cli
+
+linear struct StageJob {
+    revision: u64,
+    client: planck.session.Client,
+    timing: planck.calibrate.Timing,
+}
+
+struct StageReply {
+    revision: u64,
+    result: Result<planck.calibrate.Shown, planck.calibrate.CalibrateError>,
+}
+
+fn StageJob.close(move job: StageJob) needs {
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    let StageJob { client, .. } = move job
+    client.close()
+}
+
+/// The worker's side: hands a session over and waits for what the window
+/// measured, or for the run to be cancelled.
+layer StageWindow(
+    jobs: std.sync.Channel<StageJob>, replies: std.sync.Channel<StageReply>, revision: u64,
+): planck.calibrate.DisplayWindow needs {
+    planck.session.StopFlag, planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    fn show(move c: planck.session.Client, timing: planck.calibrate.Timing) -> planck.calibrate.Shown fails { planck.calibrate.CalibrateError } {
+        match jobs.try_send(StageJob { revision, client: move c, timing }) {
+            .Ok(()) => {}
+            .Err(e) => {
+                let job = match move e { .Full { item } => move item, .Closed { item } => move item }
+                job.close()
+                fail .Cancelled
+            }
+        }
+        loop {
+            if planck.session.StopFlag.is_stopped() { fail .Cancelled }
+            let .Ok(reply) = replies.recv_timeout(20_000_000u64) else { continue }
+            // An answer to a run that was cancelled as it finished.
+            if reply.revision != revision { continue }
+            match move reply.result {
+                .Ok(shown) => return move shown
+                .Err(e) => fail move e
+            }
+        }
+    }
+}
+
+/// The window's side.
+linear struct Stage {
+    client: Option<planck.session.Client> = .None,
+    meter: planck.calibrate.Meter = planck.calibrate.Meter.start(planck.calibrate.default_timing(), 0u64),
+    revision: u64 = 0u64,
+    /// The window belongs to the display phase, between two variants too.
+    lent: bool = false,
+}
+
+fn Stage.close(move s: Stage) needs {
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    let Stage { client, .. } = move s
+    close_video(move client)
+}
+
+/// Whether the run a session was dialed for still wants the window.
+fn stage_wanted(app: LiveApp, revision: u64) -> bool {
+    app.ui.calibration.phase is .Display && accept_calibration_event(app, revision)
+}
+
+/// Shows and times the variant the worker lent. True when the window must be drawn.
+fn Stage.tick(
+    mut s: Stage, mut sh: ui.Window, mut app: LiveApp,
+    jobs: std.sync.Channel<StageJob>, replies: std.sync.Channel<StageReply>, mut pixels: std.bytes.Bytes,
+) -> bool needs {
+    planck.gamepad.EvdevSys, planck.gpu.Native,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+    ui.WindowHost, NativeVideoWindow,
+} {
+    let changed = false
+    if s.lent && !stage_wanted(app, s.revision) {
+        close_video(s.client.take())
+        s.lent = false
+        return_window(mut sh, mut app)
+        changed = true
+    }
+    if jobs.try_recv() is .Ok(job) {
+        if !stage_wanted(app, job.revision) {
+            job.close()
+            return changed
+        }
+        let StageJob { revision, client, timing } = move job
+        close_video(s.client.take())
+        client.enable_window_picture(NativeVideoWindow.hwnd(sh.host_handle()))
+        s.revision = revision
+        s.meter = planck.calibrate.Meter.start(timing, planck.transport_core.mono_ns())
+        if !s.lent {
+            s.lent = true
+            // The setting decides, as for any stream (Go's streamWindows).
+            show_stream_fullscreen(mut sh, mut app)
+        }
+        app.ui.calibration.showing = app.ui.calibration.step_text.clone()
+        close_video(std.mem.replace(mut s.client, .Some(move client)))
+        changed = true
+    }
+    let .Some(client) = s.client.take() else { return changed }
+    match try s.pump(mut sh, mut app, mut client, mut pixels) {
+        .Ok(.Showing { redraw }) => {
+            close_video(std.mem.replace(mut s.client, .Some(move client)))
+            return changed || redraw
+        }
+        .Ok(.Finished) => {
+            let stats = client.stats()
+            sync_window_mode(sh, mut app)
+            let hints = planck.calibrate.DisplayHints { fullscreen: app.ui.bridge.fullscreen }
+            // The host takes one session, so this one ends before the next is dialed.
+            client.close()
+            let result: Result<planck.calibrate.Shown, planck.calibrate.CalibrateError> = if stats.connected {
+                .Ok(planck.calibrate.Shown { stats: move stats, hints })
+            } else {
+                .Err(.Other { detail: "the stream ended" })
+            }
+            let _ = replies.try_send(StageReply { revision: s.revision, result: move result })
+        }
+        .Err(e) => {
+            client.close()
+            let _ = replies.try_send(StageReply { revision: s.revision, result: .Err(e.clone()) })
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv enum StageStep {
+    Showing { redraw: bool }
+    Finished
+}
+
+priv fn Stage.pump(
+    mut s: Stage, mut sh: ui.Window, mut app: LiveApp, mut client: planck.session.Client, mut pixels: std.bytes.Bytes,
+) -> StageStep needs {
+    planck.gamepad.EvdevSys, planck.gpu.Native,
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+    ui.WindowHost, NativeVideoWindow,
+} fails { planck.calibrate.CalibrateError } {
+    let alive = client.pump_once(0u64) catch { e => fail planck.calibrate.err_from_session(e) }
+    if !alive { fail .Other { detail: "the stream ended" } }
+    set_pacing(sh, mut app, picture_pacing(.Stream, client.profile))
+    let frame = take_frame(mut sh, mut app, mut client, mut pixels) catch { e => fail planck.calibrate.err_from_session(e) }
+    match s.meter.step(planck.transport_core.mono_ns(), client.frames_received()) {
+        .Wait => {}
+        .Reset => client.reset_stats()
+        .Finished => return .Finished
+        .NoPicture => fail .Other { detail: "no picture arrived" }
+    }
+    .Showing { redraw: frame is .Some((_, redraw)) && redraw }
+}
+
+/// Gives the window back to the launcher.
+priv fn return_window(mut sh: ui.Window, mut app: LiveApp) needs { ui.WindowHost, NativeVideoWindow } {
+    end_stream_fullscreen(mut sh, mut app)
+    set_pacing(sh, mut app, .Smooth)
+    sh.release_image(app.ui.bridge.video.image)
+    app.ui.bridge.video = planck.ui_app.VideoSurfaceBridge {}
+    app.ui.calibration.showing = ""
+}
