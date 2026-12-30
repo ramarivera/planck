@@ -102,6 +102,33 @@ fn update_hud(mut tel: planck.ui_app.Telemetry, move next: planck.ui_app.Telemet
     sample_history(mut tel.loss_history, tel.loss_pct)
 }
 
+/// Puts the client's newest picture in the window: its size, and whether the
+/// window must be drawn for it. None without a new one.
+priv fn take_frame(
+    mut sh: ui.Window, mut app: LiveApp, mut client: planck.session.Client, mut pixels: std.bytes.Bytes,
+) -> Option<((u32, u32), bool)> needs { ui.WindowHost } fails { planck.session.SessionError } {
+    let native = client.take_window_picture()
+    let redraw = redraws_window(app.ui.bridge.video, native)
+    let size = match native {
+        .Some(size) => {
+            sh.release_image(app.ui.bridge.video.image)
+            app.ui.bridge.video.image = ui.ImageId.none()
+            size
+        }
+        .None => {
+            let .Some(size) = client.take_picture(mut pixels)? else { return .None }
+            let image = sh.replace_image(app.ui.bridge.video.image, pixels.view_of(), size.0.to_u64(), size.1.to_u64())
+            if image.is_none() { fail planck.session.err(.Decode, "Window rejected the decoded picture") }
+            app.ui.bridge.video.image = image
+            size
+        }
+    }
+    app.ui.bridge.video.native = native.is_some()
+    app.ui.bridge.video.frame_width = size.0
+    app.ui.bridge.video.frame_height = size.1
+    .Some((size, redraw))
+}
+
 fn show_picture(
     mut sh: ui.Window, mut app: LiveApp, mut client: planck.session.Client, mut pixels: std.bytes.Bytes,
 ) -> bool needs {
@@ -145,26 +172,8 @@ fn show_picture(
     update_capture(mut app, client.cursor_state())
     if client.take_cursor_shape() is .Some(shape) { app.backend.cursor.replace(move shape) }
     // A display switch or a new page can change the pacing without a picture.
-    set_pacing(sh, mut app, picture_pacing(app.ui.screen, client.profile))
-    let native = client.take_window_picture()
-    let redraw = redraws_window(app.ui.bridge.video, native)
-    let size = match native {
-        .Some(size) => {
-            sh.release_image(app.ui.bridge.video.image)
-            app.ui.bridge.video.image = ui.ImageId.none()
-            size
-        }
-        .None => {
-            let .Some(size) = client.take_picture(mut pixels)? else { return preview }
-            let image = sh.replace_image(app.ui.bridge.video.image, pixels.view_of(), size.0.to_u64(), size.1.to_u64())
-            if image.is_none() { fail planck.session.err(.Decode, "Window rejected the decoded picture") }
-            app.ui.bridge.video.image = image
-            size
-        }
-    }
-    app.ui.bridge.video.native = native.is_some()
-    app.ui.bridge.video.frame_width = size.0
-    app.ui.bridge.video.frame_height = size.1
+    set_pacing(sh, mut app, picture_pacing(app.ui.screen, client.profile, app.ui.bridge.video.native))
+    let .Some((size, redraw)) = take_frame(mut sh, mut app, mut client, mut pixels)? else { return preview }
     // Windowed percentiles sort samples. Limit that work to four HUD updates a second.
     let now = planck.transport_core.mono_ns()
     if app.ui.telemetry.connected && now < app.backend.next_stats_ns { return redraw || preview }
@@ -204,13 +213,13 @@ fn show_picture(
 }
 
 /// Waits for the stream or the window, where the window's own wait is too coarse.
-fn wait_for_video(mut slot: Option<planck.session.Client>) -> bool needs {
+fn wait_for_video(mut slot: Option<planck.session.Client>, wait_ms: u64) -> bool needs {
     planck.gamepad.EvdevSys,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
     planck.decode_vaapi.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
 } {
     let .Some(client) = slot.take() else { return false }
-    let waited = client.wait_in_window(2_000_000u64)
+    let waited = client.wait_in_window(wait_ms * 1_000_000u64)
     close_video(std.mem.replace(mut slot, .Some(move client)))
     waited
 }
@@ -289,6 +298,8 @@ fn tick_video(
             // The new route takes the window's size as it dials.
             let display_changed = !client.reconnecting() && apply_display_controls(mut app, mut client, sh, viewport)
             let files_changed = target.poll(sh.host_handle(), mut app, mut client)
+            app.backend.picture_waits = client.picture_waits()
+            app.backend.picture_queued = client.picture_queued()
             if files_changed || display_changed { app.ui.bridge.overlay_rest = app.ui.compute_overlay_rest() }
             close_video(std.mem.replace(mut slot, .Some(move client)))
             let notice_changed = (!was_connected || app.ui.toast.display_notice_until_ns != 0u64)

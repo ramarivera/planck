@@ -116,12 +116,14 @@ int32_t planck_udp_waiter_wait(uint64_t raw, uint64_t wait_ns, uint32_t precise)
     return got == WAIT_OBJECT_0 ? seen_readable(w) : 0;
 }
 
-/* 1 once a send of several datagrams in one call failed or can't be asked for. */
+/* 1 once Windows said it can't send several datagrams in one call. */
 static volatile LONG no_trains = 0;
+
+int32_t planck_udp_trains_off(void) { return no_trains != 0; }
 
 /* Sends the first datagrams of a batch in one call, those of equal length and one
  * shorter at the end. Returns how many went out, 0 to send the first by itself,
- * and -1 when the socket takes no more now. */
+ * -1 when the socket takes no more now, and -2 to send this whole batch one by one. */
 int32_t planck_udp_send_train(
     uint64_t fd, const void *to, int32_t to_len, const uint8_t *buf, const uint32_t *lens, size_t count
 ) {
@@ -161,13 +163,14 @@ int32_t planck_udp_send_train(
     if (WSASendMsg(s, &msg, 0, &sent, NULL, NULL) == 0) return (int32_t)n;
     int err = WSAGetLastError();
     if (err == WSAEWOULDBLOCK || err == WSAENOBUFS || err == WSAEINTR) return -1;
-    /* Another error may be the train's or the network's. One at a time tells. */
-    InterlockedExchange(&no_trains, 1);
-    return 0;
+    /* Any other error may be the network's, which can be back for the next batch. */
+    if (err == WSAEINVAL || err == WSAEOPNOTSUPP || err == WSAENOPROTOOPT) InterlockedExchange(&no_trains, 1);
+    return -2;
 }
 
 #else
 
+int32_t planck_udp_trains_off(void) { return 0; }
 uint64_t planck_udp_waiter_open(uint64_t fd) { (void)fd; return 0; }
 int32_t planck_udp_waiter_wait(uint64_t w, uint64_t wait_ns, uint32_t precise) {
     (void)w; (void)wait_ns; (void)precise;

@@ -1,0 +1,248 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+priv const REFRESH: i64 = 16_666_667i64
+
+// Ten refreshes on the grid lock the clock.
+priv fn locked_queue() -> PictureQueue {
+    let q = PictureQueue {}
+    for i in 1i64..12i64 { q.vsync.observe(0i64, i * REFRESH) }
+    let (_, _, locked) = q.vsync.deadline(11i64 * REFRESH)
+    assert locked
+    q
+}
+
+priv fn picture(serial: u64) -> HeldPicture {
+    let buf = planck.capture.DmaBuf.empty()
+    buf.serial = serial
+    HeldPicture { buf, id: serial.to_i64() }
+}
+
+// What a draw loop with room at the compositor would show now.
+priv fn shown(mut q: PictureQueue) -> u64 {
+    match q.take_next(|_| false) { .Some(p) => p.buf.serial, .None => 0u64 }
+}
+
+test "without VSync every picture is next at once, and a newer one replaces it" {
+    let q = locked_queue()
+    let now = 11i64 * REFRESH + 1i64
+    for s in 1u64..5u64 {
+        q.push(picture(s), false, now)
+        q.due(false, now)
+        assert q.waiting.is_empty() && shown(mut q) == s && shown(mut q) == 0u64
+    }
+    // A burst before the window draws shows only its last. The rest go back.
+    for s in 5u64..8u64 { q.push(picture(s), false, now) }
+    assert shown(mut q) == 7u64 && q.out.len() == 2u64
+    assert q.reap(|_| false).len() == 2u64
+    // VSync waits too until the refresh is known.
+    let fresh = PictureQueue {}
+    fresh.push(picture(9u64), true, now)
+    assert shown(mut fresh) == 9u64
+}
+
+test "with VSync each picture gets a refresh of its own" {
+    let q = locked_queue()
+    let base = 11i64 * REFRESH
+    let lead = q.vsync.lead
+    // A pair arrives inside one refresh: the second waits instead of replacing the first.
+    q.push(picture(1u64), true, base + 1_000_000i64)
+    q.push(picture(2u64), true, base + 2_000_000i64)
+    assert shown(mut q) == 0u64
+    let seen: Vec<(u64, i64)> = []
+    let now = base + 2_000_000i64
+    while now < base + 3i64 * REFRESH {
+        // The window's loop comes round every 2 ms.
+        q.due(true, now)
+        let s = shown(mut q)
+        if s != 0u64 { seen.push((s, now)) }
+        now += 2_000_000i64
+    }
+    assert seen.len() == 2u64 && seen[0u64].0 == 1u64 && seen[1u64].0 == 2u64
+    for i in 0u64..2u64 {
+        let refresh = base + (i.to_i64() + 1i64) * REFRESH
+        assert seen[i].1 >= refresh - lead - 100i64 && seen[i].1 < refresh
+    }
+    // A third with two waiting drops the oldest, and the decoder gets it back.
+    for s in 3u64..6u64 { q.push(picture(s), true, now) }
+    assert shown(mut q) == 0u64
+    assert q.waiting.len() == 2u64 && q.waiting[0u64].buf.serial == 4u64
+    assert q.out.len() == 1u64 && q.out[0u64].buf.serial == 3u64
+}
+
+test "a loop that slept through a refresh aims at the next one" {
+    let q = locked_queue()
+    let base = 11i64 * REFRESH
+    q.push(picture(1u64), true, base + 1_000_000i64)
+    q.due(true, base + REFRESH + 500_000i64)
+    assert shown(mut q) == 0u64 && q.waiting.len() == 1u64
+    q.due(true, base + 2i64 * REFRESH - 1_000_000i64)
+    assert shown(mut q) == 1u64
+}
+
+test "turning VSync off shows a waiting picture now" {
+    let q = locked_queue()
+    let now = 11i64 * REFRESH + 1_000_000i64
+    q.push(picture(1u64), true, now)
+    q.due(true, now)
+    assert shown(mut q) == 0u64
+    q.due(false, now)
+    assert shown(mut q) == 1u64
+}
+
+test "the decoder gets back only what the compositor let go, and never runs dry" {
+    let q = PictureQueue {}
+    for s in 1u64..4u64 { q.out.push(picture(s)) }
+    let done = q.reap(|serial| serial != 2u64)
+    assert done.len() == 1u64 && done[0u64].buf.serial == 2u64 && q.out.len() == 2u64
+    // A compositor that never lets go keeps its four. New pictures wait here,
+    // each replacing the last, and no surface it reads is taken back.
+    q.out.push(picture(4u64))
+    q.out.push(picture(5u64))
+    assert q.out.len() == BUSY_PICTURES
+    for s in 6u64..40u64 {
+        q.push(picture(s), false, 0i64)
+        assert q.take_next(|serial| serial < 6u64).is_none()
+        for p in q.reap(|serial| serial < 6u64) { assert p.buf.serial == s - 1u64 }
+        assert q.out.len() == BUSY_PICTURES
+    }
+    assert q.take_next(|serial| serial > 1u64 && serial < 6u64) is .Some(p) && p.buf.serial == 39u64
+}
+
+test "a converted picture never lands on one still in use" {
+    let q = PictureQueue {}
+    assert q.free_target() == .Some(0u32)
+    for t in 0u32..planck.decode_vaapi.RGB_SURFACES {
+        let p = picture(t.to_u64() + 1u64)
+        p.target = t
+        if t == 7u32 { q.next = .Some(p) } else if t % 2u32 == 0u32 { q.out.push(p) } else { q.waiting.push(p) }
+    }
+    assert q.free_target().is_none()
+    let _ = q.reap(|serial| serial != 3u64)
+    assert q.free_target() is .Some(t) && t < planck.decode_vaapi.RGB_SURFACES
+}
+
+test "a stream slower than the display still finds the display's refresh" {
+    let slow = PictureQueue {}
+    slow.vsync.set_nominal(6_944_444i64)
+    // 60 pictures a second on a 144 Hz grid land two or three refreshes apart.
+    for i in 1i64..40i64 {
+        let refresh = (i * 16_666_667i64 + 6_944_443i64) / 6_944_444i64
+        slow.vsync.observe(0i64, refresh * 6_944_444i64)
+    }
+    let (period, _, locked) = slow.vsync.grid()
+    assert locked && period > 6_800_000i64 && period < 7_100_000i64
+}
+
+// Hyprland as measured. An idle compositor takes a picture at once and makes
+// the first refresh at least 4.5 ms away. A busy one takes it at that refresh
+// and shows it one later. Returns the median delay, the empty refreshes and
+// the lead in the second half of ten seconds.
+priv fn play(fps: i64, first: i64) -> (i64, u64, i64) {
+    let q = locked_queue()
+    let base = 11i64 * REFRESH
+    let step = 1_000_000_000i64 / fps
+    let next_in = base + first
+    let id = 0i64
+    let born: Vec<i64> = [0i64]
+    // The picture on its way, when it shows, and one taken behind it.
+    let fly = (0i64, 0i64)
+    let behind = 0i64
+    let delays: Vec<i64> = []
+    let last = 0i64
+    let empty = 0u64
+    let end_ns = base + 600i64 * REFRESH
+    let half = base + 300i64 * REFRESH
+    let now = base
+    while now < end_ns {
+        // Decoding takes 5 ms of the thread that also hands pictures over.
+        let came = next_in <= now
+        if came && q.pressing(now, 5_000_000i64) { q.due(true, std.num.max(now, q.start)) }
+        if fly.0 != 0i64 && now >= fly.1 {
+            q.landed(fly.0)
+            q.seen(fly.0, fly.1)
+            if fly.1 > half {
+                delays.push(fly.1 - born[fly.0.to_u64()])
+                empty += ((fly.1 - last) / REFRESH - 1i64).to_u64()
+            }
+            last = fly.1
+            fly = if behind != 0i64 { (behind, fly.1 + REFRESH) } else { (0i64, 0i64) }
+            behind = 0i64
+        }
+        q.due(true, now)
+        let s = shown(mut q).to_i64()
+        if s != 0i64 {
+            q.launched(s, now)
+            if fly.0 != 0i64 {
+                behind = s
+            } else {
+                let n = (now + 4_500_000i64 - base + REFRESH - 1i64) / REFRESH
+                fly = (s, base + n * REFRESH)
+            }
+        }
+        if came {
+            id += 1i64
+            born.push(next_in)
+            now += 5_000_000i64
+            q.push(picture(id.to_u64()), true, now)
+            next_in += step
+        }
+        let _ = q.reap(|_| false)
+        now += 500_000i64
+    }
+    delays.sort()
+    (delays[delays.len() / 2u64], empty, q.vsync.lead)
+}
+
+test "VSync settles close to the refresh at any rate, without empty refreshes" {
+    // At the display's rate the whole delay is where the pictures happen to
+    // land, plus the lead and 5 ms of decoding. The lead stays near what the compositor needs.
+    for first in [500_000i64, 6_000_000i64, 11_000_000i64, 15_500_000i64] {
+        let (at_60, empty_60, lead_60) = play(60i64, first)
+        // At 11 ms every picture comes right on the deadline. One that just
+        // misses it moves the rest a refresh back, about once a second.
+        assert lead_60 < 8_500_000i64 && empty_60 <= if first == 11_000_000i64 { 8u64 } else { 1u64 }
+        assert at_60 <= REFRESH + 14_000_000i64
+        // Twice the rate: always the newest, so never more than half a refresh older.
+        let (at_117, empty_117, lead_117) = play(117i64, first)
+        assert lead_117 < 8_500_000i64 && empty_117 <= 1u64
+        assert at_117 <= 19_000_000i64
+    }
+    // Slower than the display, only the refreshes the rate forces stay empty.
+    let (at_57, empty_57, lead_57) = play(57i64, 3_000_000i64)
+    assert lead_57 < 8_500_000i64 && empty_57 <= 17u64 && at_57 <= 23_000_000i64
+}
+
+test "a compositor that never reports a picture does not stop the stream" {
+    let q = locked_queue()
+    let now = 11i64 * REFRESH + 1_000_000i64
+    q.push(picture(1u64), true, now)
+    q.launched(9i64, now)
+    q.due(true, now + 14_000_000i64)
+    assert shown(mut q) == 0u64
+    // Another picture's report changes nothing. Its own, or 100 ms, does.
+    q.landed(8i64)
+    q.due(true, now + 31_000_000i64)
+    assert shown(mut q) == 0u64
+    let t = now
+    while t < now + 140_000_000i64 && q.next.is_none() { t += 500_000i64; q.due(true, t) }
+    assert shown(mut q) == 1u64 && t >= now + 99_000_000i64
+}
+
+test "a stream change with the same decoder keeps the surfaces on screen" {
+    let q = locked_queue()
+    let now = 11i64 * REFRESH + 1_000_000i64
+    q.out.push(picture(1u64))
+    q.out.push(picture(2u64))
+    q.push(picture(3u64), true, now)
+    q.push(picture(4u64), true, now)
+    q.next = .Some(picture(5u64))
+    q.restart()
+    assert q.waiting.is_empty() && q.next.is_none()
+    // The compositor still reads the first two. The decoder gets the rest.
+    let back = q.reap(|serial| serial <= 2u64)
+    assert back.len() == 3u64 && q.out.len() == 2u64
+    for p in q.out { assert p.buf.serial <= 2u64 }
+    let (_, _, locked) = q.vsync.deadline(now)
+    assert locked
+}
