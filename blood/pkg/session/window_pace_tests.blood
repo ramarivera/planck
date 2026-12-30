@@ -133,3 +133,94 @@ test "a stream slower than the display still finds the display's refresh" {
     let (period, _, locked) = slow.vsync.grid()
     assert locked && period > 6_800_000i64 && period < 7_100_000i64
 }
+
+// Hyprland as measured. An idle compositor takes a picture at once and makes
+// the first refresh at least 4.5 ms away. A busy one takes it at that refresh
+// and shows it one later. Returns the median delay, the empty refreshes and
+// the lead in the second half of ten seconds.
+priv fn play(fps: i64, first: i64) -> (i64, u64, i64) {
+    let q = locked_queue()
+    let base = 11i64 * REFRESH
+    let step = 1_000_000_000i64 / fps
+    let next_in = base + first
+    let id = 0i64
+    let born: Vec<i64> = [0i64]
+    // The picture on its way, when it shows, and one taken behind it.
+    let fly = (0i64, 0i64)
+    let behind = 0i64
+    let delays: Vec<i64> = []
+    let last = 0i64
+    let empty = 0u64
+    let end_ns = base + 600i64 * REFRESH
+    let half = base + 300i64 * REFRESH
+    let now = base
+    while now < end_ns {
+        while next_in <= now {
+            id += 1i64
+            born.push(next_in)
+            q.push(picture(id.to_u64()), true, now)
+            next_in += step
+        }
+        if fly.0 != 0i64 && now >= fly.1 {
+            q.landed(fly.0)
+            q.seen(fly.0, fly.1)
+            if fly.1 > half {
+                delays.push(fly.1 - born[fly.0.to_u64()])
+                empty += ((fly.1 - last) / REFRESH - 1i64).to_u64()
+            }
+            last = fly.1
+            fly = if behind != 0i64 { (behind, fly.1 + REFRESH) } else { (0i64, 0i64) }
+            behind = 0i64
+        }
+        q.due(true, now)
+        let s = shown(mut q).to_i64()
+        if s != 0i64 {
+            q.launched(s, now)
+            if fly.0 != 0i64 {
+                behind = s
+            } else {
+                let n = (now + 4_500_000i64 - base + REFRESH - 1i64) / REFRESH
+                fly = (s, base + n * REFRESH)
+            }
+        }
+        let _ = q.reap(|_| false)
+        now += 500_000i64
+    }
+    delays.sort()
+    (delays[delays.len() / 2u64], empty, q.vsync.lead)
+}
+
+test "VSync settles close to the refresh at any rate, without empty refreshes" {
+    // At the display's rate the whole delay is where the pictures happen to
+    // land, plus the lead. The lead stays near what the compositor needs.
+    for first in [500_000i64, 6_000_000i64, 11_000_000i64, 15_500_000i64] {
+        let (at_60, empty_60, lead_60) = play(60i64, first)
+        // At 11 ms every picture comes right on the deadline. One that just
+        // misses it moves the rest a refresh back, about once a second.
+        assert lead_60 < 6_500_000i64 && empty_60 <= if first == 11_000_000i64 { 8u64 } else { 1u64 }
+        assert at_60 <= REFRESH + 7_000_000i64
+        // Twice the rate: always the newest, so never more than half a refresh older.
+        let (at_117, empty_117, lead_117) = play(117i64, first)
+        assert lead_117 < 6_500_000i64 && empty_117 <= 1u64
+        assert at_117 <= 12_000_000i64
+    }
+    // Slower than the display, only the refreshes the rate forces stay empty.
+    let (at_57, empty_57, lead_57) = play(57i64, 3_000_000i64)
+    assert lead_57 < 6_500_000i64 && empty_57 <= 17u64 && at_57 <= 16_000_000i64
+}
+
+test "a compositor that never reports a picture does not stop the stream" {
+    let q = locked_queue()
+    let now = 11i64 * REFRESH + 1_000_000i64
+    q.push(picture(1u64), true, now)
+    q.launched(9i64, now)
+    q.due(true, now + 14_000_000i64)
+    assert shown(mut q) == 0u64
+    // Another picture's report changes nothing. Its own, or 100 ms, does.
+    q.landed(8i64)
+    q.due(true, now + 31_000_000i64)
+    assert shown(mut q) == 0u64
+    let t = now
+    while t < now + 140_000_000i64 && q.next.is_none() { t += 500_000i64; q.due(true, t) }
+    assert shown(mut q) == 1u64 && t >= now + 99_000_000i64
+}
