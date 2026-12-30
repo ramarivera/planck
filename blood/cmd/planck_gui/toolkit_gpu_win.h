@@ -43,3 +43,10 @@ bool planck_ui_gpu_to_hardware(UiGpu *g) {
     note_recover_failed(g);
     return false;
 }
+
+// Whether the graphics card is done with a frame for the window's swap chain.
+bool planck_ui_gpu_drawn(UiGpu *g) {
+    UINT frames = 0u;
+    return g->swapchain && SUCCEEDED(IDXGISwapChain3_GetLastPresentCount(g->swapchain, &frames)) && frames > 0u
+        && !ui_gpu_pending_fence(g, 0uLL);
+}
