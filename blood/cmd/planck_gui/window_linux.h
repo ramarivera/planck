@@ -127,3 +127,10 @@ int32_t planck_gui_window_unshown(uint64_t host) {
     BORROW_SHELL(s, host);
     return s && s->kind == UI_SURFACE_WAYLAND && s->frame_cb && !s->frame_skipped;
 }
+
+int32_t planck_gui_window_wake(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead) return 0;
+    signal_wake(s);
+    return 1;
+}

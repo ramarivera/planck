@@ -12,8 +12,9 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 - **Hosts.** Linux on AMD, with X11 or Wayland (#119). macOS with VideoToolbox. Windows on AMD with HEVC, AV1 and H.264 (#118), on NVIDIA (#116) and with PyroWave on either (#121), with SudoVDA virtual displays, as an app or as the Planck Host service (#105).
 - **The viewer app.** Hosts list that keeps itself current (#113), background connecting (#107), switching routes without losing the stream (#110, #112), video changes on a running stream (#111), immersive mode (#102), Auto-tune, settings and statistics. The stream has a window of its own (#139), which on Windows opens as fast as Go's (#173).
 - **Go's look.** The stream button (#156), the stream menu (#159), the metrics window and Statistics (#160), the Hosts page (#162) and Settings (#163) follow Go's layout, with Planck's icons and typefaces (#150).
+- **10-bit streams on Windows**, HEVC and AV1, shown in SDR as in Go (#174).
 - **PyroWave in the viewer** on Windows (#141) and macOS (#142), not on Linux.
-- **Mice that report places** instead of motion, as over a remote desktop, turn a game's camera on Windows (#167). No real remote desktop has been tried.
+- **Mice that report places** instead of motion, as over a remote desktop, turn a game's camera on Windows (#167), by the pixels they moved (#176). That is on purpose unlike Go, whose camera turns many times too far. No real remote desktop has been tried.
 - **Runs that leave Tailscale alone.** `-no-tailscale` keeps the viewer away from this machine's Tailscale (#161). Since then every live test run of the app has to use it.
 - **The command line.** `-headless`, `-calibrate` and `-reset` in the same `planck-client` program as the window (#100), with Go's calibration report (#169).
 - **Recovery.** A host whose display or encoder stops keeps its client and brings the picture back (#119).
@@ -24,9 +25,9 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 
 - **PyroWave from Linux and macOS hosts.** Only Windows hosts stream it.
 - **The viewer** shows HDR10 only on macOS, and on X11 copies every picture through main memory.
-- **One window for streams.** "Open all host displays" shows one display and offers the rest in the stream menu, where Go opens a window for each (planck-7bp).
+- **Holding the stream's window.** On Windows and X11 each stream runs on a thread of its own (#172), so it goes on while its window is moved, resized or held. On X11 the window still draws the picture, so whatever keeps the window busy keeps the picture, not the sound. On macOS and Wayland the stream shares the window's thread and stands still until the window is let go.
 - **Auto-tune measures full screen without "Direct to display".** Only a normal stream takes that path on macOS, so the result holds for the slower one.
-- **Smaller differences from Go's app**, found by reading both on 2026-12-30: a host's own settings don't say what Auto follows (planck-tyv, #175), the pairing panel says less (planck-u8j), and a few small states are missing (planck-ymt).
+- **Smaller differences from Go's app**, found by reading both on 2026-12-30: the pairing panel says less (planck-u8j, #177), and a few small states are missing (planck-ymt, #179).
 
 ### What is unproven
 

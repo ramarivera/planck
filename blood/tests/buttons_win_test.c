@@ -63,7 +63,18 @@ static LRESULT toolkit(UINT msg) {
 #define GetAsyncKeyState(k) physical[k]
 #define GetKeyState(k) physical[k]
 #undef GetSystemMetrics
-#define GetSystemMetrics(m) ((m) == SM_SWAPBUTTON ? swapped : 0)
+// A main screen of 1920 by 1080 with a second one of 1920 by 1080 to its left.
+static int metric(int m) {
+    switch (m) {
+    case SM_SWAPBUTTON: return swapped;
+    case SM_CXSCREEN: return 1920;
+    case SM_CYSCREEN: case SM_CYVIRTUALSCREEN: return 1080;
+    case SM_XVIRTUALSCREEN: return -1920;
+    case SM_CXVIRTUALSCREEN: return 3840;
+    default: return 0;
+    }
+}
+#define GetSystemMetrics(m) metric(m)
 #define SetWindowSubclass(h, f, i, d) ((void)(f), subclasses++, TRUE)
 #define RemoveWindowSubclass(h, f, i) ((void)(f), subclasses--, TRUE)
 #define DefSubclassProc(h, m, w, l) toolkit(m)
@@ -129,14 +140,26 @@ int main(void) {
     // A mouse that reports places turns a camera by what lies between them, anew at each hold.
     CHECK(planck_gui_pointer(9, 1, &dx, &dy) == 1 && dx == 0 && dy == 0);
     CHECK(moved(MOUSE_MOVE_RELATIVE, 3, -4, 3, -4));
-    CHECK(moved(MOUSE_MOVE_ABSOLUTE, 30000, 20000, 0, 0) && moved(MOUSE_MOVE_ABSOLUTE, 30005, 19998, 5, -2));
+    // An eighth of the main screen is 240 pixels across and 135 up.
+    CHECK(moved(MOUSE_MOVE_ABSOLUTE, 32768, 32768, 0, 0) && moved(MOUSE_MOVE_ABSOLUTE, 40960, 24576, 240, -135));
     // A remote desktop's places are of the whole desktop. A click repeats the last one.
-    CHECK(moved(MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP, 30005, 19998, 0, 0));
+    // It is the same place told either way: pixel 1200 of the main screen, 3120 of both.
+    CHECK(moved(MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP, 53248, 24576, 0, 0));
+    CHECK(moved(MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP, 49152, 24576, -240, 0));
     // A report without motion, as of a button, forgets nothing. Another mouse's motion does.
-    CHECK(moved(MOUSE_MOVE_RELATIVE, 0, 0, 0, 0) && moved(MOUSE_MOVE_ABSOLUTE, 30000, 20000, -5, 2));
+    CHECK(moved(MOUSE_MOVE_RELATIVE, 0, 0, 0, 0) && moved(MOUSE_MOVE_ABSOLUTE, 32768, 32768, 0, 135));
     CHECK(moved(MOUSE_MOVE_RELATIVE, 7, 0, 7, 0) && moved(MOUSE_MOVE_ABSOLUTE, 100, 100, 0, 0));
     CHECK(planck_gui_pointer(9, 0, &dx, &dy) == 0 && planck_gui_pointer(9, 1, &dx, &dy) == 1);
-    CHECK(moved(MOUSE_MOVE_ABSOLUTE, 60000, 60000, 0, 0) && moved(MOUSE_MOVE_ABSOLUTE, 60001, 60000, 1, 0));
+    CHECK(moved(MOUSE_MOVE_ABSOLUTE, 60000, 60000, 0, 0));
+    // Slow movement comes in fractions of a pixel. Nothing of it is lost on the way.
+    double sum = 0;
+    for (int i = 1; i <= 512; i++) {
+        report.data.mouse.lLastX = 60000 + i;
+        pointer_proc(viewer, WM_INPUT, RIM_INPUT, 0, 1, 0);
+        CHECK(planck_gui_pointer(9, 1, &dx, &dy) == 1 && dx > 0 && dx < 0.03 && dy == 0);
+        sum += dx;
+    }
+    CHECK(sum > 14.999 && sum < 15.001);
     CHECK(planck_gui_pointer(9, 0, &dx, &dy) == 0 && subclasses == 0);
     mouse = (POINT){100, 50};
     CHECK(planck_gui_keys_enable(9, 1) == 1 && subclasses == 1);

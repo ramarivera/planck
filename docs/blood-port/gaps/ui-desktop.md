@@ -269,9 +269,9 @@ Run after `blood pkg lock && blood pkg fetch`.
 |---|---|---|
 | Linux: `blood check` and `blood lint` on `blood/pkg/ui_app/` and `blood/cmd/planck_gui/` | **PASS** | Run on every change |
 | Linux: `blood test --engine vm blood/pkg/ui_app/` | **Partly refused** (`host effects require native execution`) | Tests that draw a scene need native code. Use the script below |
-| Linux: `scripts/build-blood-gui-linux.sh --test` | **PASS** at c100e209, 695 of 695 | Session, GUI, UI and power tests with the locked toolkit. Another 385 tests of the other packages pass too |
+| Linux: `scripts/build-blood-gui-linux.sh --test` | **PASS** at e46e5171, 705 of 705 | Session, GUI, UI and power tests with the locked toolkit. Another 340 tests of other packages pass too |
 | macOS on Apple silicon: `blood test --release blood/pkg/ui_app/ blood/cmd/planck_gui/` | **PASS** at 37834cd3, 389 of 389 | A commit of #160, without a window. Nothing newer has run there |
-| Windows 11: the same tests with `blood.exe` | **PASS** at c100e209 | Without a window, within 793 of 793 across the packages tested there. All three programs build |
+| Windows 11: the same tests with `blood.exe` | **PASS** at e46e5171 | Without a window, within 758 of 758 across the packages tested there. All three programs build |
 
 ### Native Desktop Binary Isolation (`blood/cmd/planck_gui/`)
 

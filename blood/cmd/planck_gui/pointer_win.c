@@ -13,8 +13,8 @@ extern void *ui_win_hwnd_for_host(uint64_t host);
 static HWND owner;
 static double x, y;
 
-// Where a mouse that reports places was last, while the pointer is held.
-static LONG place_x, place_y;
+// Where a mouse that reports places was last, in the desktop's pixels, while the pointer is held.
+static double place_x, place_y;
 static int placed;
 
 // The window while the user is in it. The launcher or the stream's can have the keyboard.
@@ -181,16 +181,26 @@ static int clip_at(POINT at) {
     return ClipCursor(&one) != 0;
 }
 
-// A virtual machine, a remote desktop and some tablets report places. As in Go, what lies
-// between two of them is the motion, and the first one of a hold is none.
+// A place along one side of the screen in the desktop's pixels, with their fractions.
+static double pixel(LONG at, int origin, int size) { return origin + at / 65536.0 * size; }
+
+// A virtual machine, a remote desktop and some tablets report places. What lies between two of
+// them is the motion, and the first one of a hold is none. Windows counts 65536 along each side
+// of the main screen, or of the whole desktop. Go adds those up as they come, so there a camera
+// turns many times too far, and further up than across. Here they become pixels first.
 static void raw_move(const RAWMOUSE *m) {
     if (m->usFlags & MOUSE_MOVE_ABSOLUTE) {
+        int all = (m->usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+        double px = pixel(m->lLastX, all ? GetSystemMetrics(SM_XVIRTUALSCREEN) : 0,
+                          GetSystemMetrics(all ? SM_CXVIRTUALSCREEN : SM_CXSCREEN));
+        double py = pixel(m->lLastY, all ? GetSystemMetrics(SM_YVIRTUALSCREEN) : 0,
+                          GetSystemMetrics(all ? SM_CYVIRTUALSCREEN : SM_CYSCREEN));
         if (placed) {
-            x += (double)m->lLastX - place_x;
-            y += (double)m->lLastY - place_y;
+            x += px - place_x;
+            y += py - place_y;
         }
-        place_x = m->lLastX;
-        place_y = m->lLastY;
+        place_x = px;
+        place_y = py;
         placed = 1;
     } else if (m->lLastX || m->lLastY) {
         placed = 0;
