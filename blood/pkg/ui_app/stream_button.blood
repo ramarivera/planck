@@ -1,0 +1,454 @@
+// Copyright 2026 Planck Contributors. Licensed under Apache-2.0.
+// The stream button's life from internal/ui/stream_overlay.go: where it floats, how it is
+// dragged, thrown and docked, how it comes out of its dock and how it dims at rest.
+namespace planck.ui_app
+
+pub const BUTTON_SIZE: f32 = 44.0
+priv const BUTTON_DRAG_SIZE: f32 = 48.0
+/// Holds the floating button inside the view. A popped-out one sits `POP_GAP` off its edge.
+priv const BUTTON_INSET: f32 = 12.0
+priv const POP_GAP: f32 = 6.0
+/// How near the pointer keeps the button from dimming, and how dim it gets.
+priv const IDLE_REACH: f32 = 120.0
+priv const IDLE_DIM: f32 = 0.65
+priv const DRAG_SLOP: f32 = 3.0
+/// The fastest a throw goes, in points per second.
+priv const MAX_FLING: f32 = 8000.0
+
+priv const MS: u64 = 1_000_000u64
+priv const DWELL_NS: u64 = 80u64 * MS
+priv const POP_OUT_NS: u64 = 140u64 * MS
+priv const POP_BACK_NS: u64 = 110u64 * MS
+priv const MELT_NS: u64 = 160u64 * MS
+priv const LINGER_NS: u64 = 900u64 * MS
+priv const IDLE_NS: u64 = 6_000u64 * MS
+priv const DIM_NS: u64 = 160u64 * MS
+/// How long the first stream ever names the button, and how long the pointer waits for it later.
+priv const TIP_FIRST_NS: u64 = 4_000u64 * MS
+priv const TIP_DELAY_NS: u64 = 500u64 * MS
+/// The spring that carries a thrown button to rest: critically damped, half a second long.
+priv const GLIDE_RATE: f32 = 12.566371
+priv const GLIDE_NS: u64 = 1_000u64 * MS
+
+@derive(Copy, Eq, Show)
+struct DragSample {
+    at: u64 = 0u64
+    p: PointF = PointF {}
+}
+
+/// Everything but the kept layout (`ClientSettings.overlay`). Times are 0 until they start.
+@derive(Copy, Eq, Show)
+pub struct StreamButton {
+    begun: bool = false
+    now: u64 = 0u64
+    pointer: Option<PointF> = .None
+    pressing: bool = false
+    dragging: bool = false
+    /// A drag moved it, or the press caught it on its way to rest.
+    caught: bool = false
+    press_at: PointF = PointF {}
+    press_pos: PointF = PointF {}
+    /// Its corner while it is held or on its way to rest.
+    pos: PointF = PointF {}
+    glide_at: u64 = 0u64
+    glide_from: PointF = PointF {}
+    glide_speed: PointF = PointF {}
+    popped: bool = false
+    /// The edge a drag lights, where letting go docks it.
+    target: DockEdge = .None
+    morph_at: u64 = 0u64
+    morph_len: u64 = 0u64
+    morph_from: RectF = RectF {}
+    dwell_at: u64 = 0u64
+    left_at: u64 = 0u64
+    near_at: u64 = 0u64
+    hover_at: u64 = 0u64
+    tip_until: u64 = 0u64
+    trail: [DragSample; 8] = [DragSample {}; 8]
+    trail_len: u64 = 0u64
+    /// The menu's height with nothing scrolled away, once it was drawn.
+    menu_h: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum ButtonShape {
+    Hidden
+    /// The square button, floating or popped out of its dock.
+    Bubble
+    /// Melted into its edge.
+    Tab
+    /// On its way between the two.
+    Morph
+}
+
+/// What there is of the button to draw.
+@derive(Copy, Eq, Show)
+pub struct ButtonLook {
+    pub shape: ButtonShape = .Hidden
+    pub rect: RectF = RectF {}
+    pub opacity: f32 = 1.0
+    /// Under the pointer, open or popped out.
+    pub lit: bool = false
+    pub lifted: bool = false
+    pub tip: bool = false
+    /// The edge a popped-out button left a line on.
+    pub trace: bool = false
+    pub target: DockEdge = .None
+    /// Nothing but the button at rest, which a picture can carry itself.
+    pub rests: bool = false
+}
+
+/// What a step changed.
+@derive(Copy, Eq, Show)
+pub struct ButtonStep {
+    pub redraw: bool = false
+    pub save: bool = false
+}
+
+/// The middle of a button at `p`, as `frame` counts.
+priv fn center_in(p: PointF, frame: RectF) -> PointF {
+    point(p.x - frame.x + BUTTON_SIZE * 0.5, p.y - frame.y + BUTTON_SIZE * 0.5)
+}
+
+priv fn square_at(p: PointF) -> RectF { RectF { x: p.x, y: p.y, w: BUTTON_SIZE, h: BUTTON_SIZE } }
+
+/// The part of the view the button may use: the picture alone while the cursor can't leave it.
+priv fn AppState.button_frame(s: AppState, vp: ui.Size) -> RectF {
+    let r = stream_overlay_bounds(s, vp)
+    RectF { x: r.x, y: r.y, w: r.w, h: r.h }
+}
+
+priv fn hold(p: PointF, frame: RectF, inset: f32) -> PointF {
+    let q = clamp_point(p.x - frame.x, p.y - frame.y, BUTTON_SIZE, BUTTON_SIZE, frame.w, frame.h, inset)
+    PointF { x: q.x + frame.x, y: q.y + frame.y }
+}
+
+/// Where the button floats at rest.
+priv fn AppState.button_float(s: AppState, vp: ui.Size) -> PointF {
+    let p = s.client_settings.overlay.button.resolve(vp.w - BUTTON_SIZE, vp.h - BUTTON_SIZE)
+    hold(p, s.button_frame(vp), BUTTON_INSET)
+}
+
+/// Where its dock is in the view.
+pub fn AppState.button_dock(s: AppState, vp: ui.Size) -> DockGeom {
+    let o = s.client_settings.overlay
+    s.dock_at(o.dock_edge, o.dock_frac, vp)
+}
+
+priv fn AppState.dock_at(s: AppState, edge: DockEdge, frac: f32, vp: ui.Size) -> DockGeom {
+    let f = s.button_frame(vp)
+    let g = dock_rects(edge, frac, BUTTON_SIZE, POP_GAP, f.w, f.h)
+    let by = point(f.x, f.y)
+    DockGeom { tab: g.tab.moved(by), hit: g.hit.moved(by), out: g.out.moved(by) }
+}
+
+/// The tab the dragged button would melt into.
+pub fn AppState.button_target(s: AppState, vp: ui.Size) -> RectF {
+    let f = s.button_frame(vp)
+    let c = center_in(s.stream_button.pos, f)
+    s.dock_at(s.stream_button.target, dock_frac(s.stream_button.target, c, f.w, f.h), vp).tab
+}
+
+priv fn bezier(t: f32, a: f32, b: f32) -> f32 {
+    ((1.0 + 3.0 * a - 3.0 * b) * t + 3.0 * b - 6.0 * a) * t * t + 3.0 * a * t
+}
+
+/// Go's overlay curve, cubic-bezier(0.16, 1, 0.3, 1).
+priv fn ease_overlay(x: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let (lo, hi) = (0.0f32, 1.0f32)
+    for _ in 0..20 {
+        let mid = (lo + hi) * 0.5
+        if bezier(mid, 0.16, 0.3) < x { lo = mid } else { hi = mid }
+    }
+    bezier((lo + hi) * 0.5, 1.0, 1.0)
+}
+
+priv fn StreamButton.morphing(b: StreamButton) -> bool { b.morph_at != 0u64 && b.now - b.morph_at < b.morph_len }
+
+priv fn mix(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+
+/// Whether it is where a hand or a throw has it, not at rest.
+priv fn StreamButton.held(b: StreamButton) -> bool { b.pressing || b.dragging || b.glide_at != 0u64 }
+
+/// The view the stream was last laid out in.
+pub fn AppState.stream_view(s: AppState) -> ui.Size { ui.Size { w: s.viewport_w, h: s.viewport_h } }
+
+/// The button as it stands now in a view of `vp`. The window, the picture that carries it on a
+/// direct display and the pointer all go by this.
+pub fn stream_button_look(s: AppState, vp: ui.Size) -> ButtonLook {
+    if !s.shows_stream() || !s.telemetry.connected || s.telemetry.reconnecting || s.overlay_hidden { return ButtonLook {} }
+    let b = s.stream_button
+    let docked = !(s.client_settings.overlay.dock_edge is .None)
+    let menu = s.stream_menu_open
+    let dock = s.button_dock(vp)
+    // A menu a hotkey opened pops the button out before the next step says so.
+    let popped = b.popped || menu
+    if b.morphing() {
+        let k = ease_overlay((b.now - b.morph_at).to_f32() / b.morph_len.to_f32())
+        let to = if popped { dock.out } else { dock.tab }
+        let a = b.morph_from
+        return ButtonLook {
+            shape: .Morph
+            rect: RectF { x: mix(a.x, to.x, k), y: mix(a.y, to.y, k), w: mix(a.w, to.w, k), h: mix(a.h, to.h, k) }
+        }
+    }
+    if docked && !popped { return ButtonLook { shape: .Tab, rect: dock.tab, rests: b.dwell_at == 0u64 } }
+    let rect = if b.held() { square_at(b.pos) } else if docked { dock.out } else { square_at(s.button_float(vp)) }
+    if b.dragging {
+        let grow = (BUTTON_DRAG_SIZE - BUTTON_SIZE) * 0.5
+        return ButtonLook { shape: .Bubble, rect: rect.grown(grow), lifted: true, lit: true, target: b.target, trace: docked }
+    }
+    let hover = b.pointer is .Some(p) && rect.contains(p)
+    let lit = hover || menu || popped
+    let idle = b.now - std.num.min(b.now, b.near_at)
+    let opacity: f32 = if lit || docked || idle <= IDLE_NS { 1.0 } else {
+        1.0 - IDLE_DIM * std.num.min((idle - IDLE_NS).to_f32() / DIM_NS.to_f32(), 1.0)
+    }
+    let tip = !menu && !b.held() && (b.now < b.tip_until || (hover && b.hover_at != 0u64 && b.now - b.hover_at >= TIP_DELAY_NS))
+    ButtonLook {
+        shape: .Bubble, rect, opacity, lit, tip
+        trace: docked
+        rests: !docked && !lit && !tip && !b.held()
+    }
+}
+
+/// Whether the menu and the tip open towards the left.
+pub fn AppState.button_opens_left(s: AppState, rect: RectF, vp: ui.Size) -> bool {
+    match s.client_settings.overlay.dock_edge {
+        .Right => true
+        .None => rect.x + rect.w * 0.5 > vp.w * 0.5
+        _ => false
+    }
+}
+
+priv fn StreamButton.pop_out(mut b: StreamButton, tab: RectF) {
+    if b.popped { return }
+    b.popped = true
+    b.left_at = 0u64
+    b.morph_from = tab
+    b.morph_at = b.now
+    b.morph_len = POP_OUT_NS
+}
+
+/// How far the spring still has to go on one axis, `t` seconds after it started `d` away at `speed`.
+priv fn glide(d: f32, speed: f32, t: f32) -> f32 {
+    (d + (speed + GLIDE_RATE * d) * t) * std.f32.exp(-GLIDE_RATE * t)
+}
+
+/// Moves the button on to `now`: the dock's dwell and linger, where a throw carries it and
+/// how dim it is. `pointer` is where the mouse is in the view, unless it is elsewhere or
+/// locked to the stream. The loop calls it every turn.
+@budget(max_heap_allocs: 0)
+pub fn stream_button_step(mut s: AppState, pointer: Option<PointF>, now: u64) -> ButtonStep {
+    if !s.shows_stream() || !s.telemetry.connected {
+        if s.stream_button.begun { s.stream_button = StreamButton {} }
+        return ButtonStep {}
+    }
+    if s.telemetry.reconnecting { return ButtonStep {} }
+    let vp = s.stream_view()
+    let before = stream_button_look(s, vp)
+    let step = ButtonStep {}
+    let b = s.stream_button
+    if !b.begun {
+        b.begun = true
+        b.near_at = now
+        if !s.client_settings.overlay.placed {
+            b.tip_until = now + TIP_FIRST_NS
+            s.client_settings.overlay.placed = true
+            step.save = true
+        }
+    }
+    b.now = now
+    let moved = b.pointer != pointer
+    b.pointer = pointer
+    let docked = !(s.client_settings.overlay.dock_edge is .None)
+    let dock = s.button_dock(vp)
+    if b.glide_at != 0u64 {
+        let to = s.button_float(vp)
+        let t = (now - b.glide_at).to_f32() / 1_000_000_000.0
+        let dx = glide(b.glide_from.x - to.x, b.glide_speed.x, t)
+        let dy = glide(b.glide_from.y - to.y, b.glide_speed.y, t)
+        b.pos = PointF { x: to.x + dx, y: to.y + dy }
+        if now - b.glide_at >= GLIDE_NS || (dx * dx + dy * dy < 0.01 && now - b.glide_at > DIM_NS) { b.glide_at = 0u64 }
+    }
+    if !s.overlay_hidden && docked {
+        let on_hit = pointer is .Some(p) && dock.hit.contains(p)
+        let on_out = b.popped && pointer is .Some(q) && dock.out.contains(q)
+        if !on_hit { b.dwell_at = 0u64 } else if b.dwell_at == 0u64 { b.dwell_at = now }
+        if s.stream_menu_open || (b.dwell_at != 0u64 && now - b.dwell_at >= DWELL_NS) { b.pop_out(dock.tab) }
+        if b.popped {
+            if on_hit || on_out || s.stream_menu_open || b.pressing || b.dragging {
+                b.left_at = 0u64
+            } else if b.left_at == 0u64 {
+                b.left_at = now
+            } else if now - b.left_at >= LINGER_NS {
+                b.popped = false
+                b.left_at = 0u64
+                b.morph_from = dock.out
+                b.morph_at = now
+                b.morph_len = POP_BACK_NS
+            }
+        }
+    }
+    s.stream_button = b
+    let rect = if docked { dock.out } else { stream_button_look(s, vp).rect }
+    if pointer is .Some(p) {
+        if moved && rect.grown(IDLE_REACH).contains(p) { s.stream_button.near_at = now }
+        if !rect.contains(p) { s.stream_button.hover_at = 0u64 } else if b.hover_at == 0u64 { s.stream_button.hover_at = now }
+    } else {
+        s.stream_button.hover_at = 0u64
+    }
+    // The hand on it, or its menu, counts as the pointer being near.
+    if s.stream_menu_open || s.stream_button.held() { s.stream_button.near_at = now }
+    step.redraw = stream_button_look(s, vp) != before
+    if step.redraw { s.bridge.overlay_rest = s.compute_overlay_rest() }
+    step
+}
+
+priv fn StreamButton.sample(mut b: StreamButton, p: PointF) {
+    let n = b.trail_len
+    if n > 0u64 && b.trail[n - 1u64].p == p { return }
+    if n == 8u64 {
+        for i in 1u64..8u64 { b.trail[i - 1u64] = b.trail[i] }
+        n = 7u64
+    }
+    b.trail[n] = DragSample { at: b.now, p }
+    b.trail_len = n + 1u64
+}
+
+/// How fast the pointer went over the last 100 ms, none if it rested before it let go.
+priv fn StreamButton.speed(b: StreamButton) -> PointF {
+    if b.trail_len < 2u64 { return PointF {} }
+    let last = b.trail[b.trail_len - 1u64]
+    if b.now - last.at > 50u64 * MS { return PointF {} }
+    let first = last
+    let i = b.trail_len - 1u64
+    while i > 0u64 && last.at - b.trail[i - 1u64].at <= 100u64 * MS {
+        i -= 1u64
+        first = b.trail[i]
+    }
+    if last.at == first.at { return PointF {} }
+    let dt = (last.at - first.at).to_f32() / 1_000_000_000.0
+    let v = PointF { x: (last.p.x - first.p.x) / dt, y: (last.p.y - first.p.y) / dt }
+    let along = std.f32.sqrt(v.x * v.x + v.y * v.y)
+    let k: f32 = if along > MAX_FLING { MAX_FLING / along } else { 1.0 }
+    PointF { x: v.x * k, y: v.y * k }
+}
+
+/// Where a throw at `v` would come to rest, as a scroll view slows down.
+priv fn thrown(p: PointF, v: PointF) -> PointF {
+    PointF { x: p.x + v.x * 0.499, y: p.y + v.y * 0.499 }
+}
+
+priv fn StreamButton.let_go(mut b: StreamButton) {
+    b.pressing = false
+    b.dragging = false
+    b.caught = false
+    b.target = .None
+    b.trail_len = 0u64
+}
+
+/// Follows a press on the button. A click stays with the scene, whose button hears the
+/// release. Only letting go of a drag moves the kept layout.
+pub fn stream_button_pointer(mut s: AppState, kind: DragPointer, p: PointF, now: u64) -> DragResult {
+    let b = s.stream_button
+    let vp = s.stream_view()
+    if kind == .Press {
+        let look = stream_button_look(s, vp)
+        if b.pressing || look.shape != .Bubble || !look.rect.contains(p) { return .Ignore }
+        b.now = now
+        b.pressing = true
+        b.caught = b.glide_at != 0u64
+        b.glide_at = 0u64
+        b.press_at = p
+        b.pos = PointF { x: look.rect.x, y: look.rect.y }
+        b.press_pos = b.pos
+        b.trail_len = 0u64
+        b.sample(p)
+        s.stream_button = b
+        s.bridge.overlay_rest = s.compute_overlay_rest()
+        return .Pending
+    }
+    if !b.pressing { return .Ignore }
+    if kind == .Cancel || !s.shows_stream() || s.overlay_hidden {
+        s.stream_button.let_go()
+        s.bridge.overlay_rest = s.compute_overlay_rest()
+        return .Cancelled
+    }
+    b.now = now
+    let dx = p.x - b.press_at.x
+    let dy = p.y - b.press_at.y
+    let docked = !(s.client_settings.overlay.dock_edge is .None)
+    let frame = s.button_frame(vp)
+    if !b.dragging && dx * dx + dy * dy < DRAG_SLOP * DRAG_SLOP {
+        if kind == .Move { return .Pending }
+        if b.caught { b.glide_at = now; b.glide_from = b.pos; b.glide_speed = PointF {} }
+        b.let_go()
+        s.stream_button = b
+        s.bridge.overlay_rest = s.compute_overlay_rest()
+        return .Click
+    }
+    b.dragging = true
+    b.sample(p)
+    b.pos = hold(PointF { x: b.press_pos.x + dx, y: b.press_pos.y + dy }, frame, if docked { POP_GAP } else { BUTTON_INSET })
+    b.target = dock_candidate(center_in(b.pos, frame), frame.w, frame.h, b.target)
+    if kind == .Release {
+        let v = b.speed()
+        let rest = hold(thrown(b.pos, v), frame, if docked { POP_GAP } else { BUTTON_INSET })
+        // The lit edge has it, or, with none lit, the one the throw reaches.
+        let lit = !(b.target is .None)
+        let edge = if lit { b.target } else { dock_for(center_in(rest, frame), frame.w, frame.h) }
+        s.client_settings.overlay.dock_edge = edge
+        b.popped = false
+        b.near_at = now
+        if edge is .None {
+            let limit = BUTTON_INSET
+            let span_x = vp.w - BUTTON_SIZE
+            let span_y = vp.h - BUTTON_SIZE
+            let (x, ox) = anchor_at(rest.x, span_x, limit, span_x - limit, limit)
+            let (y, oy) = anchor_at(rest.y, span_y, limit, span_y - limit, limit)
+            s.client_settings.overlay.button = Placement { x, y, dx: ox, dy: oy }
+            b.glide_at = now
+            b.glide_from = b.pos
+            b.glide_speed = v
+        } else {
+            s.client_settings.overlay.dock_frac = dock_frac(edge, center_in(if lit { b.pos } else { rest }, frame), frame.w, frame.h)
+            b.morph_from = square_at(b.pos)
+            b.morph_at = now
+            b.morph_len = MELT_NS
+            s.stream_menu_open = false
+            s.stream_menu_sub = .Main
+        }
+        b.let_go()
+    }
+    s.stream_button = b
+    s.bridge.overlay_rest = s.compute_overlay_rest()
+    .Drag
+}
+
+pub const STREAM_MENU_W: f32 = 300.0
+priv const MENU_GAP: f32 = 6.0
+/// The menu keeps this far from the view's edges.
+priv const MENU_MARGIN: f32 = 8.0
+
+/// Where the menu goes: away from the edge the button sits on, so that the button never comes
+/// between the pointer and the menu, and as high as what is in it, if the view has the room.
+pub fn stream_menu_rect(s: AppState, vp: ui.Size) -> RectF {
+    let f = s.button_frame(vp)
+    let look = stream_button_look(s, vp)
+    let r = if look.shape is .Morph { s.button_dock(vp).out } else { look.rect }
+    let w = STREAM_MENU_W
+    let h = std.num.min(if s.stream_button.menu_h > 0.0 { s.stream_button.menu_h } else { 640.0 }, f.h - 2.0 * MENU_MARGIN)
+    let (x, y) = match s.client_settings.overlay.dock_edge {
+        .Top => (r.x, r.y + r.h + MENU_GAP)
+        .Bottom => (r.x, r.y - MENU_GAP - h)
+        _ => (if s.button_opens_left(r, vp) { r.x - MENU_GAP - w } else { r.x + r.w + MENU_GAP }, r.y)
+    }
+    RectF {
+        x: clamp_f32(x, f.x + MENU_MARGIN, f.x + f.w - w - MENU_MARGIN)
+        y: clamp_f32(y, f.y + MENU_MARGIN, f.y + f.h - h - MENU_MARGIN)
+        w, h
+    }
+}
