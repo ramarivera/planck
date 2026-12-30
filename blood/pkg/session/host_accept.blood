@@ -56,8 +56,39 @@ priv fn Host.accept_idle(
     }
     match move accepted {
         .Ok(sess) => HostArrival { sess: move sess, hooks: move hooks }
-        .Err(e) => fail err_from_transport(e)
+        .Err(e) => {
+            if e is .Quic(.IoError { .. }) { h.relisten(err_from_transport(e).detail)? }
+            fail err_from_transport(e)
+        }
     }
+}
+
+/// How often a host opens its control port again after the listener died, before it
+/// gives up. The waits double from the first one.
+priv const RELISTEN_TRIES: u64 = 5u64
+priv const RELISTEN_WAIT_MS: i64 = 100i64
+
+/// Opens the control port again. It stays the same, as discovery advertises it. The caller
+/// waits for a client again after a `Timeout`.
+priv fn Host.relisten(h: Host, cause: str) needs {
+    planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, SessionObserver,
+} fails { SessionError } {
+    SessionObserver.on_problem("control listener on ${h.addr} stopped: $cause; listening again")
+    let wait = RELISTEN_WAIT_MS
+    let last = cause.clone()
+    for _ in 0u64..RELISTEN_TRIES {
+        std.sys.Clock.sleep(std.time.millis(wait))
+        let opened = std.sync.Shared.with_mutex(h.server) { mut s => try s.reopen() }
+        match move opened {
+            .Ok(()) => {
+                SessionObserver.on_note("listening again on ${h.addr}")
+                fail err(.Timeout, "session: listening again")
+            }
+            .Err(e) => last = err_from_transport(e).detail
+        }
+        wait *= 2i64
+    }
+    fail err(.ListenerLost, "control listener on ${h.addr}: $last; stopping the host")
 }
 
 /// Runs beside a stream until that stream ends or gives way to a new client.
@@ -170,6 +201,12 @@ fn Host.serve_next(
     }
 }
 
+/// Who left and why, for the log.
+fn left_note(client: str, res: Result<HostStats, SessionError>) -> str {
+    let why = match res { .Ok(st) => st.last_error.clone(), .Err(e) => e.detail.clone() }
+    if why.is_empty() { "$client left" } else { "$client left: $why" }
+}
+
 priv fn Host.serve_arrival(
     mut h: Host, move arrival: HostArrival, synth: bool,
 ) -> HostStats needs {
@@ -205,9 +242,11 @@ priv fn Host.serve_arrival(
     let client_name = if sess.peer_name.is_empty() { client_fp.clone() } else { sess.peer_name.clone() }
     let client_addr = "${sess.remote_control_addr}"
     SessionObserver.on_session_start(client_name, client_fp, client_addr, sess.local_media_addr().port())
+    SessionObserver.on_note("$client_name connected from $client_addr (${route_name(discovery_path_str(sess.path))})")
 
     if hooks.calibrate_mode is .Network {
         let res = try h.run_network_calibration_session(move sess, hooks.resolved_profile)
+        SessionObserver.on_note(left_note(client_name, res))
         SessionObserver.on_session_end(client_name, client_fp, StopFlag.is_stopped() || KickFlag.is_kicked())
         return match move res {
             .Ok(st) => st
@@ -234,6 +273,7 @@ priv fn Host.serve_arrival(
             sess.close(.ProtocolError, e.detail)
             h.clipboard.disconnected()
             SessionObserver.on_session_end(client_name, client_fp, true)
+            SessionObserver.on_note("$client_name left: ${e.detail}")
             if removed is .Err(cleanup) { fail cleanup.clone() }
             fail move e
         }
@@ -241,10 +281,14 @@ priv fn Host.serve_arrival(
     let counted = hooks.calibrate_mode is .None
     let codec = vparams.codec.label()
     let path = discovery_path_str(sess.path)
+    // A host started for tests never touches this computer's clocks.
+    let clocks = if synth { planck.gpu.ClockGuard.none() } else { video.raise_clocks() }
     if counted { SessionObserver.on_stream(true, codec, path) }
     let res = try h.run_accepted_session(move sess, move video, hooks.calibrate_mode, active, mut display)
+    clocks.restore()
     if counted { SessionObserver.on_stream(false, codec, path) }
     let removed = try display.close()
+    SessionObserver.on_note(left_note(client_name, res))
     SessionObserver.on_session_end(client_name, client_fp, StopFlag.is_stopped() || KickFlag.is_kicked())
     if removed is .Err(e) { fail e.clone() }
     match move res {

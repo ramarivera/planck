@@ -62,23 +62,48 @@ pub linear struct Server {
     priv poll_events: Vec<std.sys.PollEvent>,
 }
 
+linear struct ServerSocket {
+    sock: std.os.Fd,
+    poller: std.sys.Poller,
+    port: u16,
+}
+
+fn ServerSocket.bind(local: std.sys.SocketAddr) -> ServerSocket needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    let sock = std.sys.bind_udp(local) catch { e => fail bind_err(e, local.port()) }
+    errdefer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true) catch { e => fail io_err(e) }
+    tune_udp_socket(sock)
+    let port = std.sys.Net.local_port(sock) catch { e => fail io_err(e) }
+    let poller = std.sys.Poll.open() catch { e => fail io_err(e) }
+    errdefer close_poller_quiet(mut poller)
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { e => fail io_err(e) }
+    ServerSocket { sock: move sock, poller: move poller, port }
+}
+
+/// Opens the server's address again on a new socket, after the old one stopped working.
+/// Its keys and connections stay. It may be tried again when it fails.
+pub fn Server.reopen(mut s: Server) needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    // The old socket must be gone before its port can be had again, and `s` always has one.
+    s.swap_socket(ServerSocket.bind(std.sys.SocketAddr.localhost(0u16))?)
+    s.swap_socket(ServerSocket.bind(s.local)?)
+}
+
+fn Server.swap_socket(mut s: Server, move next: ServerSocket) needs { std.sys.Net, std.sys.Poll } {
+    let ServerSocket { sock, poller, port: _ } = move next
+    let old_poller = std.mem.replace(mut s.poller, move poller)
+    close_poller_quiet(mut old_poller)
+    std.sys.Net.close_quiet(std.mem.replace(mut s.sock, move sock))
+}
+
 /// Binds an mTLS QUIC v1 server on `local` (pass port `0` for an ephemeral port).
 pub fn Server.bind(
     local: std.sys.SocketAddr,
     config: ServerConfig,
 ) -> Server needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
     validate_server_config(config)?
-    let sock = std.sys.bind_udp(local) catch { e => fail io_err(e) }
-    errdefer std.sys.Net.close_quiet(move sock)
-
-    std.sys.Net.set_nonblocking(sock, true) catch { e => fail io_err(e) }
-    tune_udp_socket(sock)
-    let bound_port = std.sys.Net.local_port(sock) catch { e => fail io_err(e) }
-    let bound_addr = local.with_port(bound_port)
-
-    let poller = std.sys.Poll.open() catch { e => fail io_err(e) }
-    errdefer close_poller_quiet(mut poller)
-    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { e => fail io_err(e) }
+    let ServerSocket { sock, poller, port } = ServerSocket.bind(local)?
+    errdefer { std.sys.Net.close_quiet(move sock); close_poller_quiet(mut poller) }
+    let bound_addr = local.with_port(port)
 
     let is_native = std.sys.Net.native_fd(sock) is .Some(_)
     let fast_rx = is_native && config.transport.max_udp_payload_size <= RX_BATCH_STRIDE
