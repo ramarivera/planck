@@ -109,6 +109,21 @@ fn open_cuda_encoder(
     }
 }
 
+/// Opens the encoder for `p`: NVENC on `cuda`, or else VA-API.
+fn open_linux_encoder(
+    cuda: Option<planck.gpu.Adapter>, p: HostVideoParams, source: planck.capture.Format,
+) -> HostVideoEncoder needs {
+    std.sys.Fs, planck.gpu.Native, planck.encode_nvenc.Native, planck.encode_vaapi.Native,
+} fails { SessionError } {
+    if cuda is .Some(a) {
+        return open_cuda_encoder(a, HostEncoderConfig.new(p, .Bgra8, p.width, p.height, p.bitrate_kbps, false))?
+    }
+    open_vaapi_encoder(
+        p.codec, p.chroma.is_ten_bit(), source, p.width, p.height, p.fps, p.bitrate_kbps, p.slices,
+        p.adapter_match, p.encoder_luid,
+    )?
+}
+
 fn nvenc_meta(nv: planck.encode_nvenc.Encoder, bytes_written: u64) -> HostEncodedMeta {
     HostEncodedMeta {
         bytes_written, keyframe: nv.keyframe(), pts: nv.pts(),
@@ -175,14 +190,39 @@ fn HostVideoPipeline.encode_cuda(
     }
 }
 
+/// A shared screen can change size without its stream ending. The encoder opens
+/// again for the size that comes, with a keyframe, as Go's `sourcePipe` does.
+priv fn HostVideoPipeline.fit_linux_encoder(
+    mut p: HostVideoPipeline, width: u32, height: u32,
+) needs {
+    std.sys.Fs, planck.gpu.Native, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native,
+    planck.encode_amf.Native, planck.win.Native,
+} fails { SessionError } {
+    let w = even_dim(width, p.params.width)
+    let h = even_dim(height, p.params.height)
+    if w == p.params.width && h == p.params.height { return }
+    close_host_encoder(std.mem.replace(mut p.encoder, .Closed))
+    p.pictures.clear()
+    p.params.width = w
+    p.params.height = h
+    let want = HostVideoParams { bitrate_kbps: p.last_bitrate_kbps, ..p.params.clone() }
+    let next = open_linux_encoder(cuda_adapter(want), want, .Bgra8)?
+    put_back_host_encoder(mut p.encoder, move next)
+    p.force_idr = true
+    p.loss.moved = true
+}
+
 /// Encodes one captured Linux picture on whichever encoder the session has.
 fn HostVideoPipeline.encode_linux(
     mut p: HostVideoPipeline, mut display: planck.capture_linux.DisplaySource, mut sess: planck.transport.Session,
-    dmabuf: planck.capture.DmaBuf, force_key: bool, present: i64, mut enc_end: i64,
+    captured: planck.capture_linux.CapturedFrame, forced: bool, present: i64, mut enc_end: i64,
 ) -> HostEncodedMeta needs {
-    planck.capture_linux.Native, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native,
+    std.sys.Fs, planck.gpu.Native, planck.capture_linux.Native, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native,
     planck.encode_amf.Native, planck.win.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock,
 } fails { SessionError } {
+    p.fit_linux_encoder(captured.frame.width, captured.frame.height)?
+    let force_key = forced || p.force_idr
+    let dmabuf = captured.dmabuf
     if !(p.encoder is .Nvenc(_)) {
         return host_encoder_encode_linux(mut p.encoder, mut display, dmabuf, force_key, mut p.enc_buf)?
     }

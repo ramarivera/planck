@@ -1,0 +1,125 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Keeps a client through a capture or encoder that stopped: a mode change, a
+/// display that sleeps or goes away, a driver reset. The session stays up without
+/// pictures and the pipeline opens again until it can.
+/// Port of Go `internal/session/stream.go` (`videoLoop`) and `media.go:recover`.
+namespace planck.session
+
+/// Between two attempts to open the pipeline again.
+priv const REOPEN_DELAY_NS: u64 = 500_000_000u64
+/// How long a lost duplication is taken back on its own device, as a full-screen
+/// game's mode switch needs, before the whole pipeline opens again.
+priv const RECOVER_FOR_NS: u64 = 2_000_000_000u64
+priv const RECOVER_EVERY_NS: u64 = 20_000_000u64
+
+/// What stopped, and when to try again.
+struct CaptureLoss {
+    why: str = "",
+    lost: bool = false,
+    retry_ns: u64 = 0u64,
+    /// When the duplication went that is being taken back in place, 0 for none.
+    since_ns: u64 = 0u64,
+    /// The display may sit elsewhere now, so input and cursor must look again.
+    moved: bool = false,
+}
+
+/// A loss of access is tried again at once, as a mode switch is over soon. Any
+/// other error, and every failed attempt, waits.
+fn CaptureLoss.lose(mut l: CaptureLoss, e: SessionError, now_ns: u64) {
+    let again = l.lost
+    l.why = e.detail.clone()
+    l.lost = true
+    l.since_ns = 0u64
+    l.retry_ns = if e.kind is .Capture && !again { now_ns } else { now_ns + REOPEN_DELAY_NS }
+}
+
+fn CaptureLoss.due(l: CaptureLoss, now_ns: u64) -> bool { l.lost && now_ns >= l.retry_ns }
+
+/// Whether the session outlives `e`. A broken connection ends it.
+fn survives(e: SessionError) -> bool {
+    e.kind is .Capture | .Encode | .Unsupported | .InvalidArgument | .Io
+}
+
+/// Closes what is left of the pipeline and keeps its place in the stream: frame
+/// IDs, epoch, bitrate and statistics.
+fn HostVideoPipeline.lose_capture(mut p: HostVideoPipeline, e: SessionError, now_ns: u64) needs {
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} {
+    close_host_encoder(std.mem.replace(mut p.encoder, .Closed))
+    if move (std.mem.replace(mut p.live_source, .None)) is .Some(src) { close_host_live_source(move src) }
+    p.loss.lose(e, now_ns)
+    p.next_frame_ns = p.loss.retry_ns
+}
+
+/// Opens the pipeline again where it stopped. The display may have another size
+/// or place by now. `false` while it still cannot.
+fn SessionDisplay.reopen_video(
+    mut display: SessionDisplay, mut video: HostVideoPipeline, now_ns: u64,
+) -> bool needs {
+    std.sys.Env, std.sys.Fs, planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} {
+    let want = HostVideoParams { bitrate_kbps: video.last_bitrate_kbps, ..video.params.clone() }
+    let opened = match display.output {
+        // Only the display made for this client, still laid out as it must be.
+        .Some(output) => try open_virtual_video(output, want, "", display.isolation.is_some())
+        .None => try HostVideoPipeline.open(want, "")
+    }
+    match move opened {
+        .Ok(next) => {
+            replace_video(mut video, move next)
+            video.loss.moved = true
+            true
+        }
+        .Err(e) => {
+            video.loss.lose(e, now_ns)
+            video.next_frame_ns = video.loss.retry_ns
+            false
+        }
+    }
+}
+
+/// One attempt to take a lost duplication back on the same device and display.
+/// It fails once `RECOVER_FOR_NS` is over: the pipeline must open again.
+fn HostVideoPipeline.recover_duplication(
+    mut p: HostVideoPipeline, mut source: planck.capture_win.Source, now_ns: u64,
+) needs {
+    std.sys.Clock, planck.capture_win.Native, planck.win.Native, planck.encode_nvenc.Native,
+    planck.encode_amf.Native, planck.encode_vaapi.Native, planck.encode_vt.Native,
+} fails { SessionError } {
+    if p.loss.since_ns == 0u64 {
+        p.loss.since_ns = now_ns
+        // The encoder may still hold the old desktop images. It opens again,
+        // with a keyframe, on the next picture.
+        close_host_encoder(std.mem.replace(mut p.encoder, .Closed))
+        p.pictures.clear()
+    }
+    match try source.recover(0u64, 1u64) {
+        .Ok(()) => {
+            p.loss.since_ns = 0u64
+            // Recheck the virtual target before accepting any frames from
+            // the new duplication. A GDI name can be reassigned.
+            p.win_reopened = true
+            p.force_idr = true
+            p.cursor_area = win_cursor_area(source)
+            p.loss.moved = true
+        }
+        .Err(e) => {
+            if now_ns - p.loss.since_ns >= RECOVER_FOR_NS {
+                fail err(.Capture, "session: DXGI recover: ${e.detail}")
+            }
+            p.next_frame_ns = now_ns + RECOVER_EVERY_NS
+        }
+    }
+}
+
+/// Where the duplicated display is on the desktop now.
+fn win_cursor_area(
+    source: planck.capture_win.Source,
+) -> Option<planck.capture_linux.CursorRect> needs { planck.capture_win.Native, planck.win.Native } {
+    let .Some(d) = source.display() else { return .None }
+    .Some(planck.capture_linux.CursorRect { x: d.x, y: d.y, w: d.width.to_i32(), h: d.height.to_i32() })
+}

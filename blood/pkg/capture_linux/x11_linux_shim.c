@@ -527,6 +527,8 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     uint32_t pitch;
+    uint32_t root_width;
+    uint32_t root_height;
 } planck_x11_source;
 
 static int verify_bgrx_root(xcb_connection_t *c, xcb_screen_t *scr, uint8_t *err, size_t err_cap) {
@@ -657,6 +659,12 @@ uint8_t *planck_x11_source_open(
     s->width = width;
     s->height = height;
     s->pitch = (uint32_t)pitch64;
+    s->root_width = scr->width_in_pixels;
+    s->root_height = scr->height_in_pixels;
+    /* A screen that grows leaves every later grab valid, but of a part of it.
+     * Hear of the change, so that the capture opens again on the whole. */
+    uint32_t events = XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+    xcb_change_window_attributes(c, scr->root, XCB_CW_EVENT_MASK, &events);
 
     *pitch_out = s->pitch;
     *cpu_addr_out = (uint64_t)(uintptr_t)addr;
@@ -700,6 +708,18 @@ int32_t planck_x11_source_grab(
         return PLANCK_SHIM_ERR_LOST;
     }
     free(rep);
+    int resized = 0;
+    xcb_generic_event_t *ev;
+    while ((ev = xcb_poll_for_queued_event(s->conn)) != NULL) {
+        if ((ev->response_type & 0x7fu) == XCB_CONFIGURE_NOTIFY) {
+            const xcb_configure_notify_event_t *cn = (const xcb_configure_notify_event_t *)ev;
+            resized |= cn->window == s->root && (cn->width != s->root_width || cn->height != s->root_height);
+        }
+        free(ev);
+    }
+    if (resized) {
+        return PLANCK_SHIM_ERR_LOST;
+    }
     *presented_ns_out = at;
     *acquired_ns_out = acq;
     return PLANCK_SHIM_OK;

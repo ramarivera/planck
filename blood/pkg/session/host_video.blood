@@ -152,6 +152,7 @@ pub linear struct HostVideoPipeline {
     priv ten_bit: bool,
     priv win_pq: bool,
     win_reopened: bool = false,
+    loss: CaptureLoss = CaptureLoss {},
     priv win_format: planck.capture.Format = .Bgra8,
     priv synth_ring: Vec<std.bytes.Bytes>,
     cursor_area: Option<planck.capture_linux.CursorRect> = .None,
@@ -223,21 +224,8 @@ pub fn HostVideoPipeline.open_synth(
         open_vt_encoder(params.codec, ten_bit, src_fmt, eff_w, eff_h, eff_fps, eff_kbps, true, false)?
     } else if is_windows {
         .Windows(open_win_synth_encoder(win_adapter, eff_params)?)
-    } else if cuda is .Some(a) {
-        open_cuda_encoder(a, HostEncoderConfig.new(eff_params, .Bgra8, eff_w, eff_h, eff_kbps, false))?
     } else {
-        open_vaapi_encoder(
-            params.codec,
-            ten_bit,
-            src_fmt,
-            eff_w,
-            eff_h,
-            eff_fps,
-            eff_kbps,
-            eff_slices,
-            params.adapter_match,
-            params.encoder_luid,
-        )?
+        open_linux_encoder(cuda, eff_params, src_fmt)?
     }
 
     let period_ns = 1_000_000_000u64 / eff_fps.to_u64()
@@ -342,10 +330,8 @@ pub fn HostVideoPipeline.open(
         // display bounds can differ from both DPI-scaled and encoded sizes.
         if dxgi.display() is .Some(d) {
             display_id = d.id.clone()
-            cursor_area = .Some(planck.capture_linux.CursorRect {
-                x: d.x, y: d.y, w: d.width.to_i32(), h: d.height.to_i32(),
-            })
         }
+        cursor_area = win_cursor_area(dxgi)
         let (dw, dh) = dxgi.size()
         if dw >= 2u32 && dh >= 2u32 {
             eff_w = even_dim(dw, eff_w)
@@ -411,21 +397,8 @@ pub fn HostVideoPipeline.open(
             .Ok(w) => .Ok(.Windows(move w))
             .Err(e) => .Err(move e)
         }
-    } else if cuda is .Some(a) {
-        try open_cuda_encoder(a, HostEncoderConfig.new(eff_params, src_fmt, eff_w, eff_h, eff_kbps, false))
     } else {
-        try open_vaapi_encoder(
-            params.codec,
-            ten_bit,
-            src_fmt,
-            eff_w,
-            eff_h,
-            eff_fps,
-            eff_kbps,
-            eff_slices,
-            params.adapter_match,
-            params.encoder_luid,
-        )
+        try open_linux_encoder(cuda, eff_params, src_fmt)
     }
     let encoder = match move enc_res {
         .Ok(e) => e
@@ -502,7 +475,8 @@ pub fn HostVideoPipeline.apply_bitrate(
 priv fn HostVideoPipeline.set_encoder_rate(
     mut p: HostVideoPipeline, next: u32,
 ) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_amf.Native, planck.win.Native } {
-    if next != p.last_bitrate_kbps && host_encoder_set_bitrate(mut p.encoder, next) {
+    // An encoder that is gone opens again at the newest rate.
+    if next != p.last_bitrate_kbps && (p.encoder is .Closed || host_encoder_set_bitrate(mut p.encoder, next)) {
         p.last_bitrate_kbps = next
     }
 }
@@ -535,6 +509,8 @@ pub fn HostVideoPipeline.step_and_send(
     mut sess: planck.transport.Session,
     now_ns: u64,
 ) -> bool needs {
+    std.sys.Fs,
+    planck.gpu.Native,
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
     planck.encode_nvenc.Native,
@@ -595,7 +571,7 @@ pub fn HostVideoPipeline.step_and_send(
                         acquired = planck.transport_core.mono_ns().to_i64()
                         enc_start = acquired
                         let enc_res = try p.encode_linux(
-                            mut ds, mut sess, cf.dmabuf, force_key, present, mut enc_end,
+                            mut ds, mut sess, cf, force_key, present, mut enc_end,
                         )
                         ds.release()
                         put_back_live_source(mut p.live_source, .Linux(move ds))
@@ -760,6 +736,7 @@ pub fn HostVideoPipeline.close(
         ten_bit: _,
         win_pq: _,
         win_reopened: _,
+        loss: _,
         win_format: _,
         synth_ring: _,
         cursor_area: _,
