@@ -316,6 +316,9 @@ int32_t planck_darwin_input_post_scroll(
 
 void planck_darwin_input_close(void *ctx);
 
+/* What poll_values stores for an element that gives no value. */
+#define PLANCK_DARWIN_HID_NO_VALUE INT32_MIN
+
 void *planck_darwin_hid_open(
     int32_t *err_code_out,
     uint8_t *err_ptr,
