@@ -24,6 +24,8 @@ pub struct DisplaySelection {
     enabled: bool = false,
     pinned: str = "",
     pending: Option<str> = .None,
+    // The request on its way to the session, which nobody can call back.
+    asked: Option<str> = .None,
     // The host can still apply this request after the user picks another
     // display. Only a matching profile can confirm that it took effect.
     sent: str = "",
@@ -69,7 +71,7 @@ pub fn DisplaySelection.request(mut s: DisplaySelection, id: str) -> Option<str>
     if !s.knows(id) { return .Some("Unknown host display") }
     // An unsent change can be canceled locally. A request already on the
     // control stream needs a second message to switch back.
-    if id == s.active && (s.sent.is_empty() || s.sent == id) {
+    if id == s.active && s.asked.is_none() && (s.sent.is_empty() || s.sent == id) {
         s.pending = .None
         return .None
     }
@@ -79,23 +81,30 @@ pub fn DisplaySelection.request(mut s: DisplaySelection, id: str) -> Option<str>
     .None
 }
 
-fn DisplaySelection.pending_control(s: DisplaySelection) -> Option<planck.wire.Message> {
-    let .Some(id) = s.pending else { return .None }
-    .Some(.SwitchDisplay(planck.wire.SwitchDisplay { display_id: id.clone() }))
+/// What became of a request for another display.
+@derive(Eq, Show)
+pub enum DisplayAnswer {
+    Sent
+    /// The control queue had no room. The request stands.
+    Full
+    /// The write may have accepted a prefix. Never replay it.
+    Failed(str)
 }
 
-fn DisplaySelection.finish_control(
-    mut s: DisplaySelection, move result: Result<bool, planck.transport.Error>,
-) fails { SessionError } {
-    match move result {
-        .Ok(false) => return
-        .Ok(true) => { if s.pending.take() is .Some(id) { s.sent = move id } }
-        .Err(e) => {
-            // The write may have accepted a prefix. Never replay it.
-            s.pending = .None
-            fail err_from_transport(e)
-        }
-    }
+/// The display to ask the host for, if any. One request is under way at a time, until `settle`.
+pub fn DisplaySelection.ask(mut s: DisplaySelection) -> Option<str> {
+    if s.asked.is_some() { return .None }
+    s.asked = s.pending.clone()
+    s.asked.clone()
+}
+
+/// Takes in the answer to what was asked. The user may want another one by now.
+pub fn DisplaySelection.settle(mut s: DisplaySelection, answer: DisplayAnswer) {
+    let .Some(id) = s.asked.take() else { return }
+    if answer is .Sent { s.sent = id.clone() }
+    // Back to the display that is shown, and the host never heard of another.
+    let back = s.sent.is_empty() && s.pending is .Some(p) && p == s.active
+    if back || !(answer is .Full) && s.pending is .Some(p) && p == id { s.pending = .None }
 }
 
 pub fn Client.display_selection(c: Client) -> DisplaySelection {
@@ -107,13 +116,13 @@ pub fn Client.take_display_warning(mut c: Client) -> Option<str> {
     c.events.display_warning.take()
 }
 
-pub fn Client.flush_display(mut c: Client, mut selection: DisplaySelection) needs {
+/// Asks the host for another display.
+pub fn Client.switch_display(mut c: Client, id: str) -> DisplayAnswer needs {
     planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
-} fails { SessionError } {
-    let .Some(msg) = selection.pending_control() else { return }
-    if !c.session.peer_has_feature(planck.wire.FEATURE_SWITCH_DISPLAY) {
-        selection.pending = .None
-        fail err(.Unsupported, "This host cannot switch displays")
+} {
+    if !c.session.peer_has_feature(planck.wire.FEATURE_SWITCH_DISPLAY) { return .Failed("This host cannot switch displays") }
+    match try c.session.queue_client_control(.SwitchDisplay(planck.wire.SwitchDisplay { display_id: id.clone() })) {
+        .Ok(room) => if room { .Sent } else { .Full }
+        .Err(e) => .Failed(err_from_transport(e).detail)
     }
-    selection.finish_control(try c.session.queue_client_control(msg))?
 }

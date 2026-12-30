@@ -59,7 +59,7 @@ layer StageWindow(
 
 /// The window's side.
 linear struct Stage {
-    client: Option<planck.session.Client> = .None,
+    client: Option<StreamLink> = .None,
     meter: planck.calibrate.Meter = planck.calibrate.Meter.start(planck.calibrate.default_timing(), 0u64),
     revision: u64 = 0u64,
     /// The window belongs to the display phase, between two variants too.
@@ -81,7 +81,7 @@ fn Stage.close(move s: Stage) needs {
 /// Shows and times the variant the worker lent. True when the window must be drawn.
 fn Stage.tick(
     mut s: Stage, mut sh: ui.Window, mut app: LiveApp,
-    jobs: std.sync.Channel<StageJob>, replies: std.sync.Channel<StageReply>, mut pixels: std.bytes.Bytes,
+    jobs: std.sync.Channel<StageJob>, replies: std.sync.Channel<StageReply>,
 ) -> bool needs {
     planck.gamepad.EvdevSys, planck.gpu.Native,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
@@ -113,27 +113,27 @@ fn Stage.tick(
             // The setting decides, as for any stream (Go's streamWindows).
             show_stream_fullscreen(mut sh, mut app)
         }
-        close_video(std.mem.replace(mut s.client, .Some(move client)))
+        close_video(std.mem.replace(mut s.client, .Some(StreamLink.new(move client))))
         changed = true
     }
     if s.lent && app.ui.calibration.showing != app.ui.calibration.step_text {
         app.ui.calibration.showing = app.ui.calibration.step_text.clone()
         changed = true
     }
-    let .Some(client) = s.client.take() else { return changed }
-    match try s.pump(mut sh, mut app, mut client, mut pixels) {
+    let .Some(link) = s.client.take() else { return changed }
+    match try s.pump(mut sh, mut app, mut link) {
         .Ok(.Showing { redraw }) => {
-            app.backend.picture_waits = client.picture_waits()
-            app.backend.picture_queued = client.picture_queued()
-            close_video(std.mem.replace(mut s.client, .Some(move client)))
+            app.backend.picture_waits = link.desk.view.picture_waits
+            app.backend.picture_queued = link.desk.view.picture_queued
+            close_video(std.mem.replace(mut s.client, .Some(move link)))
             return changed || redraw
         }
         .Ok(.Finished) => {
-            let stats = client.stats()
+            let stats = link.figures()
             sync_window_mode(sh, mut app)
             let hints = planck.calibrate.DisplayHints { fullscreen: app.ui.bridge.fullscreen }
             // The host takes one session, so this one ends before the next is dialed.
-            s.end_client(mut app, move client)
+            s.end_client(mut app, move link)
             let result: Result<planck.calibrate.Shown, planck.calibrate.CalibrateError> = if stats.connected {
                 .Ok(planck.calibrate.Shown { stats: move stats, hints })
             } else {
@@ -142,7 +142,7 @@ fn Stage.tick(
             let _ = replies.try_send(StageReply { revision: s.revision, result: move result })
         }
         .Err(e) => {
-            s.end_client(mut app, move client)
+            s.end_client(mut app, move link)
             let _ = replies.try_send(StageReply { revision: s.revision, result: .Err(e.clone()) })
         }
     }
@@ -150,13 +150,12 @@ fn Stage.tick(
 }
 
 /// Closes a measured session. Its picture stays in the window for now.
-priv fn Stage.end_client(mut s: Stage, mut app: LiveApp, move client: planck.session.Client) needs {
+priv fn Stage.end_client(mut s: Stage, mut app: LiveApp, move link: StreamLink) needs {
     planck.gamepad.EvdevSys,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
     planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
 } {
-    drop_held(std.mem.replace(mut s.held, .Some(client.take_window())))
-    client.close()
+    drop_held(std.mem.replace(mut s.held, .Some(link.close_but_picture())))
     app.backend.picture_waits = false
     app.backend.picture_queued = false
 }
@@ -168,20 +167,23 @@ priv enum StageStep {
 }
 
 priv fn Stage.pump(
-    mut s: Stage, mut sh: ui.Window, mut app: LiveApp, mut client: planck.session.Client, mut pixels: std.bytes.Bytes,
+    mut s: Stage, mut sh: ui.Window, mut app: LiveApp, mut link: StreamLink,
 ) -> StageStep needs {
     planck.gamepad.EvdevSys, planck.gpu.Native,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
     planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
     ui.WindowHost, NativeVideoWindow,
 } fails { planck.calibrate.CalibrateError } {
-    let alive = client.pump_once(0u64) catch { e => fail planck.calibrate.err_from_session(e) }
-    if !alive { fail .Other { detail: "the stream ended" } }
-    set_pacing(sh, mut app, picture_pacing(.Stream, client.profile, app.ui.bridge.video.native))
-    let frame = take_frame(mut sh, mut app, mut client, mut pixels) catch { e => fail planck.calibrate.err_from_session(e) }
-    match s.meter.step(planck.transport_core.mono_ns(), client.frames_received()) {
+    link.turn()
+    if link.desk.view.ended is .Some(e) {
+        if e.kind is .Closed { fail .Other { detail: "the stream ended" } }
+        fail planck.calibrate.err_from_session(e.clone())
+    }
+    set_pacing(sh, mut app, picture_pacing(.Stream, link.desk.view.profile, app.ui.bridge.video.native))
+    let frame = take_frame(mut sh, mut app, mut link.desk) catch { e => fail planck.calibrate.err_from_session(e) }
+    match s.meter.step(planck.transport_core.mono_ns(), link.desk.view.frames) {
         .Wait => {}
-        .Reset => client.reset_stats()
+        .Reset => link.desk.order(.ResetFigures)
         .Finished => return .Finished
         .NoPicture => fail .Other { detail: "no picture arrived" }
     }

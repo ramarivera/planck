@@ -75,9 +75,10 @@ done
 
 echo "==> $app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/licenses"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/licenses" "$app/Contents/Resources/fonts"
 cp "$work/bin/planck-client" "$work/bin/planck-host" "$app/Contents/MacOS/"
 cp assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+cp assets/fonts/*.ttf assets/fonts/*.otf "$app/Contents/Resources/fonts/"
 cp LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
 cp "$deps"/licenses/* "$app/Contents/Resources/licenses/"
 scripts/blood-licenses.sh "$toolchain" "$app/Contents/Resources/licenses"

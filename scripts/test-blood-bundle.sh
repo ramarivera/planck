@@ -31,6 +31,7 @@ echo "$host_version"
 smoke=$("$bin/planck-client" -headless-smoke)
 echo "$smoke"
 [[ "$smoke" == '{"ok":true,'* ]]
+[[ "$smoke" == *'"typefaces":true'* ]] || { echo "error: the bundle has no typefaces" >&2; exit 1; }
 
 port=$((42000 + RANDOM % 8000))
 pin=$(printf '%06d' $((RANDOM * 32768 % 1000000 + RANDOM % 30)))
