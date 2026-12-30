@@ -1,0 +1,81 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv fn came(revision: u64, name: str, fp: str) -> WorkerEvent {
+    .Hosting { revision, state: planck.ui_app.HostingState {
+        running: true, connected_client: name.clone(), connected_fingerprint: fp.clone(),
+    } }
+}
+
+test "a streaming client counts up from when it came, across a PIN change, and the next one starts over" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, planck.transport_core.Native } {
+        let app = LiveApp.from_backend(LiveBackend { config_dir: "/host" })
+        apply_event(mut app, came(0u64, "Laptop", "aa"))
+        // Counts while another page shows.
+        let _ = tick_readings(mut app)
+        assert app.backend.client_since_ns != 0u64 && app.ui.hosting.connected_since_secs == 0u64
+        app.ui.screen = .Settings
+        app.ui.settings_tab = .Host
+        app.backend.client_since_ns -= 65_000_000_000u64
+        assert tick_readings(mut app) && app.ui.hosting.connected_since_secs == 65u64
+        assert !tick_readings(mut app)
+        // A new PIN reports the same client again.
+        apply_event(mut app, came(0u64, "Laptop", "aa"))
+        assert tick_readings(mut app) && app.ui.hosting.connected_since_secs == 65u64
+        // Another device of the same name takes the stream over.
+        apply_event(mut app, came(0u64, "Laptop", "bb"))
+        let _ = tick_readings(mut app)
+        assert app.ui.hosting.connected_since_secs == 0u64
+        // The same device again, after it left.
+        app.backend.client_since_ns -= 65_000_000_000u64
+        apply_event(mut app, came(0u64, "", ""))
+        apply_event(mut app, came(0u64, "Laptop", "bb"))
+        let _ = tick_readings(mut app)
+        assert app.ui.hosting.connected_since_secs == 0u64
+    }
+}
+
+test "paired devices say when they were last seen, which came over the tailnet and which stream" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("planck-readings-")?
+        defer { let _ = try dir.close() }
+        let file = std.path.join(dir.path(), planck.session.PAIRED_CLIENTS_FILE)
+        // As Go writes it. A device that never came back has no time.
+        let text = r#"{"clients":{
+            "aa":{"name":"Laptop","method":"tailscale:me@example.org","pairedAt":"2026-12-28T10:00:00Z","lastSeen":"2026-12-30T10:00:00Z"},
+            "bb":{"name":"Phone","method":"pin","pairedAt":"2026-12-28T10:00:00Z","lastSeen":"0001-01-01T00:00:00Z"}}}"#
+        std.sys.Fs.write(file, std.bytes.of_str(text))?
+        let app = LiveApp.from_backend(LiveBackend { config_dir: dir.path().clone() })
+        apply_event(mut app, came(0u64, "Phone", "bb"))
+        assert app.ui.paired_clients.len() == 2u64
+        for c in app.ui.paired_clients {
+            assert c.paired_at == 1_798_452_000u64
+            assert c.via_tailnet == (c.id == "aa") && c.active == (c.id == "bb")
+            assert c.last_seen == (if c.id == "aa" { 1_798_624_800u64 } else { 0u64 })
+        }
+        assert unix_secs("") == 0u64 && unix_secs("soon") == 0u64
+    }
+}
+
+test "a stream that ends leaves its last sample and when it ran, and a connect that never streamed leaves neither" {
+    provide { ui.WindowHost, NativeVideoWindow, std.sys.Clock.Live, planck.transport_core.Native } {
+        let win = ui.Window.headless(ui.tokens.Theme.Dark)
+        defer win.close()
+        let app = LiveApp.from_backend(LiveBackend {})
+        app.ui.telemetry = planck.ui_app.Telemetry { connecting: true, host_name: "Studio" }
+        stop_picture(mut win, mut app, "")
+        assert !app.ui.last_session.has_session
+        app.ui.telemetry = planck.ui_app.Telemetry {
+            connected: true, host_name: "Studio", codec: "HEVC", chroma: "P010", bit_depth: 10, width: 2560, height: 1440,
+            path: .LAN, elapsed_secs: 90u64, fps: 119.5, glass_p50_ms: 5.0, glass_p99_ms: 9.0, bitrate_mbps: 80.0, loss_pct: 0.5,
+        }
+        app.ui.screen = .Statistics
+        stop_picture(mut win, mut app, "")
+        let last = app.ui.last_session
+        assert last.has_session && last.host_name == "Studio" && last.format == "HEVC 1440p 10-bit 4:2:0"
+        assert last.duration_secs == 90u64 && last.fps == 119.5 && last.glass_p99_ms == 9.0 && last.loss_pct == 0.5
+        assert !app.ui.telemetry.connected && last.span.is_empty()
+        let _ = tick_readings(mut app)
+        assert app.ui.last_session.span.contains(":") && app.ui.last_session.span.contains(" – ")
+    }
+}
