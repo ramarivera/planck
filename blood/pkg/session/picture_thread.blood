@@ -107,10 +107,21 @@ struct EncodedPicture {
     recovery: bool,
 }
 
+/// What the picture thread does with the pipeline.
+enum PictureWork {
+    Take,
+    Open(VideoOpening),
+    Switch(HostVideoParams),
+    Resize(HostVideoParams),
+    Make(WantedDisplay),
+}
+
 linear struct PictureJob {
     video: HostVideoPipeline,
-    /// Open the pipeline instead of taking a picture.
-    open: Option<VideoOpening> = .None,
+    work: PictureWork = .Take,
+    /// The session's display, while the work is on it.
+    display: SessionDisplay = SessionDisplay {},
+    outcome: Option<ChangeOutcome> = .None,
     result: Result<Option<EncodedPicture>, SessionError> = .Ok(.None),
 }
 
@@ -119,7 +130,7 @@ fn PictureJob.close(move j: PictureJob) needs {
     planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
     planck.capture_win.Native, planck.win.Native,
 } {
-    let PictureJob { video, open: _, result: _ } = move j
+    let PictureJob { video, .. } = move j
     video.close()
 }
 
@@ -185,14 +196,23 @@ fn run_pictures(
     defer feed.close()
     loop {
         let .Ok(job) = (try jobs.recv()) else { return }
-        if job.open.take() is .Some(how) {
-            match try job.video.open_again(how, planck.transport_core.mono_ns()) {
+        match std.mem.replace(mut job.work, .Take) {
+            .Take => {
+                job.video.wait_for_slot()
+                job.result = try job.video.take_picture(feed, planck.transport_core.mono_ns())
+            }
+            .Open(how) => match try job.video.open_again(how, planck.transport_core.mono_ns()) {
                 .Ok(()) => {}
                 .Err(e) => job.result = .Err(move e)
             }
-        } else {
-            job.video.wait_for_slot()
-            job.result = try job.video.take_picture(feed, planck.transport_core.mono_ns())
+            .Make(want) => job.outcome = .Some(job.display.make(want))
+            .Switch(params) => job.outcome = .Some(job.video.switch_to(mut job.display, params))
+            .Resize(params) => job.outcome = .Some(match try job.display.resize_video(mut job.video, params) {
+                .Ok(.Resized) => .Changed
+                .Ok(.Restored) => .Restored
+                .Ok(.Unchanged) => .Unchanged
+                .Err(e) => .Failed(e.clone())
+            })
         }
         match done.send(move job) {
             .Ok(()) => feed.wake()
