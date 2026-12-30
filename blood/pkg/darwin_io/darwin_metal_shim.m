@@ -364,6 +364,11 @@ static BOOL redraw_last(PlanckPresentCtx *ctx) {
     return ctx.lastA && !ctx.redraw;
 }
 
+static CGSize screen_pixels(NSScreen *screen) {
+    CGFloat scale = screen.backingScaleFactor;
+    return CGSizeMake(round(screen.frame.size.width * scale), round(screen.frame.size.height * scale));
+}
+
 int32_t planck_darwin_present_set_direct(
     void *raw_ctx, uint32_t direct, uint8_t *err_ptr, size_t err_len) {
     @autoreleasepool {
@@ -388,8 +393,7 @@ int32_t planck_darwin_present_set_direct(
                 [ctx.hidden addObject:@[l, @(l.hidden)]];
                 l.hidden = YES;
             }
-            CGFloat scale = screen.backingScaleFactor;
-            ctx.layer.drawableSize = CGSizeMake(round(screen.frame.size.width * scale), round(screen.frame.size.height * scale));
+            ctx.layer.drawableSize = screen_pixels(screen);
         } else {
             for (NSArray *was in ctx.hidden) ((CALayer *)was[0]).hidden = [was[1] boolValue];
             [ctx.hidden removeAllObjects];
@@ -679,6 +683,12 @@ int32_t planck_darwin_present_follow(void *raw_ctx) {
                 ctx.layer.drawableSize = CGSizeMake(w, h);
                 ctx.redraw = YES;
             }
+        }
+        NSScreen *screen = ctx.direct ? ctx.window.screen : nil;
+        if (screen && !CGSizeEqualToSize(screen_pixels(screen), ctx.layer.drawableSize)) {
+            // Its resolution changed, or the window went to another one.
+            ctx.layer.drawableSize = screen_pixels(screen);
+            ctx.redraw = YES;
         }
         return ctx.redraw && redraw_last(ctx);
     }
