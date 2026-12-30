@@ -21,6 +21,8 @@
 #import <stdlib.h>
 #import <string.h>
 
+#import "darwin_present_msl.h"
+
 _Static_assert(sizeof(planck_darwin_pyro_params_t) == 80, "MetalPyroParams must match decode.metal struct Params (80 bytes)");
 _Static_assert(sizeof(planck_darwin_pyro_rec_t) == 16, "CPyroRec must be 16 bytes (uint4)");
 _Static_assert(sizeof(planck_darwin_overlay_rect_t) == 52, "COverlayRect must be 52 bytes");
@@ -89,74 +91,6 @@ int32_t planck_darwin_metal_list_gpus(
 
 /* ---------- CAMetalLayer / IOSurface Direct-to-Display & HDR10 Presenter ---------- */
 
-static NSString *const kPlanckPresentMsl =
-    @"#include <metal_stdlib>\n"
-    @"using namespace metal;\n"
-    @"struct QuadOut { float4 pos [[position]]; float2 uv; };\n"
-    @"vertex QuadOut planck_quad_vs(uint vid [[vertex_id]], constant float4 &fit [[buffer(0)]]) {\n"
-    @"    const float2 pos[4] = { {-1.0, -1.0}, {1.0, -1.0}, {-1.0, 1.0}, {1.0, 1.0} };\n"
-    @"    const float2 uv[4]  = { {0.0, 1.0},   {1.0, 1.0},  {0.0, 0.0},  {1.0, 0.0} };\n"
-    @"    QuadOut o; o.pos = float4(pos[vid] * fit.xy + fit.zw, 0.0, 1.0); o.uv = uv[vid]; return o;\n"
-    @"}\n"
-    @"fragment float4 planck_rgba_fs(QuadOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
-    @"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
-    @"    return float4(tex.sample(s, in.uv).rgb, 1.0);\n"
-    @"}\n"
-    @"fragment float4 planck_ycbcr_fs(\n"
-    @"    QuadOut in [[stage_in]], texture2d<float> luma [[texture(0)]],\n"
-    @"    texture2d<float> chroma [[texture(1)]], constant uint &is_bt2020 [[buffer(0)]],\n"
-    @"    constant float4 &range [[buffer(1)]]) {\n"
-    @"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
-    @"    float y = luma.sample(s, in.uv).r;\n"
-    @"    float2 cbcr = (chroma.sample(s, in.uv).rg - range.z) * range.w;\n"
-    @"    y = (y - range.x) * range.y;\n"
-    @"    float kr = is_bt2020 != 0 ? 0.2627 : 0.2126;\n"
-    @"    float kb = is_bt2020 != 0 ? 0.0593 : 0.0722;\n"
-    @"    float kg = 1.0 - kr - kb;\n"
-    @"    float r = y + (2.0 - 2.0 * kr) * cbcr.y;\n"
-    @"    float g = y - (kb * (2.0 - 2.0 * kb) / kg) * cbcr.x - (kr * (2.0 - 2.0 * kr) / kg) * cbcr.y;\n"
-    @"    float b = y + (2.0 - 2.0 * kb) * cbcr.x;\n"
-    @"    return float4(saturate(float3(r, g, b)), 1.0);\n"
-    @"}\n"
-    @"struct OverlayRect {\n"
-    @"    float x, y, w, h, radius;\n"
-    @"    float r, g, b, a;\n"
-    @"    float u0, v0, u1, v1;\n"
-    @"};\n"
-    @"struct OverlayOut {\n"
-    @"    float4 pos [[position]]; float2 local_px; float2 size_px;\n"
-    @"    float radius; float4 color; float2 uv; float has_uv;\n"
-    @"};\n"
-    @"vertex OverlayOut planck_overlay_vs(\n"
-    @"    uint vid [[vertex_id]], uint iid [[instance_id]],\n"
-    @"    device const OverlayRect *rects [[buffer(0)]], constant float2 &viewport [[buffer(1)]]) {\n"
-    @"    OverlayRect rc = rects[iid];\n"
-    @"    const float2 corner[4] = { {0.0, 0.0}, {1.0, 0.0}, {0.0, 1.0}, {1.0, 1.0} };\n"
-    @"    float2 c = corner[vid];\n"
-    @"    float2 px = float2(rc.x, rc.y) + c * float2(rc.w, rc.h);\n"
-    @"    float2 ndc = float2((px.x / viewport.x) * 2.0 - 1.0, 1.0 - (px.y / viewport.y) * 2.0);\n"
-    @"    OverlayOut o;\n"
-    @"    o.pos = float4(ndc, 0.0, 1.0); o.local_px = c * float2(rc.w, rc.h);\n"
-    @"    o.size_px = float2(rc.w, rc.h); o.radius = rc.radius;\n"
-    @"    o.color = float4(rc.r, rc.g, rc.b, rc.a);\n"
-    @"    o.uv = mix(float2(rc.u0, rc.v0), float2(rc.u1, rc.v1), c);\n"
-    @"    o.has_uv = (rc.u1 > rc.u0 || rc.v1 > rc.v0) ? 1.0 : 0.0;\n"
-    @"    return o;\n"
-    @"}\n"
-    @"fragment float4 planck_overlay_fs(OverlayOut in [[stage_in]], texture2d<float> atlas [[texture(0)]]) {\n"
-    @"    float alpha = in.color.a;\n"
-    @"    if (in.has_uv > 0.5) {\n"
-    @"        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
-    @"        alpha *= atlas.sample(s, in.uv).a;\n"
-    @"    } else if (in.radius > 0.0) {\n"
-    @"        float2 half_sz = in.size_px * 0.5;\n"
-    @"        float2 q = abs(in.local_px - half_sz) - (half_sz - float2(in.radius));\n"
-    @"        float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - in.radius;\n"
-    @"        alpha *= clamp(0.5 - dist, 0.0, 1.0);\n"
-    @"    }\n"
-    @"    return float4(in.color.rgb, alpha);\n"
-    @"}\n";
-
 #define PLANCK_EVENT_RING_CAP 128u
 // A decoder's pool is smaller.
 #define PLANCK_WRAP_CACHE 16
@@ -207,6 +141,8 @@ typedef struct {
 @property (nonatomic, strong) id<MTLTexture> lastA;
 @property (nonatomic, strong) id<MTLTexture> lastB;
 @property (nonatomic, assign) BOOL lastTen;
+// It has yet to be drawn at the layer's new size.
+@property (nonatomic, assign) BOOL redraw;
 @end
 
 @implementation PlanckPresentCtx
@@ -421,6 +357,13 @@ static int32_t present_textures(
     PlanckPresentCtx *ctx, id<MTLTexture> a, id<MTLTexture> b, BOOL ten, IOSurfaceRef surf, int64_t tag,
     int64_t *submitted_ns_out, int64_t *encoded_ns_out, uint8_t *err_ptr, size_t err_len);
 
+// Draws the held picture again. With both drawables out it stays to be done,
+// for present_follow or the next picture.
+static BOOL redraw_last(PlanckPresentCtx *ctx) {
+    ctx.redraw = ctx.lastA && present_textures(ctx, ctx.lastA, ctx.lastB, ctx.lastTen, ctx->lastSurface, 0, NULL, NULL, NULL, 0) != PLANCK_DARWIN_OK;
+    return ctx.lastA && !ctx.redraw;
+}
+
 int32_t planck_darwin_present_set_direct(
     void *raw_ctx, uint32_t direct, uint8_t *err_ptr, size_t err_len) {
     @autoreleasepool {
@@ -453,7 +396,7 @@ int32_t planck_darwin_present_set_direct(
             ctx.layer.drawableSize = CGSizeMake(ctx.width, ctx.height);
         }
         ctx.direct = on;
-        if (ctx.lastA) (void)present_textures(ctx, ctx.lastA, ctx.lastB, ctx.lastTen, ctx->lastSurface, 0, NULL, NULL, NULL, 0);
+        redraw_last(ctx);
         [CATransaction flush];
         return PLANCK_DARWIN_OK;
     }
@@ -632,6 +575,7 @@ static void keep_last(PlanckPresentCtx *ctx, id<MTLTexture> a, id<MTLTexture> b,
     ctx.lastA = a;
     ctx.lastB = b;
     ctx.lastTen = ten;
+    ctx.redraw = NO;
 }
 
 static id<MTLTexture> plane_texture(PlanckPresentCtx *ctx, IOSurfaceRef surf, size_t plane, BOOL planar, MTLPixelFormat fmt) {
@@ -726,15 +670,17 @@ int32_t planck_darwin_present_follow(void *raw_ctx) {
         if (!ctx.host || !ctx.window) return 0;
         CGFloat scale = ctx.window.backingScaleFactor > 0 ? ctx.window.backingScaleFactor : 1;
         uint32_t w = (uint32_t)lround(ctx.host.bounds.size.width * scale), h = (uint32_t)lround(ctx.host.bounds.size.height * scale);
-        if (!w || !h || (w == ctx.width && h == ctx.height)) return 0;
-        ctx.width = w;
-        ctx.height = h;
-        ctx.layer.contentsScale = scale;
-        // Direct mode keeps the screen's size, and takes this one when it ends.
-        if (ctx.direct) return 0;
-        ctx.layer.drawableSize = CGSizeMake(w, h);
-        if (ctx.lastA) (void)present_textures(ctx, ctx.lastA, ctx.lastB, ctx.lastTen, ctx->lastSurface, 0, NULL, NULL, NULL, 0);
-        return 1;
+        if (w && h && (w != ctx.width || h != ctx.height)) {
+            ctx.width = w;
+            ctx.height = h;
+            ctx.layer.contentsScale = scale;
+            // Direct mode keeps the screen's size, and takes this one when it ends.
+            if (!ctx.direct) {
+                ctx.layer.drawableSize = CGSizeMake(w, h);
+                ctx.redraw = YES;
+            }
+        }
+        return ctx.redraw && redraw_last(ctx);
     }
 }
 
