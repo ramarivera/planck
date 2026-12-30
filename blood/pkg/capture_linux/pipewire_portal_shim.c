@@ -722,6 +722,8 @@ typedef struct {
     uint32_t memory;
     uint64_t serial;
     uint64_t cpu_addr;
+    /* Bytes that may be read from cpu_addr. */
+    size_t cpu_size;
     uint64_t presented_ns;
 } pw_frame_slot;
 
@@ -767,6 +769,8 @@ typedef struct {
     int has_pending;
     pw_frame_slot pending;
     struct pw_buffer *held;
+    /* What `held` is, for planck_pw_stream_pixels. */
+    pw_frame_slot held_frame;
 
     struct pw_buffer *release_q[PW_RELEASE_CAP];
     size_t release_n;
@@ -898,9 +902,13 @@ static int pw_describe_buffer(planck_pw_stream *s, struct pw_buffer *pw, pw_fram
             out->fds[i] = (int32_t)sd->fd;
             out->memory = 0u;
         } else if (sd->type == SPA_DATA_MemFd || sd->type == SPA_DATA_MemPtr) {
-            if (!sd->data) return 0;
+            if (!sd->data || sd->chunk->stride <= 0 || out->offsets[i] > sd->maxsize) return 0;
             if (i == 0) {
+                /* A picture that does not fit its buffer must not be read. */
+                size_t size = sd->maxsize - out->offsets[i];
+                if ((uint64_t)out->pitches[i] * s->fmt_height > size) return 0;
                 out->cpu_addr = (uint64_t)((uintptr_t)sd->data + (uintptr_t)out->offsets[i]);
+                out->cpu_size = size;
             }
             out->offsets[i] = 0u;
             out->memory = 1u;
@@ -943,10 +951,26 @@ static void pw_on_process(void *userdata) {
     }
 }
 
+/* The screen changed size or the stream ends: PipeWire unmaps or closes `pw` once
+ * this returns. A picture being encoded from it must be done first. */
+static void pw_on_remove_buffer(void *userdata, struct pw_buffer *pw) {
+    planck_pw_stream *s = (planck_pw_stream *)userdata;
+    pthread_mutex_lock(&s->mu);
+    if (s->has_pending && s->pending.pw == pw) s->has_pending = 0;
+    while (s->held == pw && !s->quit) pthread_cond_wait(&s->cv, &s->mu);
+    size_t kept = 0;
+    for (size_t i = 0; i < s->release_n; i++) {
+        if (s->release_q[i] != pw) s->release_q[kept++] = s->release_q[i];
+    }
+    s->release_n = kept;
+    pthread_mutex_unlock(&s->mu);
+}
+
 static const struct pw_stream_events g_pw_stream_events = {
     .version = PW_VERSION_STREAM_EVENTS,
     .state_changed = pw_on_state_changed,
     .param_changed = pw_on_param_changed,
+    .remove_buffer = pw_on_remove_buffer,
     .process = pw_on_process,
 };
 
@@ -1206,9 +1230,28 @@ int32_t planck_pw_stream_release(uint8_t *raw) {
     if (s->held && s->release_n < PW_RELEASE_CAP) {
         s->release_q[s->release_n++] = s->held;
         s->held = NULL;
+        pthread_cond_broadcast(&s->cv);
     }
     pthread_mutex_unlock(&s->mu);
     return PLANCK_SHIM_OK;
+}
+
+/* The picture in memory that planck_pw_stream_next gave last, until it is
+ * released. NULL when there is none or it is not laid out like this. */
+const uint8_t *planck_pw_stream_pixels(
+    uint8_t *raw, uint32_t width, uint32_t height, uint32_t pitch, size_t *size
+) {
+    planck_pw_stream *s = (planck_pw_stream *)raw;
+    if (!s || !size) return NULL;
+    const uint8_t *pixels = NULL;
+    pthread_mutex_lock(&s->mu);
+    const pw_frame_slot *f = &s->held_frame;
+    if (s->held && f->memory && f->width == width && f->height == height && f->pitches[0] == pitch) {
+        pixels = (const uint8_t *)(uintptr_t)f->cpu_addr;
+        *size = f->cpu_size;
+    }
+    pthread_mutex_unlock(&s->mu);
+    return pixels;
 }
 
 int32_t planck_pw_stream_next(
@@ -1255,6 +1298,7 @@ int32_t planck_pw_stream_next(
         pw_frame_slot f = s->pending;
         s->has_pending = 0;
         s->held = f.pw;
+        s->held_frame = f;
         pthread_mutex_unlock(&s->mu);
 
         *fourcc_out = f.fourcc;

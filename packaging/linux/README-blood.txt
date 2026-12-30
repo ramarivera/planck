@@ -69,7 +69,7 @@ Gamepads. A client reads controllers from /dev/input/event*; the desktop
 grants the logged-in user access. The host presents virtual Xbox 360
 controllers through uinput.
 
-This build sends no telemetry.
+__TELEMETRY__
 
 Planck is Apache-2.0 (LICENSE). Third-party notices: THIRD_PARTY_NOTICES.md
 and licenses/.

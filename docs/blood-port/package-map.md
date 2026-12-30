@@ -17,13 +17,10 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 
 ### What doesn't work yet
 
-- **Some Wayland hosts.** Pictures the desktop shares in plain memory instead of GPU memory, as some GNOME setups and virtual machines do, can't be encoded.
 - **PyroWave from Linux and macOS hosts.** Only Windows hosts stream it.
 - **The viewer decodes no PyroWave**, doesn't use NVIDIA's decoder on Linux, shows HDR10 only on macOS, and on Linux copies every picture through main memory.
 - **The stream has no window of its own.** It shows in the app's window, so "Open all host displays" shows one display and offers the rest in the stream menu.
 - **Some host settings restart hosting** and drop the client, where Go applies them to the running stream.
-- **No usage telemetry is sent.** The sender is ported but has no HTTPS. Go's own builds send none either without an app ID.
-- **Auto-tune skips its display phase**, and the viewer doesn't ask a host to trace its input.
 - **Speed on Windows.** On a Radeon 780M the host is 0.1 to 0.3 ms slower than Go at the median, end to end, and 0.4 to 0.7 ms for the slowest 1% (#118). On Linux with VA-API it is as fast or faster: [measurements](../perf/blood-port-comparison.md).
 
 ### What is unproven

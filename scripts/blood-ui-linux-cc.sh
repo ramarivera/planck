@@ -27,6 +27,12 @@ for arg in "$@"; do
     esac
 done
 if [[ -n "${PLANCK_DEPS:-}" ]]; then
-    exec /usr/bin/clang -L"$prefix/lib" -Wl,--exclude-libs,ALL "$@"
+    # GNU ld reads a static library once, where it is named. Blood names each only
+    # where the first package asks for it, which can be before ngtcp2's OpenSSL part.
+    openssl=(-lssl -lcrypto)
+    for arg in "$@"; do
+        case "$arg" in -c|-E|-S|-r|-shared|-fsyntax-only|--version|-v|-dump*|-print*) openssl=() ;; esac
+    done
+    exec /usr/bin/clang -L"$prefix/lib" -Wl,--exclude-libs,ALL "$@" "${openssl[@]}"
 fi
 exec /usr/bin/clang -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"

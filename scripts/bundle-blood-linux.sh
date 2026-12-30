@@ -100,7 +100,13 @@ echo "    glibc $glibc or later"
 
 cp LICENSE THIRD_PARTY_NOTICES.md "$root/"
 scripts/blood-licenses.sh "$toolchain" "$root/licenses"
-sed -e "s/__VERSION__/$version/" -e "s/__ARCH__/$arch/" -e "s/__GLIBC__/$glibc/" packaging/linux/README-blood.txt > "$root/README.txt"
+telemetry='This build sends no telemetry.'
+if [[ -n "${PLANCK_TELEMETRY_APP_ID:-}" ]]; then
+  telemetry='Planck sends a few anonymous usage signals. Turn them off in Settings, or run\
+planck-host -no-telemetry. "Privacy" in the README at the address below lists\
+every field.'
+fi
+sed -e "s/__VERSION__/$version/" -e "s/__ARCH__/$arch/" -e "s/__GLIBC__/$glibc/" -e "s/__TELEMETRY__/$telemetry/" packaging/linux/README-blood.txt > "$root/README.txt"
 cp packaging/linux/planck.desktop "$root/share/applications/planck.desktop"
 cp packaging/linux/60-planck-uinput.rules "$root/share/planck/60-planck-uinput.rules"
 cp packaging/linux/planck-host.service "$root/share/systemd/user/planck-host.service"
