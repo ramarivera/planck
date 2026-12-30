@@ -10,6 +10,7 @@ int32_t planck_xtest_fake_button(uint64_t handle, uint32_t button, int32_t press
 int32_t planck_xtest_fake_motion(uint64_t handle, int32_t x, int32_t y) { return -1; }
 int32_t planck_xtest_fake_relative(uint64_t handle, int32_t dx, int32_t dy) { return -1; }
 int32_t planck_xtest_flush(uint64_t handle) { return -1; }
+int32_t planck_xtest_sync(uint64_t handle) { return -1; }
 int32_t planck_xtest_close(uint64_t handle) { return -1; }
 int32_t planck_portal_open(
     const uint8_t *session_tok,

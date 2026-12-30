@@ -21,6 +21,7 @@ pub struct GuiOptions {
     pub light: bool = false,
     pub demo: bool = false,
     pub config_dir: str = "",
+    pub run: RunFlags = RunFlags {},
     pub discovery_port: u16 = planck.config.DEFAULT_DISCOVERY_PORT,
 }
 
@@ -115,7 +116,7 @@ pub fn usage_text() -> str {
 }
 
 priv fn window_usage_text() -> str {
-    "Usage: planck-client [flags]\n  -config <dir>    Location of client.json, host.json and identities\n  -discovery-port <port>  The hosts' discovery port, listened on and probed (default 41000)\n  -demo            Launch with populated demo hosts and telemetry\n  -light           Start in light theme (default: dark)\n  -headless-smoke  Run headless GPU scene verification across all screens (no OS window)\n  -version         Print version and exit\n  -help, -h        Show this help message\n\nLive mode displays video from paired hosts.\n"
+    "Usage: planck-client [flags]\n  -config <dir>    Location of client.json, host.json and identities\n  -discovery-port <port>  The hosts' discovery port, listened on and probed (default 41000)\n  -demo            Launch with populated demo hosts and telemetry\n  -light           Start in light theme (default: dark)\n  -headless-smoke  Run headless GPU scene verification across all screens (no OS window)\n  -name <name>     Device name hosts pair this client under for this run\n  -input-trace     Trace input and the cursor to the config folder's logs this run\n  -codec, -chroma, -bit-depth, -res, -fps, -bitrate-mbps, -slices, -vdd, -vdd-gpu, -nvenc-split,\n  -direct-display, -vsync, -phase-lock, -display, -hdr10, -path-mode\n                   Set the stream for this run, over what Settings says. Described below.\n  -version         Print version and exit\n  -help, -h        Show this help message\n\nLive mode displays video from paired hosts.\n"
 }
 
 /// Formats the `-version` line. The app is `planck-client`, as in Go.
@@ -125,15 +126,50 @@ pub fn version_line() -> str {
 
 /// Whether the arguments belong to the command line (`planck.client_cli`), which
 /// this program carries so that `planck-client` is one program, as in Go: they
-/// do unless every one of them is a flag of the window.
+/// do unless every one of them is a flag of the window. A mistake beside a flag only the window
+/// has, or a flag that needs -headless, is the window's to report.
 pub fn is_command_line(args: [str]) -> bool {
-    (try parse_args(args)) is .Err(_)
+    if (try parse_args(args)).is_ok() { return false }
+    if (try planck.client_cli.parse_args(args)) is .Ok(cli) && cli.mode is .Desktop { return false }
+    for a in args {
+        let flag = if a.starts_with("--") { a[1u64..a.len()] } else { a }
+        if flag == "-light" || flag == "-demo" || flag == "-headless-smoke" { return false }
+    }
+    true
+}
+
+/// What the command line takes and the window has no use for.
+priv const HEADLESS_FLAGS: [str; 14] = [
+    "no-audio", "silent-audio", "clipboard", "disable-files", "adapter", "pin", "bitrate", "duration", "timeout",
+    "json", "input-probe", "input-probe-every", "mic-tone", "discovery-addrs",
+]
+
+priv fn split_values(args: [str], flags: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        let whole = true
+        for flag in flags {
+            for head in ["$flag=", "-$flag="] {
+                if whole && a.starts_with(head) {
+                    out.push(flag.clone())
+                    out.push(a[head.len()..a.len()].clone())
+                    whole = false
+                }
+            }
+        }
+        if whole { out.push(a.clone()) }
+    }
+    out
 }
 
 /// Parses `planck_gui` command-line arguments (excluding argv[0]).
 pub fn parse_args(args: [str]) -> GuiOptions fails { CliError } {
     let o = GuiOptions {}
+    // The command line parses the stream's flags, so that both take the same ones.
+    let stream: Vec<str> = []
     let i: u64 = 0u64
+    // The window's own flags with a value take it after an equals sign too, as in Go.
+    let args = split_values(args, ["-config", "-discovery-port"])
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "-help" || a == "--help" {
@@ -162,10 +198,25 @@ pub fn parse_args(args: [str]) -> GuiOptions fails { CliError } {
         } else if a == "-headless-smoke" || a == "--headless-smoke" {
             o.mode = .HeadlessSmoke
         } else {
-            fail CliError { message: "unknown flag: $a" }
+            stream.push(a.clone())
         }
         i += 1u64
     }
+    if stream.is_empty() { return o }
+    let cli = planck.client_cli.parse_args(stream.view_of()) catch {
+        planck.client_cli.CliError { message } => fail CliError { message }
+    }
+    if !(cli.mode is .Desktop) { fail CliError { message: "that flag runs without a window" } }
+    // Go's window takes these and does nothing with them. Somebody who turns the sound, the
+    // clipboard or files off must not be left believing it.
+    for a in stream {
+        for name in HEADLESS_FLAGS {
+            if a == "-$name" || a == "--$name" || a.starts_with("-$name=") || a.starts_with("--$name=") {
+                fail CliError { message: "-$name works only with -headless or -calibrate. The window takes it from Settings" }
+            }
+        }
+    }
+    o.run = RunFlags { name: cli.name.trim(), input_trace: cli.input_trace, overrides: cli.overrides.clone() }
     o
 }
 
@@ -296,7 +347,7 @@ pub fn LiveApp.from_backend(move backend: LiveBackend) -> LiveApp {
         privacy_mode_problem: privacy_mode_problem(backend.os, backend.privacy_vdd_available),
         virtual_pad: planck.ui_app.VirtualPadStatus { available: false, driver: "", detail: "No active bridge" },
     }
-    s.input_trace.enabled = backend.client.input_trace
+    s.input_trace.enabled = backend.traces_input()
     sync_calibrations(mut s, backend.client)
     s.bridge.overlay_rest = s.compute_overlay_rest()
     LiveApp { ui: move s, backend: move backend }
@@ -365,6 +416,8 @@ priv fn run_native_gui(o: GuiOptions) -> u8 needs {
         let backend = LiveBackend.open(o.config_dir) catch {
             e => { std.sys.Stdio.eprintln("planck-client: ${e.format_message()}"); return 1u8 }
         }
+        backend.run = o.run.clone()
+        if planck.inputtrace.env_on() { backend.run.input_trace = true }
         backend.discovery_port = o.discovery_port
         if (try planck.quic_mtls.Identity.load(backend.host.cert_path, backend.host.key_path)) is .Ok(own) {
             backend.own_fingerprint = own.fingerprint_hex()
