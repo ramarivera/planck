@@ -262,3 +262,97 @@ test "input for a virtual display that is not made yet finds no display, and not
     let primary = planck.capture.Display { id: "A", name: "", adapter: planck.gpu.Adapter.empty(), x: 0i32, y: 0i32, width: 1920u32, height: 1080u32, refresh: 60.0, hdr: false, primary: true }
     assert input_bounds([primary.clone()], NO_DISPLAY).is_none() && input_bounds([primary], "").is_some()
 }
+
+priv layer PlanSays(said: std.sync.Shared<std.sync.Mutex<Vec<str>>>): SessionObserver {
+    fn on_session_start(_name: str, _fp: str, _addr: str, _port: u16) {}
+    fn on_session_end(_name: str, _fp: str, _by_host: bool) {}
+    fn on_problem(text: str) { std.sync.Shared.with_mutex(said) { mut s => s.push(text.clone()) } }
+}
+
+test "a client that asked for a virtual display gets the physical one when the driver fails" {
+    let said = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move said)
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native, planck.win.Native,
+        planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+    } { provide { NoDesktop, PlanSays(said) } {
+        let host_id = planck.quic_mtls.Identity.generate("fallback-host")?
+        let client_id = planck.quic_mtls.Identity.generate("fallback-client")?
+        let host_fp = host_id.fingerprint()
+        let server = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig {
+            identity: host_id, trusted_fingerprints: [client_id.fingerprint()], lan_path: false,
+        })?
+        defer server.close()
+        let addr = server.local_addr()
+        let sess = scope {
+            let client = fork {
+                match move (try planck.transport.dial(addr, planck.transport.ClientConfig {
+                    identity: client_id.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp), lan_path: false,
+                })) {
+                    .Ok(s) => { s.close(.Normal, ""); true }
+                    .Err(_) => false
+                }
+            }
+            errdefer { let _ = client.join_ok() }
+            let host = server.accept(5_000u64)?
+            assert client.join_ok()
+            move host
+        }
+        defer sess.close(.Normal, "")
+        // What today's viewers offer.
+        let switches = planck.wire.FEATURE_SWITCH_DISPLAY | planck.wire.FEATURE_STREAM_SWITCH
+        sess.local_features = sess.local_features | switches
+        sess.peer_features = sess.peer_features | switches
+        let offer = ClientCapsEnvelope {}
+        offer.client.decoders = [planck.defaults.CodecCap { codec: .HEVC }]
+        offer.client.display = planck.defaults.ClientDisplay { width_px: 2560, height_px: 1440, max_hz: 60, scale: 1.0 }
+        offer.route.kind = .LAN
+        offer.overrides.virtual_display = planck.defaults.TOGGLE_ON
+        sess.peer_caps = std.bytes.of_str(std.json.encode(offer))
+        let caps = vdd_test_caps()
+        caps.displays[0].refresh_hz = 60
+
+        // The client's own wish, and then the host's `-vdd on` as well.
+        for insists in [false, true] {
+            let cfg = HostConfig {}
+            if insists {
+                cfg.policy.virtual_display = planck.defaults.TOGGLE_ON
+                caps.forced.virtual_display = planck.defaults.TOGGLE_ON
+            }
+            let agreed = planck.defaults.resolve(caps, offer.client, offer.route, offer.overrides)
+            assert agreed.virtual_display && agreed.width == 2560
+            sess.config = planck.transport.session_config_from_profile(agreed, sess.config)
+            let params = resolve_video_params(cfg, sess.config, .Some(agreed.clone()), false)
+            let video = HostVideoPipeline.unopened(params.clone(), "")
+            defer video.close()
+
+            // The driver fails. This computer has none, or else what one would say.
+            let why = "the driver said no"
+            if !planck.vdd.available() {
+                let want = WantedDisplay { spec: virtual_spec(params, sess.peer_fingerprint, 1.0, false)?, isolate: false }
+                let PictureJob { video: back, outcome, .. } = on_picture_thread(HostVideoPipeline.unopened(params, ""), SessionDisplay {}, .Make(want))
+                back.close()
+                if outcome is .Some(.Declined(reason)) { why = reason.clone() } else { std.test.fail_msg("a display without a driver") }
+            }
+            let plan = SessionDisplay {}.fall_back(why, cfg, caps, video, .Some(agreed.clone()), sess)?
+            assert !plan.profile.virtual_display && plan.profile.capture_display == "physical"
+            assert plan.profile.width == 1920 && plan.profile.height == 1080 && plan.wire.width == 1920u16 && plan.wire.height == 1080u16
+            assert plan.params.source == .LiveDisplay { display_id: "physical" } && plan.params.encoder_luid == 42u64
+            // A new stream for the client, and the end of the session if that fails too.
+            assert plan.epoch && plan.must && !plan.resize
+            let warned = false
+            for w in plan.profile.warnings { warned = warned || w == "Virtual display unavailable. Streaming a physical one instead." }
+            assert warned
+            let log = std.sync.Shared.with_mutex(said) { mut s => std.mem.replace(mut s, []) }
+            assert log == ["virtual display: $why; capturing the physical display"]
+
+            // Privacy mode shows no display instead, and the reason is the driver's.
+            cfg.privacy_mode = true
+            let refused = try SessionDisplay {}.fall_back(why, cfg, caps, video, .Some(agreed), sess)
+            assert refused is .Err(e) && e.detail == why
+            assert std.sync.Shared.with_mutex(said) { mut s => s.is_empty() }
+        }
+    } }
+}
