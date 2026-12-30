@@ -30,15 +30,14 @@ Blood `0.0.22` forbids storing closure types in struct fields or local bindings 
 ### Minimal Reproducer
 
 - `pkg/encode/nvenc` (`nvenc_linux.go`) and `pkg/decode/nvdec` (`nvdec_linux.go`) dynamically load `libcuda.so.1`, `libnvidia-encode.so.1`, and `libnvcuvid.so.1` via `dlopen`/`dlsym` at runtime so Linux binaries compile without the NVIDIA SDK and degrade cleanly on AMD/Intel hosts.
-- `pkg/decode/internal/hostbuf/hostbuf_linux.go` allocates picture buffers via `memfd_create("planck-picture", MFD_CLOEXEC)`, `ftruncate`, and `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)` so they can be shared both by CPU pointer and Linux fd.
+- `pkg/decode/internal/hostbuf/hostbuf_linux.go` allocates picture buffers via `memfd_create("planck-picture", MFD_CLOEXEC)`, `ftruncate`, and `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)` so they can be shared both by CPU pointer and Linux fd. NVDEC is its only user, so the port keeps that pool inside `decode_nvdec`.
 - Blood `0.0.22`'s `std.sys.Fs` / `std.os` do not expose `dlopen`/`dlsym`, `memfd_create`, or writable `MAP_SHARED` mappings.
 
 ### Workaround Implemented
 
-Three self-contained C11 shims compiled through `package.blood` (`ffi.linux`) and bound behind `pub shareable extern service` declarations (zero `std.Unsafe` in Blood code, zero build-time NVIDIA SDK dependency):
+Two self-contained C11 shims compiled through `package.blood` (`ffi.linux`) and bound behind `pub shareable extern service` declarations (zero `std.Unsafe` in Blood code, zero build-time NVIDIA SDK dependency):
 - `blood/pkg/encode_nvenc/nvenc_linux_shim.c`: runtime `dlopen("libcuda.so.1")` + `dlopen("libnvidia-encode.so.1")` using the exact NVENC ABI v12.2 struct layouts, returning structured `NotAvailable` on non-NVIDIA hosts.
 - `blood/pkg/decode_nvdec/nvdec_linux_shim.c`: runtime `dlopen("libcuda.so.1")` + `dlopen("libnvcuvid.so.1")` + 8-slot memfd host-buffer pool using the exact FFmpeg `nv-codec-headers` 13.0 CUVID ABI layouts, returning structured `NotAvailable` on non-NVIDIA hosts.
-- `blood/pkg/decode/hostbuf_shim.c`: `memfd_create("planck-picture", MFD_CLOEXEC)` + `ftruncate` + `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)` backing `planck.decode.HostBufPool` with 256-byte row alignment and monotonic atomic serials.
 
 ## 3. No in-place mutable borrow of enum payloads in `match` (`cannot_mutate_immutable_borrow`)
 
