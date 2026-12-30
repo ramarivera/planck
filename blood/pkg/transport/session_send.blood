@@ -482,13 +482,43 @@ pub fn Session.send_video_slice_with_policy<P: planck.fec.ParityPolicy>(
 pub fn Session.submit_video_slices(
     mut s: Session, info: planck.wire.VideoInfo, first: u64, data: [u8], ends: [u64],
 ) needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    s.submit_slices(info, first, data, ends, .None)?
+}
+
+/// Queues a whole picture framed in chunks (PyroWave), one slice for each of
+/// `ends`. The first `critical` slices get more parity than the rest. A client
+/// shows the picture as far as it arrived.
+pub fn Session.submit_chunked_frame(
+    mut s: Session, info: planck.wire.VideoInfo, data: [u8], ends: [u64], critical: u64,
+) needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    if ends.is_empty() || ends.len() > planck.fec.MAX_SLICES || ends[ends.len() - 1u64] != data.len() {
+        fail Error.Protocol { detail: "${ends.len()} slice ends for a ${data.len()}-byte frame" }
+    }
+    let meta = info
+    meta.slice_count = ends.len().to_u8()
+    s.submit_slices(meta, 0u64, data, ends, .Some(critical))?
+}
+
+priv fn Session.slice_policy(
+    s: Session, info: planck.wire.VideoInfo, index: u64, critical: Option<u64>,
+) -> FloorPolicy {
+    match critical {
+        .Some(n) => select_chunk_policy(s.parity_profile, s.fec_policy.loss(), index, n)
+        .None => select_frame_policy(s.parity_profile, s.fec_policy.loss(), info)
+    }
+}
+
+priv fn Session.submit_slices(
+    mut s: Session, info: planck.wire.VideoInfo, first: u64, data: [u8], ends: [u64], critical: Option<u64>,
+) needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { Error } {
     if first >= ends.len() || ends.len() > info.slice_count.to_u64() || ends[ends.len() - 1u64] > data.len() {
         fail Error.Protocol { detail: "invalid video slice range" }
     }
     let start = if first == 0u64 { 0u64 } else { ends[first - 1u64] }
     if s.video_tx.is_none() || s.impairer.is_active() {
         for i in first..ends.len() {
-            let _ = s.send_video_slice(info, i, data[start..ends[i]])?
+            let policy = s.slice_policy(info, i, critical)
+            let _ = s.send_video_slice_with_policy(info, i, data[start..ends[i]], policy)?
             start = ends[i]
         }
         return
@@ -498,10 +528,14 @@ pub fn Session.submit_video_slices(
     let .Some(remote) = s.remote_media else {
         fail Error.Protocol { detail: "media peer address unknown" }
     }
-    let policy = select_frame_policy(s.parity_profile, s.fec_policy.loss(), info)
     let encode_end = planck.transport_core.mono_ns()
     let begin = start
-    let _ = s.configure_frame_pacer(info, ends[first] - start, true)
+    // Of a picture still encoding only the first slice's size is known.
+    let _ = if critical.is_some() {
+        s.configure_frame_pacer(info, data.len(), false)
+    } else {
+        s.configure_frame_pacer(info, ends[first] - start, true)
+    }
     s.next_frame_id = info.frame_id
     s.video_packets.reset()
     let fec_info = wire_to_fec_video_info(info)
@@ -511,6 +545,7 @@ pub fn Session.submit_video_slices(
     let enc = s.take_encoder()
     let enc_err: Option<planck.fec.Error> = .None
     for i in first..ends.len() {
+        let policy = s.slice_policy(info, i, critical)
         let res = try enc.encode_slice(fec_info, i, data[start..ends[i]], policy) { mut pkt =>
             if emit_err is .None {
                 match try s.video_packets.seal_append(mut s.sealer, pkt) {

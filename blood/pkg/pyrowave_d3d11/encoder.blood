@@ -1,0 +1,204 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.pyrowave_d3d11
+
+/// Native Direct3D 11 compute calls, from `pyro_win_shim.c` on Windows.
+pub shareable extern service Native {
+    priv fn open(
+        device: u64, bands: [u8], sizes: [u32], mut handle: u64, mut hr: u32,
+    ) -> i32 = "planck_pyro_open"
+
+    priv fn shader(handle: u64, which: u32, code: [u8], mut hr: u32) -> i32 = "planck_pyro_shader"
+
+    priv fn encode(
+        handle: u64, texture: u64, params: [u8], passes: [u32], groups_x: u32, groups_y: u32, header_bytes: u32,
+        mut payload: [u8], mut words: u32, mut hr: u32,
+    ) -> i32 = "planck_pyro_encode"
+
+    priv fn close(handle: u64) = "planck_pyro_close"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidConfig,
+    Unsupported,
+    D3D11,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind,
+    pub detail: str,
+}
+
+priv fn d3d_error(what: str, rc: i32, hr: u32) -> Error {
+    if rc == -100i32 { return Error { kind: .Unsupported, detail: "pyrowave: Direct3D 11 needs Windows" } }
+    if rc == -1i32 { return Error { kind: .InvalidConfig, detail: "pyrowave: $what: invalid argument" } }
+    if rc == -3i32 { return Error { kind: .D3D11, detail: "pyrowave: $what: more coded than the budget" } }
+    Error { kind: .D3D11, detail: "pyrowave: $what: ${planck.win.HResult.new(hr).hex()}" }
+}
+
+priv fn format_error(e: planck.pyrowave.Error) -> Error {
+    let why = match e {
+        .InvalidSize { width, height } => "no layout for ${width}x$height"
+        .OddChroma420 { width, height } => "4:2:0 needs an even size, not ${width}x$height"
+        .ChunkTooSmall { chunk_len } => "chunks of $chunk_len bytes are too small"
+        .TooLarge => "the picture needs more than 16 slices"
+        _ => "the coded picture is malformed"
+    }
+    Error { kind: .InvalidConfig, detail: "pyrowave: $why" }
+}
+
+/// Every picture stands alone: it is its own keyframe, and a lost chunk blurs a
+/// part of one picture.
+@derive(Eq, Show)
+pub struct Picture {
+    pub bytes_written: u64,
+    /// Byte end of each transport slice.
+    pub slice_ends: Vec<u64>,
+    /// Leading slices that hold the coarse levels, which every part needs.
+    pub critical: u64,
+}
+
+pub linear struct Encoder {
+    priv handle: u64,
+    priv plan: planck.pyrowave.Plan,
+    priv packer: planck.pyrowave.Packer,
+    priv header: planck.pyrowave.SequenceHeader,
+    priv passes: Vec<u32>,
+    priv payload: std.bytes.Bytes,
+    priv fps: u32,
+    priv out_words: u64,
+    priv budget_words: u32 = 0u32,
+}
+
+/// The kernels in the order the shim counts them.
+priv const ENTRIES: [str; 5] = ["convert", "dwt", "analyze", "finalize", "pack"]
+
+/// Opens the encoder on `device`, whose textures `encode_into` then takes.
+/// `cfg.chunk_len` is the transport's shard size.
+pub fn Encoder.open(
+    device: u64, cfg: planck.encode.Config,
+) -> Encoder needs { Native, planck.win.Native } fails { Error } {
+    cfg.validate() catch { e => fail Error { kind: .InvalidConfig, detail: e.detail.clone() } }
+    if !(cfg.codec is .PyroWave) {
+        fail Error { kind: .Unsupported, detail: "pyrowave: ${cfg.codec.label()} is another encoder's" }
+    }
+    let layout = planck.pyrowave.Layout.new(cfg.width.to_u64(), cfg.height.to_u64(), !cfg.chroma.is_full()) catch {
+        e => fail format_error(e)
+    }
+    let blocks = layout.total_blocks
+    let packer = planck.pyrowave.Packer.new(layout.clone(), cfg.chunk_len.to_u64()) catch { e => fail format_error(e) }
+    let plan = planck.pyrowave.Plan.new(move layout)
+    let header = planck.pyrowave.SequenceHeader {
+        width: cfg.width.to_u64(), height: cfg.height.to_u64(),
+        chroma: if cfg.chroma.is_full() { planck.pyrowave.CHROMA_RES_444 } else { planck.pyrowave.CHROMA_RES_420 },
+    }
+    if cfg.source == .Some(.Rgb10A2) {
+        header.primaries = planck.pyrowave.PRIMARIES_BT2020
+        header.transfer = planck.pyrowave.TRANSFER_PQ
+        header.matrix = planck.pyrowave.MATRIX_BT2020
+    }
+
+    let table = std.bytes.Bytes.with_capacity(plan.table.len() * 4u64)
+    for v in plan.table { table.push_u32_le(v) }
+    let out_bytes = planck.pyrowave.OUT_PAYLOAD + 4u64 * planck.pyrowave.MAX_BLOCK_WORDS * blocks
+    let sizes: [u32; 4] = [
+        4u32 * plan.total,
+        (4u64 * planck.pyrowave.STAT_WORDS * blocks).to_u32(),
+        (4u64 * planck.pyrowave.RC_WORDS).to_u32(),
+        out_bytes.to_u32(),
+    ]
+    let passes: Vec<u32> = Vec.with_capacity(plan.passes.len() * 7u64)
+    for p in plan.passes {
+        passes.push(p.in_off)
+        passes.push(p.width.to_u32())
+        passes.push(p.height.to_u32())
+        for o in p.out_off { passes.push(o) }
+    }
+    let handle = 0u64
+    let hr = 0u32
+    let rc = Native.open(device, table.view_of(), sizes, mut handle, mut hr)
+    if rc != 0i32 { fail d3d_error("open", rc, hr) }
+    errdefer Native.close(handle)
+    let source = "$COMMON_HLSL$ENCODE_HLSL"
+    for i in 0u64..5u64 {
+        let code = planck.win.compile_hlsl("pyrowave.hlsl", source, ENTRIES[i]) catch {
+            e => fail Error { kind: .D3D11, detail: "pyrowave: ${ENTRIES[i]}: ${e.detail}" }
+        }
+        let src = Native.shader(handle, i.to_u32(), code.view_of(), mut hr)
+        if src != 0i32 { fail d3d_error(ENTRIES[i], src, hr) }
+    }
+    let e = Encoder {
+        handle, plan: move plan, packer: move packer, header, passes: move passes,
+        payload: std.bytes.Bytes.new(), fps: cfg.fps,
+        out_words: (out_bytes - planck.pyrowave.OUT_PAYLOAD) / 4u64,
+    }
+    e.budget_words = e.words_for(cfg.bitrate_kbps)
+    e
+}
+
+/// A picture's share of the bitrate less the chunk framing, in 32-bit words. The
+/// transport's parity comes on top.
+fn Encoder.words_for(e: Encoder, kbps: u32) -> u32 {
+    let bytes = kbps.to_f64() * 1000.0 / 8.0 / e.fps.to_f64() * (1.0 - e.packer.overhead())
+    let words = std.num.max((bytes / 4.0).to_i64() - 2i64, 64i64).to_u64()
+    std.num.min(words, e.out_words).to_u32()
+}
+
+/// Takes effect on the next picture.
+pub fn Encoder.set_bitrate(mut e: Encoder, kbps: u32) fails { Error } {
+    if kbps == 0u32 { fail Error { kind: .InvalidConfig, detail: "pyrowave: bitrate must be positive" } }
+    e.budget_words = e.words_for(kbps)
+}
+
+/// Codes `frame` into chunks in `out`.
+pub fn Encoder.encode_into(
+    mut e: Encoder, frame: planck.capture.Frame, mut out: std.bytes.Bytes,
+) -> Picture needs { Native } fails { Error } {
+    if frame.width.to_u64() != e.header.width || frame.height.to_u64() != e.header.height {
+        fail Error {
+            kind: .InvalidConfig,
+            detail: "pyrowave: frame is ${frame.width}x${frame.height}, encoder ${e.header.width}x${e.header.height}",
+        }
+    }
+    let p = e.plan.base_params()
+    let (kr, kb) = planck.pyrowave.matrix_weights(e.header.matrix)
+    p.seq = e.header.sequence.to_u32()
+    p.budget_words = e.budget_words
+    p.kr = kr
+    p.kb = kb
+    let (gx, gy) = planck.pyrowave.dispatch_groups(e.plan.layout.total_blocks)
+    let cap = 4u64 * e.budget_words.to_u64() + 64u64
+    if e.payload.len() < cap { e.payload.resize(cap, 0u8) }
+    let words = 0u32
+    let hr = 0u32
+    let rc = Native.encode(
+        e.handle, frame.surface, params_block(p).view_of(), e.passes.view_of(), gx.to_u32(), gy.to_u32(),
+        planck.pyrowave.OUT_PAYLOAD.to_u32(), mut e.payload.slice_mut(0u64, cap), mut words, mut hr,
+    )
+    if rc != 0i32 { fail d3d_error("encode", rc, hr) }
+    let packed = e.packer.pack_into(mut out, e.header, e.payload.view_range(0u64, words.to_u64() * 4u64)) catch {
+        x => fail format_error(x)
+    }
+    e.header.sequence = (e.header.sequence + 1u8) & 7u8
+    let ends: Vec<u64> = Vec.with_capacity(packed.slice_count)
+    for i in 0u64..packed.slice_count { ends.push(packed.slice_ends[i]) }
+    Picture { bytes_written: packed.data_len, slice_ends: move ends, critical: packed.critical }
+}
+
+pub fn Encoder.close(move e: Encoder) needs { Native } {
+    let Encoder { handle, plan: _, packer: _, header: _, passes: _, payload: _, fps: _, out_words: _, budget_words: _ } = move e
+    Native.close(handle)
+}
+
+/// `struct Params` of common.hlsl, 80 bytes.
+fn params_block(p: planck.pyrowave.Params) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(80u64)
+    for v in [p.image_w, p.image_h, p.plane_w, p.plane_h] { b.push_u32_le(v.to_u32()) }
+    for v in [p.in_off, p.chroma_420, p.total_blocks, p.budget_words] { b.push_u32_le(v) }
+    for v in p.out_off { b.push_u32_le(v) }
+    for v in [p.seq, p.num_bands, p.kr.to_bits(), p.kb.to_bits(), p.chroma_w.to_u32(), p.chroma_h.to_u32(), p.groups_x, p.ten_bit] {
+        b.push_u32_le(v)
+    }
+    b
+}

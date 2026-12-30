@@ -10,6 +10,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: Windows hosts with an AMD GPU also stream H.264 and AV1, and Linux hosts can use NVENC (not yet tried on an NVIDIA GPU).
 - Blood port: a display that changes its resolution, sleeps or disappears no longer disconnects the client.
 - Blood port: Windows hosts with an Intel GPU stream HEVC through oneVPL (not yet tried on an Intel GPU).
+- Blood port: Windows hosts stream PyroWave from any Direct3D 11 GPU.
 
 ## [0.2.1]
 
