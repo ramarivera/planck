@@ -29,6 +29,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: changing the host name, file transfers, the clipboard, stay awake, lock, mute, privacy mode or the idle limit while hosting, or rotating the PIN, no longer disconnects the device that is streaming.
 - Blood port: Settings sets a bitrate up to 1000 Mbps, leaves out apps that aren't running by name, and shows every left-out app and never-sent key when there are many.
 - Blood port: on Windows, a mouse that reports places instead of motion turns a game's camera too, as in a virtual machine, over a remote desktop or on some pen tablets.
+- Blood port: `planck-client -calibrate` prints the same report as the Go build: the receive queue, a table of every candidate, the display settings it tried and the routes a reset covered. `-json` prints one value a line.
 
 ## [0.2.1]
 
