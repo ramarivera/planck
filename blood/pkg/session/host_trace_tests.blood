@@ -1,0 +1,107 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+priv fn drain(mut f: TraceFeed) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in f.lines { out.push("${l.kind} ${l.fields}") }
+    f.lines.clear()
+    out
+}
+
+priv fn traced(ev: planck.input.Event, before: TracePoint) -> Option<TracedInput> {
+    .Some(TracedInput { seq: 7u32, ev, before: .Some(before) })
+}
+
+test "the trace runs for as long as the host with the flag, and never without it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("planck-host-trace-")?
+        defer { let _ = try dir.close() }
+        let t = HostTrace.new()
+        t.apply(dir.path())
+        let f = TraceFeed {}
+        assert !t.sync(mut f, 0u64) && !f.on() && t.note.is_empty()
+        t.forced = true
+        t.apply(dir.path())
+        assert t.note.starts_with("input trace in ${planck.inputtrace.dir(dir.path())}")
+        // A session joins, records, leaves, and the next one goes on in the same file.
+        assert t.sync(mut f, 0u64) && f.on() && !t.sync(mut f, 0u64)
+        f.lines.push(TraceLine { kind: "host_input", fields: "{\"seq\":1}" })
+        assert !t.sync(mut f, 0u64) && f.lines.is_empty()
+        let next = TraceFeed {}
+        assert t.sync(mut next, 0u64)
+        t.close()
+        let files = planck.inputtrace.trace_files(planck.inputtrace.dir(dir.path()), .Host)
+        assert files.len() == 1u64
+        let text = std.sys.Fs.read_text(std.path.join(planck.inputtrace.dir(dir.path()), files[0].name))?
+        let kinds: Vec<str> = []
+        for line in text.lines() { kinds.push(std.json.Cursor.new(line).field("kind")?.as_str()?) }
+        assert kinds == ["trace_start", "trace_control", "host_input", "trace_stop"]
+    }
+}
+
+test "mouse inputs carry their sequence, the calls made and an unexplained jump" {
+    provide { planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native } {
+        let f = TraceFeed { epoch: 1u32 }
+        let press = planck.input.Event {
+            kind: .MouseButton, button: planck.input.MouseButton { button: .X1, pressed: true },
+        }
+        let call = planck.input.SentMouse { flags: 128u32, mouse_data: 1u32 }
+        f.end(traced(press, TracePoint { x: 5, y: 5 }), true, "", [call])
+        let first = drain(mut f)
+        assert first.len() == 1u64
+        assert first[0].starts_with("host_input {\"seq\":7,\"type\":\"button\",\"button\":\"x1\",\"pressed\":true,\"injected\":true,\"sent\":[{\"flags\":128,\"dx\":0,\"dy\":0,\"mouse_data\":1}],\"before\":{\"x\":5,\"y\":5}")
+        f.after = .Some(TracePoint { x: 5, y: 5 })
+        let move_rel = planck.input.Event { kind: .MouseMoveRel, mouse_rel: planck.input.MouseMoveRel { dx: -3i16 } }
+        f.end(traced(move_rel, TracePoint { x: 7, y: 5 }), false, "refused", [])
+        let near = drain(mut f)
+        assert near.len() == 1u64 && near[0].contains("\"type\":\"mouse_rel\",\"dx\":-3,\"injected\":false,\"err\":\"refused\"")
+        f.after = .Some(TracePoint { x: 5, y: 5 })
+        f.end(traced(move_rel, TracePoint { x: 5, y: 9 }), true, "", [])
+        assert drain(mut f)[0] == "cursor_jump {\"source\":\"input_gap\",\"from\":{\"x\":5,\"y\":5},\"to\":{\"x\":5,\"y\":9},\"dx\":0,\"dy\":4}"
+    }
+}
+
+test "keys and the host's own releases are never traced" {
+    provide { planck.capture_linux.Native, planck.capture_win.Native, planck.win.Native } {
+        let f = TraceFeed { epoch: 1u32, seqs: [(0u64, 9u32)] }
+        let abs = planck.input.Event { kind: .MouseMoveAbs }
+        assert f.begin(0u64, planck.input.Event { kind: .Key }).is_none()
+        assert f.begin(1u64, abs).is_none()
+        assert f.begin(0u64, abs) is .Some(t) && t.seq == 9u32
+        f.set_epoch(0u32)
+        assert f.begin(0u64, abs).is_none()
+    }
+}
+
+test "polls are written when something changed, and jumps only without an injection" {
+    provide { planck.capture_win.Native } {
+        let f = TraceFeed { epoch: 1u32 }
+        let s = planck.capture_linux.CursorState { visible: true, x: 10, y: 10 }
+        let sent = planck.wire.CursorState { visible: true }
+        f.seen = .Some(TracedPoll { state: s, sent, warped: false, act: .Emit })
+        f.poll()
+        let first = drain(mut f)
+        assert first.len() == 1u64 && first[0].starts_with("cursor_poll ") && first[0].contains("\"action\":\"emit\"")
+        f.seen = .Some(TracedPoll { state: s, sent, warped: false, act: .Same })
+        f.poll()
+        assert drain(mut f).is_empty()
+        // An injection explains the move.
+        f.injects += 1u32
+        f.after = .Some(TracePoint { x: 90, y: 10 })
+        // A reading from before it is still at the old place. That is no jump back.
+        s.x = 11
+        f.seen = .Some(TracedPoll { state: s, sent, warped: false, act: .Same })
+        f.poll()
+        assert drain(mut f).len() == 1u64
+        s.x = 90
+        f.seen = .Some(TracedPoll { state: s, injects: 1u32, sent, warped: false, act: .Same })
+        f.poll()
+        assert drain(mut f).len() == 1u64
+        s.x = 40
+        f.seen = .Some(TracedPoll { state: s, injects: 1u32, sent, warped: false, act: .HoldHide })
+        f.poll()
+        let last = drain(mut f)
+        assert last[0].contains("\"action\":\"hold_hide\"")
+        assert last[1] == "cursor_jump {\"source\":\"poll\",\"from\":{\"x\":90,\"y\":10},\"to\":{\"x\":40,\"y\":10},\"dx\":-50,\"dy\":0}"
+    }
+}
