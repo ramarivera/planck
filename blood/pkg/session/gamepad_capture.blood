@@ -14,6 +14,7 @@ priv struct PadMotors { large: u8 = 0u8, small: u8 = 0u8 }
 pub linear struct ClientPads {
     priv linux: Option<planck.gamepad.EvdevCapture> = .None,
     priv windows: Option<planck.win_io.XInputCapture>,
+    priv mac: Option<planck.darwin_io.DarwinGamepadCapture> = .None,
     priv controllers: Vec<planck.gamepad.ControllerInfo> = [],
     priv ids: [i32; 4] = [-1i32; 4],
     priv learning: GamepadBindingRequest = GamepadBindingRequest {},
@@ -29,9 +30,13 @@ pub linear struct ClientPads {
 }
 
 pub fn ClientPads.open(enabled: bool) -> ClientPads needs {
-    planck.gamepad.EvdevSys, planck.win_io.Native, planck.decode_vt.Native, std.sys.Fs, std.sys.Clock,
+    planck.gamepad.EvdevSys, planck.win_io.Native, planck.darwin_io.Native, planck.decode_vt.Native, std.sys.Fs, std.sys.Clock,
 } {
-    if !enabled || planck.decode_vt.is_darwin() { return ClientPads { windows: .None } }
+    if !enabled { return ClientPads { windows: .None } }
+    if planck.decode_vt.is_darwin() {
+        let .Ok(cap) = (try planck.darwin_io.DarwinGamepadCapture.open()) else { return ClientPads { windows: .None } }
+        return ClientPads { windows: .None, mac: .Some(move cap) }
+    }
     if planck.win_io.is_windows() {
         let .Ok(cap) = (try planck.win_io.XInputCapture.open()) else { return ClientPads { windows: .None } }
         return ClientPads { windows: .Some(move cap) }
@@ -40,23 +45,29 @@ pub fn ClientPads.open(enabled: bool) -> ClientPads needs {
 }
 
 priv fn ClientPads.motor(mut p: ClientPads, id: i32, large: u8, small: u8) -> bool
-needs { planck.gamepad.EvdevSys, planck.win_io.Native } {
+needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.darwin_io.Native } {
     if id < 0i32 { return false }
     if p.windows is .Some(win) {
         return (try win.rumble(id.to_u32(), large, small)).is_ok()
     }
+    if p.mac is .Some(mac) { return (try mac.rumble(id, large, small)).is_ok() }
     let .Some(cap) = p.linux.take() else { return false }
     let ok = (try cap.rumble(id, large, small)).is_ok()
     p.linux = .Some(move cap)
     ok
 }
 
-pub fn ClientPads.close(move p: ClientPads) needs { planck.gamepad.EvdevSys, planck.win_io.Native } {
+priv fn close_mac(move cap: Option<planck.darwin_io.DarwinGamepadCapture>) needs { planck.darwin_io.Native } {
+    match move cap { .Some(c) => c.close(), .None => {} }
+}
+
+pub fn ClientPads.close(move p: ClientPads) needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.darwin_io.Native } {
     for slot in 0u64..4u64 {
         if p.playing[slot] { let _ = p.motor(p.ids[slot], 0u8, 0u8) }
     }
-    let ClientPads { windows, linux, controllers: _, ids: _, learning: _, states: _, playing: _, motors: _, rumbling: _, stop_ns: _, poll_ns: _, scan_ns: _ } = move p
+    let ClientPads { windows, linux, mac, controllers: _, ids: _, learning: _, states: _, playing: _, motors: _, rumbling: _, stop_ns: _, poll_ns: _, scan_ns: _ } = move p
     if linux is .Some(cap) { cap.close() }
+    close_mac(move mac)
     match move windows {
         .Some(win) => win.close()
         .None => {}
@@ -64,11 +75,14 @@ pub fn ClientPads.close(move p: ClientPads) needs { planck.gamepad.EvdevSys, pla
 }
 
 priv fn ClientPads.refresh(mut p: ClientPads, now: u64)
-needs { planck.gamepad.EvdevSys, planck.win_io.Native, std.sys.Clock, std.sys.Fs } {
+needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.darwin_io.Native, std.sys.Clock, std.sys.Fs } {
     if now < p.scan_ns { return }
     p.scan_ns = now + planck.gamepad.EVDEV_SCAN_INTERVAL_NS
     if p.windows is .Some(win) {
         p.controllers = win.controllers() ?? []
+    } else if p.mac.take() is .Some(cap) {
+        p.controllers = cap.controllers() ?? []
+        close_mac(std.mem.replace(mut p.mac, .Some(move cap)))
     } else if p.linux.take() is .Some(cap) {
         p.controllers = cap.controllers()
         p.linux = .Some(move cap)
@@ -78,7 +92,7 @@ needs { planck.gamepad.EvdevSys, planck.win_io.Native, std.sys.Clock, std.sys.Fs
 
 priv fn ClientPads.sample(
     mut p: ClientPads, cfg: GamepadClientSettings, slot: u64, now: u64,
-) -> Option<(i32, planck.gamepad.State)> needs { planck.gamepad.EvdevSys, planck.win_io.Native } {
+) -> Option<(i32, planck.gamepad.State)> needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.darwin_io.Native } {
     for info in p.controllers {
         if info.slot != slot.to_i32() || !info.connected { continue }
         let raw = planck.gamepad.RawState {}
@@ -86,6 +100,10 @@ priv fn ClientPads.sample(
             let .Ok(sample) = (try win.read(info.id.to_u32())) else { return .None }
             raw = sample
             planck.gamepad.default_mapping(info.guid, info.name)
+        } else if p.mac is .Some(mac) {
+            let .Ok(sample) = (try mac.read(info.id)) else { return .None }
+            raw = sample
+            mac.default_mapping(info.id)
         } else {
             let .Some(cap) = p.linux.take() else { return .None }
             let ok = (try cap.read(info.id, mut raw)).is_ok()
@@ -94,7 +112,7 @@ priv fn ClientPads.sample(
             if !ok { return .None }
             map
         }
-        // Both capture backends have supplied real raw input. Learning
+        // Every capture backend has supplied real raw input. Learning
         // observes it without changing the state sent to the host.
         p.learning.observe(info.id, raw, now)
         if cfg.saved_mapping(info.guid) is .Some(saved) {
@@ -108,8 +126,8 @@ priv fn ClientPads.sample(
 /// Sample once for both the Settings preview and the stream. Only the
 /// session pump below can transmit the resulting calibrated states.
 pub fn ClientPads.poll(mut p: ClientPads, cfg: GamepadClientSettings, now: u64) -> bool
-needs { std.sys.Clock, std.sys.Fs, planck.gamepad.EvdevSys, planck.win_io.Native } {
-    if now < p.poll_ns || (cfg.enabled && p.linux.is_none() && p.windows.is_none()) { return false }
+needs { std.sys.Clock, std.sys.Fs, planck.gamepad.EvdevSys, planck.win_io.Native, planck.darwin_io.Native } {
+    if now < p.poll_ns || (cfg.enabled && p.linux.is_none() && p.windows.is_none() && p.mac.is_none()) { return false }
     p.poll_ns = now + 4_000_000u64
     if cfg.enabled { p.refresh(now) }
     for slot in 0u64..4u64 {
@@ -126,18 +144,18 @@ needs { std.sys.Clock, std.sys.Fs, planck.gamepad.EvdevSys, planck.win_io.Native
         p.ids[slot] = id
         p.states[slot] = st
     }
-    // A surviving Linux controller can move to another slot during a scan.
+    // A surviving Linux or macOS controller can move to another slot during a scan.
     p.learning.reconcile(p.ids, now)
     true
 }
 
 // Poll on the session thread. Keep controller IDs separate from the four wire
-// slots, since Linux compacts slot numbers when a device is unplugged.
+// slots, since Linux and macOS compact slot numbers when a device is unplugged.
 fn ClientPads.pump(
     mut p: ClientPads, cfg: GamepadClientSettings, mut state: GamepadClientState,
     mut sess: planck.transport.Session, now: u64,
 ) -> u64 needs {
-    std.sys.Net, std.sys.Clock, std.sys.Fs, planck.transport_core.Native, planck.gamepad.EvdevSys, planck.win_io.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Fs, planck.transport_core.Native, planck.gamepad.EvdevSys, planck.win_io.Native, planck.darwin_io.Native,
 } fails { SessionError } {
     let previous = p.ids
     if !p.poll(cfg, now) { return 0u64 }
@@ -182,7 +200,7 @@ fn ClientConfig.permits_gamepads(c: ClientConfig) -> bool {
 
 /// Apply a desktop preferences edit without reconnecting the video session.
 pub fn Client.configure_gamepads(mut c: Client, move cfg: GamepadClientSettings) needs {
-    planck.gamepad.EvdevSys, planck.win_io.Native, planck.decode_vt.Native, std.sys.Fs, std.sys.Clock,
+    planck.gamepad.EvdevSys, planck.win_io.Native, planck.darwin_io.Native, planck.decode_vt.Native, std.sys.Fs, std.sys.Clock,
 } {
     if !c.cfg.permits_gamepads() { return }
     if cfg.enabled != c.cfg.gamepad.enabled {
@@ -208,16 +226,17 @@ pub fn ClientPads.gamepads(p: ClientPads) -> Vec<(planck.gamepad.ControllerInfo,
     out
 }
 
-/// Prefer the evdev device layout over XInput defaults on Linux.
+/// Prefer the device's own layout over XInput defaults on Linux and macOS.
 pub fn ClientPads.default_mapping(p: ClientPads, info: planck.gamepad.ControllerInfo) -> planck.gamepad.Mapping {
     if p.linux is .Some(cap) { return cap.default_mapping(info.id) }
+    if p.mac is .Some(cap) { return cap.default_mapping(info.id) }
     planck.gamepad.default_mapping(info.guid, info.name)
 }
 
 /// Run a short pulse on the selected device at the saved strength. Match its ID
 /// again at dispatch because hotplug can change the slot under the button.
 pub fn ClientPads.test_rumble(mut p: ClientPads, cfg: GamepadClientSettings, id: str) -> bool
-needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Native } {
+needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.darwin_io.Native, planck.transport_core.Native } {
     if !cfg.enabled || cfg.calibration.rumble_off { return false }
     for slot in 0u64..4u64 {
         let device = p.ids[slot]
@@ -239,6 +258,6 @@ pub fn Client.gamepads(c: Client) -> Vec<(planck.gamepad.ControllerInfo, planck.
 }
 
 pub fn Client.test_rumble(mut c: Client, id: str) -> bool
-needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.transport_core.Native } {
+needs { planck.gamepad.EvdevSys, planck.win_io.Native, planck.darwin_io.Native, planck.transport_core.Native } {
     c.cfg.permits_gamepads() && c.pads.test_rumble(c.cfg.gamepad, id)
 }
