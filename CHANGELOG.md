@@ -4,6 +4,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 
 ## [Unreleased]
 
+- The platform installers and release workflow now use Blood on Linux, Apple silicon and Windows x64. Intel Macs keep the Go build.
 - Mac hosts measure latency from frame delivery when the display timestamp is missing, in the future or at least a second old.
 - On macOS, launch Planck.app with `-host` to host without a window under the app's Screen Recording permission.
 - macOS local installs preserve the Developer ID signatures that macOS uses to recognize the app and host across updates.
