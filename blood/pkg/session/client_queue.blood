@@ -11,14 +11,17 @@ const WARMUP_PICTURES: u64 = 16u64
 
 /// Sorts what arrived into what the decoder gets and what is dropped. A dropped picture is gone
 /// for those built on it too, so the host is asked to go on without it, or for a keyframe.
-fn ClientVideoDecoder.take_in(mut v: ClientVideoDecoder, mut h: ClientSessionEvents, now_ns: i64) {
+fn ClientVideoDecoder.take_in(mut v: ClientVideoDecoder, mut h: ClientSessionEvents, now_ns: i64, during_open: bool = false) {
     if h.pending_frames.is_empty() { return }
+    // During the first decode one picture is already in the decoder. Only the
+    // waiting slots are available to packets that arrived while it opened.
+    let room = if during_open { WARMUP_PICTURES } else if v.decoding { 1u64 + WAITING_PICTURES } else { 1u64 + WARMUP_PICTURES }
     let arrived = std.mem.replace(mut h.pending_frames, [])
     for f in move arrived {
         let QueuedVideoFrame { meta, data, .. } = move f
         v.frames_received += 1u64
         if meta.partial { v.frames_partial += 1u64 }
-        if !v.takes(meta, !data.is_empty(), now_ns) {
+        if !v.takes(meta, !data.is_empty(), now_ns, room) {
             v.frames_dropped += 1u64
             h.recycle(move data)
             continue
@@ -28,12 +31,11 @@ fn ClientVideoDecoder.take_in(mut v: ClientVideoDecoder, mut h: ClientSessionEve
 }
 
 priv fn ClientVideoDecoder.takes(
-    mut v: ClientVideoDecoder, meta: planck.transport.VideoFrameMeta, has_data: bool, now_ns: i64,
+    mut v: ClientVideoDecoder, meta: planck.transport.VideoFrameMeta, has_data: bool, now_ns: i64, room: u64,
 ) -> bool {
     let adm = v.admit_video(meta, has_data, now_ns)
     if adm.invalidate { v.go_on_without(adm.invalid_from, adm.invalid_through) }
     if !adm.decode { return false }
-    let room = 1u64 + if v.decoding { WAITING_PICTURES } else { WARMUP_PICTURES }
     if v.ready.len() < room { return true }
     if v.codec is .PyroWave { return false }
     v.recovery.lose(meta.info.frame_id, now_ns)
@@ -66,15 +68,19 @@ fn Client.decode_waiting(mut c: Client) needs {
         let .Ok(f) = (try c.video.ready.remove(0u64)) else { return }
         let QueuedVideoFrame { meta, data, ahead } = move f
         let refused = c.video.sink_errors
+        let opening = !c.video.decoding
         c.video.decode_frame(meta, data.view_of(), ahead, c.session.clock_ready(), c.session.clock_offset_ns(), c.session.rtt_ns())
         c.events.recycle(move data)
         if c.video.sink_errors > refused && refused == 0u64 { c.notes.add("the decoder refused picture ${meta.info.frame_id}") }
         if c.cfg.target_frames > 0u64 && c.video.frames_decoded >= c.cfg.target_frames { return }
-        if i + 1u64 >= turn || c.video.ready.is_empty() { return }
+        // Go receives on another thread during decoder startup. Drain the
+        // same backlog here, even if the first picture was alone in its turn.
+        let first = opening && c.video.decoding
+        if !first && (i + 1u64 >= turn || c.video.ready.is_empty()) { return }
         // The next pump tells of a socket that failed.
         if (try c.session.poll_media(mut c.events)).is_err() { return }
         c.pump_audio()
-        c.video.take_in(mut c.events, planck.transport_core.mono_ns().to_i64())
+        c.video.take_in(mut c.events, planck.transport_core.mono_ns().to_i64(), first)
     }
 }
 

@@ -14,7 +14,7 @@ Every shipped Go package has a Blood counterpart, and host and viewer stream to 
 - **Immersive mode on Wayland.** In a private Hyprland session the host received the presses and releases for Ctrl+Q and F11. The viewer stayed open at the same size. This used a virtual keyboard and a separate X11 host display.
 - **Go's look.** The stream button (#156), the stream menu (#159), the metrics window and Statistics (#160), the Hosts page (#162) and Settings (#163) follow Go's layout, with Planck's icons and typefaces (#150).
 - **10-bit streams on Windows**, HEVC and AV1, shown in SDR as in Go (#174).
-- **PyroWave in the viewer** on Windows (#141) and macOS (#142), not on Linux.
+- **PyroWave in the viewer** on Windows (#141) and macOS (#142). A Windows Radeon 780M host streamed synthetic 720p YUV444 over Wi-Fi to an M4 Pro Mac mini. The headless viewer decoded 541 of 542 and 543 of 543 pictures in two 10-second runs. In the second run it decoded at 60.14 fps over 9.01 seconds, or 54.28 fps including startup. Linux has no PyroWave viewer.
 - **Mice that report places** instead of motion, as over a remote desktop, turn a game's camera on Windows (#167), by the pixels they moved (#176). That is on purpose unlike Go, whose camera turns many times too far. No real remote desktop has been tried.
 - **Runs that leave Tailscale alone.** `-no-tailscale` keeps the viewer away from this machine's Tailscale (#161). Since then every live test run of the app has to use it.
 - **The command line.** `-headless`, `-calibrate` and `-reset` in the same `planck-client` program as the window (#100), with Go's calibration report (#169).
@@ -39,7 +39,7 @@ On X11 both viewers copy the picture through main memory. Go uploads NV12 from a
 These still need a live check on the relevant hardware.
 
 - Full-screen Auto-tune on macOS now follows each trial's Direct to display setting. The caption yields to the picture when Metal takes over. A real display must confirm the switch and the return to the launcher.
-- PyroWave from a Windows host to a Mac. The Mac decoded pictures those hosts had coded, but no live stream (#142).
+- On-screen presentation of a live PyroWave stream from Windows on a Mac. The cross-machine runs ended at Metal decode.
 - NVIDIA encoding on Linux, and Intel encoding on Windows (#120). We have no such machines. The Intel encoder ran against a stand-in.
 - Signing in over a real tailnet. A stand-in Tailscale daemon answered in the tests (#108, #114).
 - Controller battery and connection on a real wireless controller.
