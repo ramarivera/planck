@@ -158,6 +158,16 @@ static NSString *const kPlanckPresentMsl =
     @"}\n";
 
 #define PLANCK_EVENT_RING_CAP 128u
+// A decoder's pool is smaller.
+#define PLANCK_WRAP_CACHE 16
+
+// The textures of a buffer the decoder uses again and again. Making them takes
+// longer than the rest of a present.
+typedef struct {
+    IOSurfaceRef surface;
+    __strong id<MTLTexture> a, b;
+    BOOL ten;
+} PlanckWrapped;
 
 @interface PlanckPresentCtx : NSObject {
 @public
@@ -168,6 +178,8 @@ static NSString *const kPlanckPresentMsl =
     // Drawables handed over and not yet shown or dropped.
     atomic_int flying;
     IOSurfaceRef lastSurface;
+    PlanckWrapped wrapped[PLANCK_WRAP_CACHE];
+    unsigned nextWrap;
 }
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
@@ -206,6 +218,7 @@ static NSString *const kPlanckPresentMsl =
 }
 - (void)dealloc {
     if (lastSurface) { IOSurfaceDecrementUseCount(lastSurface); CFRelease(lastSurface); }
+    for (int i = 0; i < PLANCK_WRAP_CACHE; i++) if (wrapped[i].surface) CFRelease(wrapped[i].surface);
     pthread_mutex_destroy(&lock);
 }
 - (void)pushEvent:(planck_darwin_present_event_t)ev {
@@ -621,6 +634,35 @@ static id<MTLTexture> plane_texture(PlanckPresentCtx *ctx, IOSurfaceRef surf, si
     return [ctx.device newTextureWithDescriptor:d iosurface:surf plane:plane];
 }
 
+static PlanckWrapped *wrap(PlanckPresentCtx *ctx, IOSurfaceRef surf) {
+    PlanckWrapped *old = &ctx->wrapped[(ctx->nextWrap + PLANCK_WRAP_CACHE - 1) % PLANCK_WRAP_CACHE];
+    if (old->surface && (IOSurfaceGetWidth(old->surface) != IOSurfaceGetWidth(surf) ||
+        IOSurfaceGetHeight(old->surface) != IOSurfaceGetHeight(surf))) {
+        // Another stream. Its decoder has a new pool, and this one's can go.
+        for (int i = 0; i < PLANCK_WRAP_CACHE; i++) {
+            if (ctx->wrapped[i].surface) CFRelease(ctx->wrapped[i].surface);
+            ctx->wrapped[i] = (PlanckWrapped){0};
+        }
+    }
+    for (int i = 0; i < PLANCK_WRAP_CACHE; i++) if (ctx->wrapped[i].surface == surf) return &ctx->wrapped[i];
+    OSType pf = IOSurfaceGetPixelFormat(surf);
+    PlanckWrapped w = { .surface = surf, .ten = pf == 'x420' || pf == 'xf20' };
+    if (pf == '420v' || w.ten) {
+        w.a = plane_texture(ctx, surf, 0, YES, w.ten ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm);
+        w.b = plane_texture(ctx, surf, 1, YES, w.ten ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm);
+        if (!w.b) return NULL;
+    } else if (pf == 'BGRA' || pf == 'l10r') {
+        w.a = plane_texture(ctx, surf, 0, NO, pf == 'l10r' ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm);
+    }
+    if (!w.a) return NULL;
+    CFRetain(surf);
+    PlanckWrapped *slot = &ctx->wrapped[ctx->nextWrap];
+    ctx->nextWrap = (ctx->nextWrap + 1) % PLANCK_WRAP_CACHE;
+    if (slot->surface) CFRelease(slot->surface);
+    *slot = w;
+    return slot;
+}
+
 int32_t planck_darwin_present_iosurface(
     void *raw_ctx, uint64_t iosurface_handle, int64_t tag,
     int64_t *submitted_ns_out, int64_t *encoded_ns_out,
@@ -632,22 +674,13 @@ int32_t planck_darwin_present_iosurface(
         }
         PlanckPresentCtx *ctx = (__bridge PlanckPresentCtx *)raw_ctx;
         IOSurfaceRef surf = (IOSurfaceRef)(uintptr_t)iosurface_handle;
-        OSType pf = IOSurfaceGetPixelFormat(surf);
-        BOOL ten = pf == 'x420' || pf == 'xf20';
-        id<MTLTexture> a = nil, b = nil;
-        if (pf == '420v' || ten) {
-            a = plane_texture(ctx, surf, 0, YES, ten ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm);
-            b = plane_texture(ctx, surf, 1, YES, ten ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm);
-            if (!b) a = nil;
-        } else if (pf == 'BGRA' || pf == 'l10r') {
-            a = plane_texture(ctx, surf, 0, NO, pf == 'l10r' ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm);
-        }
-        if (!a) {
+        PlanckWrapped *w = wrap(ctx, surf);
+        if (!w) {
             set_err(err_ptr, err_len, "Metal can't read this picture's layout");
             return PLANCK_DARWIN_ERR_INVALID;
         }
-        int32_t rc = present_textures(ctx, a, b, ten, surf, tag, submitted_ns_out, encoded_ns_out, err_ptr, err_len);
-        if (rc == PLANCK_DARWIN_OK) keep_last(ctx, a, b, ten, surf);
+        int32_t rc = present_textures(ctx, w->a, w->b, w->ten, surf, tag, submitted_ns_out, encoded_ns_out, err_ptr, err_len);
+        if (rc == PLANCK_DARWIN_OK) keep_last(ctx, w->a, w->b, w->ten, surf);
         return rc;
     }
 }
