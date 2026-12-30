@@ -112,7 +112,7 @@ mise run mac-mini:install
 mise run mac-mini:launch
 ```
 
-The first task installs the Blood build at `/Applications/Planck.app` without launching it. The second verifies that exact app and opens it with Tailscale disabled. Both require the project's Developer ID team for `gg.planck.app` and `gg.planck.app.host`. Use the installed app for privacy permissions. Keep isolated builds in their own directories.
+The first task installs the Blood build at `/Applications/Planck.app` without launching it. The second verifies that exact app and opens it with Tailscale disabled. Quit any running Planck client first, since macOS can't apply new launch arguments to an existing process. Both tasks require the project's Developer ID team for `gg.planck.app` and `gg.planck.app.host`. Use the installed app for privacy permissions. Keep isolated builds in their own directories.
 
 On Windows, choose one of these PowerShell commands.
 
