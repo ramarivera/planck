@@ -10,21 +10,27 @@ struct SliceBatch {
     info: planck.wire.VideoInfo = planck.wire.VideoInfo {},
     ends: Vec<u64> = [],
     bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Closed with the batch, once neither thread has it.
+    wake: Option<planck.transport_core.Waker> = .None,
 }
 
 /// What the picture thread tells the session's thread while it has the pipeline.
 linear struct PictureFeed {
     slices: std.sync.Shared<std.sync.Mutex<SliceBatch>>,
-    priv wake: Option<planck.transport_core.Waker>,
+    /// Ends the session thread's wait.
+    wake: Option<planck.transport_core.Waker>,
 }
 
-fn PictureFeed.new(wake: Option<planck.transport_core.Waker>) -> PictureFeed {
-    PictureFeed { slices: std.sync.Shared.new_mutex(SliceBatch {}), wake }
+fn PictureFeed.new() -> PictureFeed needs { planck.transport_core.Native } {
+    let wake = planck.transport_core.Waker.open()
+    PictureFeed { slices: std.sync.Shared.new_mutex(SliceBatch { wake }), wake }
 }
 
-fn PictureFeed.close(move f: PictureFeed) {
+fn PictureFeed.share(f: PictureFeed) -> PictureFeed { PictureFeed { slices: std.sync.Shared.share(f.slices), wake: f.wake } }
+
+fn PictureFeed.close(move f: PictureFeed) needs { planck.transport_core.Native } {
     let PictureFeed { slices, wake: _ } = move f
-    std.sync.Shared.release_mutex(move slices)
+    std.sync.Shared.release_mutex_with(move slices) { move b => if b.wake is .Some(w) { w.close() } }
 }
 
 fn PictureFeed.wake(f: PictureFeed) needs { planck.transport_core.Native } {
@@ -114,6 +120,8 @@ enum PictureWork {
     Switch(HostVideoParams),
     Resize(HostVideoParams),
     Make(WantedDisplay),
+    /// The stream is over.
+    Close,
 }
 
 linear struct PictureJob {
@@ -136,21 +144,47 @@ fn PictureJob.close(move j: PictureJob) needs {
 
 /// The session thread's end of the picture thread.
 linear struct PictureThread {
-    jobs: std.sync.Channel<PictureJob>,
-    done: std.sync.Channel<PictureJob>,
+    priv jobs: std.sync.Sink<PictureJob>,
+    priv done: std.sync.Channel<PictureJob>,
+    priv closed: std.sync.Channel<bool>,
     feed: PictureFeed,
+    /// Whether the thread is one of the host's, which can go on without it.
+    priv hosted: bool,
+    priv desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>,
 }
 
-fn PictureThread.new(wake: Option<planck.transport_core.Waker>) -> PictureThread {
-    PictureThread { jobs: std.sync.Channel.new(1u64), done: std.sync.Channel.new(1u64), feed: PictureFeed.new(wake) }
+/// Takes one of the host's threads if they run. Otherwise `own` gets the seat, for a thread
+/// that the caller brings.
+fn PictureThread.new(
+    desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>, own: std.sync.Channel<PictureSeat>,
+) -> PictureThread needs {
+    std.sys.Fs, planck.transport_core.Native, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native,
+    planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} {
+    let jobs = std.sync.Channel.new<PictureJob>(1u64)
+    let done = std.sync.Channel.new<PictureJob>(1u64)
+    let closed = std.sync.Channel.new<bool>(1u64)
+    let feed = PictureFeed.new()
+    let tx = jobs.sink()
+    let seat = PictureSeat { jobs: move jobs, done: done.sink(), closed: closed.sink(), feed: feed.share() }
+    let left = std.sync.Shared.with_mutex(desk) { mut d => d.seat(move seat) }
+    let hosted = left.is_none()
+    if move left is .Some(mine) {
+        match own.send(move mine) {
+            .Ok(()) => {}
+            .Err(e) => match move e { .Closed { item } => item.close(), .Full { item } => item.close() }
+        }
+    }
+    PictureThread { jobs: move tx, done: move done, closed: move closed, feed: move feed, hosted, desk: std.sync.Shared.share(desk) }
 }
 
 /// Hands the pipeline over for one picture. The thread runs until `jobs` closes, and
 /// nobody else sends to it, so there is always room.
 fn PictureThread.start(t: PictureThread, move job: PictureJob) needs {
-    std.sys.Fs, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native,
-    planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
-    planck.capture_win.Native, planck.win.Native,
+    std.sys.Fs, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native,
+    planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
 } {
     match t.jobs.send(move job) {
         .Ok(()) => {}
@@ -161,30 +195,63 @@ fn PictureThread.start(t: PictureThread, move job: PictureJob) needs {
     }
 }
 
-/// Takes it back, after a capture or an encode that is still running.
-fn PictureThread.take(t: PictureThread) -> PictureJob {
-    loop {
-        if move (try t.done.recv()) is .Ok(job) { return move job }
-        assert false
+fn PictureThread.is_done(t: PictureThread) -> bool { t.done.len() > 0u64 }
+
+/// Takes it back, after a capture or an encode that is still running. `.None` when a driver
+/// keeps it: the pipeline is the thread's from then on.
+fn PictureThread.take(t: PictureThread) -> Option<PictureJob> {
+    if !t.hosted { return (try t.done.recv()).ok() }
+    if move (t.done.recv_timeout(STOP_WITHIN_NS)) is .Ok(job) { return .Some(move job) }
+    std.sync.Shared.with_mutex(t.desk) { mut d => d.hung += 1u64 }
+    // From here on the thread can't give it back, so both ends agree on who has it.
+    t.done.close()
+    let last = t.done.try_recv().ok()
+    t.settle(last.is_some())
+    move last
+}
+
+/// Closes the pipeline there, where a driver that hangs holds nobody up. False if one does.
+fn PictureThread.finish(t: PictureThread, move video: HostVideoPipeline) -> bool needs {
+    std.sys.Fs, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native,
+    planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} {
+    t.start(PictureJob { video: move video, work: .Close })
+    if !t.hosted { return (try t.closed.recv()).is_ok() }
+    if t.closed.recv_timeout(STOP_WITHIN_NS).is_ok() { return true }
+    std.sync.Shared.with_mutex(t.desk) { mut d => d.hung += 1u64 }
+    t.closed.close()
+    let back = t.closed.try_recv().is_ok()
+    t.settle(back)
+    back
+}
+
+/// The thread came back after all, or another takes its place.
+priv fn PictureThread.settle(t: PictureThread, back: bool) {
+    std.sync.Shared.with_mutex(t.desk) { mut d =>
+        if back { d.hung -= 1u64 } else if d.calls is .Some(calls) { let _ = calls.send(true) }
     }
 }
 
-/// After the thread ended, which `jobs.close` makes it do.
 fn PictureThread.close(move t: PictureThread) needs {
-    std.sys.Fs, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native,
-    planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
-    planck.capture_win.Native, planck.win.Native,
+    std.sys.Fs, planck.transport_core.Native, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native,
+    planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
 } {
-    let PictureThread { jobs, done, feed } = move t
-    jobs.close_drain { move left => left.close() }
+    let PictureThread { jobs, done, closed, feed, hosted: _, desk } = move t
+    jobs.close()
+    jobs.release()
     done.close_drain { move left => left.close() }
+    closed.release()
     feed.close()
+    std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
 }
 
-fn run_pictures(
-    jobs: std.sync.Channel<PictureJob>, done: std.sync.Channel<PictureJob>,
-    slices: std.sync.Shared<std.sync.Mutex<SliceBatch>>, wake: Option<planck.transport_core.Waker>,
-) needs {
+/// No more jobs come, so the thread ends.
+fn PictureThread.end(t: PictureThread) { t.jobs.close() }
+
+/// Works for one stream until that is over. True when it went on without this thread.
+fn run_pictures(seat: PictureSeat, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) -> bool needs {
     std.sys.Env, std.sys.Fs, planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native, planck.encode_vaapi.Native,
     planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native,
     planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
@@ -192,14 +259,17 @@ fn run_pictures(
 } {
     let raised = MediaThread.raise()
     defer raised.restore()
-    let feed = PictureFeed { slices: slices.share(), wake }
-    defer feed.close()
     loop {
-        let .Ok(job) = (try jobs.recv()) else { return }
+        let .Ok(job) = (try seat.jobs.recv()) else { return false }
+        if job.work is .Close {
+            job.close()
+            if seat.closed.send(true).is_err() { return true }
+            continue
+        }
         match std.mem.replace(mut job.work, .Take) {
             .Take => {
                 job.video.wait_for_slot()
-                job.result = try job.video.take_picture(feed, planck.transport_core.mono_ns())
+                job.result = try job.video.take_picture(seat.feed, planck.transport_core.mono_ns())
             }
             .Open(how) => match try job.video.open_again(how, planck.transport_core.mono_ns()) {
                 .Ok(()) => {}
@@ -213,12 +283,13 @@ fn run_pictures(
                 .Ok(.Unchanged) => .Unchanged
                 .Err(e) => .Failed(e.clone())
             })
+            .Close => {}
         }
-        match done.send(move job) {
-            .Ok(()) => feed.wake()
+        match seat.done.send(move job) {
+            .Ok(()) => seat.feed.wake()
             .Err(e) => {
-                match move e { .Closed { item } => item.close(), .Full { item } => item.close() }
-                return
+                match move e { .Closed { item } => item.close_late(desk), .Full { item } => item.close_late(desk) }
+                return true
             }
         }
     }

@@ -208,9 +208,12 @@ fn Host.run_accepted_session(
         planck.gamepad.EvdevSys.Live, planck.input.XTestSys.Live, planck.input.PortalSys.Live,
         planck.input.UinputPadBus(std.sync.Shared.new_mutex(planck.gamepad.UinputPadPool.new())),
     } {
+        // For the thread that this stream brings if the host runs none.
+        let seats = std.sync.Channel.new<PictureSeat>(1u64)
+        let pictures = PictureThread.new(h.desk, seats)
+        seats.close()
         // The sender and the picture thread end this thread's wait when they are done.
-        let wake = planck.transport_core.Waker.open()
-        defer { if wake is .Some(w) { w.close() } }
+        let wake = pictures.feed.wake
         if wake is .Some(w) { sess.wake_by(w) }
         let worker: Option<planck.transport.VideoWorker> = if mode is .None { sess.video_worker() } else { .None }
         let starts = std.sync.Channel.new<planck.transport.VideoWorker>(1u64)
@@ -221,10 +224,8 @@ fn Host.run_accepted_session(
             }
         }
         starts.close()
-        let pictures = PictureThread.new(wake)
-        let jobs: view std.sync.Channel<PictureJob> = pictures.jobs
-        let done: view std.sync.Channel<PictureJob> = pictures.done
-        let batch: view std.sync.Shared<std.sync.Mutex<SliceBatch>> = pictures.feed.slices
+        let desk = std.sync.Shared.share(h.desk)
+        defer std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
         // The environment itself can't be read from two threads.
         let env = std.sys.Env.snapshot()
         let result = scope {
@@ -236,9 +237,9 @@ fn Host.run_accepted_session(
                 planck.transport.run_video_sender(starts)
                 raised.restore()
             }
-            let painter = fork { provide { std.sys.Env.Fixed(env.clone()) } { run_pictures(jobs, done, batch, wake) } }
+            let painter = fork { provide { std.sys.Env.Fixed(env.clone()) } { take_seats(seats, desk) } }
             let result = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, mut display, cursor, cursor_enabled, pictures)
-            pictures.jobs.close()
+            pictures.end()
             std.sync.Shared.with_mutex(cursor) { mut c => c.stop = true }
             painter.join_ok()
             sender.join_ok()
@@ -247,6 +248,7 @@ fn Host.run_accepted_session(
         }
         starts.close_drain { move left => left.close() }
         pictures.close()
+        seats.close_drain { move left => left.close() }
         input.flush(mut events, .ReleaseHeld)
         input.close(mut events)
         match move result {
@@ -257,6 +259,10 @@ fn Host.run_accepted_session(
             .Err(e) => fail move e
         }
     }
+}
+
+fn hung_note(client: str) -> str {
+    "the stream of $client took over ${STOP_WITHIN_NS / 1_000_000_000u64} s to stop; going on without it"
 }
 
 /// The longest wait for a packet, so that audio and the QUIC socket get their turn.
@@ -383,6 +389,8 @@ priv fn Host.stream_video(
             // A change works on the display too. Nothing here looks at it meanwhile.
             let lends = change.is_some() || making.is_some()
             let lent = if lends { std.mem.replace(mut display, SessionDisplay {}) } else { SessionDisplay {} }
+            // These stay here, to be lowered with the stream whatever becomes of the thread.
+            if lends { display.clocks = std.mem.replace(mut lent.clocks, planck.gpu.ClockGuard.none()) }
             pictures.start(PictureJob { video: move video, work: task, display: lent })
             loop {
                 let served = h.serve_packets(mut sess, mut events, mut input, mut work, cursor, TURN_NS)
@@ -390,7 +398,7 @@ priv fn Host.stream_video(
                     if (try slices.forward(pictures.feed, mut rows, mut sess)) is .Err(e) { served = .Some(StreamEnd.failed(e)) }
                 }
                 if served.is_some() && end.is_none() { end = move served }
-                if end.is_some() || pictures.done.len() > 0u64 { break }
+                if end.is_some() || pictures.is_done() { break }
             }
             // A driver that hangs may never give the pipeline back. The client hears of the
             // end first, and what it held is let go.
@@ -402,9 +410,32 @@ priv fn Host.stream_video(
                 end = .Some(StreamEnd { reason: why })
             }
             // This waits for a capture or an encode that is still running.
-            let PictureJob { video: back, result, display: returned, outcome: came, .. } = pictures.take()
+            let .Some(job) = pictures.take() else {
+                SessionObserver.on_problem(hung_note(peer_name))
+                planck.capture_linux.DisplaySource.not_needed()
+                let last = if end is .Some(e) { e } else { StreamEnd { reason: close_reason.clone() } }
+                events.finish_trace(h.itrace)
+                work.speakers.follow(false)
+                input.flush(mut events, .ReleaseHeld)
+                if (try events.input_tracer.flush()) is .Err(e) { SessionObserver.on_note("trace: ${e.detail}") }
+                work.close(mut events)
+                let from = "${sess.remote_control_addr}"
+                sess.close(if last.error.is_some() { .ProtocolError } else { .Normal }, last.reason)
+                h.clipboard.disconnected()
+                if last.error is .Some(e) { fail e.clone() }
+                return HostStats {
+                    client: peer_name, client_addr: from, path: trace_path, clipboard: h.clipboard.stats(),
+                    input_events: events.input_events, input_applied: events.input_applied, input_errors: events.input_errors,
+                    profile: active_profile.clone(), sessions: h.sessions_served, last_error: events.goodbye_reason.clone(),
+                }
+            }
+            let PictureJob { video: back, result, display: returned, outcome: came, .. } = move job
             video = move back
-            if lends { display = returned }
+            if lends {
+                let clocks = std.mem.replace(mut display.clocks, planck.gpu.ClockGuard.none())
+                display = returned
+                display.clocks = clocks
+            }
             outcome = came
             move result
         }
@@ -518,7 +549,7 @@ priv fn Host.stream_video(
     if (try events.input_tracer.flush()) is .Err(e) { SessionObserver.on_note("trace: ${e.detail}") }
     work.close(mut events)
     if move stream_error is .Some(e) {
-        video.close()
+        if !pictures.finish(move video) { SessionObserver.on_problem(hung_note(peer_name)) }
         sess.close(.ProtocolError, close_reason)
         h.clipboard.disconnected()
         fail move e
@@ -527,7 +558,7 @@ priv fn Host.stream_video(
     final_stats.connected = false
     if final_stats.last_error.is_empty() && video.loss.lost { final_stats.last_error = video.loss.why.clone() }
 
-    video.close()
+    if !pictures.finish(move video) { SessionObserver.on_problem(hung_note(peer_name)) }
     sess.close(.Normal, close_reason)
     h.clipboard.disconnected()
     final_stats
