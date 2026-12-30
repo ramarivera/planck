@@ -31,7 +31,7 @@ struct ClipExchange {
     notes: Vec<str> = [],
 }
 
-/// Something newer was copied, so nothing older is worth another try. What the transport
+/// Something newer was copied on either side, so nothing older is worth another try. What the transport
 /// sends just now goes on.
 fn ClipExchange.replaced(mut s: ClipExchange) {
     s.outgoing = .None
@@ -101,6 +101,16 @@ fn ClipExchange.is_late(s: ClipExchange, now: u64) -> bool {
     s.left_ns is .Some(left) && now >= left + planck.clipboard.RECONNECT_GRACE_NS
 }
 
+/// Somebody is being served, also without a clipboard. What waits for another peer is over.
+fn ClipboardPump.arrived(p: ClipboardPump, fp: [u8; 32]) {
+    std.sync.Shared.with_mutex(p.state) { mut s =>
+        if s.last is .Some(before) && before != fp {
+            s.forget()
+            s.last = .None
+        }
+    }
+}
+
 fn ClipboardPump.connected(p: ClipboardPump, fp: [u8; 32]) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     std.sync.Shared.with_mutex(p.state) { mut s =>
@@ -114,12 +124,51 @@ fn ClipboardPump.connected(p: ClipboardPump, fp: [u8; 32]) needs { std.sys.Clock
     }
 }
 
-/// The same peer on a new session, which has not heard what is shared.
-fn ClipboardPump.rerouted(p: ClipboardPump) {
+/// The same peer on a new session, which has not heard what is shared. `late` when the old one
+/// was silent for ten seconds.
+fn ClipboardPump.rerouted(p: ClipboardPump, late: bool) {
     std.sync.Shared.with_mutex(p.state) { mut s =>
         s.restart()
+        if late { s.forget() }
         s.advertised = .None
     }
+}
+
+/// Nothing came over this session for ten seconds. What was copied until now is as old as for a
+/// peer that was away, and the worker begins again with what is copied from here on.
+fn ClipboardPump.expire(p: ClipboardPump) {
+    std.sync.Shared.with_mutex(p.state) { mut s =>
+        s.revision += 1
+        s.era += 1
+        s.replaced()
+    }
+}
+
+/// When a client last heard its host, on whichever route.
+struct ClipSilence {
+    packets: u64 = 0u64,
+    heard_ns: u64 = 0u64,
+    /// This silence has ended what waited already.
+    told: bool = false,
+}
+
+fn ClipSilence.is_late(s: ClipSilence, now: u64) -> bool {
+    s.heard_ns != 0u64 && now >= s.heard_ns + planck.clipboard.RECONNECT_GRACE_NS
+}
+
+/// Ask before each exchange. True once when the ten seconds are over, and again when the host is
+/// back after more than that, for what was copied meanwhile.
+fn ClipSilence.expired(mut s: ClipSilence, packets: u64, now: u64) -> bool {
+    let late = s.is_late(now)
+    if packets != s.packets || s.heard_ns == 0u64 {
+        s.packets = packets
+        s.heard_ns = now
+        s.told = false
+        return late
+    }
+    if !late || s.told { return false }
+    s.told = true
+    true
 }
 
 /// The connection is over. As in Go, a copy made just before or after waits ten seconds for
@@ -198,8 +247,8 @@ fn ClipboardPump.exchange(
             s.incoming = .None
         } else if incoming.is_some() {
             s.incoming = incoming.take()
-            s.outgoing = .None
-            s.sending = .None
+            // Theirs is newer than anything that waits here.
+            s.replaced()
         }
         let next: Option<planck.wire.Clip> = if busy || !permissions.send { .None } else { s.outgoing.take() }
         if next.is_some() { s.sending = next.clone() }
