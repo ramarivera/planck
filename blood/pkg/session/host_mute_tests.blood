@@ -41,17 +41,12 @@ test "a mute that a sound server kept is taken back, and not under the next stre
         defer std.sync.Shared.release_mutex(move first)
         let second = std.sync.Shared.new_mutex(SoundExchange { mute: true })
         defer std.sync.Shared.release_mutex(move second)
-        let quiet = std.sync.Channel.new<VoicePacket>(1u64)
-        defer quiet.release()
-        let still = std.sync.Channel.new<VoicePacket>(1u64)
-        defer still.release()
         let seen = provide { PaperSpeakers(mixer) } { scope {
-            // Neither client has a microphone, so nothing looks for a device.
-            let late = fork { run_voice(.None, quiet, first, desk) }
+            let late = fork { run_speakers(first, desk) }
             let asked = mixer_said(mixer, ["mute"])
             // The first stream ends without its answer, and the next one wants the speakers mute too.
             let _ = stop_sound(first)
-            let next = fork { run_voice(.None, still, second, desk) }
+            let next = fork { run_speakers(second, desk) }
             std.sys.Clock.sleep(std.time.millis(100i64))
             let waited = mixer_said(mixer, ["mute"])
             std.sync.Shared.with_mutex(mixer) { mut m => m.hold = false }
@@ -97,17 +92,90 @@ test "a mixer that refuses is reported once and leaves the speakers to the next 
 test "a host that turned the microphone off says so to the client" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, planck.audio.Native, planck.encode_vt.Native,
-        planck.darwin_io.Native, planck.win_io.Native, planck.win.Native, Speakers.System,
+        planck.darwin_io.Native, planck.win_io.Native, planck.win.Native,
     } {
-        let desk = std.sync.Shared.new_mutex(CrewDesk {})
-        defer std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
         let sound = std.sync.Shared.new_mutex(SoundExchange {})
         defer std.sync.Shared.release_mutex(move sound)
         let quiet = std.sync.Channel.new<VoicePacket>(1u64)
         defer quiet.release()
         let _ = stop_sound(sound)
-        run_voice(.Some("off"), quiet, sound, desk)
+        run_voice(.Some("off"), quiet, sound)
         let told = std.sync.Shared.with_mutex(sound) { mut x => x.mic.take() }
         assert told is .Some(m) && m.device.is_empty() && m.hint == "The host turned the microphone off"
+    }
+}
+
+/// A sound server that keeps the first microphone while `hold` is 1, whatever its stream says, and
+/// has a mixer made up for the test.
+layer StuckMic(
+    hold: std.sync.Shared<std.sync.Atomic<u64>>, played: std.sync.Shared<std.sync.Atomic<u64>>, mixer: std.sync.Shared<std.sync.Mutex<PaperMixer>>,
+): SoundServer needs { std.sys.Clock, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native } {
+    fn listen(_cfg: HostConfig, _sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) {}
+    fn voice(_mic: Option<str>, _voice: std.sync.Channel<VoicePacket>, _sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>) {
+        if (played.with { n => n.fetch_add(1u64, .AcqRel) }) != 0u64 { return }
+        while (hold.with { h => h.load(.Acquire) }) == 1u64 { std.sys.Clock.sleep(std.time.millis(2i64)) }
+    }
+    fn hush(sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) {
+        provide { PaperSpeakers(mixer) } { run_speakers(sound, desk) }
+    }
+}
+
+/// One stream that mutes the speakers and plays a microphone. Whether they were muted, whether they
+/// were given back within the two seconds after its end, and whom it went on without.
+fn stream_muted(
+    desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>, mixer: std.sync.Shared<std.sync.Mutex<PaperMixer>>, played: std.sync.Shared<std.sync.Atomic<u64>>, before: [str],
+) -> (bool, bool, Vec<HelpFrom>) needs { planck.transport_core.Native, std.sys.Clock, FileStorageNative } {
+    let sound = std.sync.Shared.new_mutex(SoundExchange { mute: true })
+    defer std.sync.Shared.release_mutex(move sound)
+    let own = std.sync.Channel.new<HelperSeat>(2u64)
+    let threads = HelperThreads.new(desk)
+    threads.add(.Voice { mic: .Some(""), voice: std.sync.Channel.new<VoicePacket>(VOICE_QUEUED), sound: std.sync.Shared.share(sound) }, own)
+    wait_for(played)
+    threads.add(.Hush { sound: std.sync.Shared.share(sound), desk: std.sync.Shared.share(desk) }, own)
+    let said: Vec<str> = before.to_vec()
+    said.push("mute")
+    let muted = mixer_said(mixer, said.view_of())
+    said.push("restore")
+    let stopped_ns = stop_sound(sound)
+    let back = mixer_said(mixer, said.view_of())
+    let late = threads.finish(stopped_ns)
+    threads.close()
+    own.close_drain { move left => left.close() }
+    (muted, back, late)
+}
+
+test "a microphone that a sound server keeps leaves the speakers neither mute nor held" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native, planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native,
+        FileStorageNative,
+    } {
+        let hold = std.sync.Shared.new_atomic(1u64)
+        defer std.sync.Shared.release_atomic(move hold)
+        let played = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move played)
+        let mixer = std.sync.Shared.new_mutex(PaperMixer { hold: false })
+        defer std.sync.Shared.release_mutex(move mixer)
+        let desk = std.sync.Shared.new_mutex(CrewDesk {})
+        defer std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
+        let seats = std.sync.Channel.unbounded<HelperSeat>()
+        let calls = std.sync.Channel.unbounded<bool>()
+        let (first, second, held) = provide { StuckMic(hold, played, mixer), FileDisk.System } { scope {
+            let crew = fork { run_helper_crew(seats, calls, desk) }
+            open_helpers(desk, seats.sink(), calls.sink())
+            let first = stream_muted(desk, mixer, played, [])
+            // The first microphone still hangs, and the next stream has the speakers to itself.
+            let second = stream_muted(desk, mixer, played, ["mute", "restore"])
+            let held = std.sync.Shared.with_mutex(desk) { mut d => d.speakers_held }
+            hold.with { h => h.store(0u64, .Release) }
+            close_desk(desk)
+            seats.close()
+            calls.close()
+            crew.join_ok()
+            (first, second, held)
+        } }
+        seats.close_drain { move s => s.close() }
+        calls.release()
+        assert first.0 && first.1 && first.2 == [HelpFrom.SoundServer]
+        assert second.0 && second.1 && second.2.is_empty() && !held
     }
 }
