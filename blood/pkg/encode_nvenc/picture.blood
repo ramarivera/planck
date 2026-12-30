@@ -9,6 +9,9 @@ namespace planck.encode_nvenc
 
 priv const POLL_BUSY: u64 = 0u64
 priv const POLL_FINISHED: u64 = 2u64
+/// A driver that takes this long for one picture is stuck. Waiting for a whole
+/// picture gives up after the same time.
+priv const MAX_PICTURE_NS: u64 = 2_000_000_000u64
 
 /// Schedules the next encoded picture to be an IDR keyframe.
 pub fn Encoder.force_idr(mut e: Encoder) { e.force_idr_next = true }
@@ -76,6 +79,7 @@ priv fn Encoder.submitted(mut e: Encoder, rc: i32) fails { Error } {
 /// Moves the submitted picture on and appends what is new of it to `out`,
 /// which must be empty after a submit and left alone until this returns `true`:
 /// the picture is whole. Without sub-frame output one call waits for that.
+/// Either way a picture that takes over two seconds is given up with an error.
 /// With it a call never waits longer than 25 us, and the slices finished so
 /// far are at `slice_ends`.
 pub fn Encoder.advance(
@@ -83,12 +87,24 @@ pub fn Encoder.advance(
 ) -> bool needs { Native } fails { Error } {
     e.ensure_open()?
     if !e.pending { fail Error { kind: .InvalidConfig, detail: "nvenc: no picture was submitted" } }
-    let rc = Native.poll(e.handle, mut e.meta, mut e.err)
+    let handle = e.handle
+    e.advance_by(mut out) { mut meta, mut why => Native.poll(handle, mut meta, mut why) }?
+}
+
+// `look` stands for the driver, so that a test can be a stuck one.
+fn Encoder.advance_by(
+    mut e: Encoder, mut out: std.bytes.Bytes, look: (mut [u64], mut [u8]) -> i32,
+) -> bool needs { Native } fails { Error } {
+    let rc = look(mut e.meta, mut e.err)
     if rc != 0i32 {
         e.pending = false
         fail error_from_shim(rc, e.err)
     }
-    if e.meta[0u64] == POLL_BUSY { return false }
+    let stuck = e.meta[7u64] > MAX_PICTURE_NS
+    if e.meta[0u64] == POLL_BUSY {
+        if stuck { e.give_up()? }
+        return false
+    }
     let finished = e.meta[0u64] == POLL_FINISHED
     let n = e.meta[4u64]
     let done = finished
@@ -111,8 +127,14 @@ pub fn Encoder.advance(
         e.finish_picture()
         return true
     }
+    if stuck { e.give_up()? }
     Native.release(e.handle, 0u32)
     false
+}
+
+priv fn Encoder.give_up(mut e: Encoder) needs { Native } fails { Error } {
+    e.finish_picture()
+    fail Error { kind: .Nvenc, detail: "nvenc: frame not done in 2 s" }
 }
 
 priv fn Encoder.finish_picture(mut e: Encoder) needs { Native } {

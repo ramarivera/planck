@@ -128,6 +128,7 @@ int32_t planck_nvenc_poll(uint64_t handle, uint64_t *meta, size_t meta_len, uint
     uint32_t st = fn(s->enc, s->lockp);
     s->polls++;
     meta[META_POLLS] = s->polls;
+    meta[META_WAITED_NS] = now_ns() - s->submitted_ns;
     if (s->sub_frame && (st == STATUS_LOCK_BUSY || st == STATUS_ENCODER_BUSY)) {
         meta[META_STATE] = POLL_BUSY;
         return SHIM_OK;
