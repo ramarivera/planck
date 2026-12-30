@@ -121,6 +121,40 @@ try {
     Copy-Item (Join-Path $env:VCToolsInstallDir 'lib\x64\libvcruntime.lib') "$work\crt\vcruntime.lib"
     $env:LIB = "$work\crt;$env:LIB"
 
+    # Makes the locked UI toolkit a member of the stamped copy, as scripts/build-blood-gui-linux.sh
+    # does, and adds our part to its window code. The package store stays as it is.
+    function Add-ToolkitParts {
+        $lock = [IO.File]::ReadAllText((Join-Path $src 'package.lock'))
+        $parts = [regex]::Matches($lock, 'hash: "blake3:([0-9a-f]{64})"\s+path: "(pkg/(?:abi|ui(?:/[a-z_]+)?))"')
+        if ($parts.Count -ne 7) { throw "package.lock has $($parts.Count) parts of the toolkit instead of 7" }
+        foreach ($m in $parts) {
+            $to = Join-Path $src $m.Groups[2].Value
+            New-Item -ItemType Directory -Force $to | Out-Null
+            Copy-Item -Recurse -Force (Join-Path $src ".blood\pkgs\$($m.Groups[1].Value)\*") $to
+        }
+        Get-ChildItem -Recurse -File (Join-Path $src 'pkg\ui') | ForEach-Object { $_.IsReadOnly = $false }
+        foreach ($pair in @(@('d3d12_win.c', 'toolkit_gpu_win.h'), @('shell_win.c', 'toolkit_shell_win.h'))) {
+            $code = Join-Path $src "pkg\ui\win\$($pair[0])"
+            [IO.File]::AppendAllText($code, "`n" + [IO.File]::ReadAllText((Join-Path $src "blood\cmd\planck_gui\$($pair[1])")))
+        }
+        $edits = @(
+            @('workspace.blood', '"blood/cmd/*"', '"blood/cmd/*", "pkg/**"'),
+            # The package store leaves out what only the toolkit's own tests need.
+            @('pkg\ui\package.blood', '    test_deps: [Dep { name: "verify" }]', ''))
+        foreach ($p in 'blood\cmd\planck_gui\package.blood', 'blood\pkg\ui_app\package.blood') {
+            $edits += , @($p, 'name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"]', 'name: "ui", allow_ffi: true')
+            $edits += , @($p, 'name: "ui.tokens", source: .Blood', 'name: "ui.tokens"')
+        }
+        foreach ($e in $edits) {
+            $file = Join-Path $src $e[0]
+            $text = [IO.File]::ReadAllText($file)
+            if (-not $text.Contains($e[1])) { throw "$file has no '$($e[1])' to replace" }
+            [IO.File]::WriteAllText($file, $text.Replace($e[1], $e[2]))
+        }
+        # Nothing comes from the store any more.
+        Remove-Item (Join-Path $src 'package.lock')
+    }
+
     # The linker reads extra options from _LINK_; Blood takes none for them.
     function Build-Program([string]$what, [string]$entry, [string]$out, [string]$link) {
         Push-Location $src
@@ -135,6 +169,7 @@ try {
     }
     Push-Location $src
     try { Invoke-Checked 'fetch the locked packages' { & $blood pkg fetch } } finally { Pop-Location }
+    Add-ToolkitParts
     $winres = Join-Path $work 'winres.exe'
     Build-Program 'resource tool' 'blood/cmd/planck_winres' $winres ''
     # What a static OpenSSL uses of Windows. A window program has no console.
