@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "win_player_blit.h"
+#include "win_player_draw.h"
 #include "win_player_feedback_map.h"
 
 typedef struct com_obj {
@@ -151,6 +151,7 @@ typedef struct win_player_ctx {
     ID3D11Texture2D *picture;
     UINT visible_width, visible_height;
     player_processor video;
+    player_shader shader;
     p_fb_map feedback;
 } win_player_ctx;
 
@@ -377,6 +378,7 @@ static int32_t resize_buffers(
     }
     p_fb_invalidate(&p->feedback);
     player_reset_processor(&p->video);
+    player_drop_target(&p->shader, (ID3D11DeviceContext *)p->context);
     typedef uint32_t (WINAPI *pfn_rb)(com_obj *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     uint32_t hr = ((pfn_rb)p->swapchain->vtbl[VT_SC_RESIZE_BUFFERS])(p->swapchain, 0u, w, h, FMT_BGRA8, p->swap_flags);
     if (hr_is_err(hr)) {
@@ -401,7 +403,8 @@ static HRESULT save_picture(win_player_ctx *p, ID3D11Texture2D *src, UINT slice,
         cached.Format != d.Format) {
         ID3D11Texture2D *next = NULL;
         d.MipLevels = d.ArraySize = 1;
-        d.BindFlags = d.MiscFlags = d.CPUAccessFlags = 0;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE; /* to be drawn again */
+        d.MiscFlags = d.CPUAccessFlags = 0;
         HRESULT hr = ID3D11Device_CreateTexture2D((ID3D11Device *)p->device, &d, NULL, &next);
         if (FAILED(hr)) return hr;
         if (p->picture) ID3D11Texture2D_Release(p->picture);
@@ -419,23 +422,30 @@ static int32_t draw_slice(
     uint32_t width, uint32_t height, uint32_t sync_interval, uint32_t present_flags,
     BOOL remember, int tracked, uint64_t frame_id,
     uint32_t *hr_out, uint8_t *err_ptr, size_t err_len) {
-    com_obj *back = NULL;
-    typedef uint32_t (WINAPI *pfn_gb)(com_obj *, uint32_t, const d_guid *, void **);
-    uint32_t hr = ((pfn_gb)p->swapchain->vtbl[VT_SC_GET_BUFFER])(p->swapchain, 0u, &IID_ID3D11TEX2D, (void **)&back);
-    if (hr_is_err(hr) || !back) {
-        p_set_hr(hr_out, err_ptr, err_len, "GetBuffer(0)", hr);
-        return PLANCK_WIN_ERR_HRESULT;
+    ID3D11Device *dev = (ID3D11Device *)p->device;
+    ID3D11DeviceContext *ctx = (ID3D11DeviceContext *)p->context;
+    ID3D11Texture2D *src = (ID3D11Texture2D *)(uintptr_t)texture_ptr;
+    uint32_t hr;
+    player_views *views = player_open_shader(&p->shader, dev, ctx) ? player_view(&p->shader, dev, src, subresource_slice, width, height) : NULL;
+    if (!views || !p->shader.target) {
+        com_obj *back = NULL;
+        typedef uint32_t (WINAPI *pfn_gb)(com_obj *, uint32_t, const d_guid *, void **);
+        hr = ((pfn_gb)p->swapchain->vtbl[VT_SC_GET_BUFFER])(p->swapchain, 0u, &IID_ID3D11TEX2D, (void **)&back);
+        if (hr_is_err(hr) || !back) {
+            p_set_hr(hr_out, err_ptr, err_len, "GetBuffer(0)", hr);
+            return PLANCK_WIN_ERR_HRESULT;
+        }
+        if (views && !player_target(&p->shader, dev, (ID3D11Texture2D *)back)) views = NULL;
+        hr = views ? 0u : (uint32_t)player_blit(&p->video, dev, ctx, src, subresource_slice, width, height, (ID3D11Texture2D *)back);
+        c_rel(&back);
+        if (hr_is_err(hr)) {
+            p_set_hr(hr_out, err_ptr, err_len, "D3D11 frame blit", hr);
+            if (hr == (uint32_t)E_INVALIDARG) return PLANCK_WIN_ERR_INVALID;
+            if (hr == (uint32_t)DXGI_ERROR_UNSUPPORTED) return PLANCK_WIN_ERR_FORMAT;
+            return PLANCK_WIN_ERR_HRESULT;
+        }
     }
-    hr = (uint32_t)player_blit(&p->video, (ID3D11Device *)p->device,
-        (ID3D11DeviceContext *)p->context, (ID3D11Texture2D *)(uintptr_t)texture_ptr,
-        subresource_slice, width, height, (ID3D11Texture2D *)back);
-    c_rel(&back);
-    if (hr_is_err(hr)) {
-        p_set_hr(hr_out, err_ptr, err_len, "D3D11 frame blit", hr);
-        if (hr == (uint32_t)E_INVALIDARG) return PLANCK_WIN_ERR_INVALID;
-        if (hr == (uint32_t)DXGI_ERROR_UNSUPPORTED) return PLANCK_WIN_ERR_FORMAT;
-        return PLANCK_WIN_ERR_HRESULT;
-    }
+    if (views) player_draw(&p->shader, ctx, views, width, height);
 
     typedef uint32_t (WINAPI *pfn_pres)(com_obj *, uint32_t, uint32_t);
     p_fb_before before = p_feedback_begin(p, tracked);
@@ -574,6 +584,7 @@ void planck_winio_player_close(void *ctx) {
     win_player_ctx *p = (win_player_ctx *)ctx;
     if (p->picture) ID3D11Texture2D_Release(p->picture);
     player_reset_processor(&p->video);
+    player_close_shader(&p->shader, (ID3D11DeviceContext *)p->context);
     if (p->dcomp_target && p->dcomp_dev) {
         typedef uint32_t (WINAPI *pfn_sr)(com_obj *, com_obj *);
         typedef uint32_t (WINAPI *pfn_cm)(com_obj *);
