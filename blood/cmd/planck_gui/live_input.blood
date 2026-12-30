@@ -21,6 +21,11 @@ struct StreamInput {
     grabbed: bool = false,
     // Buttons that were up when last looked, though the host has them down.
     lost: u8 = 0u8,
+    system: SystemKeys = SystemKeys {},
+    // The usage of what the key being handled types in the active layout.
+    typed: u16 = 0u16,
+    // Keys pressed in a local chord. They repeat after its modifiers go up.
+    kept: Vec<u16> = [],
     confined: bool = false,
     awaiting_enter: bool = false,
     relative: bool = false,
@@ -44,6 +49,7 @@ fn StreamInput.pause(mut s: StreamInput) {
     s.wheel_x = 0i64
     s.wheel_y = 0i64
     s.lost = 0u8
+    s.kept.clear()
     for ev in s.held.release() { s.pending.push(if s.swap { planck.input.swap_cmd_ctrl(ev) } else { ev }) }
     s.barriers.push(s.pending.len())
 }
@@ -78,30 +84,65 @@ fn StreamInput.send(mut s: StreamInput, mut slot: Option<planck.session.Client>,
 
 fn StreamInput.key(mut s: StreamInput, usage: u16, pressed: bool, settings: planck.ui_app.ClientSettings) {
     let mods = s.physical_mods
+    let typed = s.typed
+    s.typed = 0u16
     if usage >= planck.input.KEY_LEFT_CONTROL && usage <= planck.input.KEY_RIGHT_GUI {
         let bit = 1u8 << (usage - planck.input.KEY_LEFT_CONTROL).to_u8()
         if pressed { s.physical_mods |= bit } else { s.physical_mods &= (0xffu8 ^ bit) }
     }
+    if !pressed { s.let_go(usage) }
+    // The hook sends every key itself. The window still sees some of them.
+    if s.system.capturing && (s.mac || s.windows) { return }
     if s.held.key_down(usage) == pressed { return }
+    if pressed && s.is_kept(usage) { return }
     if pressed {
         let ctrl = (mods & 0x11u8) != 0u8
         let shift = (mods & 0x22u8) != 0u8
         let alt = (mods & 0x44u8) != 0u8
         let meta = (mods & 0x88u8) != 0u8
         let held = planck.config.Chord { ctrl, alt, shift, meta, key: planck.input.key_name(usage) }
-        if stays_local(held, settings) { return }
-        if s.mac && meta && (usage == planck.input.KEY_Q || usage == planck.input.KEY_W ||
-            usage == planck.input.KEY_M || (ctrl && usage == planck.input.KEY_F)) { return }
+        // AltGr types with Ctrl and Alt down on Windows, which is no chord.
+        if !(s.windows && (mods & 0x41u8) == 0x41u8) {
+            for key in [usage, typed] {
+                held.key = planck.input.key_name(key)
+                if s.system.capturing && s.system.hosting_shortcut(held) is .Some(i) {
+                    s.system.fired = .Some(i)
+                    s.kept.push(usage)
+                    return
+                }
+                if stays_local(held, settings) { s.kept.push(usage); return }
+            }
+        }
+        // The toolkit acts on these itself, by the letter alone.
+        let letter = if typed != 0u16 { typed } else { usage }
+        if s.mac && meta && (letter == planck.input.KEY_Q || letter == planck.input.KEY_W ||
+            letter == planck.input.KEY_M || (ctrl && letter == planck.input.KEY_F)) { return }
         if s.windows && alt && usage == planck.input.KEY_F4 { return }
-        if !s.mac && ((ctrl && usage == planck.input.KEY_Q) || (mods == 0u8 && usage == planck.input.KEY_F11)) { return }
-        let remote_meta = if s.swap {
-            usage == planck.input.KEY_LEFT_CONTROL || usage == planck.input.KEY_RIGHT_CONTROL
-        } else { usage == planck.input.KEY_LEFT_GUI || usage == planck.input.KEY_RIGHT_GUI }
-        if !settings.system_keys && (remote_meta ||
-            (alt && usage == planck.input.KEY_TAB)) { return }
+        if !s.mac && ((ctrl && letter == planck.input.KEY_Q) || (mods == 0u8 && usage == planck.input.KEY_F11)) { return }
     }
+    s.send_key(usage, pressed)
+}
+
+fn StreamInput.let_go(mut s: StreamInput, usage: u16) {
+    let still: Vec<u16> = []
+    for k in s.kept { if k != usage { still.push(k) } }
+    if still.len() != s.kept.len() { s.kept = still }
+}
+
+fn StreamInput.is_kept(s: StreamInput, usage: u16) -> bool {
+    for k in s.kept { if k == usage { return true } }
+    false
+}
+
+/// On Linux the toolkit's own events carry the keys.
+fn StreamInput.learn_typed(mut s: StreamInput, host: u64, ev: ui.engine.HostEvent) needs { NativePointer } {
+    if s.mac || s.windows || ev.kind != ui.engine.EV_KEY || ev.a != 0 || ev.b <= 0 { return }
+    s.typed = NativePointer.key_layout(host, ev.b.to_u32()).to_u16()
+}
+
+fn StreamInput.send_key(mut s: StreamInput, usage: u16, pressed: bool) {
     let ev = planck.input.Event { kind: .Key, key: planck.input.KeyEvent {
-        usage, pressed, system_key_capture: settings.system_keys,
+        usage, pressed, system_key_capture: s.system.capturing,
     } }
     s.held.note(ev)
     ev.key.modifiers = s.held.modifiers()
@@ -159,7 +200,7 @@ fn StreamInput.native_key(mut s: StreamInput, app: LiveApp, code: u32) {
 
 /// Returns whether the picture took the pointer back, which needs a repaint.
 fn StreamInput.drain_keys(
-    mut s: StreamInput, scene: ui.Scene<planck.ui_app.Msg>, mut app: LiveApp, through: u64,
+    mut s: StreamInput, host: u64, scene: ui.Scene<planck.ui_app.Msg>, mut app: LiveApp, through: u64,
 ) -> bool needs { NativePointer } {
     let code = 0u32
     let x = 0
@@ -169,7 +210,10 @@ fn StreamInput.drain_keys(
         let n = NativePointer.keys_read(through, mut code, mut x, mut y)
         if n == 0 { return resumed }
         if n < 0 { s.pause(); return resumed }
-        if (code & BUTTON_EDGE) == 0u32 {
+        if (code & SYSTEM_EDGE) != 0u32 {
+            s.system_key(app, code)
+        } else if (code & BUTTON_EDGE) == 0u32 {
+            s.typed = NativePointer.key_layout(host, code).to_u16()
             s.native_key(app, code)
         } else if s.native_button(scene, mut app, code, x, y) { resumed = true }
     }

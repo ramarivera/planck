@@ -24,6 +24,7 @@
 #include <shlobj.h>
 #include <stdlib.h>
 #include <string.h>
+#include <tlhelp32.h>
 #include <wtsapi32.h>
 
 typedef DPI_AWARENESS_CONTEXT (WINAPI *pfn_SetThreadDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
@@ -451,13 +452,19 @@ int32_t planck_win_svc_lock_dir_sddl(
 int32_t planck_win_svc_prepare_programdata(
     const uint8_t *sddl,
     size_t sddl_len,
+    const uint8_t *parent,
+    size_t parent_len,
+    const uint8_t *child,
+    size_t child_len,
     uint8_t *dir_out,
     size_t dir_cap,
     size_t *dir_len_out,
     uint32_t *winerr_out
 ) {
-    wchar_t wsddl[256];
-    if (utf8_to_wide(sddl, sddl_len, wsddl, 256) < 0) {
+    wchar_t wsddl[256], names[2][64];
+    if (utf8_to_wide(sddl, sddl_len, wsddl, 256) < 0 || parent_len == 0 || child_len == 0 ||
+        utf8_to_wide(parent, parent_len, names[0], 64) < 0 || utf8_to_wide(child, child_len, names[1], 64) < 0 ||
+        wcspbrk(names[0], L"\\/:.") || wcspbrk(names[1], L"\\/:.")) {
         return PLANCK_WIN_ERR_INVALID_ARG;
     }
     PWSTR base = NULL;
@@ -468,7 +475,7 @@ int32_t planck_win_svc_prepare_programdata(
         }
         return PLANCK_WIN_ERR_OS;
     }
-    if (wcslen(base) + 16 >= 512) {
+    if (wcslen(base) + 130 >= 512) {
         CoTaskMemFree(base);
         return PLANCK_WIN_ERR_INVALID_ARG;
     }
@@ -491,9 +498,9 @@ int32_t planck_win_svc_prepare_programdata(
     cur[511] = L'\0';
     CoTaskMemFree(base);
 
-    const wchar_t *parts[2] = { L"\\Planck", L"\\host" };
     for (int i = 0; i < 2; i++) {
-        wcsncat(cur, parts[i], 511 - wcslen(cur));
+        wcscat(cur, L"\\");
+        wcscat(cur, names[i]);
         if (!CreateDirectoryW(cur, &sa)) {
             DWORD err = GetLastError();
             if (err != ERROR_ALREADY_EXISTS) {
@@ -520,6 +527,21 @@ int32_t planck_win_svc_prepare_programdata(
                 return PLANCK_WIN_ERR_ACCESS_DENIED;
             }
             LocalFree(owner_sd);
+            // Ordinary users may have been granted access since.
+            BOOL present = FALSE, defaulted = FALSE;
+            PACL dacl = NULL;
+            r = GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted)
+                ? SetNamedSecurityInfoW(cur, SE_FILE_OBJECT,
+                                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                        NULL, NULL, dacl, NULL)
+                : GetLastError();
+            if (r != ERROR_SUCCESS) {
+                LocalFree(sd);
+                if (winerr_out) {
+                    *winerr_out = r;
+                }
+                return PLANCK_WIN_ERR_OS;
+            }
         }
     }
     LocalFree(sd);
@@ -587,10 +609,13 @@ int32_t planck_win_svc_query(
     return PLANCK_WIN_OK;
 }
 
+// Session 0 alone is not enough: an SSH shell runs there too. The service
+// control manager's own children are services.
 int32_t planck_win_svc_is_service(int32_t *is_svc_out, uint32_t *winerr_out) {
     if (!is_svc_out) {
         return PLANCK_WIN_ERR_INVALID_ARG;
     }
+    *is_svc_out = 0;
     DWORD sid = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &sid)) {
         if (winerr_out) {
@@ -598,7 +623,31 @@ int32_t planck_win_svc_is_service(int32_t *is_svc_out, uint32_t *winerr_out) {
         }
         return PLANCK_WIN_ERR_OS;
     }
-    *is_svc_out = (sid == 0) ? 1 : 0;
+    if (sid != 0) {
+        return PLANCK_WIN_OK;
+    }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        if (winerr_out) {
+            *winerr_out = GetLastError();
+        }
+        return PLANCK_WIN_ERR_OS;
+    }
+    DWORD parent = 0, manager = 0;
+    PROCESSENTRY32W p;
+    p.dwSize = sizeof(p);
+    for (BOOL more = Process32FirstW(snap, &p); more; more = Process32NextW(snap, &p)) {
+        DWORD session = 1;
+        if (p.th32ProcessID == GetCurrentProcessId()) {
+            parent = p.th32ParentProcessID;
+        }
+        if (_wcsicmp(p.szExeFile, L"services.exe") == 0 &&
+            ProcessIdToSessionId(p.th32ProcessID, &session) && session == 0) {
+            manager = p.th32ProcessID;
+        }
+    }
+    CloseHandle(snap);
+    *is_svc_out = (parent != 0 && parent == manager) ? 1 : 0;
     return PLANCK_WIN_OK;
 }
 
