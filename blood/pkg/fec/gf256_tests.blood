@@ -1,0 +1,170 @@
+// The byte loops and the codes built on them. Helpers are in fec_tests.blood.
+namespace planck.fec
+
+// Scalar reference for GF(2^8) multiply-add used to verify SIMD kernels.
+priv fn ref_gf_mul_add_slice(
+    src: [u8], src_off: u64,
+    mut dst: [u8], dst_off: u64,
+    len: u64, coeff: u8,
+) {
+    for i in 0u64..len {
+        dst[dst_off + i] = dst[dst_off + i] ^ gf_mul(coeff, src[src_off + i])
+    }
+}
+
+priv fn verify_rs_vector(
+    data: u64,
+    parity: u64,
+    shard_len: u64,
+    seed: u64,
+    want_sha256: str,
+) needs { planck.transport_core.Native } fails { Error } {
+    let raw_data = gen_xorshift_bytes(data * shard_len, seed)
+    let parity_buf = std.bytes.Bytes.with_capacity(parity * shard_len)
+    parity_buf.resize(parity * shard_len, 0u8)
+    let mat = RsMatrix.new(data, parity)?
+    {
+        let p_mut = parity_buf.slice_mut(0u64, parity * shard_len)
+        mat.encode_slabs(raw_data.view_of(), 0u64, shard_len, mut p_mut, 0u64, shard_len, shard_len)
+    }
+    let digest = std.crypto.sha256(parity_buf.view_of())
+    let got = hex_encode(digest)
+    assert got == want_sha256
+
+    // Verify full reconstruction when losing up to `parity` data shards (first min(data, parity) shards).
+    let lose = std.num.min(data, parity)
+    let lost_data = std.bytes.Bytes.with_capacity(data * shard_len)
+    lost_data.resize(data * shard_len, 0u8)
+    let present: [u64; 4] = [0u64; 4]
+    for i in lose..data {
+        present[i / 64u64] = present[i / 64u64] | (1u64 << (i % 64u64))
+        lost_data.copy_from_slice(i * shard_len, raw_data.view_of(), i * shard_len, shard_len)
+    }
+    for q in 0u64..parity {
+        let idx = data + q
+        present[idx / 64u64] = present[idx / 64u64] | (1u64 << (idx % 64u64))
+    }
+    let work = RsWork.new()
+    let m = mat.reconstruct_into_scratch(
+        present,
+        lost_data.view_of(),
+        parity_buf.view_of(),
+        shard_len,
+        mut work,
+    )?
+    assert m == lose
+    let scratch = work.recon_scratch.view_of()
+    for a in 0u64..m {
+        let dst_shard = work.missing_index(a)
+        lost_data.copy_from_slice(dst_shard * shard_len, scratch, a * shard_len, shard_len)
+    }
+    assert bytes_equal(lost_data.view_of(), raw_data.view_of())
+}
+
+test "SIMD GF256 kernels match scalar reference across widths and coefficients" {
+    provide { planck.transport_core.Native } {
+        let widths: [u64; 10] = [0u64, 1u64, 7u64, 15u64, 16u64, 17u64, 31u64, 32u64, 49u64, 131u64]
+        let src_vec = gen_xorshift_bytes(256u64, 0xCAFEBABE12345678u64)
+        let src = src_vec.view_of()
+
+        // Exhaustive check over all 256 coefficients on width 67 (hits 64B + tail).
+        let d1 = std.bytes.Bytes.with_capacity(67u64)
+        d1.resize(67u64, 0u8)
+        let r1 = std.bytes.Bytes.with_capacity(67u64)
+        r1.resize(67u64, 0u8)
+        for c in 0u64..256u64 {
+            let coeff = c.to_u8()
+            {
+                let dm = d1.slice_mut(0u64, 67u64)
+                let rm = r1.slice_mut(0u64, 67u64)
+                for j in 0u64..67u64 {
+                    rm[j] = 0u8
+                }
+                gf_mul_set_1(src, 3u64, mut dm, 0u64, 67u64, coeff)
+                ref_gf_mul_add_slice(src, 3u64, mut rm, 0u64, 67u64, coeff)
+            }
+            assert bytes_equal(d1.view_of(), r1.view_of())
+            {
+                let dm = d1.slice_mut(0u64, 67u64)
+                let rm = r1.slice_mut(0u64, 67u64)
+                gf_mul_add_1(src, 19u64, mut dm, 0u64, 67u64, coeff)
+                ref_gf_mul_add_slice(src, 19u64, mut rm, 0u64, 67u64, coeff)
+            }
+            assert bytes_equal(d1.view_of(), r1.view_of())
+        }
+
+        // Check 1/2/4-output set and add across all tail widths.
+        let dst4 = std.bytes.Bytes.with_capacity(4u64 * 160u64)
+        dst4.resize(4u64 * 160u64, 0u8)
+        let ref4 = std.bytes.Bytes.with_capacity(4u64 * 160u64)
+        ref4.resize(4u64 * 160u64, 0u8)
+        for wi in 0u64..10u64 {
+            let len = widths[wi]
+            let c0 = ((wi * 37u64 + 1u64) & 0xffu64).to_u8()
+            let c1 = ((wi * 73u64 + 0u64) & 0xffu64).to_u8()
+            let c2 = ((wi * 113u64 + 2u64) & 0xffu64).to_u8()
+            let c3 = ((wi * 197u64 + 255u64) & 0xffu64).to_u8()
+            {
+                let dm = dst4.slice_mut(0u64, 4u64 * 160u64)
+                let rm = ref4.slice_mut(0u64, 4u64 * 160u64)
+                for j in 0u64..(4u64 * 160u64) {
+                    dm[j] = 0x5au8
+                    rm[j] = 0x5au8
+                }
+                gf_mul_set_4(src, 5u64, mut dm, 0u64, 160u64, 320u64, 480u64, len, c0, c1, c2, c3)
+                for k in 0u64..len {
+                    rm[k] = 0u8
+                    rm[160u64 + k] = 0u8
+                    rm[320u64 + k] = 0u8
+                    rm[480u64 + k] = 0u8
+                }
+                ref_gf_mul_add_slice(src, 5u64, mut rm, 0u64, len, c0)
+                ref_gf_mul_add_slice(src, 5u64, mut rm, 160u64, len, c1)
+                ref_gf_mul_add_slice(src, 5u64, mut rm, 320u64, len, c2)
+                ref_gf_mul_add_slice(src, 5u64, mut rm, 480u64, len, c3)
+                gf_mul_add_4(src, 11u64, mut dm, 0u64, 160u64, 320u64, 480u64, len, c3, c2, c1, c0)
+                ref_gf_mul_add_slice(src, 11u64, mut rm, 0u64, len, c3)
+                ref_gf_mul_add_slice(src, 11u64, mut rm, 160u64, len, c2)
+                ref_gf_mul_add_slice(src, 11u64, mut rm, 320u64, len, c1)
+                ref_gf_mul_add_slice(src, 11u64, mut rm, 480u64, len, c0)
+            }
+            assert bytes_equal(dst4.view_of(), ref4.view_of())
+
+            {
+                let dm = dst4.slice_mut(0u64, 2u64 * 160u64)
+                let rm = ref4.slice_mut(0u64, 2u64 * 160u64)
+                for j in 0u64..(2u64 * 160u64) {
+                    dm[j] = 0xa5u8
+                    rm[j] = 0xa5u8
+                }
+                gf_mul_set_2(src, 7u64, mut dm, 0u64, 160u64, len, c1, c2)
+                for k in 0u64..len {
+                    rm[k] = 0u8
+                    rm[160u64 + k] = 0u8
+                }
+                ref_gf_mul_add_slice(src, 7u64, mut rm, 0u64, len, c1)
+                ref_gf_mul_add_slice(src, 7u64, mut rm, 160u64, len, c2)
+                gf_mul_add_2(src, 13u64, mut dm, 0u64, 160u64, len, c0, c3)
+                ref_gf_mul_add_slice(src, 13u64, mut rm, 0u64, len, c0)
+                ref_gf_mul_add_slice(src, 13u64, mut rm, 160u64, len, c3)
+            }
+            assert bytes_equal(dst4.view_range(0u64, 320u64), ref4.view_range(0u64, 320u64))
+        }
+    }
+}
+
+test "Reed-Solomon parity matches Go klauspost/reedsolomon v1.14.2 vectors byte-for-byte" {
+    provide { planck.transport_core.Native } {
+        verify_rs_vector(1u64, 1u64, 37u64, 0x216f3ed463ae99acu64, "70659bcd5e7b5bd6519999b35dc478ea489b1f67585659fcb4e1760ebbfabf06")?
+        verify_rs_vector(4u64, 1u64, 64u64, 0xe087f7634683b767u64, "a57029a25948727cbea1876c811bf7f92c4b71b2d38f68a23c5d2b9093c6e6f3")?
+        verify_rs_vector(4u64, 1u64, 1091u64, 0xa03faffe29e4cd3eu64, "24c19c3d384c079ed9a314375bdd08358f70f253961e58fba5ce63aa4411e91b")?
+        verify_rs_vector(10u64, 3u64, 97u64, 0x6356640d0cd9eaf1u64, "6da7a174e88e730bf2b1de870e46c0a0ff0a49ea357b84f2a924faa873e15e7c")?
+        verify_rs_vector(10u64, 3u64, 1091u64, 0x228e1c98ef320088u64, "9a585c6297fd9c2cb355163c31b2bdfc01a331d971fcdcc052aed1675ecd2c37")?
+        verify_rs_vector(18u64, 4u64, 1091u64, 0xe226d537d2171e43u64, "c1dd8a353d5414d4204cec819233fb2b0f0500865df5ec8ea31e91a94074b397")?
+        verify_rs_vector(32u64, 6u64, 131u64, 0xa55e8a42b508341au64, "1ce726f8a254b17dc218dfaf20a17bcdcb4c121c01118750b407cc4665ea6cb2")?
+        verify_rs_vector(32u64, 6u64, 1091u64, 0x64f542d1986d51ddu64, "5bb2f8b7d671ace7ecc440c55cb7662935aaf40bb355a02f67b2dd9c27628ccd")?
+        verify_rs_vector(72u64, 16u64, 1091u64, 0x242dfb6f7b466f94u64, "3275bc670a6b137940bde707c5c2badb3a478b322b5434b949f7c8d1d34021d7")?
+        verify_rs_vector(128u64, 32u64, 1091u64, 0xe745b3fa5fba852fu64, "2e4340acf089962ce303de253d374ad3c9e41fe9b87ee4db2fec967ca84db256")?
+        verify_rs_vector(128u64, 127u64, 67u64, 0xa6fc6809429fa2e6u64, "2ff11dc6cbad1b758ff04065a66748ac679264932cf252492836255410b546b4")?
+    }
+}
