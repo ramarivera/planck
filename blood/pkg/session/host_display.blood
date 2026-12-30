@@ -3,6 +3,7 @@ namespace planck.session
 
 /// PyroWave slices its pictures itself, into chunks of the session's shard size.
 fn HostVideoParams.framed_for(move p: HostVideoParams, sess: planck.transport.Session) -> HostVideoParams {
+    if !sess.negotiated_feature(planck.wire.FEATURE_STREAM_SWITCH) { p.hdr_follows = false }
     if p.codec is .PyroWave {
         p.chunk_len = sess.shard_size.to_u32()
         p.slices = 1u32
@@ -53,6 +54,7 @@ pub fn resolve_video_params(
         codec: negotiated_codec,
         chroma: negotiated_chroma,
         hdr10: negotiated_hdr10,
+        hdr_follows: if resolved_profile is .Some(prof) { prof.hdr10_allowed } else { false },
         width: if wire_cfg.width > 0u16 { wire_cfg.width.to_u32() } else { cfg.width },
         height: if wire_cfg.height > 0u16 { wire_cfg.height.to_u32() } else { cfg.height },
         fps: if wire_cfg.fps > 0u16 { wire_cfg.fps.to_u32() } else { cfg.fps },
@@ -71,7 +73,7 @@ pub fn resolve_video_params(
     }
 }
 
-priv fn display_target(
+fn display_target(
     caps: planck.defaults.HostCapabilities, live: HostVideoParams, id: str,
 ) -> planck.defaults.HostDisplay fails { SessionError } {
     let current = match live.source {
@@ -94,28 +96,23 @@ priv fn display_target(
             || d.width % 2 != 0 || d.height % 2 != 0 {
             fail err(.Unsupported, "ambiguous output or invalid capture dimensions")
         }
-        if caps.os == "windows" && live.encoder_luid != 0u64 && d.adapter != live.encoder_luid {
-            fail err(.Unsupported, "output is on another encoder GPU")
-        }
-        if live.hdr10 && !d.hdr { fail err(.Unsupported, "output cannot maintain HDR") }
         target = .Some(d.clone())
     }
     let .Some(d) = move target else { fail err(.Unsupported, "output was not advertised") }
     d
 }
 
+/// The codec, the GPU and HDR may all differ from the running stream's. As in Go, the client
+/// follows the new stream. Windows encodes a display on the GPU that drives it, nowhere else.
 priv fn check_display_profile(
-    d: planck.defaults.HostDisplay, live: HostVideoParams, p: planck.defaults.ResolvedProfile,
+    os: str, d: planck.defaults.HostDisplay, p: planck.defaults.ResolvedProfile,
 ) fails { SessionError } {
     if p.virtual_display || p.capture_display != d.id || p.width != d.width || p.height != d.height
-        || p.fps < 1 || p.fps > 65535 || p.encode_adapter.luid != live.encoder_luid
-        || p.codec != codec_to_defaults(live.codec) || stream_chroma(p) != live.chroma || p.hdr10 != live.hdr10 {
-        fail err(.Unsupported, "output cannot maintain the negotiated capture format")
+        || p.fps < 1 || p.fps > 65535 {
+        fail err(.Unsupported, "output cannot be captured at its size")
     }
-    for decision in p.decisions {
-        if decision.knob == "codec" && decision.source is .Fallback {
-            fail err(.Unsupported, "negotiated codec unavailable at output size")
-        }
+    if os == "windows" && p.encode_adapter.luid != d.adapter {
+        fail err(.Unsupported, "no encoder on the GPU that drives this output")
     }
 }
 
@@ -164,14 +161,23 @@ fn display_profile(
         fail err(.Unsupported, "host pins another output")
     }
     let host = stream_host(cfg, caps, current)
+    let env = stream_offer(sess, current, client_display)?
     if host.os == "linux" && planck.capture_linux.backend() != planck.capture_linux.BACKEND_X11 {
         fail err(.Unsupported, "capture backend cannot select an output")
     }
-    let env = stream_offer(sess, current, client_display)?
-    env.overrides.display = id.clone()
-    env.overrides.codec = codec_to_defaults(live.codec).as_str()
-    let p = planck.defaults.resolve(host, env.client, env.route, env.overrides)
-    check_display_profile(d, live, p)?
+    settle_display(host, env, d)?
+}
+
+/// The stream settled anew for another display, from what both ends can do.
+fn settle_display(
+    host: planck.defaults.HostCapabilities, env: ClientCapsEnvelope, d: planck.defaults.HostDisplay,
+) -> planck.defaults.ResolvedProfile fails { SessionError } {
+    let user = env.overrides.clone()
+    user.display = d.id.clone()
+    let p = planck.defaults.resolve(host, env.client, env.route, user)
+    check_display_profile(host.os, d, p)?
+    // The resolver answers HEVC where the two ends have no codec in common at this size.
+    if !codec_fits(env.client.decoders.view_of(), p) { fail err(.Unsupported, "the viewer can't decode this output's size") }
     for decision in p.decisions {
         if decision.source is .Fallback
             && ((decision.knob == "resolution" && !planck.defaults.is_auto(host.forced.resolution))
@@ -214,8 +220,8 @@ priv fn plan_switch(
     }
     let wire = planck.transport.session_config_from_profile(p, sess.config)
     let json = std.bytes.of_str(std.json.encode(p))
-    if wire.codec != sess.config.codec || json.len() > planck.wire.MAX_CAPS_JSON {
-        decline_display(mut sess, active, "incompatible stream profile")?
+    if json.len() > planck.wire.MAX_CAPS_JSON {
+        decline_display(mut sess, active, "the stream's profile is too long")?
         return .None
     }
     let params = resolve_video_params(cfg, wire, .Some(p.clone()), false).framed_for(sess)
@@ -234,7 +240,7 @@ fn HostVideoPipeline.switch_to(
         .Ok(v) => v
         .Err(_) => return .Declined("could not open output and encoder")
     }
-    if next.params != params {
+    if !next.params.opened_as(params) {
         next.close()
         return .Declined("capture opened with different settings")
     }
@@ -270,6 +276,8 @@ struct StreamChange {
     params: HostVideoParams,
     /// A new size for the display made for the client, instead of another display.
     resize: bool,
+    /// That display made anew, where a new size alone doesn't do.
+    remake: Option<WantedDisplay> = .None,
     /// The client follows a new stream. An older one takes the new size alone.
     epoch: bool,
     /// Without it the session has no picture at all, and ends.
@@ -285,6 +293,42 @@ enum ChangeOutcome {
     Declined(str),
     /// The session can't go on.
     Failed(SessionError),
+}
+
+/// Whether a pipeline opened with the settings asked for. HDR may have changed meanwhile.
+fn HostVideoParams.opened_as(p: HostVideoParams, asked: HostVideoParams) -> bool {
+    p == asked || (asked.hdr_follows && p == HostVideoParams { hdr10: p.hdr10, ..asked.clone() })
+}
+
+/// The profile of the same stream with HDR on or off, as the desktop is now.
+fn with_hdr(p: planck.defaults.ResolvedProfile, hdr10: bool) -> planck.defaults.ResolvedProfile {
+    let out = p.clone()
+    out.hdr10 = hdr10
+    for i in 0u64..out.decisions.len() {
+        if out.decisions[i].knob == "hdr10" {
+            out.decisions[i].value = if hdr10 { "on" } else { "off" }
+            out.decisions[i].why = if hdr10 { "the host desktop is in HDR now" } else { "the host desktop is not in HDR now" }
+        }
+    }
+    out
+}
+
+/// Tells the client that the pipeline went into HDR or out of it, before the first picture
+/// of that. As Go's `followEncoder`.
+fn follow_hdr(
+    mut active: Option<planck.defaults.ResolvedProfile>, mut video: HostVideoPipeline, mut sess: planck.transport.Session,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SessionError } {
+    if video.loss.lost || !video.params.hdr_follows { return }
+    let .Some(p) = active else { return }
+    if p.hdr10 == video.params.hdr10 { return }
+    let profile = with_hdr(p, video.params.hdr10)
+    // The last picture of the old stream leaves first.
+    video.finish_frame(mut sess)?
+    let change = StreamChange {
+        json: std.bytes.of_str(std.json.encode(profile)), wire: planck.transport.session_config_from_profile(profile, sess.config),
+        profile: move profile, params: video.params.clone(), resize: false, epoch: true,
+    }
+    change.publish(mut active, mut sess)?
 }
 
 fn HostSessionEvents.plan_change(
@@ -334,6 +378,10 @@ fn HostSessionEvents.finish_change(
         .Changed => {
             // The last picture of the old stream leaves before the new one is announced.
             video.finish_frame(mut sess)?
+            if video.params.hdr_follows && c.profile.hdr10 != video.params.hdr10 {
+                c.profile = with_hdr(c.profile, video.params.hdr10)
+                c.json = std.bytes.of_str(std.json.encode(c.profile))
+            }
             c.publish(mut active, mut sess)?
             true
         }
