@@ -14,48 +14,11 @@ typedef struct {
 
 #if defined(__linux__)
 
-#include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-
-/* Minimal D-Bus ABI definitions so we can dynamically call RealtimeKit1 via
- * libdbus-1.so.3 when present on desktop Linux without a hard link dependency. */
-typedef struct DBusConnection DBusConnection;
-typedef struct DBusMessage DBusMessage;
-typedef uint32_t dbus_bool_t;
-
-typedef struct {
-    const char *name;
-    const char *message;
-    unsigned int dummy1 : 1;
-    unsigned int dummy2 : 1;
-    unsigned int dummy3 : 1;
-    unsigned int dummy4 : 1;
-    unsigned int dummy5 : 1;
-    void *padding1;
-} DBusError;
-
-#define PLANCK_DBUS_BUS_SYSTEM 1
-#define PLANCK_DBUS_TYPE_INT32 ((int)'i')
-#define PLANCK_DBUS_TYPE_UINT64 ((int)'t')
-#define PLANCK_DBUS_TYPE_INVALID ((int)'\0')
-
-typedef void (*fn_dbus_error_init)(DBusError *);
-typedef dbus_bool_t (*fn_dbus_error_is_set)(const DBusError *);
-typedef void (*fn_dbus_error_free)(DBusError *);
-typedef DBusConnection *(*fn_dbus_bus_get_private)(int, DBusError *);
-typedef void (*fn_dbus_connection_close)(DBusConnection *);
-typedef void (*fn_dbus_connection_unref)(DBusConnection *);
-typedef DBusMessage *(*fn_dbus_message_new_method_call)(
-    const char *, const char *, const char *, const char *);
-typedef dbus_bool_t (*fn_dbus_message_append_args)(DBusMessage *, int, ...);
-typedef DBusMessage *(*fn_dbus_connection_send_with_reply_and_block)(
-    DBusConnection *, DBusMessage *, int, DBusError *);
-typedef void (*fn_dbus_message_unref)(DBusMessage *);
-typedef dbus_bool_t (*fn_dbus_set_error_from_message)(DBusError *, DBusMessage *);
 
 static int32_t planck_thread_gettid(void) {
     return (int32_t)syscall(SYS_gettid);
@@ -71,114 +34,6 @@ int32_t planck_thread_set_fifo(int32_t tid, int32_t prio) {
         return 0;
     }
     return -1;
-}
-
-int32_t planck_thread_set_nice(int32_t tid, int32_t nice_val) {
-    errno = 0;
-    if (setpriority(PRIO_PROCESS, (id_t)tid, nice_val) != 0) {
-        if (errno == 0) {
-            errno = EPERM;
-        }
-        return -1;
-    }
-    return 0;
-}
-
-int32_t planck_thread_rtkit_high_priority(int32_t tid, int32_t nice_val) {
-    if (tid <= 0) {
-        errno = EINVAL;
-        return -1;
-    }
-
-    void *lib = dlopen("libdbus-1.so.3", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib) {
-        lib = dlopen("libdbus-1.so", RTLD_LAZY | RTLD_LOCAL);
-    }
-    if (!lib) {
-        errno = ENOENT;
-        return -1;
-    }
-
-    fn_dbus_error_init p_err_init = (fn_dbus_error_init)dlsym(lib, "dbus_error_init");
-    fn_dbus_error_is_set p_err_is_set = (fn_dbus_error_is_set)dlsym(lib, "dbus_error_is_set");
-    fn_dbus_error_free p_err_free = (fn_dbus_error_free)dlsym(lib, "dbus_error_free");
-    fn_dbus_bus_get_private p_bus_get = (fn_dbus_bus_get_private)dlsym(lib, "dbus_bus_get_private");
-    fn_dbus_connection_close p_conn_close = (fn_dbus_connection_close)dlsym(lib, "dbus_connection_close");
-    fn_dbus_connection_unref p_conn_unref = (fn_dbus_connection_unref)dlsym(lib, "dbus_connection_unref");
-    fn_dbus_message_new_method_call p_msg_new = (fn_dbus_message_new_method_call)dlsym(lib, "dbus_message_new_method_call");
-    fn_dbus_message_append_args p_msg_append = (fn_dbus_message_append_args)dlsym(lib, "dbus_message_append_args");
-    fn_dbus_connection_send_with_reply_and_block p_send = (fn_dbus_connection_send_with_reply_and_block)dlsym(lib, "dbus_connection_send_with_reply_and_block");
-    fn_dbus_message_unref p_msg_unref = (fn_dbus_message_unref)dlsym(lib, "dbus_message_unref");
-    fn_dbus_set_error_from_message p_err_from_msg = (fn_dbus_set_error_from_message)dlsym(lib, "dbus_set_error_from_message");
-
-    if (!p_err_init || !p_err_is_set || !p_err_free || !p_bus_get || !p_conn_close ||
-        !p_conn_unref || !p_msg_new || !p_msg_append || !p_send || !p_msg_unref) {
-        dlclose(lib);
-        errno = ENOSYS;
-        return -1;
-    }
-
-    DBusError err;
-    p_err_init(&err);
-
-    DBusConnection *conn = p_bus_get(PLANCK_DBUS_BUS_SYSTEM, &err);
-    if (!conn || p_err_is_set(&err)) {
-        if (conn) {
-            p_conn_close(conn);
-            p_conn_unref(conn);
-        }
-        p_err_free(&err);
-        dlclose(lib);
-        errno = ECONNREFUSED;
-        return -1;
-    }
-
-    DBusMessage *msg = p_msg_new(
-        "org.freedesktop.RealtimeKit1",
-        "/org/freedesktop/RealtimeKit1",
-        "org.freedesktop.RealtimeKit1",
-        "MakeThreadHighPriority"
-    );
-    if (!msg) {
-        p_conn_close(conn);
-        p_conn_unref(conn);
-        p_err_free(&err);
-        dlclose(lib);
-        errno = ENOMEM;
-        return -1;
-    }
-
-    uint64_t u_tid = (uint64_t)(uint32_t)tid;
-    int32_t i_nice = nice_val;
-    int32_t result = -1;
-    int saved_errno = EPERM;
-
-    if (p_msg_append(msg, PLANCK_DBUS_TYPE_UINT64, &u_tid, PLANCK_DBUS_TYPE_INT32, &i_nice, PLANCK_DBUS_TYPE_INVALID)) {
-        DBusMessage *reply = p_send(conn, msg, 1000, &err);
-        if (reply) {
-            if (p_err_from_msg && p_err_from_msg(&err, reply)) {
-                saved_errno = EPERM;
-            } else if (!p_err_is_set(&err)) {
-                result = 0;
-            }
-            p_msg_unref(reply);
-        } else {
-            saved_errno = EPERM;
-        }
-    } else {
-        saved_errno = ENOMEM;
-    }
-
-    p_msg_unref(msg);
-    p_conn_close(conn);
-    p_conn_unref(conn);
-    p_err_free(&err);
-    dlclose(lib);
-
-    if (result != 0) {
-        errno = saved_errno;
-    }
-    return result;
 }
 
 int32_t planck_thread_snapshot(planck_thread_saved_t *out) {
@@ -258,20 +113,6 @@ int32_t planck_thread_set_fifo(int32_t tid, int32_t prio) {
     return 0;
 }
 
-int32_t planck_thread_set_nice(int32_t tid, int32_t nice_val) {
-    (void)tid;
-    (void)nice_val;
-    errno = ENOSYS;
-    return -1;
-}
-
-int32_t planck_thread_rtkit_high_priority(int32_t tid, int32_t nice_val) {
-    (void)tid;
-    (void)nice_val;
-    errno = ENOSYS;
-    return -1;
-}
-
 int32_t planck_thread_snapshot(planck_thread_saved_t *out) {
     if (!out) {
         errno = EINVAL;
@@ -306,8 +147,6 @@ int32_t planck_thread_restore(const planck_thread_saved_t *saved) {
 #else
 
 int32_t planck_thread_set_fifo(int32_t tid, int32_t prio) { (void)tid; (void)prio; errno = ENOSYS; return -1; }
-int32_t planck_thread_set_nice(int32_t tid, int32_t nice_val) { (void)tid; (void)nice_val; errno = ENOSYS; return -1; }
-int32_t planck_thread_rtkit_high_priority(int32_t tid, int32_t nice_val) { (void)tid; (void)nice_val; errno = ENOSYS; return -1; }
 int32_t planck_thread_snapshot(planck_thread_saved_t *out) { if (out) { memset(out, 0, sizeof(*out)); } return 0; }
 int32_t planck_thread_restore(const planck_thread_saved_t *saved) { (void)saved; return 0; }
 
