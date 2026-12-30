@@ -1,24 +1,27 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.session
 
-priv fn arriving(id: u32, key: bool = false) -> planck.transport.VideoFrameMeta {
-    planck.transport.VideoFrameMeta { info: planck.wire.VideoInfo { frame_id: id, keyframe: key } }
+priv fn arriving(id: u32, key: bool = false, repaired: bool = false) -> planck.transport.VideoFrameMeta {
+    planck.transport.VideoFrameMeta { info: planck.wire.VideoInfo { frame_id: id, keyframe: key, recovery: repaired } }
 }
 
 priv fn arrive(mut h: ClientSessionEvents, m: planck.transport.VideoFrameMeta) {
     planck.transport.SessionHandler.on_video_frame(mut h, m, b"picture")
 }
 
-priv fn ready_ids(h: ClientSessionEvents) -> Vec<u32> {
+priv fn ready_ids(v: ClientVideoDecoder) -> Vec<u32> {
     let ids: Vec<u32> = []
-    for f in h.ready_frames { ids.push(f.meta.info.frame_id) }
+    for f in v.ready { ids.push(f.meta.info.frame_id) }
     ids
 }
 
-priv fn decode_one(mut h: ClientSessionEvents) {
-    let .Ok(f) = (try h.ready_frames.remove(0u64)) else { return }
-    let QueuedVideoFrame { data, .. } = move f
-    h.recycle(move data)
+/// The decoder takes the next picture, and gives one or refuses it.
+priv fn decode_one(mut v: ClientVideoDecoder, refuses: bool = false) -> Option<u32> {
+    let .Ok(f) = (try v.ready.remove(0u64)) else { return .None }
+    let QueuedVideoFrame { meta, .. } = move f
+    let outcome: DecodeOutcome = if refuses { .Error } else { .Frame { width: 640u32, height: 384u32 } }
+    let _ = record_decode_outcome(mut v, outcome, meta, 2i64, 1i64, 1i64, false, 0i64)
+    .Some(meta.info.frame_id)
 }
 
 test "a decoder that is behind loses the newest pictures and goes on with a repaired one" {
@@ -29,37 +32,32 @@ test "a decoder that is behind loses the newest pictures and goes on with a repa
         defer v.close()
         let h = ClientSessionEvents.new()
         v.decoding = true
-        arrive(mut h, arriving(1u32, true))
-        for id in 2u32..8u32 { arrive(mut h, arriving(id)) }
+        for id in 1u32..8u32 { arrive(mut h, arriving(id, id == 1u32)) }
         v.take_in(mut h, 1i64)
-        assert ready_ids(h) == [1u32, 2u32, 3u32, 4u32] && h.ready_frames[3u64].ahead == 3i64
+        assert ready_ids(v) == [1u32, 2u32, 3u32, 4u32] && v.ready[3u64].ahead == 3i64
         // The fifth finds no room. The sixth and seventh are built on it.
         assert v.frames_received == 7u64 && v.frames_dropped == 3u64
         assert v.has_pending_inv && v.pending_inv_from == 5u32 && v.pending_inv_through == 5u32
-        assert !h.waiting_key && !v.need_pli
-        decode_one(mut h)
+        assert !v.recovery.needs_key && !v.take_pli(1u64)
+        let _ = decode_one(mut v)
         arrive(mut h, arriving(8u32))
-        let repaired = arriving(9u32)
-        repaired.info.recovery = true
-        arrive(mut h, repaired)
+        arrive(mut h, arriving(9u32, false, true))
         v.take_in(mut h, 2i64)
-        assert ready_ids(h) == [2u32, 3u32, 4u32, 9u32] && v.frames_dropped == 4u64
+        assert ready_ids(v) == [2u32, 3u32, 4u32, 9u32] && v.frames_dropped == 4u64
         // Without a repaired picture for too long only a keyframe helps, and nothing before it is decoded.
         arrive(mut h, arriving(10u32))
         v.take_in(mut h, 3i64)
-        decode_one(mut h)
+        let _ = decode_one(mut v)
         arrive(mut h, arriving(11u32))
-        arrive(mut h, arriving(12u32))
+        arrive(mut h, arriving(12u32, false, true))
         v.take_in(mut h, 4i64 + REF_RECOVERY_TIMEOUT_NS)
-        assert ready_ids(h) == [3u32, 4u32, 9u32] && h.waiting_key && v.need_pli
+        assert ready_ids(v) == [3u32, 4u32, 9u32] && v.recovery.needs_key && v.take_pli(1u64)
         // A keyframe older than the gap comes too late to help.
         arrive(mut h, arriving(8u32, true))
-        arrive(mut h, arriving(12u32))
+        arrive(mut h, arriving(13u32))
+        arrive(mut h, arriving(14u32, true))
         v.take_in(mut h, 5i64 + REF_RECOVERY_TIMEOUT_NS)
-        assert ready_ids(h) == [3u32, 4u32, 9u32] && h.waiting_key
-        arrive(mut h, arriving(13u32, true))
-        v.take_in(mut h, 5i64 + REF_RECOVERY_TIMEOUT_NS)
-        assert ready_ids(h) == [3u32, 4u32, 9u32, 13u32] && !h.waiting_key
+        assert ready_ids(v) == [3u32, 4u32, 9u32, 14u32] && !v.recovery.waiting
     }
 }
 
@@ -73,94 +71,177 @@ test "a keyframe without room and a host that can't repair both end in a new key
             let h = ClientSessionEvents.new()
             v.decoding = true
             v.key_only = key_only
-            for id in 1u32..5u32 { arrive(mut h, arriving(id, id == 1u32)) }
-            arrive(mut h, arriving(5u32, true))
-            arrive(mut h, arriving(6u32))
+            for id in 1u32..7u32 { arrive(mut h, arriving(id, id == 1u32 || id == 5u32)) }
             v.take_in(mut h, 1i64)
-            assert h.ready_frames.len() == 4u64 && v.frames_dropped == 2u64 && !v.has_pending_inv
-            assert v.take_pli(1_000_000_000u64, h.waiting_key)
-            decode_one(mut h)
+            assert v.ready.len() == 4u64 && v.frames_dropped == 2u64 && !v.has_pending_inv && v.take_pli(1_000_000_000u64)
+            let _ = decode_one(mut v)
             arrive(mut h, arriving(7u32))
+            arrive(mut h, arriving(8u32, false, true))
             v.take_in(mut h, 2i64)
-            assert h.ready_frames.len() == 3u64
-            arrive(mut h, arriving(8u32, true))
+            assert v.ready.len() == 3u64
+            arrive(mut h, arriving(9u32, true))
             v.take_in(mut h, 3i64)
-            assert ready_ids(h) == [2u32, 3u32, 4u32, 8u32]
+            assert ready_ids(v) == [2u32, 3u32, 4u32, 9u32]
         }
     }
 }
 
-test "the decoder gets more room until its first picture, and what follows a refused picture is dropped" {
+test "after a refused picture the decoder goes on with the next keyframe, and forgets no later loss" {
     provide {
         std.sys.Host, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.darwin_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.win_io.Native,
     } {
         let v = ClientVideoDecoder.open_null(.Hevc, .Nv12, 640u32, 384u32, 60u32)
         defer v.close()
         let h = ClientSessionEvents.new()
+        // The decoder gets more room until its first picture.
         for id in 1u32..21u32 { arrive(mut h, arriving(id, id == 1u32 || id == 15u32)) }
         v.take_in(mut h, 1i64)
-        assert h.ready_frames.len() == 17u64
-        decode_one(mut h)
-        h.drop_to_key(mut v)
-        assert ready_ids(h) == [15u32, 16u32, 17u32] && !h.waiting_key
-        decode_one(mut h)
-        h.drop_to_key(mut v)
-        assert h.ready_frames.is_empty() && h.waiting_key
+        assert v.ready.len() == 17u64
+        let _ = decode_one(mut v, true)
+        // The eighteenth had no room, and that keyframe doesn't bring it back.
+        assert ready_ids(v) == [15u32, 16u32, 17u32] && v.recovery.waiting && !v.recovery.needs_key
+        let _ = decode_one(mut v, true)
+        assert v.ready.is_empty() && v.recovery.needs_key && v.take_pli(1u64)
+
+        // Keyframes 1 and 2 wait, and 5 finds no room. If 1 is refused, 6 is still built on 5.
+        for key_only in [false, true] {
+            let w = ClientVideoDecoder.open_null(.Hevc, .Nv12, 640u32, 384u32, 60u32)
+            defer w.close()
+            w.decoding = true
+            w.key_only = key_only
+            for id in 1u32..6u32 { arrive(mut h, arriving(id, id <= 2u32 || id == 5u32)) }
+            w.take_in(mut h, 1i64)
+            let _ = decode_one(mut w, true)
+            arrive(mut h, arriving(6u32))
+            w.take_in(mut h, 2i64)
+            assert ready_ids(w) == [2u32, 3u32, 4u32] && w.recovery.needs_key
+        }
+
         // Each PyroWave picture stands alone.
         let own = ClientVideoDecoder.open_null(.PyroWave, .Nv12, 640u32, 384u32, 60u32)
         defer own.close()
         own.decoding = true
-        h.waiting_key = false
         for id in 1u32..8u32 { arrive(mut h, arriving(id)) }
         own.take_in(mut h, 1i64)
-        h.drop_to_key(mut own)
-        assert h.ready_frames.len() == 4u64 && own.frames_dropped == 3u64 && !own.has_pending_inv && !own.need_pli && !h.waiting_key
+        let _ = decode_one(mut own, true)
+        assert own.ready.len() == 3u64 && own.frames_dropped == 3u64 && !own.has_pending_inv && !own.take_pli(1u64)
     }
 }
 
-test "a keyframe right behind the picture that gave up lets the next ones in" {
-    provide {
-        std.sys.Host, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.darwin_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.win_io.Native,
-    } {
-        let v = ClientVideoDecoder.open_null(.Hevc, .Nv12, 640u32, 384u32, 60u32)
-        defer v.close()
-        let h = ClientSessionEvents.new()
-        arrive(mut h, arriving(1u32, true))
-        arrive(mut h, arriving(3u32))
-        v.take_in(mut h, 1i64)
-        // The repair never came, and the keyframe is in the same batch.
-        arrive(mut h, arriving(4u32))
-        arrive(mut h, arriving(5u32, true))
-        v.take_in(mut h, 2i64 + REF_RECOVERY_TIMEOUT_NS)
-        assert ready_ids(h) == [1u32, 5u32] && !h.waiting_key && !v.needs_key
-        arrive(mut h, arriving(6u32))
-        v.take_in(mut h, 3i64 + REF_RECOVERY_TIMEOUT_NS)
-        assert ready_ids(h) == [1u32, 5u32, 6u32]
-    }
+/// A host as the viewer's requests see it: what each picture is built on, and which pictures it
+/// still builds on.
+struct PlayedHost {
+    next: u32 = 1u32,
+    needs: Vec<u32> = [0u32],
+    holds: Vec<u32> = [],
+    asked: Vec<(u64, Option<u32>)> = [],
+    key_due: bool = true,
+    repair: bool = false,
 }
 
-test "a keyframe that waits behind a refused picture carries the stream on without another" {
-    provide {
-        std.sys.Host, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.darwin_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.win_io.Native,
-    } {
-        for full in [false, true] {
-            let v = ClientVideoDecoder.open_null(.H264, .Nv12, 640u32, 384u32, 60u32)
-            defer v.close()
-            let h = ClientSessionEvents.new()
-            v.decoding = true
-            v.key_only = true
-            for id in 1u32..5u32 { arrive(mut h, arriving(id, id == 1u32 || id == 3u32)) }
-            if full { arrive(mut h, arriving(5u32)) }
-            v.take_in(mut h, 1i64)
-            decode_one(mut h)
-            assert record_decode_outcome(mut v, .Error, arriving(1u32, true), 2i64, 1i64, 1i64, false, 0i64)
-            h.drop_to_key(mut v)
-            assert ready_ids(h) == [3u32, 4u32] && !h.waiting_key
-            arrive(mut h, arriving(if full { 6u32 } else { 5u32 }))
-            v.take_in(mut h, 3i64)
-            // The fifth had no room, so what is built on it is no use.
-            assert h.ready_frames.len() == if full { 2u64 } else { 3u64 }
+fn PlayedHost.send(mut p: PlayedHost, step: u64, mut dice: Dice) -> planck.transport.VideoFrameMeta {
+    // Requests are reliable and in order, but take their time.
+    while !p.asked.is_empty() && p.asked[0u64].0 <= step {
+        let .Ok((_, lost)) = (try p.asked.remove(0u64)) else { break }
+        match lost {
+            .None => p.key_due = true
+            .Some(first) => {
+                p.holds.retain(|id| -> bool { id < first })
+                p.repair = true
+            }
         }
+    }
+    let id = p.next
+    p.next += 1u32
+    let key = p.key_due || p.holds.is_empty() || p.repair && dice.under(20u64) || dice.under(2u64)
+    let repaired = p.repair && !key
+    if key { p.holds.clear() }
+    p.needs.push(if key { 0u32 } else { p.holds[p.holds.len() - 1u64] })
+    p.holds.push(id)
+    if p.holds.len() > 5u64 { let _ = try p.holds.remove(0u64) }
+    p.key_due = false
+    p.repair = false
+    arriving(id, key, repaired)
+}
+
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice) -> u64 {
+    d.state ^= d.state << 13u64
+    d.state ^= d.state >> 7u64
+    d.state ^= d.state << 17u64
+    d.state
+}
+
+/// True `percent` times of a hundred.
+fn Dice.under(mut d: Dice, percent: u64) -> bool { d.roll() % 100u64 < percent }
+
+priv const STEP_NS: u64 = 16_000_000u64
+
+test "whatever is lost, late, refused or repaired, a picture is decoded only with all it is built on" {
+    provide {
+        std.sys.Host, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.darwin_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.win_io.Native,
+    } {
+        let dice = Dice { state: 0x9E37_79B9_7F4A_7C15u64 }
+        let (refused, repairs, keys, dropped) = (0u64, 0u64, 0u64, 0u64)
+        for run in 0u64..3000u64 {
+            let v = ClientVideoDecoder.open_null(.Hevc, .Nv12, 640u32, 384u32, 60u32)
+            defer v.close()
+            v.decoding = run % 5u64 != 0u64
+            v.key_only = run % 2u64 == 1u64
+            let h = ClientSessionEvents.new()
+            let host = PlayedHost {}
+            let decoded = [false; 256]
+            let late: Vec<(u64, planck.transport.VideoFrameMeta)> = []
+            let (loss, slow, errors) = (dice.roll() % 30u64, dice.roll() % 60u64, dice.roll() % 8u64)
+            for step in 0u64..100u64 {
+                // The last part goes well, and must get the stream going again.
+                let calm = step >= 60u64
+                let now = (step + 1u64) * STEP_NS
+                let m = host.send(step, mut dice)
+                let gone = !calm && dice.under(loss)
+                if gone && dice.under(30u64) { v.on_frame_stats(planck.fec.FrameStats { frame_id: m.info.frame_id }) }
+                if !gone {
+                    if !calm && dice.under(5u64) { late.push((step + 1u64 + dice.roll() % 4u64, m)) } else { arrive(mut h, m) }
+                }
+                for i in 0u64..late.len() { if late[i].0 == step { arrive(mut h, late[i].1) } }
+                // Sometimes several come at once.
+                if calm || dice.under(70u64) {
+                    let room = 1u64 + if v.decoding { WAITING_PICTURES } else { WARMUP_PICTURES }
+                    let useful: Option<u32> = if h.pending_frames.len() == 1u64 && v.ready.len() < room {
+                        let one = h.pending_frames[0u64].meta.info
+                        if one.keyframe && !v.recovery.too_late(one.frame_id) { .Some(one.frame_id) } else { .None }
+                    } else { .None }
+                    v.take_in(mut h, now.to_i64())
+                    // A usable keyframe always ends the wait.
+                    if useful is .Some(id) { assert !v.recovery.waiting && v.ready[v.ready.len() - 1u64].meta.info.frame_id == id }
+                }
+                assert v.ready.len() <= 1u64 + WARMUP_PICTURES
+                for _ in 0u64..(if calm { 4u64 } else if dice.under(slow) { 0u64 } else { 1u64 + dice.roll() % 2u64 }) {
+                    let error = !calm && dice.under(errors)
+                    let .Some(id) = decode_one(mut v, error) else { break }
+                    let needs = host.needs[id.to_u64()]
+                    assert needs == 0u32 || decoded[needs.to_u64()]
+                    decoded[id.to_u64()] = !error
+                    if error { refused += 1u64 }
+                    if needs == 0u32 { keys += 1u64 }
+                }
+                let trip = step + 1u64 + dice.roll() % 6u64
+                if !host.asked.is_empty() { trip = std.num.max(trip, host.asked[host.asked.len() - 1u64].0) }
+                if v.has_pending_inv {
+                    host.asked.push((trip, .Some(v.pending_inv_from)))
+                    v.has_pending_inv = false
+                    repairs += 1u64
+                }
+                if v.take_pli(now) { host.asked.push((trip, .None)) }
+            }
+            // Forty good pictures later nothing is missing any more.
+            assert !v.recovery.waiting && decoded[host.next.to_u64() - 1u64]
+            dropped += v.frames_dropped
+        }
+        // The runs did meet what they are for.
+        assert refused > 1000u64 && repairs > 1000u64 && keys > 3000u64 && dropped > 10_000u64
     }
 }
 

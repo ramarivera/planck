@@ -1,7 +1,7 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 
-/// Client-side reference-invalidation recovery state machine (exact port of Go
-/// `internal/session/refrecovery.go`).
+/// Client-side recovery from missing pictures. Port of Go `internal/session/refrecovery.go`, together
+/// with the `needKey` that Go's client keeps beside it.
 namespace planck.session
 
 /// How long a client skips frames waiting for a `Recovery` frame before falling
@@ -18,17 +18,25 @@ pub struct FrameAdmission {
     pub give_up: bool = false,
 }
 
-/// Decides frame by frame what a client with reference invalidation decodes.
+/// The one place that knows whether the next picture can be decoded: which picture is the newest
+/// known to be missing, and what ends the wait for one that doesn't need it. That is a keyframe
+/// newer than it, or, while `needs_key` is off, a picture the host made without it.
 @derive(Copy, Eq, Show)
 pub struct RefRecovery {
+    /// The newest picture looked at. An older one comes too late, even a keyframe.
     pub last: u32 = 0u32,
     pub have_last: bool = false,
     pub waiting: bool = false,
+    pub needs_key: bool = false,
+    /// The newest missing one, and since when there is one.
     pub lost: u32 = 0u32,
     pub since_ns: i64 = 0i64,
 }
 
 pub fn RefRecovery.new() -> RefRecovery { RefRecovery {} }
+
+/// For a stream that begins, whose first picture must be a keyframe.
+pub fn RefRecovery.for_stream() -> RefRecovery { RefRecovery { waiting: true, needs_key: true } }
 
 @inline
 @overflow(wrap)
@@ -36,38 +44,44 @@ pub fn newer_frame_id(a: u32, b: u32) -> bool {
     (a - b).to_i32() > 0i32
 }
 
-/// Evaluates one newly complete frame at monotonic time `now_ns`.
+/// Whether nothing is missing between them. Go wraps through zero. Blood skips it.
+@overflow(wrap)
+priv fn follows(id: u32, last: u32) -> bool { id == last + 1u32 || (last == std.u32.MAX && id == 1u32) }
+
+pub fn RefRecovery.too_late(r: RefRecovery, frame_id: u32) -> bool { r.have_last && !newer_frame_id(frame_id, r.last) }
+
+/// Evaluates the next frame at monotonic time `now_ns`. One that isn't `usable` counts as missing.
+/// A host that never `repairs` can only end a wait with a keyframe.
 @overflow(wrap)
 pub fn RefRecovery.admit(
-    mut r: RefRecovery,
-    info: planck.wire.VideoInfo,
-    now_ns: i64,
+    mut r: RefRecovery, info: planck.wire.VideoInfo, now_ns: i64, usable: bool = true, repairs: bool = true,
 ) -> FrameAdmission {
-    if r.have_last && !newer_frame_id(info.frame_id, r.last) {
-        return FrameAdmission {}
-    }
-    if info.keyframe {
-        r.last = info.frame_id
-        r.have_last = true
+    let id = info.frame_id
+    if r.too_late(id) { return FrameAdmission {} }
+    let before = r.last
+    let gap = r.have_last && !follows(id, before)
+    r.last = id
+    r.have_last = true
+    if usable && info.keyframe {
         r.waiting = false
+        r.needs_key = false
         return FrameAdmission { decode: true }
     }
     let a = FrameAdmission {}
-    if r.have_last && info.frame_id != r.last + 1u32 {
-        a.invalidate = true
-        a.invalid_from = r.last + 1u32
-        a.invalid_through = info.frame_id - 1u32
-        r.lose(info.frame_id - 1u32, now_ns)
+    if gap || !usable {
+        a.invalid_from = if gap { before + 1u32 } else { id }
+        a.invalid_through = if usable { id - 1u32 } else { id }
+        a.invalidate = repairs && !r.needs_key
+        r.lose(a.invalid_through, now_ns)
+        if !repairs { r.needs_key = true }
     }
-    r.last = info.frame_id
-    r.have_last = true
     if !r.waiting {
         a.decode = true
-    } else if info.recovery && newer_frame_id(info.frame_id, r.lost) {
+    } else if usable && info.recovery && !r.needs_key && newer_frame_id(id, r.lost) {
         r.waiting = false
         a.decode = true
-    } else if now_ns - r.since_ns > REF_RECOVERY_TIMEOUT_NS {
-        r.waiting = false
+    } else if !r.needs_key && now_ns - r.since_ns > REF_RECOVERY_TIMEOUT_NS {
+        r.needs_key = true
         a.give_up = true
     }
     a
@@ -84,8 +98,15 @@ pub fn RefRecovery.lose(mut r: RefRecovery, frame_id: u32, now_ns: i64) {
     r.waiting = true
 }
 
+/// What is missing can only be made good by a keyframe.
+pub fn RefRecovery.need_key(mut r: RefRecovery) {
+    r.waiting = true
+    r.needs_key = true
+}
+
 /// Resets frame history when switching to a fresh stream/route whose frame IDs restart.
 pub fn RefRecovery.reset(mut r: RefRecovery) {
     r.have_last = false
     r.waiting = false
+    r.needs_key = false
 }
