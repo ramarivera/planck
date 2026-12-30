@@ -50,6 +50,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: the pairing panel takes the code in its six cells, says by which route it reaches the host and what a different fingerprint means, and a host shows its whole fingerprint to compare.
 - Blood port: where the system asks for less motion, the stream button and messages neither slide nor fade. Dropping files says where they go, or that a transfer is still running.
 - Blood port: a viewer whose decoder can't keep up skips pictures instead of falling seconds behind.
+- Blood port: a lost picture no longer costs the viewer's host a keyframe where it can do without, and the figures of lost and dropped pictures start again when the stream or its route changes.
 
 ## [0.2.1]
 
