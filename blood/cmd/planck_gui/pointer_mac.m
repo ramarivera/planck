@@ -12,35 +12,69 @@ static NSWindow *front_window(uint64_t host) {
     return window && NSApp.active && NSApp.keyWindow == window ? window : nil;
 }
 
+// A relative hold: its monitor, its window and the motion nobody has taken yet.
+static id pointer_monitor;
+static __weak NSWindow *pointer_window;
+static double motion_x, motion_y;
+
+// How long after a warp its event may take, in seconds. Go's trace saw 6 to 10 ms.
+static const NSTimeInterval WARP_EVENT_WAIT = 0.1;
+
+// Warps made during a relative hold whose motion the next event still carries.
+static struct {
+    CGPoint by, to;
+    NSTimeInterval at;
+    BOOL queued;
+} unwarp;
+
+// Takes an event's motion less the warps it carries: the first event at their target, stamped at or
+// after the last of them. One stamped before was queued before it and is the mouse's alone.
+static void take_motion(double dx, double dy, BOOL known, CGPoint at, NSTimeInterval stamp) {
+    if (unwarp.queued) {
+        if (stamp <= 0) stamp = NSProcessInfo.processInfo.systemUptime;
+        if (stamp - unwarp.at > WARP_EVENT_WAIT) {
+            unwarp.queued = NO;
+        } else if (stamp >= unwarp.at && (!known || (fabs(at.x - unwarp.to.x) <= 1 && fabs(at.y - unwarp.to.y) <= 1))) {
+            dx -= unwarp.by.x;
+            dy -= unwarp.by.y;
+            unwarp.queued = NO;
+        }
+    }
+    motion_x += dx;
+    motion_y += dy;
+}
+
 int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy) {
-    static id monitor;
-    static double x, y;
-    static __weak NSWindow *held;
     NSWindow *window = enable ? front_window(host) : nil;
     if (!window) {
-        if (monitor) {
-            [NSEvent removeMonitor:monitor];
-            monitor = nil;
+        if (pointer_monitor) {
+            [NSEvent removeMonitor:pointer_monitor];
+            pointer_monitor = nil;
+            unwarp.queued = NO;
             CGAssociateMouseAndMouseCursorPosition(true);
             [NSCursor unhide];
         }
         return 0;
     }
-    held = window;
-    if (!monitor) {
+    pointer_window = window;
+    if (!pointer_monitor) {
         if (CGAssociateMouseAndMouseCursorPosition(false) != kCGErrorSuccess) return 0;
-        x = y = 0;
-        monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved |
+        motion_x = motion_y = 0;
+        unwarp.queued = NO;
+        pointer_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved |
             NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged
             handler:^NSEvent *(NSEvent *e) {
-                if (e.window && e.window == held) { x += e.deltaX; y += e.deltaY; }
+                if (e.window && e.window == pointer_window) {
+                    CGEventRef cg = e.CGEvent;
+                    take_motion(e.deltaX, e.deltaY, cg != NULL, cg ? CGEventGetLocation(cg) : CGPointZero, e.timestamp);
+                }
                 return e;
             }];
-        if (!monitor) { CGAssociateMouseAndMouseCursorPosition(true); return 0; }
+        if (!pointer_monitor) { CGAssociateMouseAndMouseCursorPosition(true); return 0; }
         [NSCursor hide];
     }
-    *dx = x; *dy = y;
-    x = y = 0;
+    *dx = motion_x; *dy = motion_y;
+    motion_x = motion_y = 0;
     return 1;
 }
 
@@ -230,6 +264,58 @@ int32_t planck_gui_cursor(uint64_t host, int32_t mode, uint64_t revision,
     return 1;
 }
 
+// Where a rectangle of the scene is on the screen, as Quartz counts it: from the primary screen's top left.
+static BOOL on_screen(NSWindow *window, double vw, double vh, double x, double y, double w, double h, CGRect *out) {
+    NSView *view = window.contentView;
+    NSScreen *primary = NSScreen.screens.firstObject;
+    if (!view || !primary || !(vw > 0 && vh > 0)) return NO;
+    NSRect content = [window convertRectToScreen:[view convertRect:view.bounds toView:nil]];
+    if (NSIsEmptyRect(content)) return NO;
+    CGFloat sx = NSWidth(content) / vw, sy = NSHeight(content) / vh;
+    *out = CGRectMake(NSMinX(content) + x * sx, NSMaxY(primary.frame) - NSMaxY(content) + y * sy, w * sx, h * sy);
+    return YES;
+}
+
+// Quartz warps don't generate motion. Route the new point through this window's event queue so
+// overlay hit testing and a held drag still work when the user stops moving there.
+static BOOL tell_moved(NSWindow *window, CGPoint to) {
+    NSPoint screen = NSMakePoint(to.x, NSMaxY(NSScreen.screens.firstObject.frame) - to.y);
+    NSEventType type = (NSEvent.pressedMouseButtons & 1) ? NSEventTypeLeftMouseDragged : NSEventTypeMouseMoved;
+    NSEvent *event = [NSEvent mouseEventWithType:type
+        location:[window convertPointFromScreen:screen]
+        modifierFlags:NSEvent.modifierFlags timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0];
+    if (!event) return NO;
+    [NSApp postEvent:event atStart:NO];
+    return YES;
+}
+
+int32_t planck_gui_pointer_place(uint64_t host, double vw, double vh, double x, double y) {
+    NSWindow *window = front_window(host);
+    CGRect all, at;
+    if (!window || !(x >= 0 && y >= 0 && x <= vw && y <= vh) ||
+        !on_screen(window, vw, vh, 0, 0, vw, vh, &all) || !on_screen(window, vw, vh, x, y, 0, 0, &at)) return 0;
+    // The picture's far edge is one past its last point.
+    CGPoint to = CGPointMake(fmin(at.origin.x, CGRectGetMaxX(all) - 1), fmin(at.origin.y, CGRectGetMaxY(all) - 1));
+    CGEventRef now = CGEventCreate(NULL);
+    if (!now) return 0;
+    CGPoint from = CGEventGetLocation(now);
+    CFRelease(now);
+    NSTimeInterval when = NSProcessInfo.processInfo.systemUptime;
+    if (CGWarpMouseCursorPosition(to) != kCGErrorSuccess) return 0;
+    if (pointer_monitor) {
+        CGPoint by = unwarp.queued ? unwarp.by : CGPointZero;
+        unwarp.by = CGPointMake(by.x + to.x - from.x, by.y + to.y - from.y);
+        unwarp.to = to;
+        unwarp.at = when;
+        unwarp.queued = YES;
+        return 1;
+    }
+    // Quartz holds the mouse still for a moment after a warp unless it is told not to.
+    if (CGAssociateMouseAndMouseCursorPosition(true) != kCGErrorSuccess) return 0;
+    return tell_moved(window, to);
+}
+
 // AppKit has no ClipCursor. Like the Go viewer, keep the cursor associated
 // and correct escapes in screen points. Polling also catches motion outside
 // the key window where a local NSEvent monitor receives no mouse movement.
@@ -241,34 +327,17 @@ int32_t planck_gui_confine(uint64_t host, int32_t enable, double vw, double vh,
     NSView *view = window.contentView;
     if (!view || !window.visible || window.miniaturized ||
         window.inLiveResize || !(vw > 0 && vh > 0 && w > 0 && h > 0)) return 0;
-    NSRect content = [window convertRectToScreen:[view convertRect:view.bounds toView:nil]];
-    NSScreen *primary = NSScreen.screens.firstObject;
-    if (!primary || NSIsEmptyRect(content)) return 0;
-    CGFloat sx = NSWidth(content) / vw, sy = NSHeight(content) / vh;
-    // Cocoa has a bottom-left origin. Quartz uses the primary screen's top left.
-    CGFloat left = NSMinX(content) + x * sx;
-    CGFloat top = NSMaxY(primary.frame) - NSMaxY(content) + y * sy;
+    CGRect area;
+    if (!on_screen(window, vw, vh, x, y, w, h, &area)) return 0;
     NSPoint pos = NSEvent.mouseLocation;
-    CGFloat py = NSMaxY(primary.frame) - pos.y;
-    CGPoint target = CGPointMake(fmax(left, fmin(pos.x, left + w * sx - 1)),
-                                 fmax(top, fmin(py, top + h * sy - 1)));
+    CGFloat py = NSMaxY(NSScreen.screens.firstObject.frame) - pos.y;
+    CGPoint target = CGPointMake(fmax(area.origin.x, fmin(pos.x, CGRectGetMaxX(area) - 1)),
+                                 fmax(area.origin.y, fmin(py, CGRectGetMaxY(area) - 1)));
     if (target.x == pos.x && target.y == py) return 1;
     CGError moved = CGWarpMouseCursorPosition(target);
     CGError associated = CGAssociateMouseAndMouseCursorPosition(true);
     if (moved != kCGErrorSuccess || associated != kCGErrorSuccess) return 0;
-    // Quartz warps don't generate motion. Route the corrected point through
-    // this window's event queue so overlay hit testing and a held drag still
-    // work when the user stops moving at the edge of the picture.
-    NSPoint screen = NSMakePoint(target.x, NSMaxY(primary.frame) - target.y);
-    NSEventType type = (NSEvent.pressedMouseButtons & 1)
-        ? NSEventTypeLeftMouseDragged : NSEventTypeMouseMoved;
-    NSEvent *event = [NSEvent mouseEventWithType:type
-        location:[window convertPointFromScreen:screen]
-        modifierFlags:NSEvent.modifierFlags timestamp:NSProcessInfo.processInfo.systemUptime
-        windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0];
-    if (!event) return 0;
-    [NSApp postEvent:event atStart:NO];
-    return 1;
+    return tell_moved(window, target);
 }
 
 #import "syskeys_mac.h"

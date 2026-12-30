@@ -1,0 +1,176 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// When the stream holds the local pointer, and how. Port of cmd/planck-client/pointer.go.
+namespace planck.gui_cli
+
+// What the system answers to a hold.
+const POINTER_REFUSED: i32 = 0
+const POINTER_HELD: i32 = 1
+/// Asked for, but not confirmed. A Wayland compositor may wait for the pointer to enter.
+const POINTER_PENDING: i32 = 2
+
+/// The system's pointer, in the window's scene points. A relative hold hides the cursor and keeps
+/// it still. `at`, where given, is where the cursor goes.
+service PointerSys {
+    fn hold(mode: planck.ui_app.CursorLockMode, area: ui.Rect, at: Option<planck.ui_app.PointF>) -> i32;
+    /// Returns false if the system must be asked again.
+    fn free(mode: planck.ui_app.CursorLockMode, at: Option<planck.ui_app.PointF>) -> bool;
+}
+
+/// The host's cursor state says when a game captured the mouse, and the user locks and releases it
+/// too. In full screen a hidden host cursor holds the pointer relative as well: a game that reads
+/// raw input can hide its cursor without confining it, and the local one, left free, would stop at
+/// the screen's edge and the game's camera with it. The lock engages only while the window has the
+/// focus, nothing of Planck's own is open over the picture and the picture is known. A release by
+/// the user, or the focus leaving, lasts until a click on the picture or the shortcut.
+struct PointerLock {
+    host: Option<planck.wire.CursorState> = .None,
+    /// Whether `host` came since the pointer last went relative.
+    fresh: bool = false,
+    /// The user's lock while the host has not captured the mouse.
+    manual: bool = false,
+    /// A lock the user released, or the focus left.
+    paused: bool = false,
+    /// The stream's menu, a file drag or a reconnect has the pointer for now.
+    menu: bool = false,
+    active: bool = false,
+    full: bool = false,
+    /// The picture, in scene points.
+    area: ui.Rect = ui.Rect.zero(),
+    /// What the system was told.
+    mode: planck.ui_app.CursorLockMode = .Released,
+    held_area: ui.Rect = ui.Rect.zero(),
+    pending: bool = false,
+    /// Whether the relative hold put the cursor at the picture's centre.
+    centred: bool = false,
+    /// The system could not let go, so ask again.
+    stuck: Option<planck.ui_app.CursorLockMode> = .None,
+    /// Whether this stream's notice said how to release a lock.
+    told: bool = false,
+}
+
+fn PointerLock.captured(l: PointerLock) -> bool { l.host is .Some(h) && h.captured }
+
+/// Whether the host's cursor is hidden, not captured, with the stream in full screen.
+priv fn PointerLock.hidden_full(l: PointerLock) -> bool { l.full && l.host is .Some(h) && !h.visible && !h.captured }
+
+fn PointerLock.wanted(l: PointerLock) -> bool { l.captured() || l.manual || l.hidden_full() }
+
+/// The mode the lock should be in now.
+fn PointerLock.target(l: PointerLock) -> planck.ui_app.CursorLockMode {
+    if !l.wanted() || l.paused || !l.active || l.menu || l.area.w <= 0.0 || l.area.h <= 0.0 { return .Released }
+    if l.host is .Some(h) && h.visible { .Confined } else { .RelativeRaw }
+}
+
+/// Whether the mouse is to be locked, though the focus or the menu may hold it off for now.
+fn PointerLock.locked(l: PointerLock) -> bool { l.wanted() && !l.paused && !l.pending }
+
+/// Whether the user has to click the picture to go on.
+fn PointerLock.waits_for_click(l: PointerLock) -> bool { l.paused && l.active && !l.menu }
+
+fn PointerLock.set_host(mut l: PointerLock, s: planck.wire.CursorState) {
+    // A capture engages the lock only where it was not wanted already: a release of a hidden
+    // cursor's hold lasts through the game capturing.
+    if s.captured && !l.wanted() { l.paused = false }
+    l.host = .Some(s)
+    l.fresh = true
+    if !l.wanted() { l.paused = false }
+}
+
+/// Locks the mouse, or releases it until a click on the picture or the shortcut.
+fn PointerLock.set_locked(mut l: PointerLock, on: bool) {
+    if on {
+        l.paused = false
+        l.manual = l.manual || !l.captured()
+    } else {
+        l.manual = false
+        l.paused = l.wanted()
+    }
+}
+
+/// Takes the window's focus and the picture's place. The focus leaving releases the lock.
+fn PointerLock.frame(mut l: PointerLock, active: bool, full: bool, menu: bool, picture: ui.Rect) {
+    if l.full != full {
+        l.full = full
+        if !l.wanted() { l.paused = false }
+    }
+    if l.active && !active && l.wanted() { l.paused = true }
+    l.active = active
+    l.menu = menu
+    l.area = picture
+}
+
+/// Takes a press on the picture that engages a released lock. That press is the lock's, not the host's.
+fn PointerLock.click(mut l: PointerLock) -> bool {
+    if !l.wanted() || !l.paused || !l.active || l.menu { return false }
+    l.paused = false
+    true
+}
+
+/// Forgets the stream's lock as it ends. The next `apply` lets go of the pointer.
+fn PointerLock.reset(mut l: PointerLock) {
+    l.host = .None
+    l.fresh = false
+    l.manual = false
+    l.paused = false
+    l.told = false
+}
+
+/// The host's cursor on the picture.
+priv fn PointerLock.host_point(l: PointerLock) -> planck.ui_app.PointF {
+    let .Some(h) = l.host else { return planck.ui_app.PointF {} }
+    planck.ui_app.PointF { x: l.area.x + h.x.to_f32() / 65535.0 * l.area.w, y: l.area.y + h.y.to_f32() / 65535.0 * l.area.h }
+}
+
+/// Brings the system's pointer to `target`. `held` says the system still holds what it was asked.
+/// Returns whether the system refused.
+fn PointerLock.apply(mut l: PointerLock, held: bool) -> bool needs { PointerSys } {
+    if l.stuck is .Some(m) && PointerSys.free(m, .None) { l.stuck = .None }
+    let want = l.target()
+    let centre = want is .RelativeRaw && (l.captured() || l.manual)
+    if want == l.mode && !l.pending && (want is .Released || (l.area == l.held_area && (!centre || l.centred) && held)) { return false }
+    // Free or confined, the local cursor is what places the host's, whose reported place lags it by
+    // a round trip. So only coming back from relative, with a place sampled since, does it go there.
+    let known = l.mode is .RelativeRaw && l.fresh && l.host is .Some(h) && h.has_pos && l.area.w > 0.0 && l.area.h > 0.0
+    let at: Option<planck.ui_app.PointF> = .None
+    if want is .RelativeRaw {
+        if !(l.mode is .RelativeRaw) { l.fresh = false }
+        if centre { at = .Some(planck.ui_app.PointF { x: l.area.x + l.area.w / 2.0, y: l.area.y + l.area.h / 2.0 }) }
+    } else if known && (want is .Confined || !l.captured()) {
+        at = .Some(l.host_point())
+    }
+    if want is .Released { l.release(at); return false }
+    let answer = PointerSys.hold(want, l.area, at)
+    if answer != POINTER_HELD {
+        // Keep asking, but never hide the cursor or forward motion until the system confirms.
+        l.mode = .Released
+        l.pending = true
+        return answer == POINTER_REFUSED
+    }
+    l.pending = false
+    l.mode = want
+    l.held_area = l.area
+    l.centred = at.is_some() && want is .RelativeRaw
+    false
+}
+
+priv fn PointerLock.release(mut l: PointerLock, at: Option<planck.ui_app.PointF>) needs { PointerSys } {
+    if l.mode is .Released && !l.pending { return }
+    let from = l.mode
+    l.pending = false
+    l.mode = .Released
+    if !PointerSys.free(from, at) { l.stuck = .Some(from) }
+}
+
+/// The cursor the picture should have, with the pointer over it. A free pointer shows the host's
+/// cursor as it shows, or none as it hides, and a confined one the host's. A relative hold, and one
+/// the user let go of while a game holds the mouse or hides the cursor, leave the window's own.
+fn PointerLock.picture_target(l: PointerLock, shaped: bool) -> CursorTarget {
+    let .Some(h) = l.host else { return .Local }
+    if !l.active || l.menu || l.pending || l.mode is .RelativeRaw { return .Local }
+    if l.mode is .Released {
+        if h.captured || (l.paused && !h.visible) { return .Local }
+        if !h.visible { return .Hidden }
+    }
+    if h.visible && shaped { .Host } else { .Local }
+}
