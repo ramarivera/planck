@@ -264,6 +264,10 @@ int32_t planck_darwin_input_display_bounds(
     uint8_t *err_ptr,
     size_t err_len);
 
+/* How much brighter than SDR white the main display can go: above 1 on an XDR
+ * display, or one in HDR mode. */
+double planck_darwin_display_headroom(void);
+
 int32_t planck_darwin_input_main_display_pixel_mode(
     uint32_t *pixel_w_out,
     uint32_t *pixel_h_out,
@@ -496,6 +500,13 @@ int32_t planck_darwin_present_iosurface(
     uint8_t *err_ptr,
     size_t err_len);
 
+int32_t planck_darwin_present_texture(
+    void *ctx, uint64_t texture, int64_t tag,
+    int64_t *submitted_ns_out, int64_t *encoded_ns_out,
+    uint8_t *err_ptr, size_t err_len);
+
+int32_t planck_darwin_present_follow(void *ctx);
+
 int32_t planck_darwin_present_drain_events(
     void *ctx,
     planck_darwin_present_event_t *events_ptr,
@@ -527,6 +538,10 @@ void *planck_darwin_pyro_open(
     int32_t *err_code_out,
     uint8_t *err_ptr,
     size_t err_len);
+
+/* Has the next picture decoded on the presenter's queue, whose order is all that keeps the two
+ * apart, into a texture whose slot isn't among the bits of `busy`. */
+int32_t planck_darwin_pyro_aim(void *ctx, uint64_t mtl_queue, uint32_t busy, uint64_t *texture_out);
 
 int32_t planck_darwin_pyro_decode(
     void *ctx,

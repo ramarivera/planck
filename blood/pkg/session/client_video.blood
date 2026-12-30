@@ -12,6 +12,7 @@ priv const CLIENT_PLI_MIN_INTERVAL_NS: u64 = 200_000_000u64
 linear enum ClientHardwareDecoder {
     None,
     Vaapi(planck.decode_vaapi.Decoder),
+    Nvdec(planck.decode_nvdec.Decoder),
     VideoToolbox(planck.decode_vt.Decoder),
     D3d11 {
         dev: planck.capture_win.Device,
@@ -22,47 +23,6 @@ linear enum ClientHardwareDecoder {
         dec: planck.pyrowave_d3d11.Decoder,
     },
     PyroMetal(planck.darwin_io.MetalPyroDecoder),
-}
-
-priv fn select_vaapi_decode_adapter(
-    adapter_match: str,
-) -> planck.gpu.Adapter needs { std.sys.Fs, planck.gpu.Native, planck.decode_vaapi.Native } {
-    let ads = match try planck.decode_vaapi.adapters() {
-        .Ok(list) => list,
-        .Err(_) => [],
-    }
-    for a in ads {
-        if matches_adapter(a, adapter_match) {
-            return planck.gpu.Adapter {
-                luid: a.luid,
-                vendor: a.vendor,
-                device_id: a.device_id,
-                name: a.name.clone(),
-                vram_bytes: a.vram_bytes,
-                software: a.software,
-            }
-        }
-    }
-    planck.gpu.Adapter.empty()
-}
-
-priv fn vaapi_decode_codec(c: planck.encode.Codec) -> planck.decode_vaapi.Codec fails { SessionError } {
-    match c {
-        .Hevc => .Hevc,
-        .H264 => .H264,
-        .Av1 => fail err(.Unsupported, "session: VA-API client decoder does not support AV1"),
-        .PyroWave => fail err(.Unsupported, "session: VA-API client decoder does not support PyroWave"),
-    }
-}
-
-priv fn err_from_vaapi_dec(e: planck.decode_vaapi.Error) -> SessionError {
-    let kind: ErrorKind = match e.kind {
-        .InvalidConfig => .InvalidArgument,
-        .Unsupported => .Unsupported,
-        .Io => .Io,
-        .Syntax | .PoolExhausted | .Vaapi => .Decode,
-    }
-    SessionError { kind, detail: e.detail.clone() }
 }
 
 priv fn err_from_vt_dec(e: planck.decode_vt.Error) -> SessionError {
@@ -189,10 +149,11 @@ priv fn vt_decode_config(
 
 priv fn close_client_decoder(
     move dec: ClientHardwareDecoder,
-) needs { planck.decode_vaapi.Native, planck.decode_vt.Native, planck.darwin_io.Native, planck.decode_d3d11.Native, planck.win.Native } {
+) needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.darwin_io.Native } {
     match move dec {
         .None => {}
         .Vaapi(d) => d.close()
+        .Nvdec(d) => d.close()
         .VideoToolbox(d) => d.close()
         .D3d11 { dev, dec: d } => {
             d.close()
@@ -211,7 +172,7 @@ priv fn close_client_decoder(
 fn put_back_client_decoder(
     mut slot: ClientHardwareDecoder,
     move dec: ClientHardwareDecoder,
-) needs { planck.decode_vaapi.Native, planck.decode_vt.Native, planck.darwin_io.Native, planck.decode_d3d11.Native, planck.win.Native } {
+) needs { planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.darwin_io.Native } {
     let old = std.mem.replace(mut slot, move dec)
     close_client_decoder(move old)
 }
@@ -275,7 +236,7 @@ fn open_client_decoder(
     adapter_match: str,
     chunk_len: u32,
 ) -> ClientHardwareDecoder needs {
-    std.sys.Fs, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_vt.Native, planck.darwin_io.Native,
+    std.sys.Fs, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.darwin_io.Native,
     planck.decode_d3d11.Native, planck.win.Native,
 } fails { SessionError } {
     if codec is .PyroWave && decodes_pyrowave() {
@@ -287,13 +248,7 @@ fn open_client_decoder(
     } else if planck.decode_d3d11.is_windows() {
         open_d3d11_decoder(codec, chroma, width, height, fps, adapter_match)?
     } else {
-        let vcodec = vaapi_decode_codec(codec)?
-        let adapter = select_vaapi_decode_adapter(adapter_match)
-        let va_dec = planck.decode_vaapi.Decoder.open(
-            adapter,
-            planck.decode_vaapi.Config { codec: vcodec },
-        ) catch { e => fail err_from_vaapi_dec(e) }
-        .Vaapi(move va_dec)
+        open_linux_decoder(codec, chroma, width, height, adapter_match)?
     }
 }
 
@@ -311,7 +266,7 @@ pub fn ClientVideoDecoder.open(
 ) -> ClientVideoDecoder needs {
     std.sys.Fs,
     planck.gpu.Native,
-    planck.decode_vaapi.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native,
     planck.decode_vt.Native, planck.darwin_io.Native,
     planck.decode_d3d11.Native,
     planck.win.Native,
@@ -426,7 +381,10 @@ pub fn ClientVideoDecoder.decode_frame(
     clock_ready: bool,
     clock_offset_ns: i64,
     rtt_ns: i64,
-) needs { planck.decode_vaapi.Native, planck.decode_vt.Native, planck.darwin_io.Native, planck.decode_d3d11.Native, planck.win.Native, planck.transport_core.Native, planck.win_io.Native } {
+) needs {
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+    planck.transport_core.Native, planck.win_io.Native, planck.darwin_io.Native,
+} {
     v.frames_received += 1u64
     if meta.partial {
         v.frames_partial += 1u64
@@ -476,7 +434,7 @@ pub fn ClientVideoDecoder.decode_frame(
                         native = v.window.submit_vaapi(mut d, df)
                         if native {
                             decoded_at = ready
-                            v.window.wayland_state.work_ns = planck.transport_core.mono_ns().to_i64() - dec_start
+                            v.window.pictures.work_ns = planck.transport_core.mono_ns().to_i64() - dec_start
                         }
                         let ok = !native && (try d.readback_bgra(df, mut v.rgba)) is .Ok(_)
                         if ok {
@@ -495,18 +453,66 @@ pub fn ClientVideoDecoder.decode_frame(
             put_back_client_decoder(mut v.decoder, .Vaapi(move d))
             out
         }
+        .Nvdec(d) => {
+            if v.desktop {
+                v.window.prepare_wayland()
+                v.window.reap_nvdec(mut d)
+                if v.window.wayland.is_some() {
+                    input_id = v.window.history.reserve(meta.info.frame_id, local_present)
+                }
+                dec_start = planck.transport_core.mono_ns().to_i64()
+            }
+            let dec_res = try d.decode(data, if v.desktop { input_id } else { meta.info.capture_ts })
+            let out: DecodeOutcome = match dec_res {
+                .Ok(.Some(df)) => {
+                    let native = false
+                    if v.desktop {
+                        let ready = planck.transport_core.mono_ns().to_i64()
+                        native = v.window.submit_nvdec(mut d, df)
+                        if native {
+                            decoded_at = ready
+                            v.window.pictures.work_ns = planck.transport_core.mono_ns().to_i64() - dec_start
+                        }
+                        v.picture_ready = !native && (try d.readback_bgra(df, mut v.rgba)) is .Ok(_)
+                        if v.picture_ready { bgra_to_opaque_rgba(mut v.rgba.slice_mut(0u64, v.rgba.len())) }
+                        v.picture_failed = !native && !v.picture_ready
+                    }
+                    if !native { d.release(df) }
+                    .Frame { width: df.width, height: df.height }
+                }
+                .Ok(.None) => .NoFrame,
+                .Err(_) => .Error,
+            }
+            put_back_client_decoder(mut v.decoder, .Nvdec(move d))
+            out
+        }
         .VideoToolbox(d) => {
-            let dec_res = try d.decode(data, meta.info.capture_ts)
+            if v.desktop {
+                v.window.prepare_metal()
+                v.window.reap_vt(d)
+                if v.window.metal.is_some() {
+                    input_id = v.window.history.reserve(meta.info.frame_id, local_present)
+                }
+                dec_start = planck.transport_core.mono_ns().to_i64()
+            }
+            let dec_res = try d.decode(data, if v.desktop { input_id } else { meta.info.capture_ts })
             let out: DecodeOutcome = match dec_res {
                 .Ok(df) => {
                     let w = df.width
                     let h = df.height
+                    let native = false
                     if v.desktop {
-                        let ok = df.read_rgba(mut v.rgba)
+                        let ready = planck.transport_core.mono_ns().to_i64()
+                        native = v.window.submit_vt(df)
+                        if native {
+                            decoded_at = ready
+                            v.window.pictures.work_ns = ready - dec_start
+                        }
+                        let ok = !native && df.read_rgba(mut v.rgba)
                         v.picture_ready = ok
-                        v.picture_failed = !ok
+                        v.picture_failed = !native && !ok
                     }
-                    d.release_frame(df)
+                    if !native { d.release_frame(df) }
                     .Frame { width: w, height: h }
                 }
                 .Err(ve) => {
@@ -565,7 +571,7 @@ pub fn ClientVideoDecoder.decode_frame(
             out
         }
         .PyroMetal(d) => {
-            let out = v.decode_pyrowave_metal(mut d, data, meta.info.capture_ts)
+            let out = v.decode_pyrowave_metal(mut d, data, meta.info.frame_id, meta.info.capture_ts, local_present, mut input_id, mut decoded_at)
             put_back_client_decoder(mut v.decoder, .PyroMetal(move d))
             out
         }
@@ -730,8 +736,13 @@ pub fn ClientVideoDecoder.flush_recovery(
 /// Flushes `PLANCK_TRACE_CLIENT` CSV and closes the hardware decoder.
 pub fn ClientVideoDecoder.close(
     move v: ClientVideoDecoder,
-) needs { std.sys.Fs, planck.decode_vaapi.Native, planck.decode_vt.Native, planck.darwin_io.Native, planck.decode_d3d11.Native, planck.win.Native, planck.win_io.Native } {
+) needs {
+    std.sys.Fs, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+    planck.win_io.Native, planck.darwin_io.Native,
+} {
     v.poll_window()
+    // Pictures nobody will show still hold the decoder's buffers.
+    v.window.forget_pictures(mut v.decoder)
     let ClientVideoDecoder {
         codec: _,
         chroma: _,

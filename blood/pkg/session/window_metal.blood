@@ -1,0 +1,178 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+// The macOS half of `WindowVideo`: VideoToolbox's own buffers, drawn by Metal
+// into a layer under the window's.
+namespace planck.session
+
+fn close_metal(move slot: Option<planck.darwin_io.MetalPresenter>) needs { planck.darwin_io.Native } {
+    match move slot { .Some(m) => m.close(), .None => {} }
+}
+
+/// Takes the picture's layer out of its window.
+fn WindowVideo.drop_metal(mut v: WindowVideo) needs { planck.darwin_io.Native } {
+    if v.metal.is_none() { return }
+    close_metal(v.metal.take())
+    v.direct = false
+    v.pictures.tried = false
+}
+
+/// Opens the picture's layer once for each window. `hwnd` is its NSWindow.
+fn WindowVideo.prepare_metal(mut v: WindowVideo) needs { planck.darwin_io.Native } {
+    // HDR10 has 10-bit drawables of its own.
+    if v.metal.is_some() && v.hdr != v.hdr_layer { v.drop_metal() }
+    if v.pictures.tried { return }
+    v.pictures.tried = true
+    if v.hwnd == 0u64 {
+        v.why = "there is no window to draw in"
+        return
+    }
+    match try planck.darwin_io.MetalPresenter.open(planck.darwin_io.PresentConfig { ns_window: v.hwnd, drawable_10bit: v.hdr, hdr10: v.hdr }) {
+        .Ok(m) => {
+            v.hdr_layer = v.hdr
+            if (try m.info()) is .Ok(i) { v.pictures.queue.vsync.set_nominal(i.refresh_period_ns) }
+            close_metal(std.mem.replace(mut v.metal, .Some(move m)))
+        }
+        .Err(e) => v.why = "Metal: $e"
+    }
+}
+
+/// The window may have moved to a display of another rate, whose refreshes the
+/// old one's period would throw out.
+fn WindowPictures.refresh_every(mut p: WindowPictures, ns: i64) {
+    if ns > 0i64 && ns != p.queue.vsync.nominal { p.queue.vsync.set_nominal(ns) }
+}
+
+priv fn WindowVideo.follow_display(mut v: WindowVideo, m: planck.darwin_io.MetalPresenter, now: i64) needs { planck.darwin_io.Native } {
+    if now - v.pictures.asked_ns < 250_000_000i64 { return }
+    v.pictures.asked_ns = now
+    if (try m.info()) is .Ok(i) { v.pictures.refresh_every(i.refresh_period_ns) }
+}
+
+/// Takes a decoded picture for the window. True when it took the frame; on
+/// false the caller still owns it and copies it.
+fn WindowVideo.submit_vt(mut v: WindowVideo, f: planck.decode_vt.DecodedFrame) -> bool needs { planck.transport_core.Native } {
+    if v.metal.is_none() || f.io_surface == 0u64 {
+        v.path = .Copied
+        if v.why.is_empty() { v.why = "the decoder's picture is not in a shared surface" }
+        return false
+    }
+    let buf = planck.capture.DmaBuf.empty()
+    v.submit_metal(HeldPicture { buf, id: f.pts, mac: .Some(f), surface: f.io_surface }, f.width, f.height)
+    true
+}
+
+/// Queues a picture Metal can draw as it is. `id` is the one `reserve` gave.
+/// Another decoder draws its texture on the presenter's queue (`device_handles`)
+/// and leaves a surface alone while it is in use.
+fn WindowVideo.submit_metal(mut v: WindowVideo, p: HeldPicture, width: u32, height: u32) needs { planck.transport_core.Native } {
+    v.pictures.queue.push(p, v.smooth, planck.transport_core.mono_ns().to_i64())
+    v.pending = .Some((width, height))
+    v.path = .Direct
+}
+
+/// Returns to VideoToolbox the buffers of pictures shown or replaced. The
+/// presenter keeps what the GPU and the screen still need.
+fn WindowVideo.reap_vt(mut v: WindowVideo, d: planck.decode_vt.Decoder) needs { planck.decode_vt.Native } {
+    if v.metal.is_none() {
+        // Nobody will show what still waits.
+        let q = std.mem.replace(mut v.pictures.queue, PictureQueue {})
+        for p in q.waiting { if p.mac is .Some(f) { d.release_frame(f) } }
+        for p in q.out { if p.mac is .Some(f) { d.release_frame(f) } }
+        if q.next is .Some(p) && p.mac is .Some(f) { d.release_frame(f) }
+        return
+    }
+    for p in v.pictures.queue.reap(|_| false) {
+        if p.mac is .Some(f) { d.release_frame(f) }
+    }
+}
+
+/// Hands the next picture to Metal. With both drawables on their way it stays
+/// next, or a newer one takes its place.
+fn ClientVideoDecoder.show_metal(mut v: ClientVideoDecoder) needs { planck.darwin_io.Native, planck.transport_core.Native } {
+    let .Some(m) = v.window.metal.take() else { return }
+    if v.window.pictures.queue.take_next(|_| false) is .Some(p) {
+        let tracked = v.window.history.ready(p.id)
+        let start = planck.transport_core.mono_ns().to_i64()
+        let tag = if tracked { p.id } else { 0i64 }
+        match if p.texture != 0u64 { try m.present_texture(p.texture, tag) } else { try m.present_iosurface(p.surface, tag) } {
+            .Ok(_) => {
+                v.window.pictures.queue.give_back(p)
+                if tracked {
+                    v.window.pictures.queue.launched(p.id, start)
+                    let call = PresentCall { id: p.id, start, end_ns: planck.transport_core.mono_ns().to_i64() }
+                    v.window.history.presented(call, mut v.present_win, mut v.tracer)
+                }
+            }
+            .Err(e) => {
+                if e is .Backend { code, .. } && code == planck.darwin_io.RC_ERR_BUSY {
+                    v.window.pictures.queue.next = .Some(p)
+                } else {
+                    v.window.pictures.queue.give_back(p)
+                    m.close()
+                    v.window.direct = false
+                    v.window.path = .Copied
+                    v.window.why = "Metal: $e"
+                    v.window.pending = .None
+                    v.window.history.clear()
+                    return
+                }
+            }
+        }
+    }
+    close_metal(std.mem.replace(mut v.window.metal, .Some(move m)))
+}
+
+/// Picks the picture whose refresh has come, takes in when the last ones were
+/// seen, and follows the window's size.
+fn ClientVideoDecoder.poll_metal(mut v: ClientVideoDecoder) needs { planck.darwin_io.Native, planck.transport_core.Native } {
+    let .Some(m) = v.window.metal else { return }
+    m.follow()
+    v.window.follow_display(m, planck.transport_core.mono_ns().to_i64())
+    // Core Animation counts mach time, which need not be this clock.
+    let now = planck.transport_core.mono_ns().to_i64()
+    let shift = match try planck.darwin_io.mach_now_ns() { .Ok(t) => now - t, .Err(_) => 0i64 }
+    let events = try m.drain_presented_events(32u64)
+    if events is .Ok(list) {
+        for e in list {
+            v.window.pictures.queue.landed(e.tag)
+            if e.presented_ns <= 0i64 { continue }
+            let gpu = if e.gpu_done_ns > 0i64 { e.gpu_done_ns + shift } else { 0i64 }
+            v.window.shown_at(e.tag, e.presented_ns + shift, now, mut v.tracer, mut v.phase, gpu)
+        }
+    }
+    v.window.pictures.queue.due(v.window.smooth, now)
+}
+
+/// Shows full-screen pictures straight on the display, with the window's own
+/// layers hidden, or gives them back to the compositor. The host sends a whole
+/// picture for the new path. False when this window can't.
+pub fn Client.set_direct(mut c: Client, on: bool) -> bool needs { planck.darwin_io.Native } {
+    let .Some(m) = c.video.window.metal.take() else { return !on }
+    // The swap draws the held picture again, and the window shows its own button.
+    if !on { let _ = try m.set_overlay([]) }
+    let done = (try m.set_direct(on)) is .Ok(_)
+    if done {
+        c.video.window.direct = on
+        c.video.window.pictures.queue.restart()
+        c.video.phase.reset()
+        c.request_keyframe()
+    }
+    close_metal(std.mem.replace(mut c.video.window.metal, .Some(move m)))
+    done
+}
+
+/// Whether pictures go straight to the display. A stream that changes to or
+/// from HDR10 starts in the window again.
+pub fn Client.direct(c: Client) -> bool { c.video.window.direct }
+
+/// The pixels a direct picture covers.
+pub fn Client.direct_size(c: Client) -> (u32, u32) needs { planck.darwin_io.Native } {
+    let .Some(m) = c.video.window.metal else { return (0u32, 0u32) }
+    match try m.info() { .Ok(i) => (i.screen_width, i.screen_height), .Err(_) => (0u32, 0u32) }
+}
+
+/// What a direct picture carries of the window: `atlas` holds the coverage its
+/// shapes refer to. It shows from the next picture on.
+pub fn Client.set_rest(c: Client, atlas: [u8], w: u32, h: u32, rects: [planck.player.OverlayRect]) needs { planck.darwin_io.Native } {
+    let .Some(m) = c.video.window.metal else { return }
+    if (try m.set_overlay_atlas(atlas, w, h)) is .Ok(_) { let _ = try m.set_overlay(rects) }
+}

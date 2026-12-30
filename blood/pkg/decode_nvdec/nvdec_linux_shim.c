@@ -6,7 +6,6 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
-#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -14,90 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
-#ifndef MFD_CLOEXEC
-#define MFD_CLOEXEC 0x0001U
-#endif
-
-// Structured return codes shared with `blood/pkg/decode_nvdec/nvdec.blood`.
-enum {
-    SHIM_OK = 0,
-    SHIM_NO_FRAME = 1,
-    SHIM_ERR = -1,
-    SHIM_NOT_AVAILABLE = -2,
-    SHIM_UNSUPPORTED = -3,
-    SHIM_INVALID = -4,
-    SHIM_POOL_EXHAUSTED = -5,
-};
-
-// FFmpeg nv-codec-headers 13.0 struct sizes and offsets (matching
-// `pkg/decode/nvdec/nvdec_linux.go`).
-enum {
-    PARSER_PARAMS_SIZE = 136,
-    PP_MAX_SURFACES = 4,
-    PP_ERROR_THRESHOLD = 12,
-    PP_MAX_DELAY = 16,
-    PP_USER_DATA = 40,
-    PP_SEQUENCE = 48,
-    PP_DECODE = 56,
-    PP_DISPLAY = 64,
-
-    FMT_CODEC = 0,
-    FMT_BIT_DEPTH = 13,
-    FMT_MIN_SURFACES = 15,
-    FMT_CODED_WIDTH = 16,
-    FMT_CODED_HEIGHT = 20,
-    FMT_DISPLAY_AREA = 24,
-    FMT_CHROMA_FORMAT = 40,
-
-    CREATE_INFO_SIZE = 176,
-    CI_WIDTH = 0,
-    CI_HEIGHT = 8,
-    CI_NUM_SURFACES = 16,
-    CI_CODEC = 24,
-    CI_CHROMA = 28,
-    CI_FLAGS = 32,
-    CI_BIT_DEPTH = 40,
-    CI_MAX_WIDTH = 56,
-    CI_MAX_HEIGHT = 64,
-    CI_DISPLAY_AREA = 80,
-    CI_OUTPUT_FORMAT = 88,
-    CI_TARGET_WIDTH = 96,
-    CI_TARGET_HEIGHT = 104,
-    CI_OUTPUT_SURFACES = 112,
-    CI_LOCK = 120,
-
-    PROC_PARAMS_SIZE = 264,
-    MEMCPY2D_SIZE = 128,
-
-    CUDA_VIDEO_CODEC_HEVC = 8,
-    CUDA_VIDEO_CODEC_AV1 = 11,
-
-    SURFACE_NV12 = 0,
-    SURFACE_P016 = 1,
-
-    CREATE_PREFER_CUVID = 4,
-
-    PKT_TIMESTAMP = 2,
-    PKT_END_OF_PICTURE = 8,
-
-    MEM_TYPE_HOST = 1,
-    MEM_TYPE_DEVICE = 2,
-
-    CODEC_HEVC = 2,
-    CODEC_AV1 = 3,
-
-    MAX_HOSTBUF_PER_POOL = 8,
-    MAX_POOLS = 8,
-    MAX_SHOWN = 32,
-};
-
-#define FOURCC_NV12 0x3231564eu
-#define FOURCC_P010 0x30313050u
-#define MODIFIER_LINEAR 0ULL
+#include "nvdec_state.h"
 
 static void put_u32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, 4); }
 static void put_i32(uint8_t *b, size_t off, int32_t v) { memcpy(b + off, &v, 4); }
@@ -117,31 +36,10 @@ static int32_t get_i32(const uint8_t *b, size_t off) {
     return v;
 }
 
-static void write_err(uint8_t *buf, size_t cap, const char *fmt, ...) {
-    if (!buf || cap == 0) {
-        return;
-    }
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf((char *)buf, cap, fmt, ap);
-    va_end(ap);
-    buf[cap - 1] = '\0';
-}
-
 static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
-static int create_memfd(const char *name) {
-#if defined(SYS_memfd_create)
-    return (int)syscall(SYS_memfd_create, name, (unsigned int)MFD_CLOEXEC);
-#else
-    (void)name;
-    errno = ENOSYS;
-    return -1;
-#endif
 }
 
 typedef int32_t (*fn_cuInit)(uint32_t);
@@ -161,6 +59,7 @@ typedef int32_t (*fn_cuvidDestroyDecoder)(void *);
 typedef int32_t (*fn_cuvidDecodePicture)(void *, void *);
 typedef int32_t (*fn_cuvidMapVideoFrame64)(void *, int32_t, uint64_t *, uint32_t *, void *);
 typedef int32_t (*fn_cuvidUnmapVideoFrame64)(void *, uint64_t);
+typedef int32_t (*fn_cuvidGetDecoderCaps)(void *);
 typedef int32_t (*fn_cuvidCtxLockCreate)(void **, void *);
 typedef int32_t (*fn_cuvidCtxLockDestroy)(void *);
 
@@ -186,13 +85,14 @@ typedef struct {
     fn_cuvidDecodePicture decodePicture;
     fn_cuvidMapVideoFrame64 mapFrame;
     fn_cuvidUnmapVideoFrame64 unmapFrame;
+    fn_cuvidGetDecoderCaps getCaps;
     fn_cuvidCtxLockCreate lockCreate;
     fn_cuvidCtxLockDestroy lockDestroy;
 } NvdecLib;
 
 static pthread_once_t g_nvdec_once = PTHREAD_ONCE_INIT;
 static NvdecLib g_lib;
-static atomic_uint_fast64_t g_serials = 1;
+atomic_uint_fast64_t planck_nvdec_serials = 1;
 
 static bool load_sym(void *h, const char *name, void *dst_fn_ptr) {
     void *sym = dlsym(h, name);
@@ -233,6 +133,7 @@ static void nvdec_load_once(void) {
         !load_sym(cuvid, "cuvidDecodePicture", &g_lib.decodePicture) ||
         !load_sym(cuvid, "cuvidMapVideoFrame64", &g_lib.mapFrame) ||
         !load_sym(cuvid, "cuvidUnmapVideoFrame64", &g_lib.unmapFrame) ||
+        !load_sym(cuvid, "cuvidGetDecoderCaps", &g_lib.getCaps) ||
         !load_sym(cuvid, "cuvidCtxLockCreate", &g_lib.lockCreate) ||
         !load_sym(cuvid, "cuvidCtxLockDestroy", &g_lib.lockDestroy)) {
         g_lib.status_code = SHIM_NOT_AVAILABLE;
@@ -252,58 +153,11 @@ static void nvdec_load_once(void) {
 static int32_t ensure_loaded(uint8_t *err_buf, size_t err_cap) {
     pthread_once(&g_nvdec_once, nvdec_load_once);
     if (!g_lib.ok) {
-        write_err(err_buf, err_cap, "%s", g_lib.err_msg);
+        nvdec_say(err_buf, err_cap, "%s", g_lib.err_msg);
         return g_lib.status_code;
     }
     return SHIM_OK;
 }
-
-typedef struct {
-    bool allocated;
-    bool busy;
-    int fd;
-    uint8_t *mem;
-    size_t mem_size;
-    uint32_t pitch;
-    uint32_t chroma_off;
-    uint64_t serial;
-} HostSlot;
-
-typedef struct {
-    bool active;
-    uint32_t fourcc;
-    uint32_t width;
-    uint32_t height;
-    HostSlot slots[MAX_HOSTBUF_PER_POOL];
-} HostPool;
-
-typedef struct {
-    void *ctx;
-    void *lock;
-    void *parser;
-    void *dec;
-
-    uint32_t width;
-    uint32_t height;
-    uint32_t coded_w;
-    uint32_t coded_h;
-    bool ten_bit;
-    uint32_t surfaces;
-    bool created;
-
-    HostPool pools[MAX_POOLS];
-    uint32_t num_pools;
-    uint32_t active_pool;
-
-    int32_t shown[MAX_SHOWN];
-    uint32_t num_shown;
-    bool has_cb_err;
-    char cb_err[256];
-
-    uint8_t packet[32];
-    uint8_t proc[PROC_PARAMS_SIZE];
-    uint8_t copy2d[MEMCPY2D_SIZE];
-} NvdecSession;
 
 static int32_t host_pool_get(HostPool *p, uint32_t *out_slot, uint8_t *err_buf, size_t err_cap) {
     for (uint32_t i = 0; i < MAX_HOSTBUF_PER_POOL; i++) {
@@ -319,22 +173,22 @@ static int32_t host_pool_get(HostPool *p, uint32_t *out_slot, uint8_t *err_buf, 
             uint32_t pitch = (p->width * bpp + 255u) & ~255u;
             uint32_t ch = (p->height + 1u) / 2u;
             size_t total = (size_t)pitch * (size_t)(p->height + ch);
-            int fd = create_memfd("planck-nvdec-picture");
+            int fd = nvdec_memfd("planck-nvdec-picture");
             if (fd < 0) {
-                write_err(err_buf, err_cap, "nvdec: memfd_create failed (errno=%d)", errno);
+                nvdec_say(err_buf, err_cap, "nvdec: memfd_create failed (errno=%d)", errno);
                 return SHIM_ERR;
             }
             if (ftruncate(fd, (off_t)total) != 0) {
                 int e = errno;
                 close(fd);
-                write_err(err_buf, err_cap, "nvdec: ftruncate failed (errno=%d)", e);
+                nvdec_say(err_buf, err_cap, "nvdec: ftruncate failed (errno=%d)", e);
                 return SHIM_ERR;
             }
             void *mem = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             if (mem == MAP_FAILED) {
                 int e = errno;
                 close(fd);
-                write_err(err_buf, err_cap, "nvdec: mmap failed (errno=%d)", e);
+                nvdec_say(err_buf, err_cap, "nvdec: mmap failed (errno=%d)", e);
                 return SHIM_ERR;
             }
             p->slots[i].allocated = true;
@@ -344,13 +198,18 @@ static int32_t host_pool_get(HostPool *p, uint32_t *out_slot, uint8_t *err_buf, 
             p->slots[i].mem_size = total;
             p->slots[i].pitch = pitch;
             p->slots[i].chroma_off = pitch * p->height;
-            p->slots[i].serial = (uint64_t)atomic_fetch_add(&g_serials, 1);
+            p->slots[i].serial = (uint64_t)atomic_fetch_add(&planck_nvdec_serials, 1);
             *out_slot = i;
             return SHIM_OK;
         }
     }
-    write_err(err_buf, err_cap, "nvdec: hostbuf: every picture buffer is in use");
+    nvdec_say(err_buf, err_cap, "nvdec: hostbuf: every picture buffer is in use");
     return SHIM_POOL_EXHAUSTED;
+}
+
+static bool host_pool_busy(const HostPool *p) {
+    for (uint32_t i = 0; i < MAX_HOSTBUF_PER_POOL; i++) if (p->slots[i].busy) return true;
+    return false;
 }
 
 static void host_pool_close(HostPool *p) {
@@ -399,7 +258,7 @@ static int on_sequence_cb(void *user, void *format_ptr) {
         d->created = false;
     }
 
-    uint8_t info[CREATE_INFO_SIZE];
+    _Alignas(16) uint8_t info[CREATE_INFO_SIZE];
     memset(info, 0, sizeof(info));
     put_u64(info, CI_WIDTH, coded_w);
     put_u64(info, CI_HEIGHT, coded_h);
@@ -440,15 +299,26 @@ static int on_sequence_cb(void *user, void *format_ptr) {
         d->pools[d->active_pool].fourcc != fourcc ||
         d->pools[d->active_pool].width != width ||
         d->pools[d->active_pool].height != height) {
-        if (d->num_pools < MAX_POOLS) {
-            uint32_t idx = d->num_pools++;
-            memset(&d->pools[idx], 0, sizeof(HostPool));
-            d->pools[idx].active = true;
-            d->pools[idx].fourcc = fourcc;
-            d->pools[idx].width = width;
-            d->pools[idx].height = height;
-            d->active_pool = idx;
+        uint32_t idx = d->num_pools;
+        if (idx == MAX_POOLS) {
+            // Pictures of another size never fit an old pool. Reuse one nobody reads.
+            for (idx = 0; idx < MAX_POOLS && host_pool_busy(&d->pools[idx]); idx++) {}
+            if (idx == MAX_POOLS) {
+                d->created = false;
+                d->has_cb_err = true;
+                snprintf(d->cb_err, sizeof(d->cb_err), "nvdec: pictures of %u sizes are still in use", MAX_POOLS);
+                return 0;
+            }
+            host_pool_close(&d->pools[idx]);
+        } else {
+            d->num_pools++;
         }
+        memset(&d->pools[idx], 0, sizeof(HostPool));
+        d->pools[idx].active = true;
+        d->pools[idx].fourcc = fourcc;
+        d->pools[idx].width = width;
+        d->pools[idx].height = height;
+        d->active_pool = idx;
     }
     return (int)surfaces;
 }
@@ -504,6 +374,7 @@ static void destroy_session(NvdecSession *d) {
     for (uint32_t i = 0; i < d->num_pools; i++) {
         host_pool_close(&d->pools[i]);
     }
+    for (uint32_t i = 0; i < MAX_RGB; i++) nvdec_rgb_close(&d->rgb[i]);
     free(d);
 }
 
@@ -520,11 +391,39 @@ int32_t planck_nvdec_available(
     int32_t count = 0;
     int32_t cr = g_lib.cuDeviceGetCount(&count);
     if (cr != 0 || count <= 0) {
-        write_err(err_buf, err_cap, "nvdec: no CUDA device");
+        nvdec_say(err_buf, err_cap, "nvdec: no CUDA device");
         return SHIM_NOT_AVAILABLE;
     }
     if (out_dev_count) *out_dev_count = (uint32_t)count;
     return SHIM_OK;
+}
+
+static pthread_once_t g_caps_once = PTHREAD_ONCE_INIT;
+static uint32_t g_caps;
+
+// Asks the first GPU, the one planck_nvdec_open takes. An old one has NVDEC
+// and no AV1, or no 10-bit HEVC.
+static void read_caps(void) {
+    int32_t dev = 0;
+    void *ctx = NULL;
+    if (g_lib.cuDeviceGet(&dev, 0) != 0 || g_lib.cuCtxCreate(&ctx, 0, dev) != 0) return;
+    const uint32_t codecs[2] = {CUDA_VIDEO_CODEC_HEVC, CUDA_VIDEO_CODEC_AV1};
+    for (uint32_t i = 0; i < 4; i++) {
+        _Alignas(16) uint8_t caps[CAPS_SIZE] = {0};
+        put_u32(caps, CAPS_CODEC, codecs[i / 2]);
+        put_u32(caps, CAPS_CHROMA, CHROMA_420);
+        put_u32(caps, CAPS_BIT_DEPTH, i % 2 ? 2 : 0);
+        if (g_lib.getCaps(caps) == 0 && get_u8(caps, CAPS_SUPPORTED)) g_caps |= 1u << i;
+    }
+    g_lib.cuCtxDestroy(ctx);
+}
+
+// What this machine's NVDEC decodes in 4:2:0: HEVC in 8 and 10 bits, then AV1.
+uint32_t planck_nvdec_caps(void) {
+    uint32_t devices = 0;
+    if (planck_nvdec_available(&devices, NULL, 0) != SHIM_OK) return 0;
+    pthread_once(&g_caps_once, read_caps);
+    return g_caps;
 }
 
 uint64_t planck_nvdec_open(
@@ -538,7 +437,7 @@ uint64_t planck_nvdec_open(
     } else if (codec == CODEC_AV1) {
         cu_codec = CUDA_VIDEO_CODEC_AV1;
     } else {
-        write_err(err_buf, err_cap, "nvdec: unsupported codec %u", codec);
+        nvdec_say(err_buf, err_cap, "nvdec: unsupported codec %u", codec);
         return 0;
     }
     uint32_t dev_count = 0;
@@ -549,17 +448,17 @@ uint64_t planck_nvdec_open(
     int32_t dev = 0;
     int32_t cr = g_lib.cuDeviceGet(&dev, 0);
     if (cr != 0) {
-        write_err(err_buf, err_cap, "nvdec: cuDeviceGet: CUDA error %d", cr);
+        nvdec_say(err_buf, err_cap, "nvdec: cuDeviceGet: CUDA error %d", cr);
         return 0;
     }
     NvdecSession *d = (NvdecSession *)calloc(1, sizeof(NvdecSession));
     if (!d) {
-        write_err(err_buf, err_cap, "nvdec: out of memory");
+        nvdec_say(err_buf, err_cap, "nvdec: out of memory");
         return 0;
     }
     cr = g_lib.cuCtxCreate(&d->ctx, 0, dev);
     if (cr != 0) {
-        write_err(err_buf, err_cap, "nvdec: cuCtxCreate: CUDA error %d", cr);
+        nvdec_say(err_buf, err_cap, "nvdec: cuCtxCreate: CUDA error %d", cr);
         free(d);
         return 0;
     }
@@ -568,12 +467,12 @@ uint64_t planck_nvdec_open(
 
     cr = g_lib.lockCreate(&d->lock, d->ctx);
     if (cr != 0) {
-        write_err(err_buf, err_cap, "nvdec: cuvidCtxLockCreate: CUDA error %d", cr);
+        nvdec_say(err_buf, err_cap, "nvdec: cuvidCtxLockCreate: CUDA error %d", cr);
         destroy_session(d);
         return 0;
     }
 
-    uint8_t params[PARSER_PARAMS_SIZE];
+    _Alignas(16) uint8_t params[PARSER_PARAMS_SIZE];
     memset(params, 0, sizeof(params));
     put_u32(params, 0, cu_codec);
     put_u32(params, PP_MAX_SURFACES, 1);
@@ -593,7 +492,7 @@ uint64_t planck_nvdec_open(
 
     cr = g_lib.createParser(&d->parser, params);
     if (cr != 0) {
-        write_err(err_buf, err_cap, "nvdec: cuvidCreateVideoParser: CUDA error %d", cr);
+        nvdec_say(err_buf, err_cap, "nvdec: cuvidCreateVideoParser: CUDA error %d", cr);
         destroy_session(d);
         return 0;
     }
@@ -612,7 +511,7 @@ static int32_t copy_plane_d2h(NvdecSession *d, uint64_t src_dev, uint64_t src_pi
     put_u64(d->copy2d, 120, (uint64_t)rows);
     int32_t r = g_lib.cuMemcpy2D(d->copy2d);
     if (r != 0) {
-        write_err(err_buf, err_cap, "nvdec: cuMemcpy2D: CUDA error %d", r);
+        nvdec_say(err_buf, err_cap, "nvdec: cuMemcpy2D: CUDA error %d", r);
         return SHIM_ERR;
     }
     return SHIM_OK;
@@ -638,7 +537,7 @@ int32_t planck_nvdec_decode(
 ) {
     NvdecSession *d = (NvdecSession *)(uintptr_t)handle;
     if (!d || !d->parser) {
-        write_err(err_buf, err_cap, "nvdec: decoder is closed");
+        nvdec_say(err_buf, err_cap, "nvdec: decoder is closed");
         return SHIM_ERR;
     }
     if (!au || au_len == 0) {
@@ -659,12 +558,12 @@ int32_t planck_nvdec_decode(
     int32_t r = g_lib.parse(d->parser, d->packet);
     if (d->has_cb_err) {
         g_lib.cuCtxPop(&popped);
-        write_err(err_buf, err_cap, "%s", d->cb_err);
+        nvdec_say(err_buf, err_cap, "%s", d->cb_err);
         return SHIM_ERR;
     }
     if (r != 0) {
         g_lib.cuCtxPop(&popped);
-        write_err(err_buf, err_cap, "nvdec: cuvidParseVideoData: CUDA error %d", r);
+        nvdec_say(err_buf, err_cap, "nvdec: cuvidParseVideoData: CUDA error %d", r);
         return SHIM_ERR;
     }
     if (d->num_shown == 0) {
@@ -689,7 +588,7 @@ int32_t planck_nvdec_decode(
     if (r != 0) {
         pool->slots[slot_idx].busy = false;
         g_lib.cuCtxPop(&popped);
-        write_err(err_buf, err_cap, "nvdec: cuvidMapVideoFrame64: CUDA error %d", r);
+        nvdec_say(err_buf, err_cap, "nvdec: cuvidMapVideoFrame64: CUDA error %d", r);
         return SHIM_ERR;
     }
 
@@ -729,175 +628,9 @@ int32_t planck_nvdec_decode(
     return SHIM_OK;
 }
 
-static HostSlot *lookup_slot(NvdecSession *d, uint32_t pool_idx, uint32_t slot, HostPool **out_pool) {
-    if (!d || pool_idx >= d->num_pools || slot >= MAX_HOSTBUF_PER_POOL) {
-        return NULL;
-    }
-    HostPool *p = &d->pools[pool_idx];
-    if (!p->active || !p->slots[slot].allocated) {
-        return NULL;
-    }
-    if (out_pool) *out_pool = p;
-    return &p->slots[slot];
-}
-
-int32_t planck_nvdec_export_dmabuf(
-    uint64_t handle,
-    uint32_t pool_idx,
-    uint32_t slot,
-    uint32_t *out_fourcc,
-    uint64_t *out_modifier,
-    uint32_t *out_planes,
-    int32_t *out_fds,
-    size_t fds_len,
-    uint32_t *out_offsets,
-    size_t offsets_len,
-    uint32_t *out_pitches,
-    size_t pitches_len,
-    uint64_t *out_serial,
-    uint8_t *err_buf,
-    size_t err_cap
-) {
-    NvdecSession *d = (NvdecSession *)(uintptr_t)handle;
-    HostPool *p = NULL;
-    HostSlot *sl = lookup_slot(d, pool_idx, slot, &p);
-    if (!sl) {
-        write_err(err_buf, err_cap, "nvdec: invalid surface slot");
-        return SHIM_INVALID;
-    }
-    if (out_fourcc) *out_fourcc = p->fourcc;
-    if (out_modifier) *out_modifier = MODIFIER_LINEAR;
-    if (out_planes) *out_planes = 2u;
-    if (out_fds && fds_len >= 4) {
-        out_fds[0] = sl->fd;
-        out_fds[1] = sl->fd;
-        out_fds[2] = -1;
-        out_fds[3] = -1;
-    }
-    if (out_offsets && offsets_len >= 4) {
-        out_offsets[0] = 0u;
-        out_offsets[1] = sl->chroma_off;
-        out_offsets[2] = 0u;
-        out_offsets[3] = 0u;
-    }
-    if (out_pitches && pitches_len >= 4) {
-        out_pitches[0] = sl->pitch;
-        out_pitches[1] = sl->pitch;
-        out_pitches[2] = 0u;
-        out_pitches[3] = 0u;
-    }
-    if (out_serial) *out_serial = sl->serial;
-    return SHIM_OK;
-}
-
-int32_t planck_nvdec_readback_yuv(
-    uint64_t handle,
-    uint32_t pool_idx,
-    uint32_t slot,
-    uint32_t vis_w,
-    uint32_t vis_h,
-    uint8_t *dst,
-    size_t dst_len,
-    uint8_t *err_buf,
-    size_t err_cap
-) {
-    NvdecSession *d = (NvdecSession *)(uintptr_t)handle;
-    HostPool *p = NULL;
-    HostSlot *sl = lookup_slot(d, pool_idx, slot, &p);
-    if (!sl || !dst) {
-        write_err(err_buf, err_cap, "nvdec: invalid surface slot");
-        return SHIM_INVALID;
-    }
-    uint32_t bpp = (p->fourcc == FOURCC_P010) ? 2u : 1u;
-    size_t row_y = (size_t)vis_w * bpp;
-    size_t row_c = (size_t)((vis_w + 1u) / 2u) * 2u * bpp;
-    size_t rows_c = (size_t)((vis_h + 1u) / 2u);
-    size_t need = row_y * vis_h + row_c * rows_c;
-    if (dst_len < need) {
-        write_err(err_buf, err_cap, "nvdec: yuv destination too small");
-        return SHIM_INVALID;
-    }
-    for (uint32_t y = 0; y < vis_h; y++) {
-        memcpy(dst + (size_t)y * row_y, sl->mem + (size_t)y * sl->pitch, row_y);
-    }
-    uint8_t *dst_c = dst + row_y * vis_h;
-    const uint8_t *src_c = sl->mem + sl->chroma_off;
-    for (size_t y = 0; y < rows_c; y++) {
-        memcpy(dst_c + y * row_c, src_c + y * sl->pitch, row_c);
-    }
-    return SHIM_OK;
-}
-
-static uint8_t clamp_u8(int32_t v) {
-    if (v < 0) return 0;
-    if (v > 255) return 255;
-    return (uint8_t)v;
-}
-
-int32_t planck_nvdec_readback_bgra(
-    uint64_t handle,
-    uint32_t pool_idx,
-    uint32_t slot,
-    uint32_t vis_w,
-    uint32_t vis_h,
-    uint8_t *dst,
-    size_t dst_len,
-    uint8_t *err_buf,
-    size_t err_cap
-) {
-    NvdecSession *d = (NvdecSession *)(uintptr_t)handle;
-    HostPool *p = NULL;
-    HostSlot *sl = lookup_slot(d, pool_idx, slot, &p);
-    if (!sl || !dst) {
-        write_err(err_buf, err_cap, "nvdec: invalid surface slot");
-        return SHIM_INVALID;
-    }
-    size_t need = (size_t)vis_w * (size_t)vis_h * 4u;
-    if (dst_len < need) {
-        write_err(err_buf, err_cap, "nvdec: bgra destination too small");
-        return SHIM_INVALID;
-    }
-    bool p010 = (p->fourcc == FOURCC_P010);
-    const uint8_t *luma = sl->mem;
-    const uint8_t *chroma = sl->mem + sl->chroma_off;
-    for (uint32_t y = 0; y < vis_h; y++) {
-        const uint8_t *yrow = luma + (size_t)y * sl->pitch;
-        const uint8_t *crow = chroma + (size_t)(y >> 1) * sl->pitch;
-        uint8_t *out = dst + (size_t)y * (size_t)vis_w * 4u;
-        for (uint32_t x = 0; x < vis_w; x++) {
-            int32_t Y, U, V;
-            if (p010) {
-                uint16_t y16 = 0, u16 = 0, v16 = 0;
-                memcpy(&y16, yrow + (size_t)x * 2u, 2);
-                memcpy(&u16, crow + (size_t)(x & ~1u) * 2u, 2);
-                memcpy(&v16, crow + (size_t)(x & ~1u) * 2u + 2u, 2);
-                Y = (int32_t)(y16 >> 8);
-                U = (int32_t)(u16 >> 8);
-                V = (int32_t)(v16 >> 8);
-            } else {
-                Y = (int32_t)yrow[x];
-                U = (int32_t)crow[x & ~1u];
-                V = (int32_t)crow[(x & ~1u) + 1u];
-            }
-            // BT.709 limited-range YUV -> RGB
-            int32_t c = Y - 16;
-            int32_t d_u = U - 128;
-            int32_t e_v = V - 128;
-            int32_t r = (298 * c + 459 * e_v + 128) >> 8;
-            int32_t g = (298 * c - 55 * d_u - 136 * e_v + 128) >> 8;
-            int32_t b = (298 * c + 541 * d_u + 128) >> 8;
-            out[(size_t)x * 4u + 0u] = clamp_u8(b);
-            out[(size_t)x * 4u + 1u] = clamp_u8(g);
-            out[(size_t)x * 4u + 2u] = clamp_u8(r);
-            out[(size_t)x * 4u + 3u] = 255u;
-        }
-    }
-    return SHIM_OK;
-}
-
 int32_t planck_nvdec_release(uint64_t handle, uint32_t pool_idx, uint32_t slot) {
     NvdecSession *d = (NvdecSession *)(uintptr_t)handle;
-    HostSlot *sl = lookup_slot(d, pool_idx, slot, NULL);
+    HostSlot *sl = nvdec_slot(d, pool_idx, slot, NULL);
     if (!sl) {
         return SHIM_INVALID;
     }

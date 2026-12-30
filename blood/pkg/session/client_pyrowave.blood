@@ -70,16 +70,51 @@ fn ClientVideoDecoder.decode_pyrowave(
     .Frame { width: df.width, height: df.height }
 }
 
-/// The same on Metal. The Mac's window takes pixels, as from VideoToolbox.
+/// The same on Metal. The decoder draws on the presenter's queue, into a texture no picture still
+/// to be shown is in.
 fn ClientVideoDecoder.decode_pyrowave_metal(
-    mut v: ClientVideoDecoder, mut d: planck.darwin_io.MetalPyroDecoder, data: [u8], pts: i64,
-) -> DecodeOutcome needs { planck.darwin_io.Native } {
-    let f = d.decode(data, pts) catch { _ => return .Error }
-    if v.desktop {
-        v.picture_ready = d.read_rgba(f, mut v.rgba)
-        v.picture_failed = !v.picture_ready
-    } else if (try d.wait_slot(f.slot)) is .Err(_) {
+    mut v: ClientVideoDecoder, mut d: planck.darwin_io.MetalPyroDecoder, data: [u8], frame_id: u32, capture_ts: i64,
+    present: i64, mut input_id: i64, mut decoded_at: i64,
+) -> DecodeOutcome needs { planck.darwin_io.Native, planck.transport_core.Native } {
+    if !v.desktop {
+        let f = d.decode(data, capture_ts) catch { _ => return .Error }
+        if (try d.wait_slot(f.slot)) is .Err(_) { return .Error }
+        return .Frame { width: f.width, height: f.height }
+    }
+    v.window.prepare_metal()
+    // Whatever was shown or replaced is free again.
+    let _ = v.window.pictures.queue.reap(|_| false)
+    let queue = v.window.metal_queue()
+    if queue != 0u64 {
+        input_id = v.window.history.reserve(frame_id, present)
+        let start = planck.transport_core.mono_ns().to_i64()
+        if (try d.decode_for(data, input_id, queue, v.window.pictures.queue.busy_slots())) is .Ok(f) {
+            decoded_at = planck.transport_core.mono_ns().to_i64()
+            v.window.submit_metal(HeldPicture { buf: planck.capture.DmaBuf.empty(), id: f.pts, texture: f.texture, slot: f.slot }, f.width, f.height)
+            v.window.pictures.work_ns = decoded_at - start
+            return .Frame { width: f.width, height: f.height }
+        }
         return .Error
     }
+    let f = d.decode(data, input_id) catch { _ => return .Error }
+    v.window.path = .Copied
+    v.picture_ready = d.read_rgba(f, mut v.rgba)
+    v.picture_failed = !v.picture_ready
     .Frame { width: f.width, height: f.height }
+}
+
+/// The slots of PyroWave's decoder whose pictures are still to be drawn, a bit each.
+fn PictureQueue.busy_slots(q: PictureQueue) -> u32 {
+    let bits = 0u32
+    for p in q.waiting { if p.texture != 0u64 { bits |= 1u32 << p.slot } }
+    if q.next is .Some(p) && p.texture != 0u64 { bits |= 1u32 << p.slot }
+    bits
+}
+
+/// The command queue the window's pictures are drawn on, or 0 when Metal draws none here.
+fn WindowVideo.metal_queue(mut v: WindowVideo) -> u64 needs { planck.darwin_io.Native } {
+    let .Some(m) = v.metal.take() else { return 0u64 }
+    let queue = match try m.device_handles() { .Ok((_, q)) => q, .Err(_) => 0u64 }
+    close_metal(std.mem.replace(mut v.metal, .Some(move m)))
+    queue
 }

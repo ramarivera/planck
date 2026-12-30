@@ -15,7 +15,9 @@
 _Static_assert(sizeof(planck_darwin_pyro_params_t) == 80, "MetalPyroParams must match decode.metal struct Params (80 bytes)");
 _Static_assert(sizeof(planck_darwin_pyro_rec_t) == 16, "CPyroRec must be 16 bytes (uint4)");
 
-#define PLANCK_PYRO_POOL 3u
+// Two pictures may wait for their refresh and one for a drawable, while one is decoded.
+// The fifth is the one on screen, drawn again when the window changes.
+#define PLANCK_PYRO_POOL 5u
 
 static void pyro_set_err(uint8_t *err_ptr, size_t err_len, const char *msg) {
     if (!err_ptr || err_len == 0) return;
@@ -182,6 +184,24 @@ void *planck_darwin_pyro_open(
         ctx.maxFrameBytes = max_frame_bytes;
         ctx.maxRecs = max_recs;
         return (__bridge_retained void *)ctx;
+    }
+}
+
+int32_t planck_darwin_pyro_aim(void *raw_ctx, uint64_t mtl_queue, uint32_t busy, uint64_t *texture_out) {
+    @autoreleasepool {
+        if (!raw_ctx || !mtl_queue || !texture_out) return PLANCK_DARWIN_ERR_INVALID;
+        PlanckPyroCtx *ctx = (__bridge PlanckPyroCtx *)raw_ctx;
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)(void *)(uintptr_t)mtl_queue;
+        if (queue.device != ctx.device) return PLANCK_DARWIN_ERR_INVALID;
+        if (queue != ctx.queue) {
+            // The slots share buffers, and only one queue keeps their order.
+            for (PlanckPyroSlot *s in ctx.slots) [s.cb waitUntilCompleted];
+            ctx.queue = queue;
+        }
+        for (uint32_t i = 0; i < PLANCK_PYRO_POOL && (busy >> ctx.nextSlot & 1u); i++)
+            ctx.nextSlot = (ctx.nextSlot + 1u) % PLANCK_PYRO_POOL;
+        *texture_out = (uint64_t)(uintptr_t)(__bridge void *)ctx.slots[ctx.nextSlot].tex;
+        return PLANCK_DARWIN_OK;
     }
 }
 

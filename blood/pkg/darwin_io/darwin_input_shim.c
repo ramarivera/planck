@@ -45,6 +45,8 @@ int32_t planck_darwin_input_main_display_pixel_mode(
     return PLANCK_DARWIN_ERR_UNSUPPORTED;
 }
 
+double planck_darwin_display_headroom(void) { return 1.0; }
+
 int32_t planck_darwin_input_cursor_location(
     double *x_out, double *y_out, uint8_t *err_ptr, size_t err_len) {
     if (x_out) *x_out = 0.0;

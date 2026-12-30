@@ -86,3 +86,14 @@ int32_t planck_nvdec_release(uint64_t handle, uint32_t pool_idx, uint32_t slot) 
 void planck_nvdec_close(uint64_t handle) {
     (void)handle;
 }
+
+uint32_t planck_nvdec_caps(void) { return 0u; }
+
+int32_t planck_nvdec_convert_rgb(
+    uint64_t handle, uint32_t pool_idx, uint32_t slot, uint32_t target,
+    int32_t *out_fd, uint32_t *out_pitch, uint64_t *out_serial, uint8_t *err_buf, size_t err_cap
+) {
+    (void)handle; (void)pool_idx; (void)slot; (void)target; (void)out_fd; (void)out_pitch; (void)out_serial;
+    nvdec_set_err(err_buf, err_cap, "nvdec Linux backend unavailable on this platform");
+    return -2;
+}
