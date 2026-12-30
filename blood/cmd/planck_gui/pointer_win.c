@@ -13,6 +13,10 @@ extern void *ui_win_hwnd_for_host(uint64_t host);
 static HWND owner;
 static double x, y;
 
+// Where a mouse that reports places was last, while the pointer is held.
+static LONG place_x, place_y;
+static int placed;
+
 // The window while the user is in it. The launcher or the stream's can have the keyboard.
 static HWND front_window(uint64_t host) {
     HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
@@ -177,6 +181,24 @@ static int clip_at(POINT at) {
     return ClipCursor(&one) != 0;
 }
 
+// A virtual machine, a remote desktop and some tablets report places. As in Go, what lies
+// between two of them is the motion, and the first one of a hold is none.
+static void raw_move(const RAWMOUSE *m) {
+    if (m->usFlags & MOUSE_MOVE_ABSOLUTE) {
+        if (placed) {
+            x += (double)m->lLastX - place_x;
+            y += (double)m->lLastY - place_y;
+        }
+        place_x = m->lLastX;
+        place_y = m->lLastY;
+        placed = 1;
+    } else if (m->lLastX || m->lLastY) {
+        placed = 0;
+        x += m->lLastX;
+        y += m->lLastY;
+    }
+}
+
 static LRESULT CALLBACK pointer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                      UINT_PTR id, DWORD_PTR data) {
     (void)id; (void)data;
@@ -184,10 +206,7 @@ static LRESULT CALLBACK pointer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         RAWINPUT raw;
         UINT len = sizeof(raw);
         if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &raw, &len, sizeof(RAWINPUTHEADER)) == sizeof(raw)
-            && raw.header.dwType == RIM_TYPEMOUSE && !(raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
-            x += raw.data.mouse.lLastX;
-            y += raw.data.mouse.lLastY;
-        }
+            && raw.header.dwType == RIM_TYPEMOUSE) raw_move(&raw.data.mouse);
     } else if (msg == WM_KILLFOCUS || msg == WM_NCDESTROY) {
         release_mouse();
     } else if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
@@ -216,6 +235,7 @@ int32_t planck_gui_pointer(uint64_t host, int32_t enable, double *dx, double *dy
             return 0;
         }
         x = y = 0;
+        placed = 0;
         SetCursor(NULL);
     }
     *dx = x; *dy = y;
