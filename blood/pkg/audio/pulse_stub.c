@@ -22,7 +22,8 @@ int64_t planck_pulse_mono_ns(void) {
     if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0 || !QueryPerformanceCounter(&ctr)) {
         return 1;
     }
-    return (int64_t)((ctr.QuadPart * 1000000000LL) / freq.QuadPart);
+    // Whole seconds first: the counter times a billion overflows after 15 minutes of uptime.
+    return (int64_t)(ctr.QuadPart / freq.QuadPart * 1000000000LL + ctr.QuadPart % freq.QuadPart * 1000000000LL / freq.QuadPart);
 #else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 1;
