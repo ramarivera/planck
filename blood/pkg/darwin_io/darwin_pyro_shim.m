@@ -267,6 +267,34 @@ int32_t planck_darwin_pyro_wait(
     }
 }
 
+int32_t planck_darwin_pyro_read(void *raw_ctx, uint32_t slot, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        if (!raw_ctx) return PLANCK_DARWIN_ERR_CLOSED;
+        PlanckPyroCtx *ctx = (__bridge PlanckPyroCtx *)raw_ctx;
+        if (slot >= PLANCK_PYRO_POOL || !out) return PLANCK_DARWIN_ERR_INVALID;
+        PlanckPyroSlot *s = ctx.slots[slot];
+        if (!s.cb) return PLANCK_DARWIN_ERR_INVALID;
+        [s.cb waitUntilCompleted];
+        if (s.cb.status != MTLCommandBufferStatusCompleted) return PLANCK_DARWIN_ERR_BACKEND;
+        size_t w = IOSurfaceGetWidth(s.surface), h = IOSurfaceGetHeight(s.surface);
+        if (cap / 4u / h < w) return PLANCK_DARWIN_ERR_TOO_LARGE;
+        if (IOSurfaceLock(s.surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return PLANCK_DARWIN_ERR_BACKEND;
+        const uint8_t *base = IOSurfaceGetBaseAddress(s.surface);
+        size_t stride = IOSurfaceGetBytesPerRow(s.surface);
+        for (size_t y = 0; y < h; y++) {
+            const uint8_t *px = base + stride * y;
+            for (size_t x = 0; x < w; x++, px += 4, out += 4) {
+                out[0] = px[2];
+                out[1] = px[1];
+                out[2] = px[0];
+                out[3] = 255;
+            }
+        }
+        IOSurfaceUnlock(s.surface, kIOSurfaceLockReadOnly, NULL);
+        return PLANCK_DARWIN_OK;
+    }
+}
+
 void planck_darwin_pyro_close(void *raw_ctx) {
     @autoreleasepool {
         if (!raw_ctx) return;

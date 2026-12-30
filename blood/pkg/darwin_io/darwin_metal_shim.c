@@ -156,4 +156,9 @@ int32_t planck_darwin_pyro_wait(
     return PLANCK_DARWIN_ERR_UNSUPPORTED;
 }
 
+int32_t planck_darwin_pyro_read(void *ctx, uint32_t slot, uint8_t *out, size_t cap) {
+    (void)ctx; (void)slot; (void)out; (void)cap;
+    return PLANCK_DARWIN_ERR_UNSUPPORTED;
+}
+
 void planck_darwin_pyro_close(void *ctx) { (void)ctx; }

@@ -548,6 +548,9 @@ int32_t planck_darwin_pyro_wait(
     uint8_t *err_ptr,
     size_t err_len);
 
+/* Waits for the slot's picture and copies it out as opaque RGBA. */
+int32_t planck_darwin_pyro_read(void *ctx, uint32_t slot, uint8_t *out, size_t cap);
+
 void planck_darwin_pyro_close(void *ctx);
 
 #ifdef __cplusplus

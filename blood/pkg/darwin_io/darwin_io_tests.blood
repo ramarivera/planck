@@ -328,15 +328,10 @@ test "PyroWave Metal config validation, dispatch steps across resolutions, and M
     let p444 = planck.pyrowave.Plan.new(move l444)
     assert(p444.passes.len() == 15u64)
 
-    // Verify canonical MSL kernel file exists and exposes all 4 compute kernels + Params.
+    // The program carries the kernels, and they stay Go's.
     provide { std.sys.SystemFs } {
-        let msl_bytes = std.sys.Fs.read(PYRO_SHADER_REL_PATH) ?? []
-        let msl = std.text.from_utf8_lossy(msl_bytes.view_of())
-        assert(msl.contains("struct Params"))
-        assert(msl.contains("kernel void clear"))
-        assert(msl.contains("kernel void dequant"))
-        assert(msl.contains("kernel void idwt"))
-        assert(msl.contains("kernel void yuv2rgb"))
+        let file = std.sys.Fs.read("pkg/pyrowave/shaders/msl/decode.metal") ?? fail Error.Closed
+        assert(std.text.from_utf8_lossy(file.view_of()) == PYRO_MSL)
     }
 }
 
@@ -402,9 +397,8 @@ test "platform FFI integration: live macOS Apple Silicon smoke or Linux C11 stub
                 assert(rel is .Ok(_))
 
                 // Metal PyroWave MSL compute shader compilation + 3-slot IOSurface pool.
-                let pyro = MetalPyroDecoder.open_from_shader_file(
+                let pyro = MetalPyroDecoder.open(
                     MetalPyroConfig { width: 128u64, height: 128u64, chroma_420: true },
-                    PYRO_SHADER_REL_PATH,
                 ) ?? fail Error.Closed
                 pyro.close()
             },
@@ -472,11 +466,65 @@ test "platform FFI integration: live macOS Apple Silicon smoke or Linux C11 stub
                     .Ok(p) => { p.close(); assert(false) },
                     .Err(e) => assert(e is .UnsupportedPlatform { .. }),
                 }
-                match try MetalPyroDecoder.open_from_shader_file(MetalPyroConfig { width: 1920u64, height: 1080u64, chroma_420: true }, "") {
+                match try MetalPyroDecoder.open(MetalPyroConfig { width: 1920u64, height: 1080u64, chroma_420: true }) {
                     .Ok(d) => { d.close(); assert(false) },
                     .Err(e) => assert(e is .UnsupportedPlatform { .. }),
                 }
             },
+        }
+    }
+}
+
+// The reference decoder on the CPU is the measure, whole pictures and torn ones.
+test "Metal decodes what the PyroWave reference decoder does, lost chunks included" {
+    provide { Native } {
+        if (try mach_now_ns()) is .Err(_) { return }
+        let chunk = 1200u64
+        for (w, h, full) in [(1280u64, 720u64, false), (1280u64, 720u64, true), (1366u64, 768u64, false)] {
+            let d = MetalPyroDecoder.open(MetalPyroConfig { width: w, height: h, chroma_420: !full, chunk_len: chunk })?
+            defer d.close()
+            let cpu = planck.pyrowave.Decoder.new(w, h, !full, chunk) ?? fail Error.Closed
+            let enc = planck.pyrowave.Encoder.new(w, h, !full) ?? fail Error.Closed
+            let packer = planck.pyrowave.Packer.new(planck.pyrowave.Layout.new(w, h, !full) ?? fail Error.Closed, chunk) ?? fail Error.Closed
+            let au = std.bytes.Bytes.new()
+            let rgba = std.bytes.Bytes.new()
+            for i in 0u64..5u64 {
+                let px = std.bytes.Bytes.zeroed(w * h * 4u64)
+                for y in 0u64..h {
+                    for x in 0u64..w {
+                        let at = 4u64 * (y * w + x)
+                        px.set(at, ((x + 9u64 * i) / 3u64 % 256u64).to_u8())
+                        px.set(at + 1u64, ((x * y / 64u64 + i) % 256u64).to_u8())
+                        px.set(at + 2u64, (if (x / 8u64 + y / 8u64) % 2u64 == 0u64 { 230u64 } else { 25u64 }).to_u8())
+                        px.set(at + 3u64, 255u8)
+                    }
+                }
+                let img = planck.pyrowave.Image.from_bgra8(px.view_of(), w, h, !full, planck.pyrowave.BT709)
+                let records = enc.encode(img, w * h / 2u64)
+                let seq = planck.pyrowave.SequenceHeader {
+                    width: w, height: h, sequence: i.to_u8(),
+                    chroma: if full { planck.pyrowave.CHROMA_RES_444 } else { planck.pyrowave.CHROMA_RES_420 },
+                }
+                au.clear()
+                let _ = packer.pack_into(mut au, seq, records.view_of()) ?? fail Error.Closed
+                if i >= 3u64 {
+                    let c = if i == 4u64 { 0u64 } else { 5u64 }
+                    while c * chunk < au.len() {
+                        for at in (c * chunk)..std.num.min((c + 1u64) * chunk, au.len()) { au.set(at, 0u8) }
+                        c += 6u64
+                    }
+                }
+                let f = d.decode(au.view_of(), i.to_i64())?
+                assert(f.slot == (i % 3u64).to_u32() && f.width.to_u64() == w && f.height.to_u64() == h && f.pts == i.to_i64())
+                assert(d.read_rgba(f, mut rgba))
+                let want = (cpu.decode(au.view_of()) ?? fail Error.Closed).to_bgra8(planck.pyrowave.BT709)
+                let shown = rgba.view_of()
+                let got: Vec<u8> = Vec.with_capacity(want.len())
+                for p in 0u64..(w * h) { for c in [2u64, 1u64, 0u64, 3u64] { got.push(shown[4u64 * p + c]) } }
+                let psnr = planck.pyrowave.psnr_bgra8(want.view_of(), got.view_of())
+                if psnr < 50.0 { std.test.fail_msg("${w}x$h 4:4:4=$full picture $i: $psnr dB from the reference") }
+            }
+            assert((try d.decode([0u8; 2400], 9i64)) is .Err(_))
         }
     }
 }
