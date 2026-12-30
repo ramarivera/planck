@@ -18,17 +18,26 @@ test "stream switch control fences queued and late video and requires a complete
     planck.transport.SessionHandler.on_stream_switch(mut h, planck.wire.Stream { epoch: 0u8 })
     planck.transport.SessionHandler.on_video_frame(mut h, m, b"late")
     m.info.epoch = 0u8
+    m.info.frame_id = 1u32
     m.partial = true
     planck.transport.SessionHandler.on_video_frame(mut h, m, b"partial")
     m.partial = false
+    m.info.frame_id = 2u32
     planck.transport.SessionHandler.on_video_frame(mut h, m, b"")
     m.info.keyframe = false
+    m.info.frame_id = 3u32
     planck.transport.SessionHandler.on_video_frame(mut h, m, b"delta")
-    assert h.waiting_key && h.pending_frames.is_empty() && h.free_bufs.len() == 4u64
     m.info.keyframe = true
+    m.info.frame_id = 4u32
     planck.transport.SessionHandler.on_video_frame(mut h, m, b"sync")
-    assert !h.waiting_key && h.pending_frames.len() == 1u64
-    assert h.pending_frames[0u64].meta == m && h.dropped_before_key == 3u64
+    assert h.pending_frames.len() == 4u64
+    // Only the complete keyframe of the new stream gets to the decoder.
+    let v = ClientVideoDecoder.open_null(.Hevc, .Nv12, 640u32, 384u32, 60u32)
+    v.take_in(mut h, 1i64)
+    assert v.ready.len() == 1u64 && v.ready[0u64].meta == m && v.frames_dropped == 3u64
+    provide {
+        std.sys.Host, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.darwin_io.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native, planck.win_io.Native,
+    } { v.close() }
 }
 
 test "stream switch keeps session state and rejects bad profiles atomically" {
@@ -85,24 +94,37 @@ test "stream switch keeps session state and rejects bad profiles atomically" {
     }
 }
 
-test "stream switch retains FEC totals but only requests recovery for current loss" {
+test "a stream switch starts the figures again, and only its own loss counts and asks for a repair" {
     provide {
-        std.sys.Host, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.darwin_io.Native, planck.decode_vt.Native,
+        std.sys.Host, planck.gpu.Native, planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.darwin_io.Native, planck.decode_vt.Native,
         planck.decode_d3d11.Native, planck.win.Native, planck.win_io.Native,
     } {
         let v = ClientVideoDecoder.open_null(.Hevc, .Nv12, 640u32, 384u32, 60u32)
         defer v.close()
+        v.key_only = true
+        v.frames_received = 90u64
+        v.frames_lost = 7u64
+        v.frames_dropped = 6u64
+        v.keyframes = 5u64
+        v.slices_recovered = 4u64
         let h = ClientSessionEvents.new()
         let loss = planck.fec.FrameStats { sent_shards: 4u64, recv_shards: 3u64, slices_recovered: 1u64 }
         planck.transport.SessionHandler.on_frame_stats(mut h, loss)
         planck.transport.SessionHandler.on_stream_switch(mut h, planck.wire.Stream { epoch: 1u8 })
+        let p = planck.defaults.ResolvedProfile { codec: .HEVC, bit_depth: 8i64, width: 1280i64, height: 720i64, fps: 60i64 }
+        let _ = v.switch_stream(planck.wire.Stream { epoch: 1u8, profile: std.bytes.of_str(std.json.encode(p)) }, planck.wire.SessionConfig {}, "")?
         h.apply_frame_stats(mut v)
-        assert v.frames_lost == 1u64 && v.slices_recovered == 1u64 && !v.need_pli
+        assert v.frames_received == 0u64 && v.frames_lost == 0u64 && v.frames_dropped == 0u64
+        assert v.keyframes == 0u64 && v.slices_recovered == 0u64 && !v.loss_pli
         loss.epoch = 1u8
         planck.transport.SessionHandler.on_frame_stats(mut h, loss)
         h.apply_frame_stats(mut v)
-        assert v.frames_lost == 2u64 && v.slices_recovered == 2u64 && v.need_pli
+        assert v.frames_lost == 1u64 && v.slices_recovered == 1u64 && v.loss_pli
         assert h.loss_permille() == 250u16 && h.loss_permille() == 0u16
+        // Another route starts them again too, but what this viewer dropped by itself stays.
+        v.frames_dropped = 2u64
+        v.start_route(true)
+        assert v.frames_received == 0u64 && v.frames_lost == 0u64 && v.slices_recovered == 0u64 && v.frames_dropped == 2u64
     }
 }
 
@@ -135,7 +157,7 @@ test "stream switch VA-API preserves no-picture submissions and trace across cod
         m.info.epoch = 1u8
         m.info.frame_id = 2u32
         v.decode_frame(m, b"\x00\x00\x01\x09\xf0", 0i64, false, 0i64, 0i64)
-        assert v.frames_received == 2u64 && v.submitted_bytes == 11u64
+        assert v.submitted_bytes == 11u64
         assert v.frames_decoded == 0u64 && v.sink_errors == 0u64
         assert v.tracer.rows.len() == 2u64 && v.tracer.rows[0u64].frame == 1u32
         assert v.tracer.rows[1u64].frame == 2u32 && !v.tracer.rows[1u64].err

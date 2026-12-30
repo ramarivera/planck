@@ -1,0 +1,85 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Pictures between the network and the decoder. Port of the frame queue in Go's `onFrame`, `lose`
+/// and `decodeLoop`: a decoder that can't keep up loses pictures instead of falling behind.
+namespace planck.session
+
+/// Pictures that may wait behind the one the decoder takes next.
+const WAITING_PICTURES: u64 = 3u64
+/// The same until the decoder gave its first picture, as opening it takes a while.
+const WARMUP_PICTURES: u64 = 16u64
+
+/// Sorts what arrived into what the decoder gets and what is dropped. A dropped picture is gone
+/// for those built on it too, so the host is asked to go on without it, or for a keyframe.
+fn ClientVideoDecoder.take_in(mut v: ClientVideoDecoder, mut h: ClientSessionEvents, now_ns: i64) {
+    if h.pending_frames.is_empty() { return }
+    let arrived = std.mem.replace(mut h.pending_frames, [])
+    for f in move arrived {
+        let QueuedVideoFrame { meta, data, .. } = move f
+        v.frames_received += 1u64
+        if meta.partial { v.frames_partial += 1u64 }
+        if !v.takes(meta, !data.is_empty(), now_ns) {
+            v.frames_dropped += 1u64
+            h.recycle(move data)
+            continue
+        }
+        v.ready.push(QueuedVideoFrame { meta, data: move data, ahead: v.ready.len().to_i64() })
+    }
+}
+
+priv fn ClientVideoDecoder.takes(
+    mut v: ClientVideoDecoder, meta: planck.transport.VideoFrameMeta, has_data: bool, now_ns: i64,
+) -> bool {
+    let adm = v.admit_video(meta, has_data, now_ns)
+    if adm.invalidate { v.go_on_without(adm.invalid_from, adm.invalid_through) }
+    if !adm.decode { return false }
+    let room = 1u64 + if v.decoding { WAITING_PICTURES } else { WARMUP_PICTURES }
+    if v.ready.len() < room { return true }
+    if v.codec is .PyroWave { return false }
+    v.recovery.lose(meta.info.frame_id, now_ns)
+    if v.key_only || meta.info.keyframe {
+        v.recovery.need_key()
+        v.loss_pli = true
+    } else {
+        v.go_on_without(meta.info.frame_id, meta.info.frame_id)
+    }
+    false
+}
+
+/// Asks the host for pictures that need none of these. Several gaps in one turn go out as one.
+priv fn ClientVideoDecoder.go_on_without(mut v: ClientVideoDecoder, first: u32, last: u32) {
+    if !v.has_pending_inv || newer_frame_id(v.pending_inv_from, first) { v.pending_inv_from = first }
+    if !v.has_pending_inv || newer_frame_id(last, v.pending_inv_through) { v.pending_inv_through = last }
+    v.has_pending_inv = true
+}
+
+/// Decodes what waited when the turn began. The socket is read in between, or a slow decoder's
+/// pictures would pile up there, where nothing limits them.
+fn Client.decode_waiting(mut c: Client) needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.quic_mtls.Native, planck.transport_core.Native,
+    planck.decode_vaapi.Native, planck.decode_nvdec.Native, planck.decode_vt.Native, planck.decode_d3d11.Native, planck.win.Native,
+} {
+    c.video.take_in(mut c.events, planck.transport_core.mono_ns().to_i64())
+    let turn = c.video.ready.len()
+    for i in 0u64..turn {
+        let .Ok(f) = (try c.video.ready.remove(0u64)) else { return }
+        let QueuedVideoFrame { meta, data, ahead } = move f
+        c.video.decode_frame(meta, data.view_of(), ahead, c.session.clock_ready(), c.session.clock_offset_ns(), c.session.rtt_ns())
+        c.events.recycle(move data)
+        if c.cfg.target_frames > 0u64 && c.video.frames_decoded >= c.cfg.target_frames { return }
+        if i + 1u64 >= turn || c.video.ready.is_empty() { return }
+        // The next pump tells of a socket that failed.
+        if (try c.session.poll_media(mut c.events)).is_err() { return }
+        c.pump_audio()
+        c.video.take_in(mut c.events, planck.transport_core.mono_ns().to_i64())
+    }
+}
+
+fn Client.pump_audio(mut c: Client) needs {
+    planck.audio.Native, planck.win_io.Native, planck.darwin_io.Native, planck.decode_vt.Native, planck.transport_core.Native,
+} {
+    if c.events.accept_audio && c.events.audio_packets > 0u64 {
+        c.audio.pump(mut c.events.audio_queue, planck.transport_core.mono_ns(), c.cfg)
+    }
+}

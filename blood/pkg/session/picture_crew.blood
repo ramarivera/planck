@@ -1,0 +1,238 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// The host's picture threads. One waits for the next stream. A driver that hangs keeps its
+/// thread, so another takes its place, and the host goes on without the stream it hung in,
+/// as Go's `Host.stopWithin` does.
+namespace planck.session
+
+/// How long a stream may take to stop before the host goes on without it. As in Go.
+const STOP_WITHIN_NS: u64 = 5_000_000_000u64
+/// How much longer a host that ends itself waits for a thread it already went on without.
+priv const LEAVE_WITHIN_NS: u64 = 1_000_000_000u64
+
+/// The picture thread's end of one stream. It owns all it uses, so a thread that comes back
+/// late finds nothing of a later stream.
+linear struct PictureSeat {
+    jobs: std.sync.Channel<PictureJob>,
+    done: std.sync.Sink<PictureJob>,
+    /// Told once the pipeline is closed.
+    closed: std.sync.Sink<bool>,
+    feed: PictureFeed,
+}
+
+fn PictureSeat.close(move s: PictureSeat) needs {
+    std.sys.Fs, planck.transport_core.Native, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native,
+    planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} {
+    let PictureSeat { jobs, done, closed, feed } = move s
+    jobs.close_drain { move left => left.close() }
+    done.release()
+    closed.release()
+    feed.close()
+}
+
+/// What the host and its picture threads share.
+linear struct CrewDesk {
+    /// Where the next stream finds its thread, while the threads run.
+    seats: Option<std.sync.Sink<PictureSeat>> = .None,
+    /// Asks for one more thread.
+    calls: Option<std.sync.Sink<bool>> = .None,
+    /// Where a stream finds threads for its sound.
+    sounds: Option<std.sync.Sink<SoundSeat>> = .None,
+    /// Asks for one more of those.
+    sound_calls: Option<std.sync.Sink<bool>> = .None,
+    /// Threads that a driver or a sound server keeps.
+    hung: u64 = 0u64,
+    /// Virtual displays that a driver gave back too late.
+    late: Vec<SessionDisplay> = [],
+}
+
+fn CrewDesk.close(move d: CrewDesk) {
+    let CrewDesk { seats, calls, sounds, sound_calls, .. } = move d
+    if move sounds is .Some(s) { s.release() }
+    if move sound_calls is .Some(s) { s.release() }
+    if move seats is .Some(s) { s.release() }
+    if move calls is .Some(s) { s.release() }
+}
+
+/// Gives the stream one of the host's threads, or its seat back if they don't run.
+fn CrewDesk.seat(mut d: CrewDesk, move seat: PictureSeat) -> Option<PictureSeat> {
+    match d.seats {
+        .None => .Some(move seat)
+        .Some(sink) => match move (sink.send(move seat)) {
+            .Ok(()) => .None
+            .Err(e) => match move e { .Closed { item } => .Some(move item), .Full { item } => .Some(move item) }
+        }
+    }
+}
+
+/// What a program does that has to end while a driver still keeps a thread. Only the end of
+/// the process stops such a thread.
+pub shareable service HungDriver default HungDriver.Wait {
+    fn leave();
+    /// Something the program's log should say.
+    fn on_problem(_text: str) {}
+}
+
+pub layer HungDriver.Wait: HungDriver {
+    fn leave() {}
+}
+
+pub linear struct PictureWorker { priv desk: std.sync.Shared<std.sync.Mutex<CrewDesk>> }
+
+pub fn Host.picture_worker(h: Host) -> PictureWorker { PictureWorker { desk: std.sync.Shared.share(h.desk) } }
+
+pub fn PictureWorker.close(move w: PictureWorker) {
+    let PictureWorker { desk } = move w
+    std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
+}
+
+/// Runs the picture and the sound threads while `serve` takes clients. Without them each
+/// stream has threads of its own, and waits for them however long that takes.
+@inline
+pub fn PictureWorker.with_worker<R>(w: PictureWorker, serve: () -> R) -> R needs {
+    std.tasks.Tasks, std.sys.Env, HungDriver,
+    std.sys.Fs, std.sys.Clock, planck.transport_core.Native, planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native,
+    planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+    planck.capture_win.Native, planck.darwin_io.Native, planck.win.Native, planck.audio.Native, planck.win_io.Native,
+} {
+    let desk: view std.sync.Shared<std.sync.Mutex<CrewDesk>> = w.desk
+    let seats = std.sync.Channel.unbounded<PictureSeat>()
+    let calls = std.sync.Channel.unbounded<bool>()
+    let sounds = std.sync.Channel.unbounded<SoundSeat>()
+    let sound_calls = std.sync.Channel.unbounded<bool>()
+    // The environment itself can't be read from two threads.
+    let env = std.sys.Env.snapshot()
+    let result = scope {
+        let threads = fork { provide { std.sys.Env.Fixed(env.clone()) } { run_crew(seats, calls, desk) } }
+        let sounding = fork { provide { SoundServer.System } { run_sound_crew(sounds, sound_calls, desk) } }
+        open_desk(desk, seats.sink(), calls.sink())
+        open_sound(desk, sounds.sink(), sound_calls.sink())
+        let result = serve()
+        close_desk(desk)
+        seats.close()
+        calls.close()
+        sounds.close()
+        sound_calls.close()
+        leave_hung(desk)
+        sounding.join_ok()
+        threads.join_ok()
+        move result
+    }
+    // No stream comes after this one to do it. In privacy mode the computer's own screens
+    // are off until then.
+    for why in close_late_displays(desk) { HungDriver.on_problem(why) }
+    seats.close_drain { move left => left.close() }
+    calls.release()
+    sounds.close_drain { move left => left.close() }
+    sound_calls.release()
+    move result
+}
+
+fn open_desk(
+    desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>, move seats: std.sync.Sink<PictureSeat>, move calls: std.sync.Sink<bool>,
+) {
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        if std.mem.replace(mut d.seats, .Some(move seats)) is .Some(old) { old.release() }
+        if std.mem.replace(mut d.calls, .Some(move calls)) is .Some(old) { old.release() }
+    }
+}
+
+/// A stream has work for two threads, so the first call comes from here.
+fn open_sound(
+    desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>, move sounds: std.sync.Sink<SoundSeat>, move calls: std.sync.Sink<bool>,
+) {
+    let _ = calls.send(true)
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        if std.mem.replace(mut d.sounds, .Some(move sounds)) is .Some(old) { old.release() }
+        if std.mem.replace(mut d.sound_calls, .Some(move calls)) is .Some(old) { old.release() }
+    }
+}
+
+fn close_desk(desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) {
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        if std.mem.replace(mut d.seats, .None) is .Some(old) { old.release() }
+        if std.mem.replace(mut d.calls, .None) is .Some(old) { old.release() }
+        if std.mem.replace(mut d.sounds, .None) is .Some(old) { old.release() }
+        if std.mem.replace(mut d.sound_calls, .None) is .Some(old) { old.release() }
+    }
+}
+
+fn leave_hung(desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) needs {
+    std.sys.Clock, planck.transport_core.Native, planck.vdd.Native, HungDriver,
+} {
+    let deadline = planck.transport_core.mono_ns() + LEAVE_WITHIN_NS
+    while (std.sync.Shared.with_mutex(desk) { mut d => d.hung }) > 0u64 {
+        if planck.transport_core.mono_ns() >= deadline {
+            for why in close_late_displays(desk) { HungDriver.on_problem(why) }
+            HungDriver.leave()
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+/// One thread for the streams, and one more beside each that a driver keeps.
+priv fn run_crew(
+    seats: std.sync.Channel<PictureSeat>, calls: std.sync.Channel<bool>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>,
+) needs {
+    std.tasks.Tasks, std.sys.Env,
+    std.sys.Fs, std.sys.Clock, planck.transport_core.Native, planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native,
+    planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+    planck.capture_win.Native, planck.darwin_io.Native, planck.win.Native,
+} {
+    let env = std.sys.Env.snapshot()
+    scope {
+        let thread = fork { provide { std.sys.Env.Fixed(env.clone()) } { take_seats(seats, desk) } }
+        if (try calls.recv()) is .Ok(_) { run_crew(seats, calls, desk) }
+        thread.join_ok()
+    }
+}
+
+/// Works for one stream after another, until there are none or one went on without it.
+fn take_seats(seats: std.sync.Channel<PictureSeat>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) needs {
+    std.sys.Env,
+    std.sys.Fs, std.sys.Clock, planck.transport_core.Native, planck.gpu.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native,
+    planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+    planck.capture_win.Native, planck.darwin_io.Native, planck.win.Native,
+} {
+    loop {
+        let .Ok(seat) = (try seats.recv()) else { return }
+        let kept = run_pictures(seat, desk)
+        seat.close()
+        // Another thread serves by now.
+        if kept { std.sync.Shared.with_mutex(desk) { mut d => d.hung -= 1u64 }; return }
+    }
+}
+
+/// A pipeline that came back after its stream was given up. Its trace file may belong to
+/// the next stream by now, and so may the screens that a virtual display changed.
+fn PictureJob.close_late(move j: PictureJob, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) needs {
+    std.sys.Fs, planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.capture_linux.Native,
+    planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} {
+    let PictureJob { video, display, .. } = move j
+    video.tracer = HostTracer.from_path("")
+    video.loss.lost = false
+    video.close()
+    if display.driver.is_some() || display.isolation.is_some() {
+        std.sync.Shared.with_mutex(desk) { mut d => d.late.push(display) }
+    }
+}
+
+/// Between two streams and after the last one, so that no client sees the screens change.
+/// What went wrong.
+fn close_late_displays(desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>) -> Vec<str> needs { planck.vdd.Native } {
+    let failed: Vec<str> = []
+    let late = std.sync.Shared.with_mutex(desk) { mut d => std.mem.replace(mut d.late, []) }
+    for i in 0u64..late.len() {
+        let display = std.mem.replace(mut late[i], SessionDisplay {})
+        if (try display.close()) is .Err(e) { failed.push("virtual display: ${e.detail}") }
+    }
+    failed
+}

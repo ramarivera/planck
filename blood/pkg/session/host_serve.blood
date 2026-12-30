@@ -208,9 +208,12 @@ fn Host.run_accepted_session(
         planck.gamepad.EvdevSys.Live, planck.input.XTestSys.Live, planck.input.PortalSys.Live,
         planck.input.UinputPadBus(std.sync.Shared.new_mutex(planck.gamepad.UinputPadPool.new())),
     } {
+        // For the thread that this stream brings if the host runs none.
+        let seats = std.sync.Channel.new<PictureSeat>(1u64)
+        let pictures = PictureThread.new(h.desk, seats)
+        seats.close()
         // The sender and the picture thread end this thread's wait when they are done.
-        let wake = planck.transport_core.Waker.open()
-        defer { if wake is .Some(w) { w.close() } }
+        let wake = pictures.feed.wake
         if wake is .Some(w) { sess.wake_by(w) }
         let worker: Option<planck.transport.VideoWorker> = if mode is .None { sess.video_worker() } else { .None }
         let starts = std.sync.Channel.new<planck.transport.VideoWorker>(1u64)
@@ -221,16 +224,18 @@ fn Host.run_accepted_session(
             }
         }
         starts.close()
-        let pictures = PictureThread.new(wake)
-        let jobs: view std.sync.Channel<PictureJob> = pictures.jobs
-        let done: view std.sync.Channel<PictureJob> = pictures.done
-        let batch: view std.sync.Shared<std.sync.Mutex<SliceBatch>> = pictures.feed.slices
+        let desk = std.sync.Shared.share(h.desk)
+        defer std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
         let sound = std.sync.Shared.new_mutex(SoundExchange {})
         defer std.sync.Shared.release_mutex(move sound)
         let sounding = !h.cfg.no_audio && sess.config.audio_channels == 2u8
         let offers_mic = mode is .None && sess.negotiated_feature(planck.wire.FEATURE_PEER_STATE)
-        let sound_cfg = h.cfg.clone()
-        let mic_setting = h.cfg.mic_device.clone()
+        let asked: Vec<SoundWork> = []
+        if sounding { asked.push(.Listen(h.cfg.clone())) }
+        if offers_mic { asked.push(.FindMic(h.cfg.mic_device.clone())) }
+        let sound_seats = std.sync.Channel.new<SoundSeat>(2u64)
+        let sounds = SoundThreads.start(h.desk, sound, asked, sound_seats)
+        sound_seats.close()
         // The environment itself can't be read from two threads.
         let env = std.sys.Env.snapshot()
         let result = scope {
@@ -242,13 +247,16 @@ fn Host.run_accepted_session(
                 planck.transport.run_video_sender(starts)
                 raised.restore()
             }
-            let listener = fork { if sounding { run_sound(sound_cfg, sound) } }
-            let searcher = fork { if offers_mic { run_mic_search(mic_setting, sound) } }
-            let painter = fork { provide { std.sys.Env.Fixed(env.clone()) } { run_pictures(jobs, done, batch, wake) } }
+            let listener = fork { provide { SoundServer.System } { take_sounds(sound_seats, desk) } }
+            let searcher = fork { provide { SoundServer.System } { take_sounds(sound_seats, desk) } }
+            let painter = fork { provide { std.sys.Env.Fixed(env.clone()) } { take_seats(seats, desk) } }
             let result = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, mut display, cursor, cursor_enabled, pictures, sound)
-            pictures.jobs.close()
+            pictures.end()
             std.sync.Shared.with_mutex(cursor) { mut c => c.stop = true }
-            std.sync.Shared.with_mutex(sound) { mut x => x.stop = true }
+            if !sounds.finish(stop_sound(sound)) {
+                SessionObserver.on_problem("the sound server took over ${STOP_WITHIN_NS / 1_000_000_000u64} s to stop; going on without it")
+            }
+            say_sound_notes(sound)
             painter.join_ok()
             listener.join_ok()
             searcher.join_ok()
@@ -258,6 +266,9 @@ fn Host.run_accepted_session(
         }
         starts.close_drain { move left => left.close() }
         pictures.close()
+        sounds.close()
+        sound_seats.close_drain { move left => left.close() }
+        seats.close_drain { move left => left.close() }
         input.flush(mut events, .ReleaseHeld)
         input.close(mut events)
         match move result {
@@ -268,6 +279,10 @@ fn Host.run_accepted_session(
             .Err(e) => fail move e
         }
     }
+}
+
+fn hung_note(client: str) -> str {
+    "the stream of $client took over ${STOP_WITHIN_NS / 1_000_000_000u64} s to stop; going on without it"
 }
 
 /// The longest wait for a packet, so that audio and the QUIC socket get their turn.
@@ -329,6 +344,9 @@ priv fn Host.stream_video(
     let rows = SentRows {}
     let slices = SliceSender {}
     let fallback: Option<StreamChange> = .None
+    // Kept here too: a driver that hangs may keep the pipeline, and with it what it knows. The
+    // screen is locked after a stream that was seen, however that ended.
+    let seen = false
     let losses = LossLog {}
 
     // One turn a picture. The pipeline is here at its start, and on the picture thread
@@ -389,6 +407,8 @@ priv fn Host.stream_video(
             // A change works on the display too. Nothing here looks at it meanwhile.
             let lends = change.is_some() || making.is_some()
             let lent = if lends { std.mem.replace(mut display, SessionDisplay {}) } else { SessionDisplay {} }
+            // These stay here, to be lowered with the stream whatever becomes of the thread.
+            if lends { display.clocks = std.mem.replace(mut lent.clocks, planck.gpu.ClockGuard.none()) }
             if change is .Some(c) && c.remake.is_some() {
                 events.set_input_aside(mut input)
                 if cursor_enabled { events.retarget_cursor(cursor, .None) }
@@ -400,7 +420,7 @@ priv fn Host.stream_video(
                     if (try slices.forward(pictures.feed, mut rows, mut sess)) is .Err(e) { served = .Some(StreamEnd.failed(e)) }
                 }
                 if served.is_some() && end.is_none() { end = move served }
-                if end.is_some() || pictures.done.len() > 0u64 { break }
+                if end.is_some() || pictures.is_done() { break }
             }
             // A driver that hangs may never give the pipeline back. The client hears of the
             // end first, and what it held is let go.
@@ -411,10 +431,37 @@ priv fn Host.stream_video(
                 input.flush(mut events, .ReleaseHeld)
                 end = .Some(StreamEnd { reason: why })
             }
+            // Both get the same five seconds.
+            if end.is_some() { let _ = stop_sound(sound) }
             // This waits for a capture or an encode that is still running.
-            let PictureJob { video: back, result, display: returned, outcome: came, .. } = pictures.take()
+            let .Some(job) = pictures.take() else {
+                display.opened = seen
+                SessionObserver.on_problem(hung_note(peer_name))
+                planck.capture_linux.DisplaySource.not_needed()
+                let last = if end is .Some(e) { e } else { StreamEnd { reason: close_reason.clone() } }
+                events.finish_trace(h.itrace)
+                work.speakers.follow(false)
+                input.flush(mut events, .ReleaseHeld)
+                if (try events.input_tracer.flush()) is .Err(e) { SessionObserver.on_note("trace: ${e.detail}") }
+                work.close(mut events)
+                let from = "${sess.remote_control_addr}"
+                sess.close(if last.error.is_some() { .ProtocolError } else { .Normal }, last.reason)
+                h.clipboard.disconnected()
+                if last.error is .Some(e) { fail e.clone() }
+                return HostStats {
+                    client: peer_name, client_addr: from, path: trace_path, clipboard: h.clipboard.stats(),
+                    input_events: events.input_events, input_applied: events.input_applied, input_errors: events.input_errors,
+                    profile: active_profile.clone(), sessions: h.sessions_served, last_error: events.goodbye_reason.clone(),
+                }
+            }
+            let PictureJob { video: back, result, display: returned, outcome: came, .. } = move job
             video = move back
-            if lends { display = returned }
+            if video.opened { seen = true }
+            if lends {
+                let clocks = std.mem.replace(mut display.clocks, planck.gpu.ClockGuard.none())
+                display = returned
+                display.clocks = clocks
+            }
             outcome = came
             move result
         }
@@ -488,7 +535,7 @@ priv fn Host.stream_video(
             SessionObserver.on_note(video.opened_note(display, active_profile))
             events.trace.describe(video, trace_path)
             if video.params.source is .LiveDisplay { display_id: id } {
-                if first { events.aim_input(mut input, id) } else { events.retarget_input(mut input, id) }
+                events.follow_opened(mut input, id, first, cursor_enabled && planck.capture_win.is_windows())
                 if cursor_enabled { events.retarget_cursor(cursor, video.cursor_area) }
             }
         }
@@ -512,6 +559,7 @@ priv fn Host.stream_video(
         }
     }
 
+    let _ = stop_sound(sound)
     display.opened = video.opened
     events.finish_trace(h.itrace)
     events.input_tracer.settle(sess, planck.transport_core.mono_ns())
@@ -537,7 +585,7 @@ priv fn Host.stream_video(
     if (try events.input_tracer.flush()) is .Err(e) { SessionObserver.on_note("trace: ${e.detail}") }
     work.close(mut events)
     if move stream_error is .Some(e) {
-        video.close()
+        if !pictures.finish(move video) { SessionObserver.on_problem(hung_note(peer_name)) }
         sess.close(.ProtocolError, close_reason)
         h.clipboard.disconnected()
         fail move e
@@ -546,7 +594,7 @@ priv fn Host.stream_video(
     final_stats.connected = false
     if final_stats.last_error.is_empty() && video.loss.lost { final_stats.last_error = video.loss.why.clone() }
 
-    video.close()
+    if !pictures.finish(move video) { SessionObserver.on_problem(hung_note(peer_name)) }
     sess.close(.Normal, close_reason)
     h.clipboard.disconnected()
     final_stats
