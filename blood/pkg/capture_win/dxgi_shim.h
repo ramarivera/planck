@@ -90,6 +90,5 @@ int32_t planck_dxgi_copy_staging(
     uint32_t *hr_out
 );
 
-int32_t planck_dxgi_save_frame(uint64_t source, uint64_t *saved);
 
 #endif // PLANCK_DXGI_SHIM_H

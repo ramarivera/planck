@@ -27,6 +27,7 @@ priv fn resolve_config_dir(dir: str) -> str needs { std.sys.Env, std.sys.Fs } fa
 
 priv fn serve_next(
     mut host: planck.session.Host, stats_ns: u64, usage: std.sync.Channel<planck.telemetry.Event>,
+    lines: std.sync.Channel<HostLine>,
 ) -> planck.session.HostStats needs {
     planck.discovery.DiscSys,
     std.tasks.Tasks, planck.clipboard.CmdRunner,
@@ -58,7 +59,7 @@ priv fn serve_next(
     planck.session.SignalNative, planck.session.FileStorageNative, planck.session.PeerWhois, planck.telemetry.Native,
     planck.session.StopFlag,
 } fails { planck.session.SessionError } {
-    provide { planck.session.KickFlag.Never, HostPrinter(stats_ns, std.sync.Atomic.new(0u64), usage) } {
+    provide { planck.session.KickFlag.Never, HostPrinter(stats_ns, std.sync.Atomic.new(0u64), usage, lines) } {
         host.accept_and_serve_one_observed(ACCEPT_POLL_MS)?
     }
 }
@@ -67,6 +68,7 @@ priv fn serve_next(
 // Blood 0.0.22 can't expand the workers' blocks beside a layer with state.
 priv fn serve_clients(
     mut host: planck.session.Host, discovery: planck.session.HostDiscovery, o: HostCliOptions, usage: planck.telemetry.Reporter,
+    lines: std.sync.Channel<HostLine>,
 ) needs {
     planck.discovery.DiscSys,
     std.tasks.Tasks, planck.clipboard.CmdRunner,
@@ -107,7 +109,7 @@ priv fn serve_clients(
     let stats_ns = o.stats_every_ms * 1_000_000u64
     let done = usage.with_worker() { background.with_worker() { worker.with_worker() { try discovery.with_worker(beacon) { stopped =>
         while !stopped.is_cancelled() && !planck.session.shutdown_requested() {
-            let served = try serve_next(mut host, stats_ns, usage.events)
+            let served = try serve_next(mut host, stats_ns, usage.events, lines)
             match served {
                 .Ok(st) => {
                     if !st.audio_error.is_empty() { std.sys.Stdio.eprintln("planck-host: audio unavailable: ${st.audio_error}") }
@@ -268,7 +270,15 @@ priv fn run_host(o: HostCliOptions) -> u8 needs {
     let usage = host_usage(dir, o.no_telemetry)
     defer usage.close()
     planck.telemetry.count(usage.events, .Launched)
-    let result = provide { UsageSetting(dir, o.no_telemetry) } { try serve_clients(mut host, discovery, o, usage) }
+    let lines: std.sync.Channel<HostLine> = std.sync.Channel.new(64u64)
+    let result = scope {
+        let printer = fork { print_lines(lines) }
+        let served = provide { UsageSetting(dir, o.no_telemetry) } { try serve_clients(mut host, discovery, o, usage, lines) }
+        std.sync.Channel.close(lines)
+        printer.join_ok()
+        move served
+    }
+    std.sync.Channel.release(move lines)
     write_stdout_line("planck-host: shutting down")
     host.stop()
     if result is .Err(e) {
