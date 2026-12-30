@@ -11,7 +11,6 @@
 #define PREFER_SOFTWARE L"BLOOD_UI_PREFER_WARP"
 
 extern int32_t planck_gui_window_wake(uint64_t host);
-extern uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token);
 // In toolkit_gpu_win.h and toolkit_shell_win.h, which only scripts/bundle-blood-windows.ps1 adds to
 // the toolkit. Any other build links these two instead and starts on the graphics card.
 extern int32_t planck_ui_warm_hardware(int32_t begin);
@@ -21,8 +20,6 @@ int32_t planck_gui_move_missing(uint64_t host) { (void)host; return 0; }
 #pragma comment(linker, "/alternatename:planck_ui_warm_hardware=planck_gui_warm_missing")
 #pragma comment(linker, "/alternatename:planck_ui_to_hardware=planck_gui_move_missing")
 
-// Only the windows' own thread looks at it.
-static int32_t soft;
 static HANDLE warmer;
 static volatile LONG ready;
 
@@ -31,8 +28,7 @@ int32_t planck_gui_soft_start(int32_t on) {
     if (!on) return SetEnvironmentVariableW(PREFER_SOFTWARE, NULL) != 0;
     // Someone who set either wants it for good.
     if (GetEnvironmentVariableW(PREFER_SOFTWARE, NULL, 0) || GetEnvironmentVariableW(L"BLOOD_UI_FORCE_WARP", NULL, 0)) return 0;
-    soft = planck_ui_warm_hardware(0) && SetEnvironmentVariableW(PREFER_SOFTWARE, L"1");
-    return soft;
+    return planck_ui_warm_hardware(0) && SetEnvironmentVariableW(PREFER_SOFTWARE, L"1");
 }
 
 static DWORD WINAPI warm(void *host) {
@@ -54,15 +50,7 @@ int32_t planck_gui_graphics_ready(int32_t wait) {
     return InterlockedCompareExchange(&ready, 0, 0);
 }
 
-// The launcher moves first, and only it is asked for its last frame.
-int32_t planck_gui_to_hardware(uint64_t host) {
-    soft = 0;
-    return planck_ui_to_hardware(host);
-}
-
-// Whether the software renderer is still at a window's last frame. The first takes it 60 ms, as it
-// compiles its shaders, and another frame would hold up the window's thread until then.
-int32_t planck_gui_soft_drawing(uint64_t host) { return soft && blood_ui_gpu_fence(host, 0) != 0; }
+int32_t planck_gui_to_hardware(uint64_t host) { return planck_ui_to_hardware(host); }
 #else
 int32_t planck_gui_soft_start(int32_t on) { (void)on; return 0; }
 int32_t planck_gui_warm_graphics(uint64_t host) { (void)host; return 0; }
