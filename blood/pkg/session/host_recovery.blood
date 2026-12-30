@@ -24,6 +24,10 @@ struct CaptureLoss {
     since_ns: u64 = 0u64,
     /// The display may sit elsewhere now, so input and cursor must look again.
     moved: bool = false,
+    /// It never opened yet, so nothing is wrong so far.
+    first: bool = false,
+    /// A client that may not wait for its display leaves when the first opening fails.
+    must_open: bool = false,
     /// When to duplicate a still desktop again for a picture that is due, 0 for none.
     owed_ns: u64 = 0u64,
 }
@@ -47,6 +51,7 @@ fn CaptureLoss.lose(mut l: CaptureLoss, e: SessionError, now_ns: u64) {
     l.why = e.detail.clone()
     l.lost = true
     l.since_ns = 0u64
+    l.first = false
     l.retry_ns = if e.kind is .Capture && !again { now_ns } else { now_ns + REOPEN_DELAY_NS }
 }
 
@@ -70,6 +75,13 @@ fn HostVideoPipeline.lose_capture(mut p: HostVideoPipeline, e: SessionError, now
     p.next_frame_ns = p.loss.retry_ns
 }
 
+/// A pipeline that the picture thread is to open, while the session serves input.
+fn HostVideoPipeline.unopened(params: HostVideoParams, trace_path: str) -> HostVideoPipeline {
+    let p = HostVideoPipeline.waiting(params, trace_path, "", 0u64)
+    p.loss.first = true
+    p
+}
+
 /// A pipeline that has not opened yet. The client is connected and waits.
 fn HostVideoPipeline.waiting(params: HostVideoParams, trace_path: str, why: str, retry_ns: u64) -> HostVideoPipeline {
     let kbps = start_kbps(params)
@@ -86,6 +98,7 @@ fn HostVideoPipeline.waiting(params: HostVideoParams, trace_path: str, why: str,
         ten_bit: effective_ten_bit(params.codec, params.chroma),
         win_pq: false,
         loss: CaptureLoss { why: why.clone(), lost: true, retry_ns },
+        opened: false,
         synth_ring: [],
         live_source: .None,
         enc_buf: std.bytes.Bytes.new(),
@@ -129,7 +142,10 @@ fn SessionDisplay.first_video(
         )
     }
     match move (try display.open_video(cfg, caps, params, scale, automatic, trace, mut active, mut sess)) {
-        .Ok(v) => v
+        .Ok(v) => {
+            v.loss.must_open = v.loss.first && (!live || !display.may_wait(cfg, active))
+            v
+        }
         .Err(e) => {
             if !live || !survives(e) || !display.may_wait(cfg, active) { fail move e }
             SessionObserver.on_problem("video: ${e.detail}")
@@ -138,38 +154,49 @@ fn SessionDisplay.first_video(
     }
 }
 
-/// Opens the pipeline again where it stopped. The display may have another size
-/// or place by now. `false` while it still cannot, which includes a user who has
-/// not answered the desktop's screen-share dialog: nothing waits for that here.
-fn SessionDisplay.reopen_video(
-    mut display: SessionDisplay, mut video: HostVideoPipeline, now_ns: u64,
-) -> bool needs {
+/// What the picture thread opens the pipeline with: the display made for this client,
+/// still laid out as it must be, or else the desktop.
+struct VideoOpening {
+    output: Option<planck.vdd.VirtualDisplay> = .None,
+    isolated: bool = false,
+}
+
+/// `.None` while a user has not answered the desktop's screen-share dialog: nothing
+/// waits for that here.
+fn SessionDisplay.opening(
+    display: SessionDisplay, mut video: HostVideoPipeline, now_ns: u64,
+) -> Option<VideoOpening> needs { std.sys.Env, std.sys.Fs, planck.capture_linux.Native } {
+    if video.params.source is .LiveDisplay { .. } && !planck.capture_linux.DisplaySource.ready() {
+        video.loss.retry_ns = now_ns + ASK_AGAIN_NS
+        video.next_frame_ns = video.loss.retry_ns
+        return .None
+    }
+    .Some(VideoOpening { output: display.output.clone(), isolated: display.isolation.is_some() })
+}
+
+/// Opens the pipeline, for the first time or where it stopped. The display may have
+/// another size or place by now. When it cannot open, it is tried again later.
+fn HostVideoPipeline.open_again(
+    mut video: HostVideoPipeline, how: VideoOpening, now_ns: u64,
+) needs {
     std.sys.Env, std.sys.Fs, planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native,
     planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
     planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
 } fails { SessionError } {
-    if video.params.source is .LiveDisplay { .. } && !planck.capture_linux.DisplaySource.ready() {
-        video.loss.retry_ns = now_ns + ASK_AGAIN_NS
-        video.next_frame_ns = video.loss.retry_ns
-        return false
-    }
     let want = HostVideoParams { bitrate_kbps: video.last_bitrate_kbps, ..video.params.clone() }
-    let opened = match display.output {
-        // Only the display made for this client, still laid out as it must be.
-        .Some(output) => try open_virtual_video(output, want, "", display.isolation.is_some())
+    let opened = match how.output {
+        .Some(output) => try open_virtual_video(output, want, "", how.isolated)
         .None => try HostVideoPipeline.open(want, "")
     }
     match move opened {
         .Ok(next) => {
             replace_video(mut video, move next)
             video.loss.moved = true
-            true
         }
         .Err(e) => {
-            if !survives(e) { fail move e }
+            if video.loss.must_open || !survives(e) { fail move e }
             video.loss.lose(e, now_ns)
             video.next_frame_ns = video.loss.retry_ns
-            false
         }
     }
 }
