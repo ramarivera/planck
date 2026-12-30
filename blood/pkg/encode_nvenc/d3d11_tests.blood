@@ -276,3 +276,75 @@ test "the NVIDIA power policy lasts until its last holder and leaves nothing beh
         assert amd.release()
     }
 }
+
+/// Whether the `n` lowest bits of `bits` come one after another anywhere in `data`.
+priv fn has_bits(data: [u8], bits: u64, n: u64) -> bool {
+    let mask = (1u64 << n) - 1u64
+    let seen = 0u64
+    let count = 0u64
+    for b in data {
+        for i in 0u64..8u64 {
+            seen = ((seen << 1u64) | (b.to_u64() >> (7u64 - i) & 1u64)) & mask
+            count += 1u64
+            if count >= n && seen == bits { return true }
+        }
+    }
+    false
+}
+
+/// A colour description as `codec` writes it, with limited range, and how many bits it has.
+priv fn described(codec: Codec, primaries: u64, transfer: u64, matrix: u64) -> (u64, u64) {
+    let points = primaries << 16u64 | transfer << 8u64 | matrix
+    // AV1: a description follows, the three, limited range. The others: no video format, limited
+    // range, a description follows, the three.
+    if codec is .Av1 { ((1u64 << 24u64 | points) << 1u64, 26u64) } else { (0b10101u64 << 24u64 | points, 29u64) }
+}
+
+/// NVENC converts RGB by the matrix it is told, and by BT.601 when it is told none. Every viewer
+/// converts back by BT.709. `decode_d3d11` tests what the pictures look like.
+test "every SDR stream is BT.709 and says so, and HDR10 stays BT.2020 with PQ" {
+    provide { Native, planck.win.Native, planck.capture_win.Native, std.sys.SystemStdio } {
+        let (w, h) = (640u32, 384u32)
+        for (source, codec, chroma, hdr10) in [
+            (planck.capture.Format.Bgra8, Codec.Hevc, Chroma.Nv12, false), (planck.capture.Format.Bgra8, Codec.Hevc, Chroma.Yuv444, false),
+            (planck.capture.Format.Bgra8, Codec.H264, Chroma.Nv12, false), (planck.capture.Format.Bgra8, Codec.Av1, Chroma.Nv12, false),
+            (planck.capture.Format.Rgb10A2, Codec.Hevc, Chroma.P010, false), (planck.capture.Format.Rgb10A2, Codec.Hevc, Chroma.Yuv444P10, false),
+            (planck.capture.Format.Rgb10A2, Codec.Av1, Chroma.P010, false),
+            (planck.capture.Format.Rgb10A2, Codec.Hevc, Chroma.P010, true), (planck.capture.Format.Rgb10A2, Codec.Av1, Chroma.P010, true),
+        ] {
+            let .Some(rig) = Rig.open(source, w, h)? else {
+                std.sys.Stdio.eprintln("skipped: no NVIDIA GPU on a Windows machine")
+                return
+            }
+            defer rig.close()
+            let cfg = Config { codec, chroma, source, width: w, height: h, fps: 60u32, bitrate_kbps: 20_000u32, hdr10 }
+            let e = Encoder.open_d3d11(rig.dev.d3d, rig.dev.info, cfg, Options {})?
+            defer e.close()
+            let out = std.bytes.Bytes.with_capacity(4u64 * 1024u64 * 1024u64)
+            let _ = e.encode_d3d11_into(rig.frames[0u64], true, mut out)?
+            // The parameter sets come first.
+            let head = out.view_range(0u64, std.num.min(out.len(), 160u64))
+            let (sdr, n) = described(codec, 1u64, 1u64, 1u64)
+            let (pq, _) = described(codec, 9u64, 16u64, 9u64)
+            if has_bits(head, sdr, n) == hdr10 || has_bits(head, pq, n) != hdr10 {
+                std.test.fail_msg("${codec.label()} ${chroma.label()}, HDR10 $hdr10: the stream describes other colours")
+            }
+        }
+    }
+}
+
+test "a description is found at any bit, and only whole" {
+    let (bits, n) = described(.Hevc, 1u64, 1u64, 1u64)
+    let (other, m) = described(.Hevc, 9u64, 16u64, 9u64)
+    for shift in 0u64..8u64 {
+        let v = bits << (40u64 - n - shift)
+        let data: Vec<u8> = []
+        for byte in 0u64..5u64 { data.push((v >> (32u64 - byte * 8u64) & 255u64).to_u8()) }
+        assert has_bits(data.view_of(), bits, n) && !has_bits(data.view_of(), other, m)
+        // One bit less, and it isn't there.
+        assert !has_bits(data.view_of(), bits | 1u64 << n, n + 1u64)
+        data[3u64] = 0u8
+        data[4u64] = 0u8
+        assert !has_bits(data.view_of(), bits, n)
+    }
+}
