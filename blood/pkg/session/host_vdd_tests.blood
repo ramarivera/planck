@@ -120,3 +120,64 @@ test "session VDD negotiation carries the peer scale and blocks physical exposur
         assert hooks.host_caps.vdd.available
     }
 }
+
+/// A virtual display that no driver made. Nothing on this computer has its name.
+priv fn made_up_display(params: HostVideoParams) -> planck.vdd.VirtualDisplay fails { SessionError } {
+    let spec = virtual_spec(params, [7u8; 32], 1.0, false)?
+    planck.vdd.VirtualDisplay {
+        id: spec.id, idd_adapter: planck.gpu.Luid.new(1u64), target_id: 4_000u32, gdi_name: "\\\\.\\DISPLAY4000",
+        render_adapter: spec.render_adapter, width: spec.width, height: spec.height, refresh_mhz: spec.refresh_mhz,
+        hdr: spec.hdr, scale_pct: 100i32, scale_error: .None, spec,
+    }
+}
+
+test "the picture thread opens the display made for the client and never the desktop instead" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.transport_core.Native,
+        planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native, planck.win.Native,
+        planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+    } { provide { NoDesktop } {
+        let params = HostVideoParams {
+            source: .LiveDisplay { display_id: "" }, encoder_luid: 42u64, fps: 60u32, width: 1280u32, height: 720u32,
+            bitrate_kbps: 12_000u32,
+        }
+        let made = made_up_display(params)?
+        let display = SessionDisplay { output: .Some(made.clone()) }
+        // Once as for a client that waits, once as for one that may not.
+        for must in [false, true] {
+            let video = HostVideoPipeline.unopened(params, "")
+            video.loss.must_open = must
+            let now = planck.transport_core.mono_ns()
+            assert video.loss.due(now)
+            let open = display.opening(mut video, now)
+            assert open is .Some(how) && how.output == .Some(made.clone()) && !how.isolated
+            let pictures = PictureThread.new(.None)
+            let jobs: view std.sync.Channel<PictureJob> = pictures.jobs
+            let done: view std.sync.Channel<PictureJob> = pictures.done
+            let batch: view std.sync.Shared<std.sync.Mutex<SliceBatch>> = pictures.feed.slices
+            let job = scope {
+                let painter = fork { run_pictures(jobs, done, batch, .None) }
+                pictures.start(PictureJob { video: move video, open })
+                let job = pictures.take()
+                pictures.jobs.close()
+                painter.join_ok()
+                move job
+            }
+            let PictureJob { video: back, open: left, result } = move job
+            pictures.close()
+            let why = if result is .Err(e) { e.detail.clone() } else { back.loss.why.clone() }
+            let shut = back.encoder is .Closed && back.live_source.is_none() && back.loss.lost
+            let waits = !back.loss.first && back.loss.retry_ns > now
+            back.close()
+            std.sys.Stdio.eprintln("[vdd] $why")
+            // The desktop's own error would mean that it was tried.
+            assert left.is_none() && shut && !why.is_empty() && !why.contains("live capture open") && !why.contains("ScreenCaptureKit") && !why.contains("open_display")
+            assert result.is_err() == must && waits != must
+        }
+        // It stays the session's until that ends, after the pipeline.
+        assert display.output == .Some(made)
+        display.close()?
+        assert display.output.is_none()
+    } }
+}
