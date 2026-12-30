@@ -75,6 +75,13 @@ int32_t planck_win_svc_run_quiet(
     uint8_t *out, size_t cap, size_t *len_out,
     uint32_t *exit_out, uint32_t *winerr_out
 );
+// Resources of a finished exe, for the release build.
+int32_t planck_win_res_begin(const uint8_t *path, size_t path_len, uint64_t *update_out, uint32_t *winerr_out);
+int32_t planck_win_res_set(
+    uint64_t update, uint32_t type, uint32_t id, uint32_t lang, const uint8_t *data, size_t len, uint32_t *winerr_out
+);
+int32_t planck_win_res_end(uint64_t update, int32_t discard, uint32_t *winerr_out);
+
 // Ends every process whose image is exactly path.
 int32_t planck_win_svc_end_image(const uint8_t *path, size_t path_len, uint32_t *winerr_out);
 

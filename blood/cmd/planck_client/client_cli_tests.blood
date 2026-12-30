@@ -343,3 +343,47 @@ test "CLI discovery uses one timeout for mixed IP targets and pins the respondin
         assert ran
     }
 }
+
+// Answers `count` requests as a local Tailscale daemon whose user is 7.
+priv fn answer_whois(listener: std.os.Fd, owner: i64, count: u64) needs { std.sys.Net } {
+    for _ in 0u64..count {
+        let .Ok(conn) = (try std.sys.Net.accept(listener)) else { return }
+        let raw = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv(conn, mut raw)
+        let asked = std.text.from_utf8_lossy(raw.view_of())
+        let body = if asked.contains("/status") {
+            "{\"BackendState\":\"Running\",\"Self\":{\"ID\":\"me\",\"UserID\":7}}"
+        } else {
+            "{\"Node\":{\"StableID\":\"n\",\"Name\":\"n.ts.net.\"},\"UserProfile\":{\"ID\":$owner,\"LoginName\":\"u\"}}"
+        }
+        let reply = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str(reply))
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "only a host the local Tailscale knows as this user's own may be paired without a PIN" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.tailscale.LocalApiNative } {
+        let t = Target { addr: std.sys.SocketAddr.parse("100.64.0.9:41000")?, key: "studio", path: .TailscaleDirect }
+        let gone: Option<planck.tailscale.Client> = .None
+        for owner in [7i64, 8i64] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let daemon = planck.tailscale.Client.new_tcp(
+                std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), "")
+            let own = scope {
+                let served = fork { answer_whois(listener, owner, 2u64) }
+                let own = t.same_tailnet_user(daemon)
+                let _ = std.tasks.Task.join_ok(move served)
+                own
+            }
+            assert own == (owner == 7i64)
+            gone = .Some(move daemon)
+        }
+        let .Some(daemon) = move gone else { fail CliError { message: "no daemon" } }
+        // No daemon: the address alone is not enough, and a LAN host is never asked about.
+        assert !t.same_tailnet_user(daemon)
+        t.path = .LAN
+        assert !t.same_tailnet_user(daemon)
+    }
+}

@@ -1,0 +1,147 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+test "a lost capture is tried again at once, then every half second" {
+    let l = CaptureLoss {}
+    assert !l.due(1_000u64)
+    l.lose(err(.Capture, "mode switch"), 1_000u64)
+    assert l.lost && l.due(1_000u64) && l.why == "mode switch"
+    // The attempt failed.
+    l.lose(err(.Capture, "no display"), 2_000u64)
+    assert !l.due(500_001_999u64) && l.due(500_002_000u64) && l.why == "no display"
+    // An encoder that fails waits from the first time on.
+    let e = CaptureLoss {}
+    e.lose(err(.Encode, "device removed"), 5u64)
+    assert !e.due(5u64) && e.due(500_000_005u64)
+}
+
+test "only a broken connection ends a session" {
+    for kind in [ErrorKind.Capture, ErrorKind.Encode, ErrorKind.Unsupported, ErrorKind.InvalidArgument, ErrorKind.Io] {
+        assert survives(err(kind, ""))
+    }
+    for kind in [ErrorKind.Closed, ErrorKind.Transport, ErrorKind.Timeout, ErrorKind.AuthDenied] { assert !survives(err(kind, "")) }
+}
+
+priv struct SeenFrames {
+    ids: Vec<u32> = [],
+    keys: Vec<u32> = [],
+}
+
+impl planck.transport.SessionHandler for SeenFrames {
+    fn on_video_frame(mut h: Self, meta: planck.transport.VideoFrameMeta, data: [u8]) {
+        if data.is_empty() { return }
+        h.ids.push(meta.info.frame_id)
+        if meta.info.keyframe { h.keys.push(meta.info.frame_id) }
+    }
+}
+
+priv fn receive_through(
+    move client: planck.transport.Session, last: u32,
+) -> SeenFrames needs {
+    planck.transport_core.Native, planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll,
+} fails { planck.transport.Error } {
+    defer client.close(.Normal, "seen")
+    let seen = SeenFrames {}
+    let deadline = planck.transport_core.mono_ns() + 15_000_000_000u64
+    while !seen.ids.contains(last) && planck.transport_core.mono_ns() < deadline {
+        if client.poll_media(mut seen)? == 0u64 { client.wait_media_readable(1u64) }
+    }
+    seen
+}
+
+// Thirty pictures: the capture is lost after ten and cannot open at first, and
+// the encoder dies after twenty.
+priv fn stream_through_losses(
+    move host: planck.transport.Session, move video: HostVideoPipeline,
+) -> bool needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native,
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+    planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
+} fails { SessionError } {
+    defer host.close(.Normal, "streamed")
+    defer video.close()
+    let display = SessionDisplay {}
+    let good = video.params.clone()
+    let failed = 0u64
+    let deadline = planck.transport_core.mono_ns() + 15_000_000_000u64
+    let lost = [false, false]
+    while video.frames_encoded < 30u64 && planck.transport_core.mono_ns() < deadline {
+        let now = planck.transport_core.mono_ns()
+        if video.frames_encoded == 10u64 && !lost[0u64] {
+            lost[0u64] = true
+            // A display that is gone for a moment.
+            video.params.adapter_match = "no such GPU"
+            video.lose_capture(err(.Capture, "display went to sleep"), now)
+            // A rate the client asks for meanwhile is the one it comes back with.
+            video.apply_bitrate(9_000i64, false)
+        }
+        if video.frames_encoded == 20u64 && !lost[1u64] {
+            lost[1u64] = true
+            video.lose_capture(err(.Encode, "driver reset"), now)
+        }
+        if video.loss.lost {
+            if video.loss.due(now) && !display.reopen_video(mut video, now)? {
+                failed += 1u64
+                video.params.adapter_match = good.adapter_match.clone()
+            }
+        } else {
+            let _ = video.step_and_send(mut host, now)?
+        }
+        planck.transport_core.sleep_until_mono(now + 1_000_000u64)
+    }
+    video.finish_frame(mut host)?
+    // VideoToolbox has no GPU to pick, so its first attempt succeeds.
+    video.frames_encoded == 30u64 && video.keyframes == 3u64
+        && failed == (if planck.encode_vt.is_darwin() { 0u64 } else { 1u64 })
+        && video.last_bitrate_kbps == 9_000u32 && video.params.width == good.width
+}
+
+test "a client keeps its session through a lost capture and a dead encoder" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native,
+        planck.gpu.Native, planck.darwin_io.Native, planck.vdd.Native, planck.win.Native,
+        planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+        planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native,
+    } {
+        let params = HostVideoParams { width: 1280u32, height: 720u32, fps: 60u32, bitrate_kbps: 12_000u32, slices: 4u32 }
+        match try HostVideoPipeline.open_synth(params, "") {
+            .Ok(p) => p.close()
+            // No hardware encoder on this machine.
+            .Err(_) => return
+        }
+        let host_id = planck.quic_mtls.Identity.generate("recovery-host")?
+        let client_id = planck.quic_mtls.Identity.generate("recovery-client")?
+        let host_fp = host_id.fingerprint()
+        let server = planck.transport.listen(std.sys.SocketAddr.localhost(0u16), planck.transport.ServerConfig {
+            identity: host_id, trusted_fingerprints: [client_id.fingerprint()], lan_path: false,
+        })?
+        defer server.close()
+        let addr = server.local_addr()
+        let seen = scope {
+            let client = fork {
+                let res: Result<SeenFrames, planck.transport.Error> = match move (try planck.transport.dial(addr, planck.transport.ClientConfig {
+                    identity: client_id.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp), lan_path: false,
+                })) {
+                    .Ok(sess) => try receive_through(move sess, 30u32)
+                    .Err(e) => .Err(e.clone())
+                }
+                move res
+            }
+            errdefer { let _ = client.join_ok() }
+            let host = server.accept(5_000u64)?
+            let video = HostVideoPipeline.open_synth(params, "") catch {
+                e => { host.close(.Normal, "no encoder"); fail move e }
+            }
+            let streamed = try stream_through_losses(move host, move video)
+            let seen = client.join_ok()
+            assert streamed is .Ok(true)
+            move seen
+        }
+        let .Ok(got) = seen else { std.test.fail_msg("the client lost its session"); return }
+        // One session, one run of frame IDs, and a keyframe to start on after each loss.
+        assert got.ids.len() == 30u64
+        for i in 0u64..30u64 { assert got.ids[i] == i.to_u32() + 1u32 }
+        assert got.keys.len() == 3u64 && got.keys[0u64] == 1u32 && got.keys[1u64] == 11u32 && got.keys[2u64] == 21u32
+    }
+}
