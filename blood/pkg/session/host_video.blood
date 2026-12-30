@@ -14,7 +14,8 @@ priv const SYNTH_RING_LEN: u64 = 8u64
 /// Minimum bitrate delta (5%) before reconfiguring encoder rate control.
 priv const BITRATE_DEADBAND_PCT: u64 = 5u64
 priv const MIN_BITRATE_KBPS: u32 = 500u32
-/// The resolver's LAN ceiling (Go `lanCeilingKbps`).
+/// The resolver's LAN ceiling (Go `lanCeilingKbps`). PyroWave's only limit is the
+/// link, which the resolver measures it against.
 priv const MAX_BITRATE_KBPS: u32 = 300_000u32
 
 /// Video capture source mode for a host session.
@@ -41,6 +42,8 @@ pub struct HostVideoParams {
     pub sub_frame: bool = false,
     /// Split each picture across a GPU's encode engines.
     pub split: planck.encode.Split = .Auto,
+    /// The transport's shard size, which PyroWave frames its chunks in.
+    pub chunk_len: u32 = 0u32,
     pub adapter_match: str = "",
     pub encoder_luid: u64 = 0u64,
     pub source: VideoSourceMode = .Synth,
@@ -125,7 +128,11 @@ priv fn coded_chroma(codec: planck.encode.Codec, chroma: planck.encode.Chroma, f
 
 priv fn start_kbps(p: HostVideoParams) -> u32 {
     let asked = if p.bitrate_kbps > 0u32 { p.bitrate_kbps } else { 20_000u32 }
-    std.num.clamp(asked, MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
+    std.num.clamp(asked, MIN_BITRATE_KBPS, max_kbps(p.codec))
+}
+
+priv fn max_kbps(codec: planck.encode.Codec) -> u32 {
+    if codec is .PyroWave { std.u32.MAX } else { MAX_BITRATE_KBPS }
 }
 
 priv fn even_dim(v: u32, fallback: u32) -> u32 {
@@ -164,6 +171,8 @@ pub linear struct HostVideoPipeline {
     priv recovery_next: bool,
     priv pictures: SentPictures = SentPictures {},
     priv slices: SliceRun = SliceRun {},
+    /// The slices of the last picture when it was framed in chunks.
+    priv chunks: Option<ChunkedPicture> = .None,
     priv power: planck.encode_nvenc.PowerGuard,
     priv period_ns: u64,
     priv next_frame_ns: u64,
@@ -184,6 +193,7 @@ pub fn HostVideoPipeline.open_synth(
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
     planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native,
     planck.encode_vpl.Native,
     planck.encode_amf.Native,
     planck.win.Native,
@@ -208,7 +218,7 @@ pub fn HostVideoPipeline.open_synth(
 
     let win_adapter = if is_windows { select_win_adapter(params)? } else { planck.gpu.Adapter.empty() }
     let eff_params = HostVideoParams {
-        chroma: coded_chroma(params.codec, params.chroma, cuda.is_some() || win_backend(win_adapter.vendor) is .Some(.Nvenc | .Vpl)),
+        chroma: coded_chroma(params.codec, params.chroma, cuda.is_some() || win_full_chroma(win_adapter, params.codec)),
         hdr10: false,
         width: eff_w,
         height: eff_h,
@@ -273,6 +283,7 @@ pub fn HostVideoPipeline.open(
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
     planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native,
     planck.encode_vpl.Native,
     planck.encode_amf.Native,
     planck.capture_linux.Native,
@@ -383,7 +394,7 @@ pub fn HostVideoPipeline.open(
 
     let cuda = cuda_adapter(params)
     let eff_params = HostVideoParams {
-        chroma: coded_chroma(params.codec, params.chroma, cuda.is_some() || win_backend(win_adapter.vendor) is .Some(.Nvenc | .Vpl)),
+        chroma: coded_chroma(params.codec, params.chroma, cuda.is_some() || win_full_chroma(win_adapter, params.codec)),
         hdr10: if is_windows { win_pq } else { params.hdr10 },
         width: eff_w,
         height: eff_h,
@@ -453,7 +464,7 @@ pub fn HostVideoPipeline.open(
 /// Schedules an IDR keyframe on the next encoded picture.
 pub fn HostVideoPipeline.request_keyframe(
     mut p: HostVideoPipeline,
-) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.win.Native } {
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.win.Native } {
     p.force_idr = true
     host_encoder_force_idr(mut p.encoder)
 }
@@ -464,21 +475,21 @@ pub fn HostVideoPipeline.apply_bitrate(
     mut p: HostVideoPipeline,
     target_kbps: i64,
     request_keyframe: bool,
-) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.win.Native } {
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.win.Native } {
     if request_keyframe {
         p.request_keyframe()
     }
     if target_kbps <= 0i64 {
         return
     }
-    let clamped = std.num.clamp(target_kbps, MIN_BITRATE_KBPS.to_i64(), MAX_BITRATE_KBPS.to_i64()).to_u32()
+    let clamped = std.num.clamp(target_kbps, MIN_BITRATE_KBPS.to_i64(), max_kbps(p.params.codec).to_i64()).to_u32()
     let next = p.au_budget.retarget(clamped, p.last_bitrate_kbps)
     p.set_encoder_rate(next)
 }
 
 priv fn HostVideoPipeline.set_encoder_rate(
     mut p: HostVideoPipeline, next: u32,
-) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.win.Native } {
+) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.win.Native } {
     // An encoder that is gone opens again at the newest rate.
     if next != p.last_bitrate_kbps && (p.encoder is .Closed || host_encoder_set_bitrate(mut p.encoder, next)) {
         p.last_bitrate_kbps = next
@@ -518,6 +529,7 @@ pub fn HostVideoPipeline.step_and_send(
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
     planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native,
     planck.encode_vpl.Native,
     planck.encode_amf.Native,
     planck.capture_linux.Native,
@@ -682,9 +694,11 @@ pub fn HostVideoPipeline.step_and_send(
         // Pacing can overlap all capture and encoder work above. Keep the
         // preceding completion until its trace and rate sample have been read.
         p.finish_frame(mut sess)?
-        sess.submit_video_frame(vinfo, p.enc_buf.view_range(0u64, encoded_bytes)) catch {
-            te => fail err_from_transport(te)
+        let sent = match p.chunks {
+            .Some(c) => try sess.submit_chunked_frame(vinfo, p.enc_buf.view_of(), c.ends.view_of(), c.critical)
+            .None => try sess.submit_video_frame(vinfo, p.enc_buf.view_range(0u64, encoded_bytes))
         }
+        if sent is .Err(te) { fail err_from_transport(te) }
     }
 
     p.frames_encoded += 1u64
@@ -720,6 +734,7 @@ pub fn HostVideoPipeline.close(
     planck.encode_vaapi.Native,
     planck.encode_vt.Native,
     planck.encode_nvenc.Native,
+    planck.pyrowave_d3d11.Native,
     planck.encode_vpl.Native,
     planck.encode_amf.Native,
     planck.capture_linux.Native,
@@ -753,6 +768,7 @@ pub fn HostVideoPipeline.close(
         recovery_next: _,
         pictures: _,
         slices: _,
+        chunks: _,
         power,
         period_ns: _,
         next_frame_ns: _,

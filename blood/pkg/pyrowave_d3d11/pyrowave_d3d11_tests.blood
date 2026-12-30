@@ -1,0 +1,95 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.pyrowave_d3d11
+
+test "the parameter block is the kernels' 80 bytes in their order" {
+    let layout = planck.pyrowave.Layout.new(640u64, 360u64, true)?
+    let plan = planck.pyrowave.Plan.new(move layout)
+    let p = plan.base_params()
+    p.seq = 3u32
+    p.budget_words = 1000u32
+    p.kr = 0.2126f32
+    p.groups_x = 7u32
+    let b = params_block(p)
+    assert b.len() == 80u64
+    let r = std.bytes.Reader.new(b.view_of())
+    assert r.u32_le() == .Some(640u32) && r.u32_le() == .Some(360u32)
+    let _ = r.skip(12u64)
+    assert r.u32_le() == .Some(1u32)
+    let _ = r.skip(4u64)
+    assert r.u32_le() == .Some(1000u32)
+    let _ = r.skip(16u64)
+    assert r.u32_le() == .Some(3u32)
+    let _ = r.skip(4u64)
+    assert r.u32_le() == .Some(0.2126f32.to_bits())
+    let _ = r.skip(4u64)
+    assert r.u32_le() == .Some(320u32) && r.u32_le() == .Some(192u32) && r.u32_le() == .Some(7u32)
+}
+
+test "nothing opens without a Direct3D 11 device" {
+    provide { Native, planck.win.Native } {
+        let cfg = planck.encode.Config {
+            codec: .PyroWave, source: .Some(.Bgra8), width: 640u32, height: 360u32, fps: 60u32,
+            bitrate_kbps: 100_000u32, chunk_len: 1200u32,
+        }
+        for (bad, kind) in [
+            (cfg, Error.Kind.InvalidConfig), (planck.encode.Config { chunk_len: 100u32, ..cfg }, Error.Kind.InvalidConfig),
+            (planck.encode.Config { codec: .Hevc, ..cfg }, Error.Kind.Unsupported),
+        ] {
+            match try Encoder.open(0u64, bad) {
+                .Ok(e) => { e.close(); std.test.fail_msg("opened without a device") }
+                // Off Windows the first of them is unsupported.
+                .Err(x) => assert x.kind == kind || !planck.win.is_windows()
+            }
+        }
+    }
+}
+
+// The reference decoder on the CPU reads what each GPU coded.
+test "every GPU codes pictures the reference decoder reads back" {
+    provide { Native, planck.win.Native, planck.capture_win.Native } {
+        if !planck.capture_win.is_windows() { return }
+        for a in planck.capture_win.adapters()? {
+            let dev = planck.capture_win.open_device(a.luid)?
+            defer dev.close()
+            for full in [false, true] {
+                let w = 1280u64
+                let h = 720u64
+                let cfg = planck.encode.Config {
+                    codec: .PyroWave, chroma: if full { .Yuv444 } else { .Nv12 }, source: .Some(.Bgra8),
+                    width: 1280u32, height: 720u32, fps: 60u32, bitrate_kbps: 400_000u32, chunk_len: 1200u32,
+                }
+                let e = Encoder.open(dev.d3d, cfg)?
+                defer e.close()
+                let dec = planck.pyrowave.Decoder.new(w, h, !full, 1200u64)?
+                let out = std.bytes.Bytes.new()
+                for i in 0u64..4u64 {
+                    let px = planck.synth.make_bgra(w, h, i * 8u64)
+                    let texture = planck.win.create_texture2d_init(dev.d3d, planck.win.Texture2DDesc {
+                        width: 1280u32, height: 720u32, format: planck.win.DXGI_FORMAT_B8G8R8A8_UNORM,
+                        usage: planck.win.D3D11_USAGE_DEFAULT,
+                        // Desktop images cannot always be bound: go through the copy too.
+                        bind_flags: if i % 2u64 == 0u64 { planck.win.D3D11_BIND_SHADER_RESOURCE } else { planck.win.D3D11_BIND_RENDER_TARGET },
+                    }, px.view_of(), 1280u32 * 4u32)?
+                    let frame = planck.capture.Frame {
+                        surface: texture, adapter: a.luid, format: .Bgra8, width: 1280u32, height: 720u32,
+                        hdr: false, presented_ns: 0u64, acquired_ns: 0u64, dirty: [],
+                    }
+                    if i == 3u64 { e.set_bitrate(100_000u32)? }
+                    let coded = try e.encode_into(frame, mut out)
+                    planck.win.com_release(texture)?
+                    let pic = coded?
+                    assert pic.bytes_written == out.len() && !pic.slice_ends.is_empty() && pic.slice_ends.len() <= 16u64
+                    assert pic.slice_ends[pic.slice_ends.len() - 1u64] == out.len() && pic.critical >= 1u64
+                    let budget = (if i == 3u64 { 100_000u64 } else { 400_000u64 }) * 1000u64 / 8u64 / 60u64
+                    // The chunks' own bytes are an estimate, as in Go, and small pictures need more.
+                    assert out.len() <= budget + budget / 50u64 && out.len() > budget / 4u64
+                    let img = dec.decode(out.view_of())?
+                    let back = img.to_bgra8(planck.pyrowave.matrix_of(planck.pyrowave.MATRIX_BT709))
+                    let psnr = planck.pyrowave.psnr_bgra8(px.view_of(), back.view_of())
+                    let want = if i == 3u64 { 18.0 } else if full { 30.0 } else { 22.0 }
+                    if psnr < want { std.test.fail_msg("${a.name} 4:4:4=$full picture $i: $psnr dB") }
+                }
+            }
+        }
+    }
+}
