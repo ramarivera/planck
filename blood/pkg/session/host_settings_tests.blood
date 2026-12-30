@@ -29,6 +29,7 @@ priv layer ProblemLog(seen: std.sync.Shared<std.sync.Mutex<str>>): SessionObserv
     fn on_session_start(_name: str, _fp: str, _addr: str, _port: u16) {}
     fn on_session_end(_name: str, _fp: str, _by_host: bool) {}
     fn on_problem(text: str) { std.sync.Shared.with_mutex(seen) { mut s => s = text.clone() } }
+    fn on_pin_change(pin: str) { std.sync.Shared.with_mutex(seen) { mut s => s = "PIN $pin" } }
 }
 
 priv layer TestStop(stop: std.sync.Atomic<bool>): StopFlag {
@@ -148,7 +149,7 @@ test "a stream of generated pictures stays while each live setting changes and t
                     .Err(_) => { let _ = tx.send(0u64); 0u64 }
                     .Ok(host) => {
                         let link = HostSettingsExchange.from_worker(shared)
-                        host.attach_settings(link)
+                        host.attach_settings(link, 0u64)
                         link.close()
                         let _ = tx.send(host.local_addr().port().to_u64())
                         provide { std.sys.Env.Fixed(env.clone()) } { serve_until(mut host, stop, problem) }
@@ -265,6 +266,138 @@ test "discovery answers with the name the host has now" {
             }
         }?
         assert heard == ["Desk", "Attic", "Attic 2"]
+    }
+}
+
+/// A client that stops after the host's Hello, as one whose user still types the PIN.
+priv fn say_hello(
+    mut c: planck.quic_mtls.Client, mut buf: planck.transport.ControlBuf,
+) -> planck.quic_mtls.StreamId needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SessionError } {
+    let sid = c.open_bidi_stream() catch { e => fail err(.Transport, "$e") }
+    let hello = planck.wire.Hello {
+        version: planck.wire.VERSION, role: .Client, name: "late", features: planck.transport.build_features(planck.transport.FeatureOptions {}),
+    }
+    send_frame(mut c, sid, .Hello(move hello))?
+    let _ = read_frame(mut c, sid, mut buf)?
+    sid
+}
+
+priv fn send_frame(
+    mut c: planck.quic_mtls.Client, sid: planck.quic_mtls.StreamId, msg: planck.wire.Message,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SessionError } {
+    let frame = planck.transport.encode_control_frame(msg) catch { e => fail err_from_transport(e) }
+    c.stream_write_all(sid, frame.view_of(), false) catch { e => fail err(.Transport, "$e") }
+    c.flush() catch { e => fail err(.Transport, "$e") }
+}
+
+priv fn read_frame(
+    mut c: planck.quic_mtls.Client, sid: planck.quic_mtls.StreamId, mut buf: planck.transport.ControlBuf,
+) -> planck.wire.Message needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SessionError } {
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0u64..400u64 {
+        if (buf.next_message() catch { e => fail err_from_transport(e) }) is .Some(m) { return m.clone() }
+        c.drive_once(5u64) catch { e => fail err(.Transport, "$e") }
+        tmp.clear()
+        let _ = c.stream_read(sid, mut tmp, 4096u64) catch { e => fail err(.Transport, "$e") }
+        buf.push(tmp.view_of())
+    }
+    fail err(.Timeout, "no answer")
+}
+
+test "a new PIN counts at once, keeps the running session and turns away a client that began with the old one" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+        planck.encode_vaapi.Native, planck.encode_nvenc.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+        planck.encode_vpl.Native, planck.pyrowave_d3d11.Native, planck.audio.Native, planck.capture_linux.Native,
+        planck.capture_darwin.Native, planck.capture_win.Native, planck.input.XTestFFI, planck.input.PortalFFI,
+        planck.darwin_io.Native, planck.win.Native, FileStorageNative, planck.vdd.Native, planck.linkinfo.RouteSys,
+        planck.win_io.Native, planck.gamepad.EvdevFFI,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("host")?
+        let host_fp = host_id.fingerprint()
+        let first_id = planck.quic_mtls.Identity.generate("first")?
+        let late_id = planck.quic_mtls.Identity.generate("late")?
+        let first_fp = first_id.fingerprint()
+        let window = HostSettingsExchange.new()
+        defer window.close()
+        let shared = window.worker_state()
+        defer std.sync.Shared.release_mutex(move shared)
+        let problem = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move problem)
+        let ports = std.sync.Channel.new<u64>(1u64)
+        defer ports.release()
+        let stop = std.sync.Atomic.new(false)
+        let env = std.sys.Env.snapshot()
+        scope {
+            let server = fork {
+                let tx = ports.sink()
+                defer tx.release()
+                let started = try Host.start_synth(HostConfig {
+                    name: "host", listen_addr: std.sys.SocketAddr.localhost(0u16), synth: true, pin: "135790",
+                    identity: .Some(host_id.clone()), trusted_fingerprints: [first_fp],
+                    capabilities_override: .Some(planck.defaults.HostCapabilities { os: "linux" }),
+                })
+                match move started {
+                    .Err(_) => { let _ = tx.send(0u64) }
+                    .Ok(host) => {
+                        let link = HostSettingsExchange.from_worker(shared)
+                        host.attach_settings(link, 7u64)
+                        link.close()
+                        let _ = tx.send(host.local_addr().port().to_u64())
+                        provide { std.sys.Env.Fixed(env.clone()) } { serve_until(mut host, stop, problem) }
+                        host.stop()
+                    }
+                }
+            }
+            errdefer {
+                stop.store(true, .Release)
+                let _ = server.join_ok()
+            }
+            let port = ports.recv()?
+            assert port != 0u64
+            let addr = std.sys.SocketAddr.localhost(port.to_u16())
+            let first = dial_probe(addr, first_id, host_fp, "first", "")?
+            defer first.close(.Normal, "")
+            let watch = GoodbyeWatch {}
+            pump_for(mut first, mut watch, 50u64)
+
+            let late = planck.quic_mtls.Client.connect(addr, planck.quic_mtls.ClientConfig {
+                identity: late_id.clone(), host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+                alpn: [planck.transport.CONTROL_ALPN],
+            })?
+            defer late.destroy()
+            let buf = planck.transport.ControlBuf.new()
+            let sid = say_hello(mut late, mut buf)?
+            // One for a host that is gone changes nothing.
+            window.set_pin(6u64, "111111")
+            pump_for(mut first, mut watch, 100u64)
+            assert std.sync.Shared.with_mutex(problem, { mut s => s.is_empty() })
+            window.set_pin(7u64, "246802")
+            for _ in 0u64..200u64 {
+                if !std.sync.Shared.with_mutex(problem, { mut s => s.is_empty() }) { break }
+                pump_for(mut first, mut watch, 5u64)
+            }
+            assert std.sync.Shared.with_mutex(problem, { mut s => s.clone() }) == "PIN 246802"
+
+            let ekm = late.export_keying_material(
+                planck.transport_core.PAIR_EXPORTER_LABEL, .None, planck.transport_core.PAIR_EXPORTER_LEN,
+            )?
+            send_frame(mut late, sid, .AuthRequest(planck.wire.AuthRequest {
+                method: .Pin, device_name: "late", pin_proof: planck.transport_core.pin_proof(ekm.view_of(), "135790", .Client)?,
+            }))?
+            let answer = read_frame(mut late, sid, mut buf)?
+            assert answer is .AuthResponse(r) && r.status is .Denied && r.message == "wrong PIN"
+            pump_for(mut first, mut watch, 50u64)
+            assert !watch.ended && !first.is_closed()
+
+            // The same device, with the PIN the host shows now.
+            let paired = dial_probe(addr, late_id, host_fp, "late", "246802")?
+            paired.close(.Normal, "")
+            pump_for(mut first, mut watch, 2_000u64)
+            assert watch.said == "taken over by late"
+            stop.store(true, .Release)
+            server.join_ok()
+        }
     }
 }
 
