@@ -166,11 +166,19 @@ fn pump_for(mut sess: planck.transport.Session, mut watch: GoodbyeWatch, ms: u64
     }
 }
 
+fn hold_received(
+    traces: std.sync.Channel<std.sync.Shared<std.sync.Mutex<HostTrace>>>, held: std.sync.Atomic<bool>, done: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(trace) = (try traces.recv()) else { return }
+    hold_trace(trace, held, done)
+    std.sync.Shared.release_mutex_with(move trace) { move t => t.close() }
+}
+
 test "a paired device takes a running session over and a refused one does not" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
         planck.encode_vaapi.Native, planck.encode_nvenc.Native, planck.encode_vt.Native, planck.encode_amf.Native,
-        planck.encode_vpl.Native, planck.audio.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+        planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.audio.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
         planck.capture_win.Native, planck.input.XTestFFI, planck.input.PortalFFI, planck.darwin_io.Native,
         planck.win.Native, FileStorageNative, planck.vdd.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
         planck.gamepad.EvdevFFI,
@@ -182,7 +190,10 @@ test "a paired device takes a running session over and a refused one does not" {
         let first_fp = first_id.fingerprint()
         let ports = std.sync.Channel.new<u64>(1u64)
         defer ports.release()
+        let traces = std.sync.Channel.new<std.sync.Shared<std.sync.Mutex<HostTrace>>>(1u64)
+        defer std.sync.Channel.close_drain(move traces) { move left => std.sync.Shared.release_mutex_with(move left) { move t => t.close() } }
         let stop = std.sync.Atomic.new(false)
+        let held = std.sync.Atomic.new(false)
         let env = std.sys.Env.snapshot()
         // The media port is fixed, so the second client needs the first one's.
         let probe = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
@@ -206,6 +217,14 @@ test "a paired device takes a running session over and a refused one does not" {
                         0u64
                     }
                     .Ok(host) => {
+                        let sent = traces.try_send(std.sync.Shared.share(host.itrace))
+                        match move sent {
+                            .Ok(()) => ()
+                            .Err(e) => match move e {
+                                .Closed { item } => std.sync.Shared.release_mutex_with(move item) { move t => t.close() }
+                                .Full { item } => std.sync.Shared.release_mutex_with(move item) { move t => t.close() }
+                            }
+                        }
                         let _ = tx.send(host.local_addr().port().to_u64())
                         while !stop.load(.Acquire) {
                             let _ = provide { std.sys.Env.Fixed(env.clone()) } { try host.accept_and_serve_synth(50u64) }
@@ -223,8 +242,10 @@ test "a paired device takes a running session over and a refused one does not" {
             let port = ports.recv()?
             assert port != 0u64
             let addr = std.sys.SocketAddr.localhost(port.to_u16())
-
             let first = dial_probe(addr, first_id, host_fp, "first", "")?
+            // A trace file stuck in a write from here to the end keeps no one out.
+            let stuck = fork { hold_received(traces, held, stop) }
+            while !held.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1i64)) }
             let first_watch = GoodbyeWatch {}
             pump_for(mut first, mut first_watch, 100u64)
             let refused = match move (try dial_probe(addr, second_id, host_fp, "second", "000000")) {
@@ -253,6 +274,7 @@ test "a paired device takes a running session over and a refused one does not" {
             }
             stop.store(true, .Release)
             let n = server.join_ok()
+            stuck.join_ok()
             assert refused && stranger && undisturbed
             assert first_watch.ended && first_watch.said == "taken over by second"
             assert took_over

@@ -1,0 +1,278 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// NVENC on real D3D11 devices. Every test but the last returns early where
+/// there is no NVIDIA GPU (port of `nvenc_windows_test.go`).
+namespace planck.encode_nvenc
+
+priv struct Rig {
+    dev: planck.capture_win.Device,
+    frames: Vec<planck.capture.Frame>,
+}
+
+priv fn Rig.open(
+    source: planck.capture.Format, w: u32, h: u32,
+) -> Option<Rig> needs { planck.win.Native, planck.capture_win.Native } fails { planck.capture_win.Error, planck.win.Error } {
+    if !planck.capture_win.is_windows() { return .None }
+    for a in planck.capture_win.adapters()? {
+        if a.vendor != planck.gpu.Vendor.nvidia() { continue }
+        let dev = planck.capture_win.open_device(a.luid)?
+        let rig = Rig { dev: move dev, frames: [] }
+        let ten = source is .Rgb10A2
+        let bytes = w.to_u64() * h.to_u64() * 4u64
+        let buf = std.bytes.Bytes.zeroed(bytes)
+        for i in 0u64..8u64 {
+            if ten {
+                planck.synth.rgb10a2(mut buf.slice_mut(0u64, bytes), w.to_u64(), h.to_u64(), i * 8u64)
+            } else {
+                planck.synth.bgra(mut buf.slice_mut(0u64, bytes), w.to_u64(), h.to_u64(), i * 8u64)
+            }
+            let texture = planck.win.create_texture2d_init(rig.dev.d3d, planck.win.Texture2DDesc {
+                width: w, height: h,
+                format: if ten { planck.win.DXGI_FORMAT_R10G10B10A2_UNORM } else { planck.win.DXGI_FORMAT_B8G8R8A8_UNORM },
+                usage: planck.win.D3D11_USAGE_DEFAULT,
+                bind_flags: planck.win.D3D11_BIND_RENDER_TARGET | planck.win.D3D11_BIND_SHADER_RESOURCE,
+            }, buf.view_of(), w * 4u32)?
+            rig.frames.push(planck.capture.Frame {
+                surface: texture, adapter: rig.dev.info.luid, format: source, width: w, height: h,
+                hdr: false, presented_ns: 0u64, acquired_ns: 0u64, dirty: [],
+            })
+        }
+        return .Some(move rig)
+    }
+    .None
+}
+
+priv fn Rig.close(mut r: Rig) needs { planck.win.Native } {
+    for f in r.frames { let _ = try planck.win.com_release(f.surface) }
+    r.dev.close()
+}
+
+priv fn hevc1080(source: planck.capture.Format, codec: Codec, chroma: Chroma) -> Config {
+    Config { codec, chroma, source, width: 1920u32, height: 1080u32, fps: 120u32, bitrate_kbps: 30_000u32 }
+}
+
+priv struct Encoded {
+    keys: Vec<u64>,
+    bytes: u64,
+    p50_ms: f64,
+}
+
+priv fn Rig.encode(
+    r: Rig, mut e: Encoder, count: u64, force: u64,
+) -> Encoded needs { Native, std.sys.Clock } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(4u64 * 1024u64 * 1024u64)
+    let keys: Vec<u64> = []
+    let bytes = 0u64
+    let times = planck.bench.Samples.new(count)
+    for i in 0u64..count {
+        let t0 = std.sys.Clock.now()
+        let m = e.encode_d3d11_into(r.frames[i % r.frames.len()], i == force, mut out)?
+        times.add((std.sys.Clock.now() - t0).to_f64() / 1_000_000.0)
+        assert m.bytes_written > 0u64 && m.bytes_written == out.len()
+        if m.keyframe { keys.push(i) }
+        bytes += m.bytes_written
+    }
+    let s = times.summarize()
+    Encoded { keys: move keys, bytes, p50_ms: s.p50 }
+}
+
+priv fn Encoded.kbps(e: Encoded, count: u64, fps: u32) -> f64 {
+    e.bytes.to_f64() * 8.0 / 1000.0 * fps.to_f64() / count.to_f64()
+}
+
+// The parameter sets and slices of an Annex B picture, by NAL type.
+priv fn nal_types(data: [u8], codec: Codec) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..data.len() - 3u64 {
+        if data[i] != 0u8 || data[i + 1u64] != 0u8 || data[i + 2u64] != 1u8 { continue }
+        let hdr = data[i + 3u64]
+        out.push(if codec is .Hevc { (hdr >> 1u8) & 0x3fu8 } else { hdr & 0x1fu8 })
+    }
+    out
+}
+
+test "NVENC encodes every codec and chroma the D3D11 device reports" {
+    provide { Native, planck.win.Native, planck.capture_win.Native, std.sys.Clock.Live } {
+        let cases: Vec<(planck.capture.Format, Codec, Chroma)> = [
+            (.Bgra8, .Hevc, .Nv12), (.Rgb10A2, .Hevc, .P010), (.Bgra8, .Hevc, .Yuv444),
+            (.Rgb10A2, .Hevc, .Yuv444P10), (.Bgra8, .Av1, .Nv12), (.Rgb10A2, .Av1, .P010),
+            (.Bgra8, .H264, .Nv12),
+        ]
+        for (source, codec, chroma) in cases {
+            let opened = Rig.open(source, 1920u32, 1080u32)?
+            let .Some(rig) = opened else { return }
+            defer rig.close()
+            let caps = probe_d3d11(rig.dev.d3d, rig.dev.info)?
+            assert caps.max_width >= 4096u32 && caps.engines >= 1u32
+            let offered = match codec {
+                .H264 => caps.h264_chroma.clone()
+                .Hevc => caps.hevc_chroma.clone()
+                .Av1 => caps.av1_chroma.clone()
+            }
+            let has = false
+            for c in offered { if c == chroma { has = true } }
+            if !has { continue }
+            let cfg = hevc1080(source, codec, chroma)
+            let e = Encoder.open_d3d11(rig.dev.d3d, rig.dev.info, cfg, Options {})?
+            defer e.close()
+            let r = rig.encode(mut e, 240u64, 100u64)?
+            // Only the first picture and the forced one: no periodic IDR.
+            assert r.keys.len() == 2u64 && r.keys[0u64] == 0u64 && r.keys[1u64] == 100u64
+            if r.kbps(240u64, cfg.fps) > 30_000.0 * 1.25 {
+                std.test.fail_msg("${codec.label()} ${chroma.label()}: ${r.kbps(240u64, cfg.fps)} kbps")
+            }
+            // The preset leaves parameter sets off later IDRs. A client that joins needs them.
+            let out = std.bytes.Bytes.new()
+            let _ = e.encode_d3d11_into(rig.frames[0u64], true, mut out)?
+            if codec is .Hevc {
+                let types = nal_types(out.view_of(), codec)
+                assert types.contains(32u8) && types.contains(33u8) && types.contains(34u8)
+                    && (types.contains(19u8) || types.contains(20u8))
+            } else if codec is .H264 {
+                let types = nal_types(out.view_of(), codec)
+                assert types.contains(7u8) && types.contains(8u8) && types.contains(5u8)
+            } else {
+                assert !out.is_empty()
+            }
+        }
+    }
+}
+
+test "NVENC hands HEVC and H.264 slices on before the picture is done" {
+    provide { Native, planck.win.Native, planck.capture_win.Native, std.sys.Clock.Live } {
+        let opened = Rig.open(.Bgra8, 1920u32, 1080u32)?
+        let .Some(rig) = opened else { return }
+        defer rig.close()
+        if !probe_d3d11(rig.dev.d3d, rig.dev.info)?.sub_frame { return }
+        for (codec, slices) in [(Codec.Hevc, 4u32), (Codec.Hevc, 8u32), (Codec.H264, 4u32)] {
+            let cfg = Config { slices, sub_frame: true, ..hevc1080(.Bgra8, codec, .Nv12) }
+            let e = Encoder.open_d3d11(rig.dev.d3d, rig.dev.info, cfg, Options {})?
+            defer e.close()
+            let out = std.bytes.Bytes.with_capacity(1024u64 * 1024u64)
+            let early = 0u64
+            for i in 0u64..240u64 {
+                e.submit_d3d11(rig.frames[i % rig.frames.len()], false)?
+                out.clear()
+                let seen: Vec<u64> = []
+                let partial = false
+                loop {
+                    let done = e.advance(mut out) catch {
+                        x => { std.test.assert_eq("${codec.label()} picture $i, slices at ${e.ends}, state ${e.meta[0u64]}, size ${e.meta[1u64]}, slices ${e.meta[4u64]}, offsets ${e.offsets}: ${x.detail}", x.detail, ""); true }
+                    }
+                    let ends = e.slice_ends()
+                    // A boundary, once given, never moves.
+                    for k in 0u64..seen.len() { assert ends[k] == seen[k] }
+                    for k in seen.len()..ends.len() { seen.push(ends[k]) }
+                    if done { break }
+                    if !seen.is_empty() { partial = true }
+                }
+                if partial { early += 1u64 }
+                assert seen.len() == slices.to_u64()
+                let prev = 0u64
+                for end in seen { assert end > prev; prev = end }
+                assert prev == out.len()
+                assert e.first_slice_ns() > 0u64
+                if !(codec is .Av1) {
+                    // Each part starts a NAL and holds exactly one slice.
+                    let start = 0u64
+                    for end in seen {
+                        let part = out.view_range(start, end)
+                        assert part[0u64] == 0u8 && part[1u64] == 0u8
+                        let n = 0u64
+                        for t in nal_types(part, codec) {
+                            if codec is .Hevc && t < 32u8 || codec is .H264 && (t == 1u8 || t == 5u8) { n += 1u64 }
+                        }
+                        assert n == 1u64
+                        start = end
+                    }
+                }
+            }
+            assert early > 120u64
+        }
+    }
+}
+
+test "NVENC recovers from invalidated references without a keyframe" {
+    provide { Native, planck.win.Native, planck.capture_win.Native, std.sys.Clock.Live } {
+        let opened = Rig.open(.Bgra8, 1920u32, 1080u32)?
+        let .Some(rig) = opened else { return }
+        defer rig.close()
+        for codec in [Codec.Hevc, Codec.H264, Codec.Av1] {
+            let e = Encoder.open_d3d11(rig.dev.d3d, rig.dev.info, hevc1080(.Bgra8, codec, .Nv12), Options {})?
+            defer e.close()
+            if !e.caps().ref_invalidation { continue }
+            let out = std.bytes.Bytes.new()
+            for i in 0u64..60u64 {
+                let m = e.encode_d3d11_into(rig.frames[i % 8u64], false, mut out)?
+                assert m.pts == i.to_i64() && m.keyframe == (i == 0u64)
+                if i == 40u64 {
+                    for lost in 38i64..=40i64 { e.invalidate_refs(lost)? }
+                }
+            }
+        }
+    }
+}
+
+test "NVENC changes bitrate and splits pictures across two engines in place" {
+    provide { Native, planck.win.Native, planck.capture_win.Native, std.sys.Clock.Live } {
+        let opened = Rig.open(.Bgra8, 2560u32, 1440u32)?
+        let .Some(rig) = opened else { return }
+        defer rig.close()
+        let cfg = Config {
+            width: 2560u32, height: 1440u32, bitrate_kbps: 60_000u32, split: .Off, ..hevc1080(.Bgra8, .Hevc, .Nv12)
+        }
+        let one = Encoder.open_d3d11(rig.dev.d3d, rig.dev.info, cfg, Options {})?
+        defer one.close()
+        let high = rig.encode(mut one, 240u64, 1000u64)?
+        one.set_bitrate(8_000u32)?
+        let low = rig.encode(mut one, 240u64, 1000u64)?
+        assert low.keys.is_empty()
+        assert low.kbps(240u64, 120u32) <= 10_000.0 && low.bytes * 2u64 < high.bytes
+        assert (try one.set_bitrate(0u32)) is .Err(_)
+        if one.caps().engines < 2u32 { return }
+        let both = Encoder.open_d3d11(rig.dev.d3d, rig.dev.info, Config { split: .On, ..cfg }, Options {})?
+        defer both.close()
+        let split = rig.encode(mut both, 240u64, 1000u64)?
+        assert split.keys.len() == 1u64
+        assert split.p50_ms < high.p50_ms
+    }
+}
+
+test "NVENC refuses what it cannot keep up and reports a closed encoder" {
+    provide { Native, planck.win.Native, planck.capture_win.Native } {
+        let opened = Rig.open(.Bgra8, 1920u32, 1080u32)?
+        let .Some(rig) = opened else { return }
+        defer rig.close()
+        for bad in [
+            hevc1080(.Bgra8, .Av1, .Yuv444), hevc1080(.Bgra8, .H264, .Yuv444),
+            Config { slices: 4u32, sub_frame: true, ..hevc1080(.Bgra8, .Av1, .Nv12) },
+        ] {
+            assert (try Encoder.open_d3d11(rig.dev.d3d, rig.dev.info, bad, Options {})) is .Err(Error { kind: .Unsupported, .. })
+        }
+        let e = Encoder.closed()
+        let out = std.bytes.Bytes.new()
+        assert (try e.advance(mut out)) is .Err(_)
+        assert (try e.submit_d3d11(rig.frames[0u64], false)) is .Err(_)
+    }
+}
+
+test "the NVIDIA power policy lasts until its last holder and leaves nothing behind" {
+    provide { Native } {
+        let first = PowerGuard.acquire(planck.gpu.Vendor.nvidia())
+        if !first.held() {
+            assert !first.reason().is_empty()
+            assert first.release()
+            return
+        }
+        let second = PowerGuard.acquire(planck.gpu.Vendor.nvidia())
+        assert (try read_power_mode()) is .Ok(.Some(1u32))
+        assert first.release()
+        assert (try read_power_mode()) is .Ok(.Some(1u32))
+        assert second.release()
+        assert (try read_power_mode()) is .Ok(.None)
+        let amd = PowerGuard.acquire(planck.gpu.Vendor.amd())
+        assert !amd.held() && amd.reason().is_empty()
+        assert amd.release()
+    }
+}

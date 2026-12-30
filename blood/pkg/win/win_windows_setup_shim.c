@@ -424,6 +424,34 @@ int32_t planck_win_svc_end_image(const uint8_t *path, size_t path_len, uint32_t 
     return rc;
 }
 
+int32_t planck_win_res_begin(const uint8_t *path, size_t path_len, uint64_t *update_out, uint32_t *winerr_out) {
+    wchar_t *w = widen(path, path_len);
+    if (!w || path_len == 0) {
+        free(w);
+        return PLANCK_WIN_ERR_INVALID_ARG;
+    }
+    HANDLE h = BeginUpdateResourceW(w, FALSE);
+    DWORD err = GetLastError();
+    free(w);
+    if (!h) return os_error(winerr_out, err);
+    *update_out = (uint64_t)(uintptr_t)h;
+    return PLANCK_WIN_OK;
+}
+
+int32_t planck_win_res_set(
+    uint64_t update, uint32_t type, uint32_t id, uint32_t lang, const uint8_t *data, size_t len, uint32_t *winerr_out
+) {
+    if (len == 0 || len > 0x7fffffff) return PLANCK_WIN_ERR_INVALID_ARG;
+    return UpdateResourceW((HANDLE)(uintptr_t)update, MAKEINTRESOURCEW(type), MAKEINTRESOURCEW(id), (WORD)lang,
+                           (void *)data, (DWORD)len)
+        ? PLANCK_WIN_OK : os_error(winerr_out, GetLastError());
+}
+
+int32_t planck_win_res_end(uint64_t update, int32_t discard, uint32_t *winerr_out) {
+    return EndUpdateResourceW((HANDLE)(uintptr_t)update, discard ? TRUE : FALSE)
+        ? PLANCK_WIN_OK : os_error(winerr_out, GetLastError());
+}
+
 #else
 
 typedef int planck_win_setup_shim_nonempty_tu;

@@ -1,0 +1,56 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.session
+
+/// What the host does beside its streams, for as long as it accepts clients:
+/// Tailscale lookups and writing the input trace.
+pub linear struct HostWorker {
+    trust: std.sync.Shared<std.sync.Mutex<HostTrust>>,
+    itrace: std.sync.Shared<std.sync.Mutex<HostTrace>>,
+    live: std.sync.Shared<std.sync.Atomic<u64>>,
+    config_dir: str,
+}
+
+pub fn Host.worker(h: Host) -> HostWorker {
+    HostWorker {
+        trust: std.sync.Shared.share(h.trust), itrace: std.sync.Shared.share(h.itrace),
+        live: std.sync.Shared.share(h.live), config_dir: h.cfg.config_dir.clone(),
+    }
+}
+
+pub fn HostWorker.close(move w: HostWorker) needs { std.sys.Fs, std.sys.Clock } {
+    let HostWorker { trust, itrace, live, config_dir: _ } = move w
+    std.sync.Shared.release_mutex(move trust)
+    std.sync.Shared.release_mutex_with(move itrace) { move t => t.close() }
+    std.sync.Shared.release_atomic(move live)
+}
+
+/// Keeps the tasks' lifetime nested in the accepting loop's.
+@inline
+pub fn HostWorker.with_worker<R>(w: HostWorker, serve: () -> R) -> R needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Clock, PeerWhois,
+} {
+    let trust: view std.sync.Shared<std.sync.Mutex<HostTrust>> = w.trust
+    let itrace: view std.sync.Shared<std.sync.Mutex<HostTrace>> = w.itrace
+    let live: view std.sync.Shared<std.sync.Atomic<u64>> = w.live
+    let config_dir = w.config_dir.clone()
+    std.sync.Shared.with_mutex(trust) { mut t =>
+        t.board.stop = false
+        t.board.workers = LOOKUPS_AT_ONCE
+    }
+    scope {
+        let a = fork { run_lookups(trust) }
+        let b = fork { run_lookups(trust) }
+        let c = fork { run_lookups(trust) }
+        let writer = fork { run_host_trace(itrace, trust, live, config_dir) }
+        let result = serve()
+        std.sync.Shared.with_mutex(trust) { mut t =>
+            t.board.stop = true
+            t.board.workers = 0u64
+        }
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+        writer.join_ok()
+        move result
+    }
+}

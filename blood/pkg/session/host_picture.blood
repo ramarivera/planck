@@ -1,0 +1,205 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// What the host remembers of the pictures it sent, so that a lost one costs a
+/// reference and not a keyframe, the hand-over of codec slices while the rest of
+/// their picture is still encoding, and the settling of each finished send.
+/// Port of Go `internal/session/stream.go` (`applyInvalidations`, `sliceSender`).
+namespace planck.session
+
+/// How many frames back an invalidation may reach. NVENC keeps five pictures,
+/// and losing more than four of them may leave it nothing that the client still
+/// holds to predict from.
+priv const MAX_INVALID_SPAN: i32 = 4i32
+/// Reports kept between two pictures. Past that only a keyframe helps.
+priv const MAX_LOST_REPORTS: u64 = 16u64
+priv const SENT_PICTURES: u64 = 256u64
+
+@derive(Copy)
+priv struct SentPicture {
+    id: u32 = 0u32,
+    pts: i64 = 0i64,
+}
+
+/// Frame IDs start at 1, so an empty slot never matches one.
+struct SentPictures {
+    priv ring: [SentPicture; 256] = [SentPicture {}; 256],
+    priv lost: Vec<u32> = [],
+}
+
+fn SentPictures.sent(mut s: SentPictures, id: u32, pts: i64) {
+    s.ring[id.to_u64() % SENT_PICTURES] = SentPicture { id, pts }
+}
+
+/// Forgets the pictures of an encoder that closed. Its numbers mean nothing to
+/// the next one, whose first picture is a keyframe.
+fn SentPictures.clear(mut s: SentPictures) {
+    s.ring = [SentPicture {}; 256]
+}
+
+fn SentPictures.has_losses(s: SentPictures) -> bool { !s.lost.is_empty() }
+
+/// Notes the first frame of a gap. `false` when there are too many reports.
+fn SentPictures.lose(mut s: SentPictures, id: u32) -> bool {
+    if s.lost.len() >= MAX_LOST_REPORTS { return false }
+    s.lost.push(id)
+    true
+}
+
+@derive(Copy, Eq, Show)
+enum LossRepair { Nothing, Recovery, Keyframe }
+
+/// Tells the encoder to stop predicting from each lost frame and every frame
+/// sent since. `next` is the frame about to be encoded: with `Recovery` it
+/// predicts only from what the client still holds, and must say so.
+fn SentPictures.repair(mut s: SentPictures, next: u32, invalidate: i64 -> bool) -> LossRepair {
+    let repair: LossRepair = .Nothing
+    let lost = std.mem.replace(mut s.lost, [])
+    for id in lost {
+        let span = next.wrapping_sub(id).to_i32()
+        if span <= 0i32 { continue }
+        if span > MAX_INVALID_SPAN { return .Keyframe }
+        let f = id
+        while f != next {
+            let slot = s.ring[f.to_u64() % SENT_PICTURES]
+            if slot.id != f || !invalidate(slot.pts) { return .Keyframe }
+            f = next_transmitted_frame_id(f)
+        }
+        repair = .Recovery
+    }
+    repair
+}
+
+/// Notes that the client lost frames from `id` on. The next picture no longer
+/// predicts from them, or is a keyframe where the encoder cannot do that.
+fn HostVideoPipeline.lose_frame(mut p: HostVideoPipeline, id: u32) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.win.Native } {
+    if !p.pictures.lose(id) { p.request_keyframe() }
+}
+
+fn HostVideoPipeline.repair_losses(mut p: HostVideoPipeline) needs { planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.win.Native } {
+    if !p.pictures.has_losses() { return }
+    let next = next_transmitted_frame_id(p.frame_id)
+    let pictures = std.mem.replace(mut p.pictures, SentPictures {})
+    let repair = pictures.repair(next) { pts => host_encoder_invalidate(mut p.encoder, pts) }
+    p.pictures = move pictures
+    match repair {
+        .Nothing => {}
+        .Recovery => p.recovery_next = true
+        .Keyframe => p.request_keyframe()
+    }
+}
+
+/// A picture the encoder framed in chunks of the transport's size (PyroWave).
+struct ChunkedPicture {
+    ends: Vec<u64>,
+    /// Leading slices that every part of the picture needs.
+    critical: u64,
+}
+
+/// The slices of the picture being encoded that already went out.
+struct SliceRun {
+    info: planck.wire.VideoInfo = planck.wire.VideoInfo {},
+    begun: bool = false,
+    sent: u64 = 0u64,
+}
+
+/// Queues the slices from `sent` to `ends`, stamped alike: `encode_ts` is when
+/// the first one was ready. While the picture is still encoding (`last` false)
+/// this never waits for a send, so that the encoder is watched without a gap.
+/// Slices that find the sender busy go together once it is free.
+fn HostVideoPipeline.send_slices(
+    mut p: HostVideoPipeline, mut sess: planck.transport.Session,
+    ends: [u64], key: bool, present: i64, last: bool,
+) needs { planck.transport_core.Native, std.sys.Net, std.sys.Clock } fails { SessionError } {
+    if ends.len() <= p.slices.sent { return }
+    if !last && !(sess.video_idle() catch { te => fail err_from_transport(te) }) { return }
+    if !p.slices.begun {
+        p.finish_frame(mut sess)?
+        p.slices.begun = true
+        p.slices.info = planck.wire.VideoInfo {
+            frame_id: next_transmitted_frame_id(p.frame_id),
+            keyframe: key,
+            capture_ts: present,
+            encode_ts: planck.transport_core.mono_ns().to_i64(),
+            slice_count: p.params.slices.to_u8(),
+            recovery: p.recovery_next && !key,
+            epoch: sess.stream_epoch,
+        }
+    }
+    sess.submit_video_slices(p.slices.info, p.slices.sent, p.enc_buf.view_of(), ends) catch {
+        te => fail err_from_transport(te)
+    }
+    p.slices.sent = ends.len()
+}
+
+/// Once a slice is out its frame ID is taken, even if the rest of it fails.
+fn HostVideoPipeline.keep_begun_frame(mut p: HostVideoPipeline) {
+    if p.slices.begun { p.frame_id = p.slices.info.frame_id }
+}
+
+/// Encodes a texture on the Windows encoder, `.None` for its next generated
+/// picture, and sends slices as they finish when it has sub-frame output.
+fn HostVideoPipeline.encode_texture(
+    mut p: HostVideoPipeline, mut sess: planck.transport.Session,
+    picture: Option<planck.capture.Frame>, force_key: bool, present: i64, mut enc_end: i64,
+) -> HostEncodedMeta needs {
+    planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
+    planck.win.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock,
+} fails { SessionError } {
+    match move (std.mem.replace(mut p.encoder, .Closed)) {
+        .Windows(w) => {
+            let res = try p.run_picture(mut w, mut sess, picture, force_key, present, mut enc_end)
+            put_back_host_encoder(mut p.encoder, .Windows(move w))
+            if res.is_err() { p.keep_begun_frame() }
+            res?
+        }
+        other => {
+            put_back_host_encoder(mut p.encoder, move other)
+            fail err(.Unsupported, "session: D3D11 input requires a Windows encoder")
+        }
+    }
+}
+
+priv fn HostVideoPipeline.run_picture(
+    mut p: HostVideoPipeline, mut w: WinEncoder, mut sess: planck.transport.Session,
+    picture: Option<planck.capture.Frame>, force_key: bool, present: i64, mut enc_end: i64,
+) -> HostEncodedMeta needs {
+    planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock,
+} fails { SessionError } {
+    let meta = match picture {
+        .Some(frame) => w.submit(frame, force_key, mut p.enc_buf)?
+        .None => {
+            let frame = w.generated()?
+            w.submit(frame, force_key, mut p.enc_buf)?
+        }
+    }
+    if meta.is_none() { return p.follow_nvenc(mut w.nvenc, mut sess, present, mut enc_end)? }
+    p.chunks = w.chunks.take()
+    let .Some(m) = meta else { fail err(.Encode, "session: the encoder returned no picture") }
+    enc_end = planck.transport_core.mono_ns().to_i64()
+    m
+}
+
+/// Whether sends belong on their own thread: live capture, and an encoder whose
+/// slices can leave while it works on the rest.
+fn HostVideoPipeline.overlaps_sends(p: HostVideoPipeline) -> bool {
+    p.params.source is .LiveDisplay { .. } || p.encoder is .Windows(_) | .Nvenc(_)
+}
+
+/// Use the actual final-write timestamp even if the owner observed it a
+/// frame later. A failed send contributes neither a trace row nor a rate.
+fn HostVideoPipeline.finish_frame(
+    mut p: HostVideoPipeline, mut sess: planck.transport.Session,
+) fails { SessionError } {
+    let .Some(row) = p.pending_row.take() else { return }
+    sess.finish_video_send() catch { te => fail err_from_transport(te) }
+    row.send_end = sess.last_send_trace().send_end_ns.to_i64()
+    p.rate.add(row.send_end, row.bytes)
+    if p.tracer.enabled() { let _ = p.tracer.add(move row) }
+}
+
+/// VA-API and NVENC expose no separate submission duration. Keep the complete host
+/// encode interval in enc_start and enc_end, and preserve the existing
+/// submission reporting for the other encoder backends.
+fn host_trace_submit_ns(unstaged: bool, enc_ns: i64) -> i64 {
+    if unstaged { 0i64 } else { enc_ns }
+}

@@ -79,6 +79,16 @@ int32_t planck_udp_dup_sender(uint64_t fd, uint64_t *out) {
     if (copy < 0) return PU_ERR_IO;
     *out = (uint64_t)copy;
     return PU_OK;
+#elif defined(_WIN32)
+    pu_socket_t s;
+    if (!out || pu_to_sock(fd, &s) != 0) return PU_ERR_INVALID_ARG;
+    WSAPROTOCOL_INFOW info;
+    if (WSADuplicateSocketW(s, GetCurrentProcessId(), &info) != 0) return PU_ERR_IO;
+    SOCKET copy = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
+                             WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (copy == INVALID_SOCKET) return PU_ERR_IO;
+    *out = (uint64_t)copy;
+    return PU_OK;
 #else
     (void)fd;
     (void)out;
@@ -91,6 +101,9 @@ void planck_udp_close_sender(uint64_t fd) {
     pu_socket_t s;
     /* Never retry close on Linux, even on EINTR. */
     if (pu_to_sock(fd, &s) == 0) (void)close(s);
+#elif defined(_WIN32)
+    pu_socket_t s;
+    if (pu_to_sock(fd, &s) == 0) (void)closesocket(s);
 #else
     (void)fd;
 #endif
