@@ -142,6 +142,11 @@ void planck_d3d11_dec_free_converter(uint64_t handle) {
     (void)handle;
 }
 
+int32_t planck_d3d11_dec_ten_bit(uint64_t device, uint32_t codec_fourcc) {
+    (void)device; (void)codec_fourcc;
+    return 0;
+}
+
 // Declared in pyro_dec_win.c.
 int32_t planck_d3d11_dec_pyro_open(
     uint64_t device, uint32_t width, uint32_t height, uint32_t ten_bit, const uint8_t *bands, size_t bands_len,
