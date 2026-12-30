@@ -3,7 +3,21 @@ namespace planck.session
 
 // A profile is a request. Only the handle and target created for this client
 // authorize a mode change, isolation or removal.
+/// A virtual display that the picture thread is still to make.
+struct WantedDisplay {
+    spec: planck.vdd.DisplaySpec,
+    /// Hide the other displays, for privacy mode.
+    isolate: bool,
+    /// Nobody asked for a virtual display, so the primary one may take its place.
+    automatic: bool,
+}
+
+/// Names no display. Input for a virtual display that is not made yet goes nowhere, and not
+/// to a display the client doesn't see.
+const NO_DISPLAY: str = "none"
+
 struct SessionDisplay {
+    wanted: Option<WantedDisplay> = .None,
     driver: Option<planck.vdd.Driver> = .None,
     output: Option<planck.vdd.VirtualDisplay> = .None,
     isolation: Option<planck.vdd.IsolationGuard> = .None,
@@ -11,6 +25,8 @@ struct SessionDisplay {
     /// Raised once the encoder is open, for as long as the client streams.
     clocks: planck.gpu.ClockGuard = planck.gpu.ClockGuard.none(),
     raises_clocks: bool = false,
+    /// Whether any pipeline of the session was open. Known once its stream is over.
+    opened: bool = false,
 }
 
 fn SessionDisplay.close(mut display: SessionDisplay) needs { planck.vdd.Native } fails { SessionError } {
@@ -128,50 +144,64 @@ fn SessionDisplay.open_video(
     planck.encode_vaapi.Native, planck.encode_vt.Native, planck.encode_nvenc.Native, planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.encode_amf.Native,
     planck.capture_linux.Native, planck.capture_darwin.Native, planck.capture_win.Native, planck.win.Native,
 } fails { SessionError } {
-    if params.source is .Synth { return HostVideoPipeline.open_synth(params, trace)? }
+    if params.source is .Synth { return HostVideoPipeline.unopened(params, trace) }
     if !(active is .Some(p) && p.virtual_display) {
         if cfg.privacy_mode { fail err(.Capture, "privacy mode cannot capture a physical display") }
-        return HostVideoPipeline.open(params, trace)?
+        return HostVideoPipeline.unopened(params, trace)
     }
     if !planck.capture_win.is_windows() || caps.os != "windows" || !caps.vdd.available {
         fail err(.Unsupported, "virtual display driver unavailable")
     }
     let spec = virtual_spec(params, sess.peer_fingerprint, scale, cfg.vdd_primary)?
     let _ = select_win_adapter(params)?
-    if (try display.create(spec)) is .Err(e) {
-        display.close()?
-        let .Some(id) = fallback_output(cfg, caps, params, automatic) else { fail err(.Capture, e.detail.clone()) }
-        let .Some(current) = active else { fail err(.Capture, e.detail.clone()) }
-        // Re-resolve and publish the physical mode before sending its first
-        // frame. The client must stop advertising virtual-display resizes.
-        let p = display_profile(cfg, caps, id, params, sess, current, .None)?
-        p.warnings.push("Virtual display unavailable. Streaming the primary output instead.")
-        let json = std.bytes.of_str(std.json.encode(p))
-        let wire = planck.transport.session_config_from_profile(p, sess.config)
-        if json.len() > planck.wire.MAX_CAPS_JSON || wire.codec != sess.config.codec {
-            fail err(.Capture, "incompatible physical display fallback")
-        }
-        let next = resolve_video_params(cfg, wire, .Some(p.clone()), false).framed_for(sess)
-        let video = HostVideoPipeline.open(next, trace)?
-        if video.params != next {
-            video.close()
-            fail err(.Capture, "physical display opened with different settings")
-        }
-        let parity = planck.transport.ParityProfile.from_defaults(p.fec)
-        let _ = sess.set_stream(wire, json, p.max_bitrate_kbps, parity, .None) catch {
-            te => { video.close(); fail err_from_transport(te) }
-        }
-        active = .Some(move p)
-        return move video
+    // The picture thread makes it. That takes a while, and the session goes on meanwhile.
+    display.wanted = .Some(WantedDisplay { spec, isolate: cfg.privacy_mode, automatic })
+    HostVideoPipeline.unopened(params, trace)
+}
+
+/// Makes the display that was asked for, and hides the others in privacy mode.
+fn SessionDisplay.make(mut display: SessionDisplay, want: WantedDisplay) -> ChangeOutcome needs {
+    planck.vdd.Native, planck.win.Native, std.sys.Clock,
+} {
+    if (try display.create(want.spec)) is .Err(e) {
+        if (try display.close()) is .Err(left) { return .Failed(left.clone()) }
+        return .Declined(e.detail)
     }
-    display.check_watchdog()?
-    let .Some(output) = display.output else { fail err(.Capture, "no session display") }
-    if cfg.privacy_mode {
-        if output.render_adapter != spec.render_adapter || output.id != spec.id {
-            fail err(.Capture, "cannot isolate an unverified virtual display")
+    let hidden: Result<(), SessionError> = try {
+        let .Some(output) = display.output else { fail err(.Capture, "no session display") }
+        if want.isolate {
+            if output.render_adapter != want.spec.render_adapter || output.id != want.spec.id {
+                fail err(.Capture, "cannot isolate an unverified virtual display")
+            }
+            let guard = output.isolate() catch { e => fail err(.Capture, e.detail.clone()) }
+            display.isolation = .Some(move guard)
         }
-        let guard = output.isolate() catch { e => fail err(.Capture, e.detail.clone()) }
-        display.isolation = .Some(move guard)
+        .Ok(())
+    } catch { e => .Err(move e) }
+    if hidden is .Err(e) { return .Failed(e.clone()) }
+    .Changed
+}
+
+/// The plan for the primary display when there is no virtual one, where that is allowed.
+/// The client must stop offering sizes for a virtual display.
+fn SessionDisplay.fall_back(
+    display: SessionDisplay, want: WantedDisplay, why: str, cfg: HostConfig, caps: planck.defaults.HostCapabilities,
+    video: HostVideoPipeline, active: Option<planck.defaults.ResolvedProfile>, sess: planck.transport.Session,
+) -> StreamChange needs { std.sys.Env } fails { SessionError } {
+    let .Some(id) = fallback_output(cfg, caps, video.params, want.automatic) else { fail err(.Capture, why) }
+    let .Some(current) = active else { fail err(.Capture, why) }
+    let p = display_profile(cfg, caps, id, video.params, sess, current, .None)?
+    p.warnings.push("Virtual display unavailable. Streaming the primary output instead.")
+    let json = std.bytes.of_str(std.json.encode(p))
+    let wire = planck.transport.session_config_from_profile(p, sess.config)
+    if json.len() > planck.wire.MAX_CAPS_JSON || wire.codec != sess.config.codec {
+        fail err(.Capture, "incompatible physical display fallback")
     }
-    open_virtual_video(output, params, trace, cfg.privacy_mode)?
+    let params = resolve_video_params(cfg, wire, .Some(p.clone()), false).framed_for(sess)
+    StreamChange { profile: move p, wire, json: move json, params, resize: false, epoch: true, must: true }
+}
+
+/// `params` for the display made for the client.
+fn HostVideoParams.on_display(p: HostVideoParams, output: planck.vdd.VirtualDisplay) -> HostVideoParams {
+    HostVideoParams { source: .LiveDisplay { display_id: output.gdi_name.clone() }, ..p.clone() }
 }
