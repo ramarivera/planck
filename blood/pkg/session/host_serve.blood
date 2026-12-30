@@ -186,7 +186,7 @@ fn Host.run_accepted_session(
     if video.params.source is .LiveDisplay { display_id: id } {
         // A shared Wayland screen has one name, and input for it needs no place.
         let shared = std.os.target() is .Linux && planck.capture_linux.backend() == planck.capture_linux.BACKEND_PORTAL
-        events.input_display = .Some(if shared { "portal" } else { id.clone() })
+        events.input_display = .Some(if shared { "portal" } else if display.wanted.is_some() { NO_DISPLAY } else { id.clone() })
     }
     events.cursor_supported = sess.negotiated_feature(planck.wire.FEATURE_CURSOR_STATE)
     let area: Option<planck.capture_linux.CursorRect> = if cursor_allowed(video.params.source, mode, h.cfg.allow_all, events.cursor_supported) {
@@ -324,8 +324,7 @@ priv fn Host.stream_video(
     work.speakers.follow(mode is .None && h.cfg.mute_speakers)
     let rows = SentRows {}
     let slices = SliceSender {}
-    // A virtual display took a while to appear, and nobody read meanwhile.
-    let _ = try sess.catch_up(mut events)
+    let fallback: Option<StreamChange> = .None
 
     // One turn a picture. The pipeline is here at its start, and on the picture thread
     // while this one serves packets. The first turn opens it.
@@ -353,17 +352,10 @@ priv fn Host.stream_video(
         }
         if events.hand_over_trace(h.itrace) { events.trace.describe(video, trace_path) }
         events.flush_video(mut video)
+        let change = fallback.take()
         if mode is .None && events.wants_change(video) {
-            match try events.change_stream(h.cfg, h.capabilities, mut display, mut active_profile, mut video, mut sess) {
-                .Ok(true) => {
-                    let _ = try sess.catch_up(mut events)
-                    if video.params.source is .LiveDisplay { display_id: id } {
-                        events.retarget_input(mut input, id)
-                        events.trace.describe(video, trace_path)
-                        if cursor_enabled { events.retarget_cursor(cursor, video.cursor_area) }
-                    }
-                }
-                .Ok(false) => ()
+            match try events.plan_change(h.cfg, h.capabilities, display, active_profile, video, mut sess) {
+                .Ok(planned) => change = planned
                 .Err(e) => {
                     let end = StreamEnd.failed(e)
                     close_reason = end.reason
@@ -376,13 +368,22 @@ priv fn Host.stream_video(
         let end: Option<StreamEnd> = .None
         // A capture or encoder that stops must not cost the client its session.
         let first = video.loss.first
-        let open: Option<VideoOpening> = if video.loss.due(now_ns) { display.opening(mut video, now_ns) } else { .None }
-        let taken: Result<Option<EncodedPicture>, SessionError> = if video.loss.lost && open.is_none() {
+        let making: Option<WantedDisplay> = if change.is_none() { display.wanted.take() } else { .None }
+        let task: PictureWork = if making is .Some(want) { .Make(want.clone()) } else if change is .Some(c) {
+            if c.resize { .Resize(c.params.clone()) } else { .Switch(c.params.clone()) }
+        } else if video.loss.due(now_ns) && display.opening(mut video, now_ns) is .Some(how) {
+            .Open(how)
+        } else { .Take }
+        let outcome: Option<ChangeOutcome> = .None
+        let taken: Result<Option<EncodedPicture>, SessionError> = if video.loss.lost && task is .Take {
             end = h.serve_packets(mut sess, mut events, mut input, mut work, cursor, TURN_NS)
             .Ok(.None)
         } else {
             if video.pending_row.take() is .Some(row) { rows.open = .Some(row) }
-            pictures.start(PictureJob { video: move video, open })
+            // A change works on the display too. Nothing here looks at it meanwhile.
+            let lends = change.is_some() || making.is_some()
+            let lent = if lends { std.mem.replace(mut display, SessionDisplay {}) } else { SessionDisplay {} }
+            pictures.start(PictureJob { video: move video, work: task, display: lent })
             loop {
                 let served = h.serve_packets(mut sess, mut events, mut input, mut work, cursor, TURN_NS)
                 if served.is_none() {
@@ -401,8 +402,10 @@ priv fn Host.stream_video(
                 end = .Some(StreamEnd { reason: why })
             }
             // This waits for a capture or an encode that is still running.
-            let PictureJob { video: back, open: _, result } = pictures.take()
+            let PictureJob { video: back, result, display: returned, outcome: came, .. } = pictures.take()
             video = move back
+            if lends { display = returned }
+            outcome = came
             move result
         }
         if first && video.loss.lost && !video.loss.first { SessionObserver.on_problem("video: ${video.loss.why}") }
@@ -422,6 +425,40 @@ priv fn Host.stream_video(
             close_reason = e.reason.clone()
             stream_error = e.error
             break
+        }
+        if making is .Some(want) && outcome is .Some(o) {
+            let next: Result<(), SessionError> = try {
+                match o {
+                    .Changed => if display.output is .Some(output) {
+                        video.params = video.params.on_display(output)
+                        // It is the client's own now, so a capture that can't open yet is worth waiting for.
+                        video.loss.must_open = !display.may_wait(h.cfg, active_profile)
+                        events.retarget_input(mut input, output.gdi_name)
+                    }
+                    .Declined(why) => fallback = .Some(display.fall_back(want, why, h.cfg, h.capabilities, video, active_profile, sess)?)
+                    .Failed(e) => fail e.clone()
+                    .Restored | .Unchanged => {}
+                }
+                .Ok(())
+            } catch { e => .Err(move e) }
+            if next is .Err(e) {
+                let end = StreamEnd.failed(e)
+                close_reason = end.reason
+                stream_error = end.error
+                break
+            }
+            continue
+        }
+        if change.take() is .Some(c) && outcome.take() is .Some(o) {
+            match try events.finish_change(move c, o, mut active_profile, mut video, mut sess) {
+                .Ok(moved) => if moved { video.loss.moved = true }
+                .Err(e) => {
+                    let end = StreamEnd.failed(e)
+                    close_reason = end.reason
+                    stream_error = end.error
+                    break
+                }
+            }
         }
         let sent: Result<(), SessionError> = match move taken {
             .Ok(.Some(picture)) => try video.send_picture(mut sess, picture)
