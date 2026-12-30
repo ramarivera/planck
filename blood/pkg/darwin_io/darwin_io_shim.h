@@ -411,6 +411,7 @@ int32_t planck_darwin_power_release_awake(
     uint8_t *err_ptr,
     size_t err_len);
 
+int32_t planck_darwin_less_motion(void);
 int32_t planck_darwin_power_lock_screen(uint8_t *err_ptr, size_t err_len);
 
 int32_t planck_darwin_link_probe_iface(
