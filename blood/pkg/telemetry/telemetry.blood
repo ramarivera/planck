@@ -1,13 +1,12 @@
 namespace planck.telemetry
 
-// Anonymous opt-in TelemetryDeck Ingest API v2 client mirroring Go
+// Anonymous TelemetryDeck Ingest API v2 client mirroring Go
 // `internal/telemetry/telemetry.go`:
 // - fixed-vocabulary payloads only (zero PII, zero host/IP/PIN leakage)
 // - lowercase SHA-256 hex `clientUser` from persistent install UUID v4
 // - cross-process file locking for one-time `app.installed` claiming
 // - bounded retry queue (cap 50) with generation-guarded immediate opt-out
 
-pub const DEFAULT_APP_ID: str = ""
 pub const DEFAULT_ENDPOINT: str = "https://nom.telemetrydeck.com/v2/"
 
 pub const TYPE_INSTALLED: str = "app.installed"
@@ -71,7 +70,7 @@ pub struct Options {
 /// Unofficial builds are always in test mode; the env var can only enable test mode.
 pub fn options_for_this_build(config_dir: str, version: str, official: bool, mode: str) -> Options needs { std.sys.Env } {
     let o = Options {
-        app_id: DEFAULT_APP_ID,
+        app_id: APP_ID,
         endpoint: DEFAULT_ENDPOINT,
         test_mode: !official,
         state_file: std.path.join(config_dir, "telemetry.json"),
@@ -98,6 +97,11 @@ pub fn options_for_this_build(config_dir: str, version: str, official: bool, mod
         if lower == "1" || lower == "true" {
             o.test_mode = true
         }
+    }
+    // Go sends through the proxy these name. Going around it instead would be
+    // worse than not sending.
+    for name in ["HTTPS_PROXY", "https_proxy"] {
+        if std.sys.Env.var(name) is .Some(v) && !v.trim().is_empty() && o.endpoint.starts_with("https://") { o.app_id = "" }
     }
     o
 }
@@ -312,6 +316,13 @@ pub fn Client.new(o: Options, enabled: bool) -> Client needs { std.sys.Fs, std.s
         st: move st,
         queue: [],
         gen: 0u64,
+    }
+}
+
+/// A client that never sends.
+fn Client.silent() -> Client {
+    Client {
+        options: Options {}, session_id: "", enabled: false, launched: false, claimed: false, st: State {}, queue: [], gen: 0u64,
     }
 }
 
@@ -568,47 +579,51 @@ pub fn Client.flush(mut c: Client) -> bool needs { std.sys.Fs, std.sys.Clock, Tr
 /// Thread-safe synchronized client wrapper so concurrent callers or background tasks can
 /// enqueue, disable mid-flight, and flush without holding the mutex across HTTP I/O.
 pub linear struct SharedClient {
-    priv inner: std.sync.Mutex<Client>,
+    priv inner: std.sync.Shared<std.sync.Mutex<Client>>,
 }
 
 pub fn SharedClient.new(o: Options, enabled: bool) -> SharedClient needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno } {
     let c = Client.new(o, enabled)?
-    SharedClient { inner: std.sync.Mutex.new<Client>(move c) }
+    SharedClient { inner: std.sync.Shared.new_mutex<Client>(move c) }
 }
 
 pub fn SharedClient.release(move s: SharedClient) {
     let SharedClient { inner } = move s
-    let _ = std.sync.Mutex.into_inner(move inner)
+    std.sync.Shared.release_mutex(move inner)
 }
 
 pub fn SharedClient.active(s: SharedClient) -> bool {
-    s.inner.with { mut c => c.active() }
+    std.sync.Shared.with_mutex(s.inner) { mut c => c.active() }
 }
 
 pub fn SharedClient.queued_len(s: SharedClient) -> u64 {
-    s.inner.with { mut c => c.queued_len() }
+    std.sync.Shared.with_mutex(s.inner) { mut c => c.queued_len() }
 }
 
 pub fn SharedClient.set_enabled(s: SharedClient, on: bool) {
-    s.inner.with { mut c => c.set_enabled(on) }
+    std.sync.Shared.with_mutex(s.inner) { mut c => c.set_enabled(on) }
 }
 
 pub fn SharedClient.launched(s: SharedClient) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    s.inner.with { mut c => c.launched() }
+    std.sync.Shared.with_mutex(s.inner) { mut c => c.launched() }
 }
 
 pub fn SharedClient.session_started(s: SharedClient, sess: Session) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    s.inner.with { mut c => c.session_started(sess) }
+    std.sync.Shared.with_mutex(s.inner) { mut c => c.session_started(sess) }
 }
 
 pub fn SharedClient.session_ended(s: SharedClient, sess: Session) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    s.inner.with { mut c => c.session_ended(sess) }
+    std.sync.Shared.with_mutex(s.inner) { mut c => c.session_ended(sess) }
 }
 
 /// Flushes queued signals while releasing the mutex during the network POST so
 /// `set_enabled(false)` can race cleanly with an in-flight request.
 pub fn SharedClient.flush(s: SharedClient) -> bool needs { std.sys.Fs, std.sys.Clock, Transport, EnabledCheck } {
-    let prep = s.inner.with { mut c => c.prepare_flush() }
+    flush_shared(s.inner)
+}
+
+fn flush_shared(client: std.sync.Shared<std.sync.Mutex<Client>>) -> bool needs { std.sys.Fs, std.sys.Clock, Transport, EnabledCheck } {
+    let prep = std.sync.Shared.with_mutex(client) { mut c => c.prepare_flush() }
     match move prep {
         .None => true
         .Some(p) => {
@@ -620,7 +635,7 @@ pub fn SharedClient.flush(s: SharedClient) -> bool needs { std.sys.Fs, std.sys.C
             } catch {
                 e => Option<TransportError>.Some(move e)
             }
-            s.inner.with { mut c =>
+            std.sync.Shared.with_mutex(client) { mut c =>
                 c.finish_flush(move p.batch, p.gen, p.marked, err_opt)
             }
         }
