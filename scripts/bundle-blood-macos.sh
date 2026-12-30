@@ -15,7 +15,8 @@
 # "Developer ID Application: Name (TEAMID)". Unset or "-", the bundle is
 # signed ad hoc: it runs on this Mac but Gatekeeper refuses it elsewhere.
 #
-# BLOOD_JOBS sets the number of compile jobs.
+# BLOOD_JOBS sets the number of compile jobs. PLANCK_OFFICIAL_BUILD and
+# PLANCK_TELEMETRY_APP_ID do what they do in scripts/bundle-macos.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,8 +31,6 @@ die() { echo "error: $*" >&2; exit 1; }
 [[ "$arch" == arm64 ]] || die "Blood 0.0.22 can't build Planck for $arch Macs, only for arm64. The Go build has both."
 [[ "$(uname -sm)" == "Darwin arm64" ]] || die "run this on a Mac with Apple silicon"
 command -v blood >/dev/null || die "blood is not installed; workspace.blood names the version"
-[[ -z "${PLANCK_TELEMETRY_APP_ID:-}${PLANCK_OFFICIAL_BUILD:-}" ]] ||
-  echo "warning: the Blood programs have no telemetry sender yet, so PLANCK_TELEMETRY_APP_ID and PLANCK_OFFICIAL_BUILD do nothing" >&2
 
 version=$(scripts/version.sh)
 commit=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
