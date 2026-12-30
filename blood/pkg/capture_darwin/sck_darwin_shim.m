@@ -369,6 +369,10 @@ static SCStreamConfiguration *build_stream_config(
         if (@available(macOS 15.0, *)) {
             cfg.captureDynamicRange = SCCaptureDynamicRangeHDRLocalDisplay;
         }
+    } else if (pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+        // Viewers use BT.709 for SDR. ScreenCaptureKit documents colorMatrix
+        // only for 420v and 420f, so leave the 10-bit x420 path alone.
+        cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
     }
     if ((flags & FLAG_CAPTURES_AUDIO) != 0) {
         cfg.capturesAudio = YES;
