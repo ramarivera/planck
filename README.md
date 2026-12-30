@@ -47,7 +47,7 @@ There are four signals: `app.installed` (once per install), `app.launched`, `ses
 
 Planck never sends host or device names, IP addresses, Tailscale addresses or identities, usernames, window titles, screen content, audio, input, clipboard contents, or pairing PINs and keys. TelemetryDeck sees your IP address, as any server does, and its [privacy FAQ](https://telemetrydeck.com/docs/guides/privacy-faq/) says it never stores IP addresses.
 
-A build from source sends nothing: only the release builds carry a TelemetryDeck App ID. A source build given one with `PLANCK_TELEMETRY_APP_ID` marks its signals as test signals. `planck-client -headless` never sends telemetry. The Blood programs have no telemetry sender yet, so they send nothing in any build.
+A build from source sends nothing: only the release builds carry a TelemetryDeck App ID. A source build given one with `PLANCK_TELEMETRY_APP_ID` marks its signals as test signals. `planck-client -headless` never sends telemetry. The same holds for the Blood programs. They check the server's certificate and name against the system's trusted certificates before they send, and send nothing where that fails or where `HTTPS_PROXY` asks for a proxy, which they can't use.
 
 ## Experimental drivers (not installed)
 

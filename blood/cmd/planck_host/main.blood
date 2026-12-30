@@ -25,6 +25,113 @@ priv fn resolve_config_dir(dir: str) -> str needs { std.sys.Env, std.sys.Fs } fa
     }
 }
 
+priv fn serve_next(
+    mut host: planck.session.Host, stats_ns: u64, usage: std.sync.Channel<planck.telemetry.Event>,
+) -> planck.session.HostStats needs {
+    planck.discovery.DiscSys,
+    std.tasks.Tasks, planck.clipboard.CmdRunner,
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.audio.Native,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.pyrowave_d3d11.Native,
+    planck.encode_vpl.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.darwin_io.Native,
+    planck.win.Native,
+    planck.vdd.Native,
+    planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.session.SignalNative, planck.session.FileStorageNative, planck.session.PeerWhois, planck.telemetry.Native,
+    planck.session.StopFlag,
+} fails { planck.session.SessionError } {
+    provide { planck.session.KickFlag.Never, HostPrinter(stats_ns, std.sync.Atomic.new(0u64), usage) } {
+        host.accept_and_serve_one_observed(ACCEPT_POLL_MS)?
+    }
+}
+
+// Takes clients until the program is told to stop. Apart from `run_host` because
+// Blood 0.0.22 can't expand the workers' blocks beside a layer with state.
+priv fn serve_clients(
+    mut host: planck.session.Host, discovery: planck.session.HostDiscovery, o: HostCliOptions, usage: planck.telemetry.Reporter,
+) needs {
+    planck.discovery.DiscSys,
+    std.tasks.Tasks, planck.clipboard.CmdRunner,
+    planck.input.XTestFFI, planck.input.PortalFFI, planck.gamepad.EvdevFFI,
+    planck.audio.Native,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    planck.quic_mtls.Native,
+    planck.transport_core.Native,
+    planck.gpu.Native,
+    planck.encode_vaapi.Native,
+    planck.encode_nvenc.Native,
+    planck.encode_vt.Native,
+    planck.encode_amf.Native,
+    planck.pyrowave_d3d11.Native,
+    planck.encode_vpl.Native,
+    planck.capture_linux.Native,
+    planck.capture_darwin.Native,
+    planck.capture_win.Native,
+    planck.darwin_io.Native,
+    planck.win.Native,
+    planck.vdd.Native,
+    planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.session.SignalNative, planck.session.FileStorageNative, planck.session.PeerWhois, planck.telemetry.Native, planck.telemetry.EnabledCheck,
+    planck.session.StopFlag,
+} fails { planck.discovery.DiscoveryError } {
+    // Poll for shutdown between sessions so an idle listener also clears host.ready.
+    let worker = host.clipboard_worker()
+    defer worker.close()
+    let background = host.worker()
+    defer background.close()
+    let beacon = host.beacon()
+    let stats_ns = o.stats_every_ms * 1_000_000u64
+    let done = usage.with_worker() { background.with_worker() { worker.with_worker() { try discovery.with_worker(beacon) { stopped =>
+        while !stopped.is_cancelled() && !planck.session.shutdown_requested() {
+            let served = try serve_next(mut host, stats_ns, usage.events)
+            match served {
+                .Ok(st) => {
+                    if !st.audio_error.is_empty() { std.sys.Stdio.eprintln("planck-host: audio unavailable: ${st.audio_error}") }
+                    if o.stats_every_ms > 0u64 {
+                        if !st.mic.hint.is_empty() { std.sys.Stdio.eprintln("planck-host: mic: ${st.mic.hint}") }
+                        if !st.mic.device.is_empty() {
+                            std.sys.Stdio.eprintln("planck-host: mic ${st.mic.device}, ${st.mic.packets} packets, ${st.mic.concealed} concealed")
+                        }
+                        std.sys.Stdio.eprintln(
+                            "planck-host: session ended (${st.client} ${st.path}, ${st.frames} frames, audio=${st.audio_packets}, encode p50=${st.encode_ms.p50}ms, input_rx=${st.input_events} input_applied=${st.input_applied} input_errors=${st.input_errors}, clipboard sent ${st.clipboard.sent} received ${st.clipboard.received} skipped ${st.clipboard.skipped})",
+                        )
+                    }
+                }
+                .Err(se) => {
+                    if !(se.kind is .Timeout) && !planck.session.shutdown_requested() {
+                        std.sys.Stdio.eprintln("planck-host: session error: ${se.detail}")
+                    }
+                }
+            }
+        }
+    } } } }
+    done?
+}
+
 priv fn run_host(o: HostCliOptions) -> u8 needs {
     planck.discovery.DiscSys,
     std.tasks.Tasks, planck.clipboard.CmdRunner,
@@ -53,7 +160,7 @@ priv fn run_host(o: HostCliOptions) -> u8 needs {
     planck.win.Native,
     planck.vdd.Native,
     planck.linkinfo.RouteSys, planck.win_io.Native,
-    planck.session.SignalNative, planck.session.FileStorageNative, planck.session.PeerWhois,
+    planck.session.SignalNative, planck.session.FileStorageNative, planck.session.PeerWhois, planck.telemetry.Native,
     planck.session.StopFlag,
 } {
     let _ = planck.session.install_shutdown_signals()
@@ -158,38 +265,10 @@ priv fn run_host(o: HostCliOptions) -> u8 needs {
     if !trace_note.is_empty() { std.sys.Stdio.eprintln("planck-host: $trace_note") }
     if !cfg.inject_input { write_stdout_line("  input        ignored (-no-input)") }
 
-    // Poll for shutdown between sessions so an idle listener also clears host.ready.
-    let worker = host.clipboard_worker()
-    defer worker.close()
-    let background = host.worker()
-    defer background.close()
-    let beacon = host.beacon()
-    let result = background.with_worker() { worker.with_worker() { try discovery.with_worker(beacon) { stopped =>
-        while !stopped.is_cancelled() && !planck.session.shutdown_requested() {
-            let served = provide { planck.session.KickFlag.Never, HostPrinter(o.stats_every_ms * 1_000_000u64, std.sync.Atomic.new(0u64)) } {
-                try host.accept_and_serve_one_observed(ACCEPT_POLL_MS)
-            }
-            match served {
-                .Ok(st) => {
-                    if !st.audio_error.is_empty() { std.sys.Stdio.eprintln("planck-host: audio unavailable: ${st.audio_error}") }
-                    if o.stats_every_ms > 0u64 {
-                        if !st.mic.hint.is_empty() { std.sys.Stdio.eprintln("planck-host: mic: ${st.mic.hint}") }
-                        if !st.mic.device.is_empty() {
-                            std.sys.Stdio.eprintln("planck-host: mic ${st.mic.device}, ${st.mic.packets} packets, ${st.mic.concealed} concealed")
-                        }
-                        std.sys.Stdio.eprintln(
-                            "planck-host: session ended (${st.client} ${st.path}, ${st.frames} frames, audio=${st.audio_packets}, encode p50=${st.encode_ms.p50}ms, input_rx=${st.input_events} input_applied=${st.input_applied} input_errors=${st.input_errors}, clipboard sent ${st.clipboard.sent} received ${st.clipboard.received} skipped ${st.clipboard.skipped})",
-                        )
-                    }
-                }
-                .Err(se) => {
-                    if !(se.kind is .Timeout) && !planck.session.shutdown_requested() {
-                        std.sys.Stdio.eprintln("planck-host: session error: ${se.detail}")
-                    }
-                }
-            }
-        }
-    } } }
+    let usage = host_usage(dir, o.no_telemetry)
+    defer usage.close()
+    planck.telemetry.count(usage.events, .Launched)
+    let result = provide { UsageSetting(dir, o.no_telemetry) } { try serve_clients(mut host, discovery, o, usage) }
     write_stdout_line("planck-host: shutting down")
     host.stop()
     if result is .Err(e) {
@@ -228,7 +307,7 @@ pub fn run_cli_args(args: [str]) -> u8 needs {
     planck.win.Native, planck.win.SvcNative, LogNative,
     planck.vdd.Native,
     planck.linkinfo.RouteSys, planck.win_io.Native,
-    planck.session.SignalNative, planck.session.FileStorageNative, planck.session.PeerWhois,
+    planck.session.SignalNative, planck.session.FileStorageNative, planck.session.PeerWhois, planck.telemetry.Native,
     planck.session.StopFlag,
 } {
     if args.len() > 0u64 && args[0] == "service" { return service_main(args[1u64..args.len()]) }
@@ -285,7 +364,7 @@ pub fn main() -> u8 {
         planck.win.Native, planck.win.SvcNative, LogNative,
         planck.vdd.Native,
         planck.linkinfo.RouteSys, planck.win_io.Native,
-        planck.session.SignalNative, planck.session.FileStorageNative,
+        planck.telemetry.Native, planck.session.SignalNative, planck.session.FileStorageNative,
         planck.tailscale.LocalApiNative, planck.session.PeerWhois.Tailscale(planck.tailscale.Client.new().with_timeout_ms(planck.session.WHOIS_TIMEOUT_MS)),
         planck.session.StopFlag.Signal,
     } {
