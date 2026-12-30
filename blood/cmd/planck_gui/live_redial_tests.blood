@@ -1,0 +1,129 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.gui_cli
+
+priv const REDIAL_FP: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn pin(mut c: planck.config.ClientConfig, id: str, addr: str) {
+    c.pinned_hosts.insert(id.clone(), planck.config.PinnedHost {
+        host_id: id.clone(), name: id.clone(), cert_fingerprint: REDIAL_FP, last_addr: addr.clone(),
+    })
+}
+
+priv fn change(mut app: LiveApp, move msg: planck.ui_app.Msg) needs {
+    planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native, planck.linkinfo.RouteSys, planck.win_io.Native,
+    planck.gamepad.EvdevSys,
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+    planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native, std.sys.Unix, planck.tailscale.LocalApiNative,
+    planck.discovery.DiscSys, planck.encode_vt.Native,
+} {
+    let _ = live_on(mut app, move msg, ui.Cmds.new<planck.ui_app.Msg>())
+    app.run_pending()
+}
+
+test "a video change in the stream menu belongs to the streaming host and rebuilds its stream" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, NativeVideoWindow, planck.quic_mtls.Native,
+        planck.transport_core.Native, planck.gpu.Native, planck.decode_vaapi.Native,
+        planck.decode_nvdec.Native, planck.audio.Native, planck.decode_vt.Native, planck.darwin_io.Native,
+        planck.decode_d3d11.Native, planck.win.Native, planck.capture_win.Native,
+        planck.linkinfo.RouteSys, planck.win_io.Native, planck.tailscale.LocalApiNative, planck.discovery.DiscSys, planck.encode_vt.Native,
+        planck.gamepad.EvdevFFI, planck.gamepad.EvdevSys.Live, planck.session.SourceNative,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("planck-redial-")?
+        defer { let _ = try dir.close() }
+        let c = planck.config.default_client_config()
+        pin(mut c, "studio", "127.0.0.1:41001")
+        pin(mut c, "attic", "127.0.0.1:41003")
+        planck.config.save_client_config(dir.path(), c)?
+        let app = LiveApp.from_backend(LiveBackend {
+            hosts: merge_hosts(c, [], planck.tailscale.Status {}), client: move c, worker_attached: true,
+            config_dir: dir.path().clone(),
+        })
+        let win = ui.Window.headless(ui.tokens.Theme.Dark)
+        defer win.close()
+        let helpers = StreamWorkers.new(app.backend.client)
+        defer helpers.close()
+        let jobs = std.sync.Channel.new<DialJob>(0u64)
+        let dialer = Dialer.new(jobs)
+        defer jobs.close_drain { move job => job.close() }
+        defer dialer.close()
+        let slot: Option<planck.session.Client> = .None
+        defer close_video(move slot)
+        let vp = ui.Size { w: 1280.0, h: 800.0 }
+
+        // Without a stream a change is only saved.
+        change(mut app, .SetVideoKnob { knob: .Codec, value: "hevc" })
+        assert app.backend.redial_ns == 0u64 && app.backend.client.overrides.codec == "hevc"
+
+        // Settings was last on another host, and the stream moved to a second route.
+        change(mut app, .SetOverrideScopeHost { host_id: "attic", host_name: "Attic" })
+        app.backend.video_host_id = "studio"
+        app.backend.video_target = planck.session.RouteTarget { addr: .Some(std.sys.SocketAddr.localhost(41001u16)), host_id: "studio" }
+        app.backend.stream_stats = .Some(planck.session.ClientStats { addr: "127.0.0.2:41001" })
+        app.ui.screen = .Stream
+        app.ui.telemetry = planck.ui_app.Telemetry { connected: true, host_id: "studio", host_name: "Studio" }
+        app.ui.bridge.video.frame_width = 1920u32
+        app.ui.stream_menu_open = true
+        change(mut app, .SetVideoKnob { knob: .Fps, value: "60" })
+        let saved = planck.config.load_client_config(dir.path())?
+        assert saved.host_overrides.lookup("studio") is .Some(o) && o.fps == "60"
+        assert !saved.host_overrides.contains("attic")
+
+        // The dial waits for the edits to settle, and carries the last of them.
+        assert app.backend.redial_ns != 0u64 && app.backend.video_dial.is_none()
+        change(mut app, .BitrateChanged(50.0))
+        app.backend.redial_ns = 1u64
+        assert tick_dial(mut win, mut app, mut dialer, mut slot, helpers, vp)
+        let .Ok(job) = jobs.try_recv() else { fail CliError { message: "no dial" } }
+        let right = job.task is .Stream(dial) && dial.host_id == "studio" && dial.address.text() == "127.0.0.2:41001"
+            && dial.cfg.overrides.fps == "60" && dial.cfg.overrides.bitrate_mbps == 50 && dial.cfg.overrides.codec == "hevc"
+        job.close()
+        assert right && app.backend.redial_ns == 0u64
+        // The last picture stays up, and input waits.
+        assert app.ui.screen is .Stream && app.ui.telemetry.connected && app.ui.telemetry.reconnecting
+        assert app.ui.bridge.video.frame_width == 1920u32 && !app.ui.stream_menu_open && !accepts_input(app)
+
+        // The display picked in the stream menu comes along, and a change made
+        // before a connect answers goes to the address being dialed.
+        let caps = planck.defaults.HostCapabilities { displays: [
+            planck.defaults.HostDisplay { id: "A", primary: true }, planck.defaults.HostDisplay { id: "B" },
+        ] }
+        let shown = planck.defaults.ResolvedProfile { capture_display: "A" }
+        install_displays(mut app, planck.session.DisplaySelection.new(.Some(caps), .Some(shown.clone()), true))
+        app.backend.video_started_ns = 1u64
+        app.backend.redial()
+        assert app.backend.video_dial.take() is .Some(plain) && plain.cfg.overrides.display.is_empty()
+        assert app.backend.select_display("B").is_none()
+        shown.capture_display = "B"
+        assert app.backend.selection.observe(.Some(shown))
+        let .Some(under_way) = app.backend.dialing.clone() else { fail CliError { message: "no connect under way" } }
+        under_way.address = std.sys.SocketAddr.parse("127.0.0.3:41001")?
+        app.backend.dialing = .Some(move under_way)
+        app.backend.redial()
+        assert app.backend.video_dial is .Some(kept) && kept.cfg.overrides.display == "B" && kept.overrides.display == "B"
+            && kept.address.text() == "127.0.0.3:41001"
+        // Until the display setting itself changes.
+        app.ui.screen = .Stream
+        change(mut app, .SetVideoKnob { knob: .VirtualDisplay, value: "on" })
+        app.backend.redial()
+        assert app.backend.video_dial.take() is .Some(saved_one) && saved_one.cfg.overrides.display.is_empty()
+        install_displays(mut app, planck.session.DisplaySelection {})
+
+        // Another host's settings leave this stream alone.
+        app.ui.screen = .Settings
+        change(mut app, .SetVideoKnob { knob: .Fps, value: "144" })
+        assert app.backend.client.host_overrides.lookup("attic") is .Some(a) && a.fps == "144"
+        assert app.backend.redial_ns == 0u64
+        // So does a setting the host never hears of.
+        change(mut app, .ToggleTheme)
+        change(mut app, .ToggleMute)
+        assert app.backend.redial_ns == 0u64
+        // Disconnecting drops a redial that has not started.
+        app.backend.redial_ns = 1u64
+        app.backend.disconnect_video = true
+        app.backend.dialing = .None
+        let _ = tick_dial(mut win, mut app, mut dialer, mut slot, helpers, vp)
+        assert app.backend.redial_ns == 0u64 && app.ui.screen is .Hosts && jobs.len() == 0u64
+    }
+}
