@@ -49,6 +49,20 @@ int32_t planck_vpl_probe_summary(
     return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
 }
 
+int32_t planck_vpl_probe_hevc(
+    uint32_t *caps,
+    size_t caps_len,
+    int32_t *status_out,
+    uint8_t *err_buf,
+    size_t err_len
+) {
+    (void)caps;
+    (void)caps_len;
+    if (status_out) *status_out = 0;
+    write_unsupported(err_buf, err_len);
+    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
+}
+
 int32_t planck_vpl_open(
     uint64_t d3d11_device,
     const uint8_t *video_param,

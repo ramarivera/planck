@@ -22,8 +22,6 @@ enum {
     PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM = -100,
 };
 
-#ifdef _WIN32
-
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
 #endif
@@ -82,6 +80,20 @@ enum {
     VPL_ID_API_VERSION = 12,
     VPL_ID_IMPL_NAME = 16,
     VPL_ID_VENDOR_ID = 304,
+    VPL_ID_ENC_NUM_CODECS = 520,
+    VPL_ID_ENC_CODECS = 528,
+
+    // The encoder description's codecs, their profiles and memory types.
+    VPL_ENC_SIZE = 32,
+    VPL_ENC_NUM_PROFILES = 22,
+    VPL_ENC_PROFILES = 24,
+    VPL_PROF_SIZE = 32,
+    VPL_PROF_NUM_MEM = 18,
+    VPL_PROF_MEM_DESC = 24,
+    VPL_MEM_SIZE = 56,
+    VPL_MEM_WIDTH_MAX = 8,
+    VPL_MEM_HEIGHT_MAX = 20,
+    VPL_CODEC_HEVC = 1129727304,
 };
 
 typedef struct com_obj {
@@ -358,6 +370,87 @@ int32_t planck_vpl_probe_summary(
     }
     g_vpl.unload(loader);
     if (out_len) *out_len = pos;
+    return PLANCK_VPL_OK;
+}
+
+// One field of an encoder description that the dispatcher owns.
+static const uint8_t *desc_ptr(const uint8_t *b, size_t off) {
+    return (const uint8_t *)(uintptr_t)get64_le(b, off);
+}
+
+// What the Intel hardware's HEVC encoder is described with. The profiles say
+// which formats it codes: 1 Main, 2 Main 10, 4 the range extensions.
+static void read_hevc(const uint8_t *d, uint32_t *caps) {
+    const uint8_t *codecs = desc_ptr(d, VPL_ID_ENC_CODECS);
+    uint16_t n = get16_le(d, VPL_ID_ENC_NUM_CODECS);
+    for (uint16_t c = 0; codecs && c < n; c++) {
+        const uint8_t *e = codecs + (size_t)c * VPL_ENC_SIZE;
+        if (get32_le(e, 0) != VPL_CODEC_HEVC) {
+            continue;
+        }
+        caps[0] = 1u;
+        const uint8_t *profiles = desc_ptr(e, VPL_ENC_PROFILES);
+        for (uint16_t p = 0; profiles && p < get16_le(e, VPL_ENC_NUM_PROFILES); p++) {
+            const uint8_t *pr = profiles + (size_t)p * VPL_PROF_SIZE;
+            uint32_t profile = get32_le(pr, 0);
+            if (profile == 2u) caps[1] = 1u;
+            if (profile == 4u) caps[2] = 1u;
+            const uint8_t *mems = desc_ptr(pr, VPL_PROF_MEM_DESC);
+            for (uint16_t m = 0; mems && m < get16_le(pr, VPL_PROF_NUM_MEM); m++) {
+                const uint8_t *md = mems + (size_t)m * VPL_MEM_SIZE;
+                uint32_t w = get32_le(md, VPL_MEM_WIDTH_MAX);
+                uint32_t h = get32_le(md, VPL_MEM_HEIGHT_MAX);
+                if (w > caps[3]) caps[3] = w;
+                if (h > caps[4]) caps[4] = h;
+            }
+        }
+    }
+}
+
+// caps: found, 10-bit, 4:4:4, max width, max height. Found only when a session
+// opens too, which proves that the runtime behind the description loads.
+int32_t planck_vpl_probe_hevc(
+    uint32_t *caps,
+    size_t caps_len,
+    int32_t *status_out,
+    uint8_t *err_buf,
+    size_t err_len
+) {
+    if (status_out) *status_out = 0;
+    if (!caps || caps_len < 5) {
+        return PLANCK_VPL_ERR_INVALID_ARG;
+    }
+    memset(caps, 0, sizeof(uint32_t) * 5);
+    int32_t rc = ensure_vpl_loaded(err_buf, err_len);
+    if (rc != PLANCK_VPL_OK) return rc;
+    void *loader = g_vpl.load();
+    if (!loader || !g_vpl.enum_impl || !g_vpl.release_desc) {
+        if (loader) g_vpl.unload(loader);
+        write_err(err_buf, err_len, "vpl: the dispatcher lists no implementations");
+        return PLANCK_VPL_ERR_VPL;
+    }
+    for (uint32_t i = 0; !caps[0]; i++) {
+        void *desc = NULL;
+        if (g_vpl.enum_impl(loader, i, 1u, &desc) != 0 || !desc) {
+            break;
+        }
+        const uint8_t *d = (const uint8_t *)desc;
+        if (get32_le(d, VPL_ID_VENDOR_ID) == VPL_VENDOR_INTEL && get32_le(d, VPL_ID_IMPL) == VPL_IMPL_HARDWARE) {
+            read_hevc(d, caps);
+        }
+        g_vpl.release_desc(loader, desc);
+        if (caps[0]) {
+            void *session = NULL;
+            int32_t st = g_vpl.create_session(loader, i, &session);
+            if (st < 0 || !session) {
+                if (status_out) *status_out = st;
+                memset(caps, 0, sizeof(uint32_t) * 5);
+                continue;
+            }
+            (void)g_vpl.close(session);
+        }
+    }
+    g_vpl.unload(loader);
     return PLANCK_VPL_OK;
 }
 
@@ -678,53 +771,3 @@ void planck_vpl_close(uint64_t handle) {
     free(enc->bs_data);
     free(enc);
 }
-
-#else
-
-int32_t planck_vpl_is_windows(void) { return 0; }
-int32_t planck_vpl_runtime_available(void) { return 0; }
-int32_t planck_vpl_probe_summary(uint8_t *ob, size_t oc, size_t *ol, int32_t *st, uint8_t *e, size_t el) {
-    (void)ob; (void)oc;
-    if (ol) { *ol = 0; }
-    if (st) { *st = 0; }
-    if (e && el > 0) { e[0] = 0; }
-    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_vpl_open(
-    uint64_t d, const uint8_t *vp, size_t vpl, const uint8_t *co, size_t col,
-    const uint8_t *co3, size_t co3l, const uint8_t *vsi, size_t vsil,
-    uint32_t w, uint32_t h, uint32_t *bm, uint64_t *ho, int32_t *st, uint8_t *e, size_t el
-) {
-    (void)d; (void)vp; (void)vpl; (void)co; (void)col; (void)co3; (void)co3l;
-    (void)vsi; (void)vsil; (void)w; (void)h;
-    if (bm) { *bm = 0; }
-    if (ho) { *ho = 0; }
-    if (st) { *st = 0; }
-    if (e && el > 0) { e[0] = 0; }
-    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_vpl_encode_surface(
-    uint64_t h, uint64_t t, int64_t pts, uint32_t fk, uint32_t *kf, int64_t *op,
-    size_t *cl, int32_t *st, uint8_t *e, size_t el
-) {
-    (void)h; (void)t; (void)pts; (void)fk;
-    if (kf) { *kf = 0; }
-    if (op) { *op = 0; }
-    if (cl) { *cl = 0; }
-    if (st) { *st = 0; }
-    if (e && el > 0) { e[0] = 0; }
-    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_vpl_copy_output(uint64_t h, uint8_t *d, size_t n) {
-    (void)h; (void)d; (void)n;
-    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
-}
-int32_t planck_vpl_set_bitrate(uint64_t h, uint32_t br, int32_t *st, uint8_t *e, size_t el) {
-    (void)h; (void)br;
-    if (st) { *st = 0; }
-    if (e && el > 0) { e[0] = 0; }
-    return PLANCK_VPL_ERR_UNSUPPORTED_PLATFORM;
-}
-void planck_vpl_close(uint64_t h) { (void)h; }
-
-#endif
