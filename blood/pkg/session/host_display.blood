@@ -3,6 +3,7 @@ namespace planck.session
 
 /// PyroWave slices its pictures itself, into chunks of the session's shard size.
 fn HostVideoParams.framed_for(move p: HostVideoParams, sess: planck.transport.Session) -> HostVideoParams {
+    if !sess.negotiated_feature(planck.wire.FEATURE_STREAM_SWITCH) { p.hdr_follows = false }
     if p.codec is .PyroWave {
         p.chunk_len = sess.shard_size.to_u32()
         p.slices = 1u32
@@ -53,6 +54,7 @@ pub fn resolve_video_params(
         codec: negotiated_codec,
         chroma: negotiated_chroma,
         hdr10: negotiated_hdr10,
+        hdr_follows: if resolved_profile is .Some(prof) { prof.hdr10_allowed } else { false },
         width: if wire_cfg.width > 0u16 { wire_cfg.width.to_u32() } else { cfg.width },
         height: if wire_cfg.height > 0u16 { wire_cfg.height.to_u32() } else { cfg.height },
         fps: if wire_cfg.fps > 0u16 { wire_cfg.fps.to_u32() } else { cfg.fps },
@@ -234,7 +236,7 @@ fn HostVideoPipeline.switch_to(
         .Ok(v) => v
         .Err(_) => return .Declined("could not open output and encoder")
     }
-    if next.params != params {
+    if !next.params.opened_as(params) {
         next.close()
         return .Declined("capture opened with different settings")
     }
@@ -287,6 +289,42 @@ enum ChangeOutcome {
     Failed(SessionError),
 }
 
+/// Whether a pipeline opened with the settings asked for. HDR may have changed meanwhile.
+fn HostVideoParams.opened_as(p: HostVideoParams, asked: HostVideoParams) -> bool {
+    p == asked || (asked.hdr_follows && p == HostVideoParams { hdr10: p.hdr10, ..asked.clone() })
+}
+
+/// The profile of the same stream with HDR on or off, as the desktop is now.
+fn with_hdr(p: planck.defaults.ResolvedProfile, hdr10: bool) -> planck.defaults.ResolvedProfile {
+    let out = p.clone()
+    out.hdr10 = hdr10
+    for i in 0u64..out.decisions.len() {
+        if out.decisions[i].knob == "hdr10" {
+            out.decisions[i].value = if hdr10 { "on" } else { "off" }
+            out.decisions[i].why = if hdr10 { "the host desktop is in HDR now" } else { "the host desktop is not in HDR now" }
+        }
+    }
+    out
+}
+
+/// Tells the client that the pipeline went into HDR or out of it, before the first picture
+/// of that. As Go's `followEncoder`.
+fn follow_hdr(
+    mut active: Option<planck.defaults.ResolvedProfile>, mut video: HostVideoPipeline, mut sess: planck.transport.Session,
+) needs { planck.quic_mtls.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SessionError } {
+    if video.loss.lost || !video.params.hdr_follows { return }
+    let .Some(p) = active else { return }
+    if p.hdr10 == video.params.hdr10 { return }
+    let profile = with_hdr(p, video.params.hdr10)
+    // The last picture of the old stream leaves first.
+    video.finish_frame(mut sess)?
+    let change = StreamChange {
+        json: std.bytes.of_str(std.json.encode(profile)), wire: planck.transport.session_config_from_profile(profile, sess.config),
+        profile: move profile, params: video.params.clone(), resize: false, epoch: true,
+    }
+    change.publish(mut active, mut sess)?
+}
+
 fn HostSessionEvents.plan_change(
     mut events: HostSessionEvents, cfg: HostConfig, caps: planck.defaults.HostCapabilities,
     display: SessionDisplay, active: Option<planck.defaults.ResolvedProfile>,
@@ -334,6 +372,10 @@ fn HostSessionEvents.finish_change(
         .Changed => {
             // The last picture of the old stream leaves before the new one is announced.
             video.finish_frame(mut sess)?
+            if video.params.hdr_follows && c.profile.hdr10 != video.params.hdr10 {
+                c.profile = with_hdr(c.profile, video.params.hdr10)
+                c.json = std.bytes.of_str(std.json.encode(c.profile))
+            }
             c.publish(mut active, mut sess)?
             true
         }

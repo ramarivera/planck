@@ -2,7 +2,8 @@
 // Port of third_party/mygo/gpusurface/wayland_linux.go. The decoder's own
 // surface goes to the compositor as a DMA-BUF, in a subsurface under the
 // window, so no pixel passes through the CPU. A black backdrop fills the bars.
-// Everything runs on the window's thread, on an event queue of its own.
+// Everything runs on the stream's thread, on an event queue of its own. The
+// window belongs to another (video_linux.h).
 #ifdef __linux__
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
@@ -317,8 +318,6 @@ uint64_t planck_wayvideo_open(uint64_t window, uint8_t *why, size_t cap) {
     if (!answered) goto fail;
     problem = "the compositor has no subsurfaces or wp_viewporter";
     if (!v->compositor || !v->subcompositor || !v->shm || !v->viewporter) goto fail;
-    problem = "the window cannot show what is under it";
-    if (!(v->transparent = w->see_through(w->shell, true))) goto fail;
     problem = "the compositor made no surface for the picture";
     v->back = place(v, w->surface, &v->back_sub, &v->back_view);
     if (!v->back || !v->back_sub || !v->back_view) goto fail;
@@ -331,6 +330,10 @@ uint64_t planck_wayvideo_open(uint64_t window, uint8_t *why, size_t cap) {
     wl_subsurface_place_below(v->back_sub, w->surface);
     wl_surface_attach(v->back, v->black, 0, 0);
     wl_surface_damage_buffer(v->back, 0, 0, 1, 1);
+    wl_display_flush(v->display);
+    // Last, for the window's next frame puts them where they were just asked to be.
+    problem = "the window cannot show what is under it";
+    if (!(v->transparent = w->see_through(w->shell, true))) goto fail;
     return (uint64_t)(uintptr_t)v;
 fail:
     say(why, cap, problem);
@@ -522,17 +525,6 @@ int32_t planck_wayvideo_poll(uint64_t handle, int64_t *tag, int64_t *submitted, 
     *presented = s.presented;
     *refresh = s.refresh;
     return 1;
-}
-
-// Joins the pictures that follow to the window's own next frame, or lets them
-// go. A window update of its own costs a compositor frame, and the picture
-// after it then waits a whole refresh.
-void planck_wayvideo_join(uint64_t handle, int32_t on) {
-    Video *v = (Video *)(uintptr_t)handle;
-    void (*const mode)(struct wl_subsurface *) = on ? wl_subsurface_set_sync : wl_subsurface_set_desync;
-    mode(v->back_sub);
-    mode(v->front_sub);
-    wl_display_flush(v->display);
 }
 
 // Whether the compositor may still read the picture with this serial.
