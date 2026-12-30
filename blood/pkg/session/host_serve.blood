@@ -226,14 +226,17 @@ fn Host.run_accepted_session(
         starts.close()
         let desk = std.sync.Shared.share(h.desk)
         defer std.sync.Shared.release_mutex_with(move desk) { move d => d.close() }
-        let sound = std.sync.Shared.new_mutex(SoundExchange {})
+        let sound = std.sync.Shared.new_mutex(SoundExchange { mute: mode is .None && h.cfg.mute_speakers })
         defer std.sync.Shared.release_mutex(move sound)
         let sounding = !h.cfg.no_audio && sess.config.audio_channels == 2u8
         let offers_mic = mode is .None && sess.negotiated_feature(planck.wire.FEATURE_PEER_STATE)
         let helper_seats = std.sync.Channel.new<HelperSeat>(HELPERS_EACH)
         let helpers = HelperThreads.new(h.desk)
         if sounding { helpers.add(.Listen { cfg: h.cfg.clone(), sound: std.sync.Shared.share(sound) }, helper_seats) }
-        if offers_mic { helpers.add(.FindMic { setting: h.cfg.mic_device.clone(), sound: std.sync.Shared.share(sound) }, helper_seats) }
+        let voices = std.sync.Channel.new<VoicePacket>(VOICE_QUEUED)
+        let voice = voices.sink()
+        let mic: Option<str> = if offers_mic { .Some(h.cfg.mic_device.clone()) } else { .None }
+        helpers.add(.Voice { mic, voice: move voices, sound: std.sync.Shared.share(sound), desk: std.sync.Shared.share(h.desk) }, helper_seats)
         let (files, file_seat) = FileStore.open(h.cfg.config_dir)
         helpers.add(.StoreFiles(move file_seat), helper_seats)
         helper_seats.close()
@@ -250,9 +253,9 @@ fn Host.run_accepted_session(
             }
             let listener = fork { provide { SoundServer.System, FileDisk.System } { take_helpers(helper_seats, desk) } }
             let storer = fork { provide { SoundServer.System, FileDisk.System } { take_helpers(helper_seats, desk) } }
-            let searcher = fork { provide { SoundServer.System, FileDisk.System } { take_helpers(helper_seats, desk) } }
+            let speaker = fork { provide { SoundServer.System, FileDisk.System } { take_helpers(helper_seats, desk) } }
             let painter = fork { provide { std.sys.Env.Fixed(env.clone()) } { take_seats(seats, desk) } }
-            let result = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, mut display, cursor, cursor_enabled, pictures, sound, move files)
+            let result = try h.stream_video(move sess, move video, mut events, mut input, mode, resolved_profile, mut display, cursor, cursor_enabled, pictures, sound, move voice, move files)
             pictures.end()
             std.sync.Shared.with_mutex(cursor) { mut c => c.stop = true }
             let late = helpers.finish(stop_sound(sound))
@@ -260,7 +263,7 @@ fn Host.run_accepted_session(
             say_sound_notes(sound)
             painter.join_ok()
             listener.join_ok()
-            searcher.join_ok()
+            speaker.join_ok()
             storer.join_ok()
             sender.join_ok()
             tracker.join_ok()
@@ -298,7 +301,8 @@ priv fn Host.stream_video(
     mode: CalibrationMode,
     resolved_profile: Option<planck.defaults.ResolvedProfile>,
     mut display: SessionDisplay, cursor: std.sync.Shared<std.sync.Mutex<CursorExchange>>, cursor_enabled: bool,
-    pictures: PictureThread, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>, move files: FileStore,
+    pictures: PictureThread, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>,
+    move voice: std.sync.Sink<VoicePacket>, move files: FileStore,
 ) -> HostStats needs {
     planck.audio.Native, std.sys.Fs, std.sys.Random, std.sys.Env, planck.gpu.Native, planck.vdd.Native,
     std.sys.Net,
@@ -331,7 +335,7 @@ priv fn Host.stream_video(
     defer h.gamepad_slots.set_session_active(false)
     let work = PacketWork {
         files: move files, pads: HostPadDevices.new(),
-        sound: std.sync.Shared.share(sound), receiver: MicReceiver.new(planck.audio.VirtualMic {}),
+        sound: std.sync.Shared.share(sound), voice: move voice,
         idle: InputIdle { last_ns: start_ns }, cursor_enabled, mode,
     }
     let last_stats_sent_ns = start_ns
@@ -342,7 +346,6 @@ priv fn Host.stream_video(
     events.trace.x11 = std.os.target() is .Linux && planck.capture_linux.backend() == planck.capture_linux.BACKEND_X11
     events.trace.stream = h.sessions_served
     if events.hand_over_trace(h.itrace) { events.trace.describe(video, trace_path) }
-    work.speakers.follow(mode is .None && h.cfg.mute_speakers)
     let rows = SentRows {}
     let slices = SliceSender {}
     let fallback: Option<StreamChange> = .None
@@ -445,7 +448,6 @@ priv fn Host.stream_video(
                 planck.capture_linux.DisplaySource.not_needed()
                 let last = if end is .Some(e) { e } else { StreamEnd { reason: close_reason.clone() } }
                 events.finish_trace(h.itrace)
-                work.speakers.follow(false)
                 input.flush(mut events, .ReleaseHeld)
                 if (try events.input_tracer.flush()) is .Err(e) { SessionObserver.on_note("trace: ${e.detail}") }
                 work.close(mut events)
@@ -570,7 +572,6 @@ priv fn Host.stream_video(
     events.finish_trace(h.itrace)
     events.input_tracer.settle(sess, planck.transport_core.mono_ns())
     let audio_error = work.audio_error.clone()
-    work.speakers.follow(false)
     // Every exit drains the last frame before closing its trace. Preserve
     // the original cause if the send and a later capture both failed.
     if (try video.finish_frame(mut sess)) is .Err(e) {

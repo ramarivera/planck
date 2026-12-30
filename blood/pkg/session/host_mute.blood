@@ -2,26 +2,67 @@
 namespace planck.session
 
 linear enum SpeakerMute {
-    Disabled,
     Linux(planck.audio.OutputMuteGuard),
     Mac(planck.darwin_io.MuteGuard),
     Windows(planck.win_io.OutputMuteGuard),
+    /// What a stand-in for the mixer gives.
+    MadeUp,
 }
 
-/// Mutes the speakers for the stream that holds `held`, or puts them back. As
-/// in Go, a mixer that refuses is reported and the stream goes on.
-fn SpeakerMute.follow(mut held: SpeakerMute, on: bool) needs {
-    planck.audio.Native, planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native, SessionObserver,
+/// The mixer. Either call may take as long as the sound server likes.
+shareable service Speakers {
+    fn mute() -> SpeakerMute fails { SessionError };
+    fn restore(move held: SpeakerMute) fails { SessionError };
+}
+
+layer Speakers.System: Speakers needs {
+    planck.audio.Native, planck.encode_vt.Native, planck.darwin_io.Native, planck.win_io.Native,
 } {
-    if on != (held is .Disabled) { return }
-    let next: SpeakerMute = if on {
-        match try mute_speakers() {
-            .Ok(guard) => move guard
-            .Err(e) => { SessionObserver.on_problem(e.detail); return }
+    fn mute() -> SpeakerMute fails { SessionError } { mute_speakers()? }
+    fn restore(move held: SpeakerMute) fails { SessionError } { held.restore()? }
+}
+
+/// One stream's hold on the speakers. Only one stream has it at a time: a thread that a sound
+/// server kept gives them back before the next stream mutes them, and not under it.
+linear struct SpeakerHold {
+    held: Option<SpeakerMute> = .None,
+    /// The last wish that was acted on.
+    asked: bool = false,
+    waited: bool = false,
+}
+
+/// Mutes the speakers for the stream, or puts them back. As in Go, a mixer that refuses is
+/// reported and the stream goes on.
+fn SpeakerHold.follow(
+    mut s: SpeakerHold, on: bool, sound: std.sync.Shared<std.sync.Mutex<SoundExchange>>, desk: std.sync.Shared<std.sync.Mutex<CrewDesk>>,
+) needs { Speakers } {
+    if on == s.asked { return }
+    if on {
+        let others = std.sync.Shared.with_mutex(desk) { mut d => std.mem.replace(mut d.speakers_held, true) }
+        if others {
+            if !s.waited {
+                s.waited = true
+                say_problem(sound, "the speakers are not muted yet: the sound server still works for an earlier stream")
+            }
+            return
         }
-    } else { .Disabled }
-    let before = std.mem.replace(mut held, move next)
-    if (try before.restore()) is .Err(e) { SessionObserver.on_problem(e.detail) }
+        s.asked = true
+        match move (try Speakers.mute()) {
+            .Ok(guard) => {
+                let before = std.mem.replace(mut s.held, .Some(move guard))
+                if move before is .Some(old) { let _ = try Speakers.restore(move old) }
+            }
+            .Err(e) => {
+                say_problem(sound, e.detail)
+                std.sync.Shared.with_mutex(desk) { mut d => d.speakers_held = false }
+            }
+        }
+        return
+    }
+    s.asked = false
+    let .Some(before) = s.held.take() else { return }
+    if (try Speakers.restore(move before)) is .Err(e) { say_problem(sound, e.detail) }
+    std.sync.Shared.with_mutex(desk) { mut d => d.speakers_held = false }
 }
 
 priv fn mute_speakers() -> SpeakerMute needs {
@@ -49,7 +90,7 @@ fn SpeakerMute.restore(move mute: SpeakerMute) needs {
     planck.audio.Native, planck.darwin_io.Native, planck.win_io.Native,
 } fails { SessionError } {
     match move mute {
-        .Disabled => {}
+        .MadeUp => {}
         .Mac(g) => g.restore() catch { e => fail err(.Io, "Restoring speakers failed: $e") }
         .Linux(g) => g.restore() catch { e => fail err(.Io, "Restoring speakers failed: $e") }
         .Windows(g) => {
@@ -57,4 +98,10 @@ fn SpeakerMute.restore(move mute: SpeakerMute) needs {
             g.restore() catch { e => fail err(.Io, "Restoring speakers failed: $e") }
         }
     }
+}
+
+/// Once the speakers are given back.
+fn SpeakerHold.close(move s: SpeakerHold) needs { Speakers } {
+    let SpeakerHold { held, .. } = move s
+    if move held is .Some(left) { let _ = try Speakers.restore(move left) }
 }

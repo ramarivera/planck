@@ -62,6 +62,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 - Blood port: a Windows host starts its encoder again when an Intel GPU hangs over a picture for two seconds, instead of sending an empty one.
 - Blood port: a host sends its last picture again, up to five more times if the viewer hasn't confirmed it. Before, one lost just as the desktop came to rest stayed missing until something moved.
 - Blood port: a viewer whose first keyframe is lost asks for another even if nothing else comes. Before, it could stay black until something moved.
+- Blood port: a sound server that answers slowly or never no longer holds up a host's input when the client's microphone is on or the speakers are muted.
 
 ## [0.2.1]
 
