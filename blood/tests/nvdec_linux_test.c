@@ -54,6 +54,35 @@ static int32_t decode(uint64_t d, uint32_t w, uint32_t h, uint32_t depth, uint8_
     return planck_nvdec_decode(d, au, sizeof au, 5, m, 7, why, sizeof why);
 }
 
+// Both row converters against the formula, pixel by pixel: every luma, a spread
+// of chroma, an odd width and a tail shorter than a step.
+static int32_t part(int32_t v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+static void test_colours(void) {
+    enum { W = 301 };
+    uint8_t luma[W * 2], chroma[(W + 1) * 2], out[W * 4 + 4];
+    for (int run = 0; run < 64; run++) {
+        const bool ten = run % 2;
+        for (int x = 0; x < W; x++) luma[ten ? x * 2 + 1 : x] = (uint8_t)(x + run * 7);
+        for (int x = 0; x < W + 1; x++) chroma[ten ? x * 2 + 1 : x] = (uint8_t)(x * 5 + run * 13);
+        for (int k = 0; k < 2; k++) {
+            memset(out, 7, sizeof out);
+            if (!k) bgra_row_any(out, luma, chroma, W, ten);
+#ifdef __x86_64__
+            else if (__builtin_cpu_supports("avx2")) bgra_row_avx2(out, luma, chroma, W, ten);
+#endif
+            else break;
+            for (int x = 0; x < W; x++) {
+                int c = x & ~1;
+                int32_t y = luma[ten ? x * 2 + 1 : x] - 16, u = chroma[ten ? c * 2 + 1 : c] - 128, v = chroma[ten ? c * 2 + 3 : c + 1] - 128;
+                assert(out[x * 4] == part((298 * y + 541 * u + 128) >> 8) && out[x * 4 + 3] == 255);
+                assert(out[x * 4 + 1] == part((298 * y - 55 * u - 136 * v + 128) >> 8));
+                assert(out[x * 4 + 2] == part((298 * y + 459 * v + 128) >> 8));
+            }
+            assert(out[W * 4] == 7);
+        }
+    }
+}
+
 static void test_pictures(void) {
     assert(planck_nvdec_caps() == 0xf && nv.contexts == 0);
     uint64_t d = planck_nvdec_open(CODEC_HEVC, why, sizeof why);
@@ -127,6 +156,7 @@ int main(void) {
     test_driver("8-bit HEVC only", 0, 0, 1, 0, 0x1);
     test_driver("no GPU", 1, 1, 0, 0, 0);
     test_driver("a driver that can't be asked", 1, 1, 1, 1, 0);
+    test_colours();
     test_pictures();
     puts("ok: nvdec");
     return 0;

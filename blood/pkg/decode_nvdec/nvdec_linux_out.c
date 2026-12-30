@@ -145,11 +145,40 @@ int32_t planck_nvdec_readback_yuv(
     return SHIM_OK;
 }
 
-static uint8_t clamp_u8(int32_t v) {
-    if (v < 0) return 0;
-    if (v > 255) return 255;
-    return (uint8_t)v;
+// One row of BT.709 video range to BGRA. P010 converts from its 8 high bits.
+// Written so that the compiler runs it on eight pixels at a time.
+__attribute__((always_inline)) static inline void bgra_row(
+    uint8_t *restrict out, const uint8_t *restrict luma, const uint8_t *restrict chroma, uint32_t w, bool ten
+) {
+    int16_t cb[64], cr[64], y[64];
+    for (uint32_t at = 0; at < w; at += 64) {
+        uint32_t n = w - at < 64 ? w - at : 64;
+        const uint8_t *l = luma + (size_t)at * (ten ? 2 : 1), *c = chroma + (size_t)at * (ten ? 2 : 1);
+        for (uint32_t x = 0; x < 64 && x < n; x++) y[x] = (int16_t)((ten ? l[x * 2 + 1] : l[x]) - 16);
+        for (uint32_t x = 0; x < 32 && x * 2 < n; x++) {
+            cb[x * 2] = cb[x * 2 + 1] = (int16_t)((ten ? c[x * 4 + 1] : c[x * 2]) - 128);
+            cr[x * 2] = cr[x * 2 + 1] = (int16_t)((ten ? c[x * 4 + 3] : c[x * 2 + 1]) - 128);
+        }
+        for (uint32_t x = 0; x < n; x++) {
+            int32_t v = 298 * y[x] + 128;
+            int32_t r = (v + 459 * cr[x]) >> 8, g = (v - 55 * cb[x] - 136 * cr[x]) >> 8, b = (v + 541 * cb[x]) >> 8;
+            r = r < 0 ? 0 : r > 255 ? 255 : r;
+            g = g < 0 ? 0 : g > 255 ? 255 : g;
+            b = b < 0 ? 0 : b > 255 ? 255 : b;
+            uint32_t px = 0xff000000u | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+            memcpy(out + ((size_t)at + x) * 4, &px, 4);
+        }
+    }
 }
+
+static void bgra_row_any(uint8_t *out, const uint8_t *luma, const uint8_t *chroma, uint32_t w, bool ten) {
+    if (ten) bgra_row(out, luma, chroma, w, true); else bgra_row(out, luma, chroma, w, false);
+}
+#ifdef __x86_64__
+__attribute__((target("avx2"))) static void bgra_row_avx2(uint8_t *out, const uint8_t *luma, const uint8_t *chroma, uint32_t w, bool ten) {
+    if (ten) bgra_row(out, luma, chroma, w, true); else bgra_row(out, luma, chroma, w, false);
+}
+#endif
 
 int32_t planck_nvdec_readback_bgra(
     uint64_t handle,
@@ -177,37 +206,12 @@ int32_t planck_nvdec_readback_bgra(
     bool p010 = (p->fourcc == FOURCC_P010);
     const uint8_t *luma = sl->mem;
     const uint8_t *chroma = sl->mem + sl->chroma_off;
+    void (*row)(uint8_t *, const uint8_t *, const uint8_t *, uint32_t, bool) = bgra_row_any;
+#ifdef __x86_64__
+    if (__builtin_cpu_supports("avx2")) row = bgra_row_avx2;
+#endif
     for (uint32_t y = 0; y < vis_h; y++) {
-        const uint8_t *yrow = luma + (size_t)y * sl->pitch;
-        const uint8_t *crow = chroma + (size_t)(y >> 1) * sl->pitch;
-        uint8_t *out = dst + (size_t)y * (size_t)vis_w * 4u;
-        for (uint32_t x = 0; x < vis_w; x++) {
-            int32_t Y, U, V;
-            if (p010) {
-                uint16_t y16 = 0, u16 = 0, v16 = 0;
-                memcpy(&y16, yrow + (size_t)x * 2u, 2);
-                memcpy(&u16, crow + (size_t)(x & ~1u) * 2u, 2);
-                memcpy(&v16, crow + (size_t)(x & ~1u) * 2u + 2u, 2);
-                Y = (int32_t)(y16 >> 8);
-                U = (int32_t)(u16 >> 8);
-                V = (int32_t)(v16 >> 8);
-            } else {
-                Y = (int32_t)yrow[x];
-                U = (int32_t)crow[x & ~1u];
-                V = (int32_t)crow[(x & ~1u) + 1u];
-            }
-            // BT.709 limited-range YUV -> RGB
-            int32_t c = Y - 16;
-            int32_t d_u = U - 128;
-            int32_t e_v = V - 128;
-            int32_t r = (298 * c + 459 * e_v + 128) >> 8;
-            int32_t g = (298 * c - 55 * d_u - 136 * e_v + 128) >> 8;
-            int32_t b = (298 * c + 541 * d_u + 128) >> 8;
-            out[(size_t)x * 4u + 0u] = clamp_u8(b);
-            out[(size_t)x * 4u + 1u] = clamp_u8(g);
-            out[(size_t)x * 4u + 2u] = clamp_u8(r);
-            out[(size_t)x * 4u + 3u] = 255u;
-        }
+        row(dst + (size_t)y * vis_w * 4u, luma + (size_t)y * sl->pitch, chroma + (size_t)(y >> 1) * sl->pitch, vis_w, p010);
     }
     return SHIM_OK;
 }
