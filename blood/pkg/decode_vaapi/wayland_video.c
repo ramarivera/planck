@@ -55,6 +55,7 @@ typedef struct Video {
     struct wl_subcompositor *subcompositor;
     struct wl_shm *shm;
     struct wl_proxy *viewporter, *dmabuf, *presentation, *colours, *colour;
+    struct wl_proxy *manager, *managed, *sdr; // sdr describes what an SDR stream's 10 bits are
     struct wl_surface *back, *front;
     struct wl_subsurface *back_sub, *front_sub;
     struct wl_proxy *back_view, *front_view;
@@ -68,7 +69,7 @@ typedef struct Video {
     unsigned first, count;
     int32_t area_w, area_h, picture_w, picture_h;
     clockid_t clock;
-    bool bt709, told, transparent, shm_nv12, shm_p010;
+    bool bt709, told, transparent, shm_nv12, shm_p010, parametric, gamma22, srgb;
 } Video;
 
 static int64_t clock_ns(clockid_t id) {
@@ -117,6 +118,22 @@ static void on_colours_done(void *data, struct wl_proxy *p) { (void)data; (void)
 static void (*const colours_events[])(void) = {
     (void (*)(void))on_alpha, (void (*)(void))on_coefficients, (void (*)(void))on_colours_done};
 
+static void on_intent(void *data, struct wl_proxy *p, uint32_t intent) { (void)data; (void)p; (void)intent; }
+static void on_feature(void *data, struct wl_proxy *p, uint32_t feature) {
+    (void)p;
+    if (feature == FEATURE_PARAMETRIC) ((Video *)data)->parametric = true;
+}
+static void on_curve(void *data, struct wl_proxy *p, uint32_t curve) {
+    (void)p;
+    if (curve == CURVE_GAMMA22) ((Video *)data)->gamma22 = true;
+}
+static void on_primaries(void *data, struct wl_proxy *p, uint32_t primaries) {
+    (void)p;
+    if (primaries == PRIMARIES_SRGB) ((Video *)data)->srgb = true;
+}
+static void (*const manager_events[])(void) = {(void (*)(void))on_intent, (void (*)(void))on_feature,
+    (void (*)(void))on_curve, (void (*)(void))on_primaries, (void (*)(void))on_colours_done};
+
 static void listen_to(struct wl_proxy *p, void (*const *events)(void), void *data) {
     wl_proxy_add_listener(p, (void (**)(void))(uintptr_t)events, data);
 }
@@ -141,6 +158,9 @@ static void on_global(void *data, struct wl_registry *r, uint32_t name, const ch
     } else if (!strcmp(iface, wv_colours.name) && !v->colours) {
         v->colours = wl_registry_bind(r, name, &wv_colours, 1);
         if (v->colours) listen_to(v->colours, colours_events, v);
+    } else if (!strcmp(iface, wv_manager.name) && !v->manager) {
+        v->manager = wl_registry_bind(r, name, &wv_manager, 1);
+        if (v->manager) listen_to(v->manager, manager_events, v);
     }
 }
 static void on_global_gone(void *data, struct wl_registry *r, uint32_t name) { (void)data; (void)r; (void)name; }
@@ -262,6 +282,34 @@ static bool roundtrip(Video *v, struct wl_display *wrapped) {
     return ok;
 }
 
+typedef struct { bool done, ready; } Verdict;
+static void on_description_failed(void *data, struct wl_proxy *p, uint32_t cause, const char *why) {
+    (void)p; (void)cause; (void)why;
+    *(Verdict *)data = (Verdict){true, false};
+}
+static void on_description_ready(void *data, struct wl_proxy *p, uint32_t identity) {
+    (void)p; (void)identity;
+    *(Verdict *)data = (Verdict){true, true};
+}
+static void (*const description_events[])(void) = {(void (*)(void))on_description_failed, (void (*)(void))on_description_ready};
+
+// KWin takes every P010 surface for HDR10 until it is told otherwise. This
+// says what SDR in 8 bits is anyway: sRGB's primaries, and a gamma of 2.2.
+static struct wl_proxy *describe_sdr(Video *v) {
+    if (!v->manager || !v->parametric || !v->gamma22 || !v->srgb) return NULL;
+    struct wl_proxy *creator = wl_proxy_marshal_flags(v->manager, MANAGER_CREATOR, &wv_creator, 1, 0, NULL);
+    if (!creator) return NULL;
+    SEND(creator, CREATOR_CURVE, CURVE_GAMMA22);
+    SEND(creator, CREATOR_PRIMARIES, PRIMARIES_SRGB);
+    struct wl_proxy *sdr = wl_proxy_marshal_flags(creator, CREATOR_CREATE, &wv_description, 1, WL_MARSHAL_FLAG_DESTROY, NULL);
+    if (!sdr) return NULL;
+    Verdict verdict = {0};
+    listen_to(sdr, description_events, &verdict);
+    if (wait_for(v, &verdict.done) && verdict.ready) return sdr;
+    drop(sdr);
+    return NULL;
+}
+
 void planck_wayvideo_close(uint64_t handle) {
     Video *v = (Video *)(uintptr_t)handle;
     if (!v) return;
@@ -272,6 +320,8 @@ void planck_wayvideo_close(uint64_t handle) {
         free(f);
     }
     drop(v->colour);
+    drop(v->managed);
+    drop(v->sdr);
     drop(v->front_view);
     if (v->front_sub) wl_subsurface_destroy(v->front_sub);
     if (v->front) wl_surface_destroy(v->front);
@@ -281,6 +331,7 @@ void planck_wayvideo_close(uint64_t handle) {
     for (unsigned i = 0; i < MAX_IMPORTS; i++) if (v->imports[i].buffer) wl_buffer_destroy(v->imports[i].buffer);
     if (v->black) wl_buffer_destroy(v->black);
     drop(v->colours);
+    drop(v->manager);
     drop(v->presentation);
     drop(v->dmabuf);
     drop(v->viewporter);
@@ -326,6 +377,7 @@ uint64_t planck_wayvideo_open(uint64_t window, uint8_t *why, size_t cap) {
     if (!v->front || !v->front_sub || !v->front_view || !v->black) goto fail;
     if (v->colours && v->bt709) {
         v->colour = wl_proxy_marshal_flags(v->colours, COLOURS_GET, &wv_colour, 1, 0, NULL, v->front);
+        v->sdr = describe_sdr(v);
     }
     wl_subsurface_place_below(v->back_sub, w->surface);
     wl_surface_attach(v->back, v->black, 0, 0);
@@ -342,10 +394,12 @@ fail:
 }
 
 // Whether the compositor reads this layout, and in the stream's colours. One
-// that cannot be told BT.709 may decode NV12 with another matrix.
+// that cannot be told BT.709 may decode NV12 with another matrix, and may take
+// 10 bits for HDR10.
 int32_t planck_wayvideo_takes(uint64_t handle, uint32_t fourcc, uint64_t modifier) {
     const Video *v = (const Video *)(uintptr_t)handle;
     if (fourcc != FOURCC_XRGB && !v->colour) return 0;
+    if (fourcc == FOURCC_P010 && !v->sdr) return 0;
     if (modifier == IN_MEMORY) {
         // Every compositor reads RGB from memory.
         return fourcc == FOURCC_XRGB || (fourcc == FOURCC_NV12 && v->shm_nv12) || (fourcc == FOURCC_P010 && v->shm_p010);
@@ -480,6 +534,10 @@ int32_t planck_wayvideo_present(uint64_t handle, uint32_t fourcc, uint64_t modif
     if (v->colour && !v->told && fourcc != FOURCC_XRGB) {
         v->told = true;
         SEND(v->colour, COLOUR_COEFFICIENTS, COEFFICIENTS_BT709, RANGE_LIMITED);
+    }
+    if (v->sdr && !v->managed && fourcc == FOURCC_P010) {
+        v->managed = wl_proxy_marshal_flags(v->manager, MANAGER_SURFACE, &wv_managed, 1, 0, NULL, v->front);
+        if (v->managed) SEND(v->managed, MANAGED_DESCRIBE, v->sdr, INTENT_PERCEPTUAL);
     }
     wl_surface_attach(v->front, m->buffer, 0, 0);
     wl_surface_damage_buffer(v->front, 0, 0, (int32_t)w, (int32_t)h);
