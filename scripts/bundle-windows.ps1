@@ -16,6 +16,7 @@ param(
     [string]$SignPassword = $env:PLANCK_SIGN_PASSWORD
 )
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -30,9 +31,13 @@ function Write-Sha256([string]$path) {
     Set-Content -Encoding ascii -NoNewline -Path "$path.sha256" -Value "$hash  $(Split-Path -Leaf $path)`n"
 }
 
-$version = (Select-String -Path internal\version\version.go -Pattern '^var Version = "(.+)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
-if (-not $version) { throw 'no version in internal\version\version.go' }
-$commit = (git rev-parse --short=12 HEAD 2>$null)
+$versionMatch = Select-String -Path internal\version\version.go -Pattern '^var Version = "(.+)"$' | Select-Object -First 1
+$version = if ($versionMatch) { $versionMatch.Matches[0].Groups[1].Value } else { '' }
+if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') {
+    throw "bad or missing version '$version' in internal\version\version.go"
+}
+# Outside a checkout, Windows PowerShell raises what git writes to stderr.
+$commit = try { git rev-parse --short=12 HEAD 2>$null } catch { }
 if (-not $commit) { $commit = 'unknown' }
 $buildDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 $pkg = 'github.com/planckdotgg/planck/internal/version'
@@ -48,7 +53,9 @@ $env:CGO_ENABLED = '0'
 $env:GOOS = 'windows'
 $env:GOARCH = 'amd64'
 
-$dist = Join-Path $root 'dist'
+$dist = if ($env:PLANCK_DIST_DIR) { $env:PLANCK_DIST_DIR } else { Join-Path $root 'dist' }
+New-Item -ItemType Directory -Force $dist | Out-Null
+$dist = (Resolve-Path $dist).Path
 $app = Join-Path $dist 'windows-x64\Planck'
 if (Test-Path $app) { Remove-Item -Recurse -Force $app }
 New-Item -ItemType Directory -Force $app | Out-Null
@@ -97,6 +104,7 @@ Remove-Item -Recurse -Force $stage
 Write-Sha256 $zip
 
 if ($Installer) {
+    $numeric = ($version -split '[-+]', 2)[0]
     $helper = Join-Path $dist 'windows-x64\service-setup.exe'
     Invoke-Checked 'service setup' { go build -trimpath '-ldflags=-s -w -H=windowsgui' -o $helper .\scripts\service-setup }
     Sign-File $helper
@@ -106,16 +114,18 @@ if ($Installer) {
     }
     if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) was not found. Install it, or leave out -Installer.' }
     Invoke-Checked 'installer (Inno Setup)' {
-        & $iscc /Qp "/DAppVersion=$version" "/DAppVersionNumeric=$(($version -split '-', 2)[0])" "/DSourceDir=$app" "/DOutputDir=$dist" packaging\windows\Planck.iss
+        & $iscc /Qp "/DAppVersion=$version" "/DAppVersionNumeric=$numeric" "/DSourceDir=$app" "/DOutputDir=$dist" packaging\windows\Planck.iss
     }
     $setup = Join-Path $dist "$name-setup.exe"
     Sign-File $setup
     Write-Sha256 $setup
     Write-Host "==> installer: $setup"
 
+    $wix = (Get-Command wix.exe -ErrorAction SilentlyContinue).Source
+    if (-not $wix) { throw 'WiX 5 (wix.exe) was not found. Install it, or leave out -Installer.' }
     $msi = Join-Path $dist "$name.msi"
     Invoke-Checked 'installer (WiX)' {
-        wix build -arch x64 -pdbtype none -d "AppVersionNumeric=$(($version -split '-', 2)[0])" -d "SourceDir=$app" -o $msi packaging\windows\Planck.wxs
+        & $wix build -arch x64 -pdbtype none -d "AppVersionNumeric=$numeric" -d "SourceDir=$app" -o $msi packaging\windows\Planck.wxs
     }
     Sign-File $msi
     Write-Sha256 $msi

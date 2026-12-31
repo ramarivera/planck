@@ -1,7 +1,8 @@
-; The Windows installer. scripts\bundle-windows.ps1 -Installer builds it and
-; passes AppVersion, AppVersionNumeric (AppVersion without a -rc.1 style
-; suffix, which VersionInfoVersion refuses), SourceDir (the app folder) and
-; OutputDir.
+; The Windows installer. scripts\bundle-blood-windows.ps1 -Installer and
+; scripts\bundle-windows.ps1 -Installer build it and pass AppVersion,
+; AppVersionNumeric (AppVersion without a -rc.1 style suffix, which
+; VersionInfoVersion refuses), SourceDir (the app folder), OutputDir, and
+; optionally LicensesDir (Blood builds).
 ;
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -58,6 +59,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "service"; Description: "Start Planck Host as a system service (recommended for UAC and elevated windows)"; Check: IsAdminInstallMode
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; Remove versioned third-party license files from older Blood releases on upgrade.
+Type: files; Name: "{app}\licenses\OpenSSL-*.txt"
+Type: files; Name: "{app}\licenses\ngtcp2-*.txt"
+Type: files; Name: "{app}\licenses\Opus-*.txt"
+
 [Files]
 Source: "{#SourceDir}\..\service-setup.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: IsAdminInstallMode; Tasks: service
 Source: "{#SourceDir}\planck-client.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -71,7 +78,7 @@ Source: "{#SourceDir}\fonts\*"; DestDir: "{app}\fonts"; Flags: ignoreversion
 Source: "{#SourceDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: ConfigureService
 
 [Icons]
-Name: "{autoprograms}\Planck"; Filename: "{app}\planck-client.exe"
+Name: "{autoprograms}\Planck"; Filename: "{app}\planck-client.exe"; Check: WantsStartMenuIcon
 Name: "{autodesktop}\Planck"; Filename: "{app}\planck-client.exe"; Tasks: desktopicon
 
 [Run]
@@ -80,6 +87,18 @@ Filename: "{app}\planck-client.exe"; Description: "{cm:LaunchProgram,Planck}"; F
 [Code]
 var
   Prepared: Boolean;
+
+function WantsStartMenuIcon: Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/NOICONS') = 0 then begin
+      Result := False;
+      exit;
+    end;
+end;
 
 function RunHelper(Path, Action: String): Boolean;
 var
