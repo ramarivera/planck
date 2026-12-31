@@ -31,7 +31,7 @@ void planck_ios_browser_publish(uint64_t context, const uint8_t *bytes, size_t l
     });
 }
 
-@interface PlanckPickerViewController () <UITextFieldDelegate>
+@interface PlanckPickerViewController () <UITextFieldDelegate, UIGestureRecognizerDelegate>
 @property(nonatomic) uint64_t handle;
 @property(nonatomic, strong) NSURL *snapshotURL;
 @property(nonatomic, strong) PlanckBrowser *browser;
@@ -142,6 +142,7 @@ void planck_ios_browser_publish(uint64_t context, const uint8_t *bytes, size_t l
 
     UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissKeyboard)];
     dismissTap.cancelsTouchesInView = NO;
+    dismissTap.delegate = self;
     [_scrollView addGestureRecognizer:dismissTap];
 
     UIView *column = [UIView new];
@@ -701,6 +702,16 @@ void planck_ios_browser_publish(uint64_t context, const uint8_t *bytes, size_t l
 }
 
 #pragma mark - Actions & Coordinator Callbacks
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    (void)gestureRecognizer;
+    UIView *v = touch.view;
+    if (!v) return YES;
+    if ([v isKindOfClass:UIControl.class]) return NO;
+    if (_addressBox && [v isDescendantOfView:_addressBox]) return NO;
+    if (_pinInput && [v isDescendantOfView:_pinInput]) return NO;
+    return YES;
+}
 
 - (void)dismissKeyboard { [self.view endEditing:YES]; }
 - (void)addressChanged { [self sendCommand:@"edit_address" arg:_addressField.text ?: @""]; }
