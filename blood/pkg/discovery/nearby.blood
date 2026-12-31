@@ -1,0 +1,81 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.discovery
+
+// Only publish presentation data. A beacon cannot choose a different IP or
+// establish trust. The session authenticates the peer at the UDP source IP.
+@derive(std.Json, Eq)
+priv struct NearbyHost { address: str, name: str }
+priv struct Seen { host: NearbyHost, at: u64 }
+
+priv fn record(mut seen: Vec<Seen>, src: std.sys.SocketAddr, beacon: Beacon, now: u64) {
+    if beacon.control_port == 0 { return }
+    let address = std.sys.SocketAddr.from_ip(src.ip(), beacon.control_port).text()
+    let name = if beacon.name.len() <= 128 { beacon.name.clone() } else { "" }
+    let host = NearbyHost { address, name }
+    for i in 0..seen.len() {
+        if seen[i].host.address == host.address {
+            seen[i] = Seen { host, at: now }
+            return
+        }
+    }
+    if seen.len() < 32 { seen.push(Seen { host, at: now }) }
+}
+
+/// Run on the picker's network worker. Listen continuously on the shared
+/// beacon port while probe_all uses ephemeral ports and checks reply nonces.
+/// Publish only changed snapshots, at most four times a second.
+pub fn nearby(
+    socket: std.os.Fd, destinations: () -> Vec<std.sys.SocketAddr>,
+    keep: () -> bool, publish: str -> (),
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, DiscSys } fails { DiscoveryError } {
+    std.sys.Net.set_nonblocking(socket, true) catch {
+        e => fail .Io { message: "Preparing discovery listener: $e" }
+    }
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let buf = std.bytes.Bytes.with_capacity(MAX_MESSAGE_LEN + 1)
+    let seen: Vec<Seen> = []
+    let previous = ""
+    let probe_at = 0u64
+    while keep() {
+        let now = std.sys.Clock.now()
+        if now >= probe_at {
+            let targets = destinations()
+            probe_nearby(mut seen, targets, cancel, now)
+            probe_at = now + 4_000_000_000
+        }
+        for _ in 0..64 {
+            buf.clear()
+            let .Ok(info) = (try std.sys.Net.recv_from(socket, mut buf, MAX_MESSAGE_LEN + 1)) else { break }
+            let .Ok(msg) = (try decode_message(buf.view_of())) else { continue }
+            if msg.kind is .Beacon && msg.beacon is .Some(b) { record(mut seen, info.addr, b, now) }
+        }
+        let current = snapshot(mut seen, now)
+        if current != previous {
+            publish(current)
+            previous = current.clone()
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+// Hosts announce every two seconds. Allow a few lost datagrams.
+priv fn snapshot(mut seen: Vec<Seen>, now: u64) -> str {
+    let current: Vec<NearbyHost> = []
+    let fresh: Vec<Seen> = []
+    for entry in seen {
+        if now - entry.at < 10_000_000_000 {
+            current.push(entry.host.clone())
+            fresh.push(entry.clone())
+        }
+    }
+    seen = move fresh
+    std.json.encode(current)
+}
+
+priv fn probe_nearby(mut seen: Vec<Seen>, targets: Vec<std.sys.SocketAddr>, cancel: std.tasks.CancelSource, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, DiscSys } {
+    let _ = try probe_all(targets.view_of(), 400_000_000, cancel) { a =>
+        record(mut seen, a.addr, a.beacon, now)
+    }
+}

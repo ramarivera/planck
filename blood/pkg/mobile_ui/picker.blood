@@ -49,16 +49,30 @@ fn endpoint(raw: str) -> Option<str> {
 }
 
 @derive(std.Json, Eq)
-struct Host { address: str, name: str }
+struct Host {
+    address: str
+    name: str
+    // Trust files are keyed by the address actually dialed. Older snapshots
+    // only recorded the user-entered address, which can be a DNS name.
+    @std.Json(omit_empty: true) remote: Option<str> = .None
+}
+
+fn Host.matches(h: Host, addr: str) -> bool {
+    if h.address == addr { return true }
+    if h.remote is .Some(remote) { return remote == addr }
+    false
+}
 
 @derive(Copy, Eq)
-enum Phase { Hosts, Add, Connecting, Cancelling, Streaming, Failed }
+enum Phase { Hosts, Add, Connecting, Cancelling, Streaming, Failed, ConfirmForget, Forgetting }
 
 @derive(Eq)
-enum Msg { Edit(bool, str), Add, Back, Submit, Connect(u64), Cancel, Retry, PairAgain }
+enum Msg { Edit(bool, str), Add, Back, Submit, Connect(u64), Nearby(str), Forget(u64), Confirm, Cancel, Retry, PairAgain }
 
 struct Picker {
     hosts: Vec<Host> = []
+    detected: Vec<Host> = []
+    trust_address: str = ""
     phase: Phase = .Hosts
     address: str = ""
     pin: str = ""
@@ -107,6 +121,19 @@ priv fn Picker.start(mut s: Picker, pairing: bool) {
 }
 
 fn Picker.select(mut s: Picker, msg: Msg) {
+    if s.phase is .Forgetting { return }
+    if s.phase is .ConfirmForget {
+        if msg is .Confirm {
+            s.phase = .Forgetting
+            s.request = true
+        } else if msg is .Back {
+            s.phase = .Hosts
+            s.trust_address = ""
+            s.address = ""
+            s.error = ""
+        }
+        return
+    }
     if s.phase is .Connecting && msg is .Cancel {
         s.phase = .Cancelling
         s.request = true
@@ -140,6 +167,27 @@ fn Picker.select(mut s: Picker, msg: Msg) {
             s.address = addr
             s.start(true)
         }
+        .Nearby(addr) => {
+            if !(s.phase is .Hosts || s.phase is .Add) { return }
+            for h in s.nearby_hosts() {
+                if h.address == addr {
+                    s.address = addr.clone()
+                    s.pin = ""
+                    s.error = ""
+                    s.phase = .Add
+                    return
+                }
+            }
+        }
+        .Forget(i) => {
+            if !(s.phase is .Hosts) { return }
+            let .Some(h) = s.hosts.get_view(i) else { return }
+            s.address = h.address.clone()
+            s.trust_address = h.remote.clone() ?? h.address.clone()
+            s.error = ""
+            s.phase = .ConfirmForget
+        }
+        .Confirm => ()
         .Connect(i) => {
             let .Some(h) = s.hosts.get_view(i) else { return }
             s.address = h.address.clone()
@@ -153,12 +201,19 @@ fn Picker.select(mut s: Picker, msg: Msg) {
 
 /// Persist only the authenticated peer's display name and endpoint. The session owns trust.
 fn Picker.connected(mut s: Picker, peer: str) {
+    s.authenticated(peer, .None)
+}
+
+fn Picker.authenticated(mut s: Picker, peer: str, remote: Option<str>) {
     if !(s.phase is .Connecting) { return }
     let name = ui.field_single_line(peer).trim()
     let display = if name.is_empty() || name.len() > 128 { s.address.clone() } else { name.clone() }
-    let recent: Vec<Host> = [Host { name: display, address: s.address.clone() }]
+    let recent: Vec<Host> = [Host { name: display, address: s.address.clone(), remote: remote.clone() }]
     for h in s.hosts {
-        if h.address != s.address && recent.len() < 128 { recent.push(h.clone()) }
+        if h.address == s.address || recent.len() >= 128 { continue }
+        // A manually entered alias can refer to an already paired LAN endpoint.
+        if remote is .Some(addr) && h.matches(addr) { continue }
+        recent.push(h.clone())
     }
     s.hosts = move recent
     s.request = false
@@ -178,4 +233,35 @@ fn Picker.ended(mut s: Picker, error: str) {
     } else {
         s.phase = if s.hosts.is_empty() || (cancelled && s.pairing) { .Add } else { .Hosts }
     }
+}
+
+fn Picker.nearby_hosts(s: Picker) -> Vec<Host> {
+    let out: Vec<Host> = []
+    for h in s.detected {
+        let saved = for item in s.hosts {
+            if item.matches(h.address) { break true }
+        } else { false }
+        if !saved { out.push(h.clone()) }
+    }
+    out
+}
+
+fn Picker.forgotten(mut s: Picker, success: bool) {
+    if !(s.phase is .Forgetting) { return }
+    s.request = false
+    if !success {
+        s.error = "Couldn't remove this pairing. Try again."
+        s.phase = .ConfirmForget
+        return
+    }
+    let remaining: Vec<Host> = []
+    for h in s.hosts {
+        if h.address != s.address { remaining.push(h.clone()) }
+    }
+    s.hosts = move remaining
+    s.dirty = true
+    s.phase = if s.hosts.is_empty() { .Add } else { .Hosts }
+    s.address = ""
+    s.trust_address = ""
+    s.error = ""
 }
