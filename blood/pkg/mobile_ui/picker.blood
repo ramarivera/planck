@@ -1,0 +1,181 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.mobile_ui
+
+// Same control port as planck.config, without the desktop configuration and filesystem dependencies.
+priv const CONTROL_PORT: u16 = 41001
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 253 { return false }
+    let numeric = true
+    for part in name.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        let bytes: [u8] = part
+        for b in bytes {
+            if b >= 48 && b <= 57 { continue }
+            if !(b >= 97 && b <= 122) && b != 45 { return false }
+            numeric = false
+        }
+    }
+    !numeric
+}
+
+/// Preserve DNS names across address changes. SocketAddr supplies IPv6 brackets and canonical IPs.
+fn endpoint(raw: str) -> Option<str> {
+    let v = raw.trim()
+    if v.is_empty() || v.len() > 260 { return .None }
+    if (try std.sys.SocketAddr.parse(v)) is .Ok(addr) && addr.port() != 0 { return .Some(addr.text()) }
+    if (try std.sys.IpAddr.parse(v)) is .Ok(ip) {
+        return .Some(std.sys.SocketAddr.from_ip(ip, CONTROL_PORT).text())
+    }
+    if v.starts_with("[") && v.ends_with("]") && v.len() > 2 {
+        let .Ok(ip) = (try std.sys.IpAddr.parse(v[1..v.len() - 1])) else { return .None }
+        if ip is .V6(_) { return .Some(std.sys.SocketAddr.from_ip(ip, CONTROL_PORT).text()) }
+        return .None
+    }
+    let parts = v.split(":")
+    if parts.len() > 2 { return .None }
+    let name = std.text.ascii_lower_str(parts[0])
+    if !valid_name(name) { return .None }
+    let port = CONTROL_PORT
+    if parts.len() == 2 {
+        let bytes: [u8] = parts[1]
+        if bytes.len() > 5 { return .None }
+        for b in bytes { if b < 48 || b > 57 { return .None } }
+        let n = std.num.parse_u64(parts[1]) ?? 0
+        if n == 0 || n > 65535 { return .None }
+        port = n.to_u16()
+    }
+    .Some("${name}:$port")
+}
+
+@derive(std.Json, Eq)
+struct Host { address: str, name: str }
+
+@derive(Copy, Eq)
+enum Phase { Hosts, Add, Connecting, Cancelling, Streaming, Failed }
+
+@derive(Eq)
+enum Msg { Edit(bool, str), Add, Back, Submit, Connect(u64), Cancel, Retry, PairAgain }
+
+struct Picker {
+    hosts: Vec<Host> = []
+    phase: Phase = .Hosts
+    address: str = ""
+    pin: str = ""
+    error: str = ""
+    pairing: bool = false
+    request: bool = false
+    dirty: bool = false
+    scale: f32 = 1.0
+    light: bool = false
+}
+
+fn Picker.open(data: [u8]) -> Picker {
+    let s = Picker {}
+    let saved = std.json.decode<Vec<Host>>(std.text.from_utf8_slice(data) ?? "") ?? []
+    for host in saved {
+        if endpoint(host.address) == .Some(host.address.clone()) && s.hosts.len() < 128 {
+            s.hosts.push(host.clone())
+        }
+    }
+    if s.hosts.is_empty() { s.phase = .Add }
+    s
+}
+
+fn Picker.snapshot(s: Picker) -> str { std.json.encode(s.hosts) }
+
+fn Picker.change(mut s: Picker, code: bool, value: str) {
+    if !(s.phase is .Add) { return }
+    s.error = ""
+    if code {
+        let bytes: [u8] = value
+        if bytes.len() > 6 { return }
+        for b in bytes {
+            if b < 48 || b > 57 { s.error = "Use the six digits on the host."; return }
+        }
+        s.pin = value.clone()
+    } else if value.len() <= 260 {
+        s.address = value.clone()
+    }
+}
+
+priv fn Picker.start(mut s: Picker, pairing: bool) {
+    s.phase = .Connecting
+    s.error = ""
+    s.pairing = pairing
+    s.request = true
+}
+
+fn Picker.select(mut s: Picker, msg: Msg) {
+    if s.phase is .Connecting && msg is .Cancel {
+        s.phase = .Cancelling
+        s.request = true
+        return
+    }
+    if s.phase is .Connecting || s.phase is .Streaming || s.phase is .Cancelling { return }
+    match msg {
+        .Edit(pin, text) => s.change(pin, text)
+        .Add => { s.phase = .Add; s.address = ""; s.pin = ""; s.error = "" }
+        .Back => {
+            s.phase = if s.hosts.is_empty() { .Add } else { .Hosts }
+            s.address = ""
+            s.pin = ""
+            s.error = ""
+        }
+        .PairAgain => {
+            s.phase = .Add
+            s.pin = ""
+            s.error = ""
+        }
+        .Submit => {
+            if !(s.phase is .Add) { return }
+            let .Some(addr) = endpoint(s.address) else {
+                s.error = "Enter a hostname or IP address. Ports must be 1 to 65535."
+                return
+            }
+            if s.pin.len() != 6 {
+                s.error = "Enter the six-digit PIN shown on the host."
+                return
+            }
+            s.address = addr
+            s.start(true)
+        }
+        .Connect(i) => {
+            let .Some(h) = s.hosts.get_view(i) else { return }
+            s.address = h.address.clone()
+            s.pin = ""
+            s.start(false)
+        }
+        .Retry => { if s.phase is .Failed && !s.pairing { s.start(false) } }
+        .Cancel => ()
+    }
+}
+
+/// Persist only the authenticated peer's display name and endpoint. The session owns trust.
+fn Picker.connected(mut s: Picker, peer: str) {
+    if !(s.phase is .Connecting) { return }
+    let name = ui.field_single_line(peer).trim()
+    let display = if name.is_empty() || name.len() > 128 { s.address.clone() } else { name.clone() }
+    let recent: Vec<Host> = [Host { name: display, address: s.address.clone() }]
+    for h in s.hosts {
+        if h.address != s.address && recent.len() < 128 { recent.push(h.clone()) }
+    }
+    s.hosts = move recent
+    s.request = false
+    s.dirty = true
+    s.phase = .Streaming
+    s.pin = ""
+    s.pairing = false
+}
+
+fn Picker.ended(mut s: Picker, error: str) {
+    let cancelled = s.phase is .Cancelling
+    s.request = false
+    s.pin = ""
+    s.error = if cancelled { "" } else { error.clone() }
+    if !s.error.is_empty() {
+        s.phase = if s.pairing { .Add } else { .Failed }
+    } else {
+        s.phase = if s.hosts.is_empty() || (cancelled && s.pairing) { .Add } else { .Hosts }
+    }
+}
