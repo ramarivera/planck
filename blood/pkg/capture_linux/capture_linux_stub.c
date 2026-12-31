@@ -299,6 +299,26 @@ int32_t planck_ext_copy_next(
     return -11;
 }
 
+int32_t planck_ext_copy_repeat_last(
+    uint8_t *raw,
+    uint32_t *fourcc_out, uint32_t *width_out, uint32_t *height_out, uint32_t *stride_out,
+    uint64_t *serial_out, uint64_t *cpu_addr_out,
+    uint64_t *presented_ns_out, uint64_t *acquired_ns_out,
+    uint8_t *err_out, size_t err_cap
+) {
+    (void)raw;
+    if (fourcc_out) *fourcc_out = 0u;
+    if (width_out) *width_out = 0u;
+    if (height_out) *height_out = 0u;
+    if (stride_out) *stride_out = 0u;
+    if (serial_out) *serial_out = 0u;
+    if (cpu_addr_out) *cpu_addr_out = 0u;
+    if (presented_ns_out) *presented_ns_out = 0u;
+    if (acquired_ns_out) *acquired_ns_out = 0u;
+    cap_set_err(err_out, err_cap, "ext-copy capture is Linux-only");
+    return -11;
+}
+
 const uint8_t *planck_ext_copy_pixels(
     uint8_t *raw, uint32_t width, uint32_t height, uint32_t pitch, size_t *size_out
 ) {

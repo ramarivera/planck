@@ -51,11 +51,11 @@ typedef struct {
 
 typedef struct {
     struct wl_display *display;
-    struct wl_registry *registry;
     struct wl_shm *shm;
     struct ext_image_copy_capture_manager_v1 *copy_mgr;
     struct ext_output_image_capture_source_manager_v1 *source_mgr;
     struct wl_output *output;
+    ext_wl_output_info output_info;
     struct ext_image_capture_source_v1 *source;
     struct ext_image_copy_capture_session_v1 *session;
 
@@ -75,6 +75,8 @@ typedef struct {
 
     shm_slot slots[2];
     int next_slot;
+    int last_ready_slot;
+    uint32_t last_ready_transform;
 
     struct ext_image_copy_capture_frame_v1 *frame;
     int frame_slot;
@@ -128,6 +130,7 @@ static int slot_ensure(ext_copy_src *s, int idx, uint8_t *err_out, size_t err_ca
         && slot->shm_format == s->shm_format) {
         return PLANCK_SHIM_OK;
     }
+    if (s->last_ready_slot == idx) s->last_ready_slot = -1;
     slot_destroy(slot);
     if (s->buf_w == 0u || s->buf_h == 0u || s->buf_w > 32768u || s->buf_h > 32768u) {
         planck_ext_write_err(err_out, err_cap, "ext-copy: invalid buffer dimensions %ux%u", s->buf_w, s->buf_h);
@@ -318,7 +321,6 @@ static void free_ext_copy(ext_copy_src *s, bool count_active) {
     if (s->source_mgr) ext_output_image_capture_source_manager_v1_destroy(s->source_mgr);
     if (s->shm) wl_shm_destroy(s->shm);
     if (s->output) planck_ext_destroy_wl_output(s->output);
-    if (s->registry) wl_registry_destroy(s->registry);
     if (s->display) wl_display_disconnect(s->display);
     if (count_active) atomic_fetch_sub_explicit(&g_ext_copy_active, 1u, memory_order_release);
     free(s);
@@ -354,6 +356,8 @@ uint8_t *planck_ext_copy_open(
     wl_registry_add_listener(reg, &planck_ext_enum_reg_listener, &st);
     int rc1 = wl_display_roundtrip(dpy);
     int rc2 = (rc1 >= 0) ? wl_display_roundtrip(dpy) : -1;
+    /* Done discovering globals; destroy registry before stack-owned `st` expires. */
+    wl_registry_destroy(reg);
 
     if (rc1 < 0 || rc2 < 0 || !st.copy_mgr || !st.source_mgr || !st.shm || st.output_count == 0u) {
         int32_t code = (!st.copy_mgr || !st.source_mgr) ? PLANCK_SHIM_ERR_NO_EXT
@@ -367,7 +371,6 @@ uint8_t *planck_ext_copy_open(
         if (st.copy_mgr) ext_image_copy_capture_manager_v1_destroy(st.copy_mgr);
         if (st.source_mgr) ext_output_image_capture_source_manager_v1_destroy(st.source_mgr);
         if (st.shm) wl_shm_destroy(st.shm);
-        wl_registry_destroy(reg);
         wl_display_disconnect(dpy);
         return NULL;
     }
@@ -390,7 +393,6 @@ uint8_t *planck_ext_copy_open(
         ext_image_copy_capture_manager_v1_destroy(st.copy_mgr);
         ext_output_image_capture_source_manager_v1_destroy(st.source_mgr);
         wl_shm_destroy(st.shm);
-        wl_registry_destroy(reg);
         wl_display_disconnect(dpy);
         return NULL;
     }
@@ -406,7 +408,6 @@ uint8_t *planck_ext_copy_open(
         ext_image_copy_capture_manager_v1_destroy(st.copy_mgr);
         ext_output_image_capture_source_manager_v1_destroy(st.source_mgr);
         wl_shm_destroy(st.shm);
-        wl_registry_destroy(reg);
         wl_display_disconnect(dpy);
         if (err_code_out) *err_code_out = PLANCK_SHIM_ERR_NOMEM;
         planck_ext_write_err(err_out, err_cap, "ext-copy: out of memory");
@@ -414,12 +415,15 @@ uint8_t *planck_ext_copy_open(
     }
 
     s->display = dpy;
-    s->registry = reg;
     s->shm = st.shm;
     s->copy_mgr = st.copy_mgr;
     s->source_mgr = st.source_mgr;
+    s->output_info = chosen;
     s->output = chosen.proxy;
+    /* Retarget wl_output listener user data from stack `st.outputs` to heap `s->output_info`. */
+    wl_proxy_set_user_data((struct wl_proxy *)s->output, &s->output_info);
     s->held_slot = -1;
+    s->last_ready_slot = -1;
     s->slots[0].damaged_all = true;
     s->slots[1].damaged_all = true;
     if (fps > 0u) s->period_ns = 1000000000ULL / (uint64_t)fps;
@@ -512,7 +516,10 @@ uint8_t *planck_ext_copy_open(
 
 static int submit_frame(ext_copy_src *s, uint8_t *err_out, size_t err_cap) {
     int idx = s->next_slot;
-    if (s->held_valid && idx == s->held_slot) idx = 1 - idx;
+    if ((s->held_valid && idx == s->held_slot)
+        || (s->last_ready_slot >= 0 && idx == s->last_ready_slot)) {
+        idx = 1 - idx;
+    }
     int rc = slot_ensure(s, idx, err_out, err_cap);
     if (rc != PLANCK_SHIM_OK) return rc;
     shm_slot *slot = &s->slots[idx];
@@ -662,6 +669,8 @@ int32_t planck_ext_copy_next(
             if (mrc != PLANCK_SHIM_OK) return mrc;
             s->held_valid = true;
             s->held_slot = idx;
+            s->last_ready_slot = idx;
+            s->last_ready_transform = s->frame_transform;
             s->next_slot = 1 - idx;
             s->serial++;
 
@@ -716,6 +725,44 @@ int32_t planck_ext_copy_next(
             return PLANCK_SHIM_ERR_LOST;
         }
     }
+}
+
+int32_t planck_ext_copy_repeat_last(
+    uint8_t *raw,
+    uint32_t *fourcc_out, uint32_t *width_out, uint32_t *height_out, uint32_t *stride_out,
+    uint64_t *serial_out, uint64_t *cpu_addr_out,
+    uint64_t *presented_ns_out, uint64_t *acquired_ns_out,
+    uint8_t *err_out, size_t err_cap
+) {
+    if (!raw) return PLANCK_SHIM_ERR_CLOSED;
+    ext_copy_src *s = (ext_copy_src *)raw;
+    if (s->stopped) {
+        planck_ext_write_err(err_out, err_cap, "ext-copy: capture session stopped");
+        return PLANCK_SHIM_ERR_LOST;
+    }
+    int idx = s->last_ready_slot;
+    if (idx < 0 || !s->slots[idx].data || (s->frame && s->frame_slot == idx)) {
+        planck_ext_write_err(err_out, err_cap, "ext-copy: no cached frame available");
+        return PLANCK_SHIM_ERR_TIMEOUT;
+    }
+    uint32_t saved_tr = s->frame_transform;
+    s->frame_transform = s->last_ready_transform;
+    int mrc = materialize_frame(s, idx, err_out, err_cap);
+    s->frame_transform = saved_tr;
+    if (mrc != PLANCK_SHIM_OK) return mrc;
+    s->held_valid = true;
+    s->held_slot = idx;
+    s->serial++;
+    uint64_t now = planck_ext_mono_ns();
+    if (fourcc_out) *fourcc_out = s->held_fourcc;
+    if (width_out) *width_out = s->held_w;
+    if (height_out) *height_out = s->held_h;
+    if (stride_out) *stride_out = s->held_stride;
+    if (serial_out) *serial_out = s->serial;
+    if (cpu_addr_out) *cpu_addr_out = (uint64_t)(uintptr_t)s->held_ptr;
+    if (presented_ns_out) *presented_ns_out = now;
+    if (acquired_ns_out) *acquired_ns_out = now;
+    return PLANCK_SHIM_OK;
 }
 
 const uint8_t *planck_ext_copy_pixels(
