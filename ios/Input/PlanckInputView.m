@@ -64,7 +64,6 @@ enum { A, B, X, Y, Up, Down, Left, Right, LB, RB, L3, R3, Back, Start, Guide,
     NSArray<PlanckPadControl *> *_controls;
     GCController *_players[PadCount];
     NSData *_last[PadCount];
-    NSUInteger _generation[PadCount];
     CGPoint _previous;
     BOOL _started, _active, _dragging;
 }
@@ -157,18 +156,8 @@ enum { A, B, X, Y, Up, Down, Left, Right, LB, RB, L3, R3, Back, Start, Guide,
         if (op < PadCount) {
             if ([_last[op] isEqualToData:packet]) return;
             _last[op] = packet;
-            // Match the desktop's three 16 ms resends. Never replay a stale
-            // state after another edge, a disconnect, or a new session.
-            NSUInteger generation = ++_generation[op];
-            __weak PlanckInputView *weakSelf = self;
-            for (int repeat = 1; repeat <= 3; repeat++) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, repeat * 16 * NSEC_PER_MSEC),
-                               dispatch_get_main_queue(), ^{
-                    PlanckInputView *view = weakSelf;
-                    if (view && view->_generation[op] == generation && view.sendPacket)
-                        view.sendPacket(packet);
-                });
-            }
+            // The Blood session retries the latest report three times, even
+            // when the app resigns active and this overlay stops sampling.
         }
         _sendPacket(packet);
     }
@@ -297,7 +286,6 @@ enum { A, B, X, Y, Up, Down, Left, Right, LB, RB, L3, R3, Back, Start, Guide,
         _players[i] = nil;
         if (_last[i]) [self snapshot:i];
         _last[i] = nil;
-        _generation[i]++;
     }
     _active = NO;
 }
