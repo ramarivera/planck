@@ -41,10 +41,13 @@ esac
 # A line break would introduce another desktop entry or unit directive.
 unset CDPATH
 [[ "$prefix" != *[[:cntrl:]]* ]] || die "control character in prefix"
-prefix=$(mkdir -p -- "$prefix" && cd -- "$prefix" && pwd -P)
+mkdir -p -- "$prefix"
+# Command substitution would trim a trailing newline in a symlink target.
+IFS= read -r -d '' prefix < <(readlink -fz -- "$prefix")
 [[ "$prefix" != *[[:cntrl:]]* ]] || die "control character in resolved prefix"
 
-here=$(cd "$(dirname "$0")" && pwd)
+self=$(readlink -f -- "$0")
+here=$(dirname -- "$self")
 if [[ -f "$here/bin/planck-client" && -f "$here/bin/planck-host" ]]; then
   mode=archive
   src=$here

@@ -105,7 +105,7 @@ The normal installers install the Blood client and host on Linux, macOS (compile
 ```sh
 make install              # macOS: /Applications/Planck.app, then launches it
 make install-no-launch    # same, without launching
-make install-blood        # macOS only: explicit Blood install wrapper
+make install-blood        # Linux and macOS: explicit Blood install
 make install-go           # explicit Go reference install (Linux, macOS, Windows)
 ```
 

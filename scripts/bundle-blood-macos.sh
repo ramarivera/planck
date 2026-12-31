@@ -22,8 +22,13 @@
 # BLOOD_JOBS sets the number of compile jobs. PLANCK_OFFICIAL_BUILD and
 # PLANCK_TELEMETRY_APP_ID do what they do in scripts/bundle-macos.sh.
 set -euo pipefail
+unset CDPATH
+script=$0
+if [[ -L "$script" ]]; then
+  script=$(perl -MCwd=abs_path -e 'print abs_path(shift) // die "cannot resolve script"' -- "$script")
+fi
 caller_pwd=$PWD
-cd "$(dirname "$0")/.."
+cd "$(dirname "$script")/.."
 
 arch=arm64
 while [[ $# -gt 0 ]]; do
@@ -100,11 +105,13 @@ echo "==> check what the programs load"
 for program in planck-client planck-host; do
   file="$work/bin/$program"
   [[ "$(lipo -archs "$file")" == "$lipo_arch" ]] || die "$program is not $lipo_arch"
-  if otool -L "$file" | tail -n +2 | grep -vE '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
+  libraries=$(otool -L "$file")
+  commands=$(otool -l "$file")
+  if tail -n +2 <<< "$libraries" | grep -vE '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
     die "$program loads libraries that are not part of macOS"
   fi
-  if otool -l "$file" | grep -A 2 LC_RPATH; then die "$program looks for libraries in a private folder"; fi
-  minos=$(otool -l "$file" | awk '$1 == "minos" { print $2; exit }')
+  if grep -A 2 LC_RPATH <<< "$commands"; then die "$program looks for libraries in a private folder"; fi
+  minos=$(awk '$1 == "minos" { print $2; exit }' <<< "$commands")
   [[ "$minos" == "$MACOSX_DEPLOYMENT_TARGET" ]] || die "$program needs macOS $minos, not $MACOSX_DEPLOYMENT_TARGET"
 done
 

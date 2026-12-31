@@ -9,6 +9,7 @@
 # THIRD-PARTY-NOTICES.md and UNICODE-LICENSE.txt), a <toolchain>/bin folder, or
 # a bin folder whose blood executable symlinks into the toolchain.
 set -euo pipefail
+unset CDPATH
 caller_pwd=$PWD
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 
@@ -33,8 +34,8 @@ resolve_path() {
       echo "error: too many symlinks resolving $1" >&2
       return 1
     fi
-    dir=$(cd -P -- "$(dirname -- "$target")" && pwd -P)
-    link=$(readlink -- "$target")
+    dir=$(cd -P -- "$(dirname "$target")" && pwd -P)
+    link=$(readlink "$target")
     case "$link" in
       /*) target=$link ;;
       *) target="$dir/$link" ;;
@@ -43,8 +44,8 @@ resolve_path() {
   if [[ -d "$target" ]]; then
     (cd -P -- "$target" && pwd -P)
   else
-    dir=$(cd -P -- "$(dirname -- "$target")" && pwd -P)
-    printf '%s/%s\n' "$dir" "$(basename -- "$target")"
+    dir=$(cd -P -- "$(dirname "$target")" && pwd -P)
+    printf '%s/%s\n' "$dir" "$(basename "$target")"
   fi
 }
 
@@ -67,16 +68,16 @@ add_candidate() {
 }
 
 add_candidate "$toolchain_phys"
-if [[ "$(basename -- "$toolchain_phys")" == bin ]]; then
-  add_candidate "$(dirname -- "$toolchain_phys")"
+if [[ "$(basename "$toolchain_phys")" == bin ]]; then
+  add_candidate "$(dirname "$toolchain_phys")"
 fi
 for bin_name in blood blood.exe; do
   if [[ -e "$toolchain_phys/$bin_name" ]]; then
     bin_real=$(resolve_path "$toolchain_phys/$bin_name")
-    bin_dir=$(dirname -- "$bin_real")
+    bin_dir=$(dirname "$bin_real")
     add_candidate "$bin_dir"
-    if [[ "$(basename -- "$bin_dir")" == bin ]]; then
-      add_candidate "$(dirname -- "$bin_dir")"
+    if [[ "$(basename "$bin_dir")" == bin ]]; then
+      add_candidate "$(dirname "$bin_dir")"
     fi
   fi
 done

@@ -25,7 +25,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $root = Split-Path -Parent $PSScriptRoot
-Set-Location $root
+Set-Location -LiteralPath $root
 . (Join-Path $PSScriptRoot 'blood-windows-env.ps1')
 
 function Invoke-Checked([string]$what, [scriptblock]$block) {
@@ -34,8 +34,8 @@ function Invoke-Checked([string]$what, [scriptblock]$block) {
     if ($LASTEXITCODE -ne 0) { throw "$what failed (exit $LASTEXITCODE)" }
 }
 function Write-Sha256([string]$path) {
-    $hash = (Get-FileHash -Algorithm SHA256 $path).Hash.ToLower()
-    Set-Content -Encoding ascii -NoNewline -Path "$path.sha256" -Value "$hash  $(Split-Path -Leaf $path)`n"
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLower()
+    Set-Content -Encoding ascii -NoNewline -LiteralPath "$path.sha256" -Value "$hash  $(Split-Path -Leaf $path)`n"
 }
 
 # What Windows 10 2004 has: its API sets and these system libraries.
@@ -75,10 +75,10 @@ Import-VisualStudio
 
 $dist = if ($env:PLANCK_DIST_DIR) { $env:PLANCK_DIST_DIR } else { Join-Path $root 'dist\blood' }
 New-Item -ItemType Directory -Force $dist | Out-Null
-$dist = (Resolve-Path $dist).Path
+$dist = (Resolve-Path -LiteralPath $dist).Path
 $stage = Join-Path $dist 'windows-x64'
 $app = Join-Path $stage 'Planck'
-if (Test-Path $app) { Remove-Item -Recurse -Force $app }
+if (Test-Path -LiteralPath $app) { Remove-Item -Recurse -Force -LiteralPath $app }
 New-Item -ItemType Directory -Force $app, "$app\licenses", "$app\fonts" | Out-Null
 $work = Join-Path $dist ('.windows-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory $work, "$work\crt" | Out-Null
@@ -117,7 +117,7 @@ try {
     }
     # Blood names vcruntime.lib, whose DLL is not part of Windows. The static
     # one under that name comes first; the rest of the C runtime is Windows's.
-    Copy-Item (Join-Path $env:VCToolsInstallDir 'lib\x64\libvcruntime.lib') "$work\crt\vcruntime.lib"
+    Copy-Item -LiteralPath (Join-Path $env:VCToolsInstallDir 'lib\x64\libvcruntime.lib') -Destination "$work\crt\vcruntime.lib"
     $env:LIB = "$work\crt;$env:LIB"
 
     # Makes the locked UI toolkit a member of the stamped copy, as scripts/build-blood-gui-linux.sh
@@ -129,9 +129,10 @@ try {
         foreach ($m in $parts) {
             $to = Join-Path $src $m.Groups[2].Value
             New-Item -ItemType Directory -Force $to | Out-Null
-            Copy-Item -Recurse -Force (Join-Path $src ".blood\pkgs\$($m.Groups[1].Value)\*") $to
+            Get-ChildItem -LiteralPath (Join-Path $src ".blood\pkgs\$($m.Groups[1].Value)") -Force |
+                Copy-Item -Recurse -Force -Destination $to
         }
-        Get-ChildItem -Recurse -File (Join-Path $src 'pkg\ui') | ForEach-Object { $_.IsReadOnly = $false }
+        Get-ChildItem -Recurse -File -LiteralPath (Join-Path $src 'pkg\ui') | ForEach-Object { $_.IsReadOnly = $false }
         foreach ($pair in @(@('d3d12_win.c', 'toolkit_gpu_win.h'), @('shell_win.c', 'toolkit_shell_win.h'))) {
             $code = Join-Path $src "pkg\ui\win\$($pair[0])"
             [IO.File]::AppendAllText($code, "`n" + [IO.File]::ReadAllText((Join-Path $src "blood\cmd\planck_gui\$($pair[1])")))
@@ -151,12 +152,12 @@ try {
             [IO.File]::WriteAllText($file, $text.Replace($e[1], $e[2]))
         }
         # Nothing comes from the store any more.
-        Remove-Item (Join-Path $src 'package.lock')
+        Remove-Item -LiteralPath (Join-Path $src 'package.lock')
     }
 
     # The linker reads extra options from _LINK_; Blood takes none for them.
     function Build-Program([string]$what, [string]$entry, [string]$out, [string]$link) {
-        Push-Location $src
+        Push-Location -LiteralPath $src
         try {
             $env:_LINK_ = $link
             Invoke-Checked $what { & $blood build --release $entry -o $out }
@@ -166,7 +167,7 @@ try {
         }
         Assert-OnlyWindowsDlls $out
     }
-    Push-Location $src
+    Push-Location -LiteralPath $src
     try { Invoke-Checked 'fetch the locked packages' { & $blood pkg fetch } } finally { Pop-Location }
     Add-ToolkitParts
     $winres = Join-Path $work 'winres.exe'
@@ -194,17 +195,17 @@ Copy-Item LICENSE (Join-Path $app 'LICENSE.txt')
 Copy-Item THIRD_PARTY_NOTICES.md $app
 Copy-Item assets\fonts\*.ttf, assets\fonts\*.otf "$app\fonts"
 # The twin of scripts/blood-licenses.sh.
-Copy-Item "$deps\licenses\*" "$app\licenses"
+Get-ChildItem -LiteralPath "$deps\licenses" -File | Copy-Item -Destination "$app\licenses"
 foreach ($pair in @(
         @("$toolchain\LICENSE", 'Blood.txt'), @("$toolchain\THIRD-PARTY-NOTICES.md", 'Blood-third-party-notices.md'),
         @("$toolchain\UNICODE-LICENSE.txt", 'Blood-Unicode.txt'), @('third_party\mygo\LICENSE', 'MyGo.txt'),
         @('assets\fonts\OFL-Archivo.txt', 'Archivo-font.txt'), @('assets\fonts\OFL-MartianMono.txt', 'Martian-Mono-font.txt'))) {
-    Copy-Item $pair[0] (Join-Path "$app\licenses" $pair[1])
+    Copy-Item -LiteralPath $pair[0] -Destination (Join-Path "$app\licenses" $pair[1])
 }
 
 $signtool = $null
 if ($SignCert) {
-    if (-not (Test-Path $SignCert)) { throw "the signing certificate $SignCert does not exist" }
+    if (-not (Test-Path -LiteralPath $SignCert)) { throw "the signing certificate $SignCert does not exist" }
     $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
     if (-not $signtool) { throw 'a signing certificate was given, but signtool.exe was not found' }
 } else {
@@ -222,12 +223,15 @@ Sign-File $hostExe
 $name = "planck-$version-windows-x64"
 $zip = Join-Path $dist "$name.zip"
 $folder = Join-Path $stage $name
-if (Test-Path $folder) { Remove-Item -Recurse -Force $folder }
-Copy-Item -Recurse $app $folder
-if (Test-Path $zip) { Remove-Item -Force $zip }
+if (Test-Path -LiteralPath $folder) { Remove-Item -Recurse -Force -LiteralPath $folder }
+Copy-Item -Recurse -LiteralPath $app -Destination $folder
+if (Test-Path -LiteralPath $zip) { Remove-Item -Force -LiteralPath $zip }
 Write-Host "==> $zip"
-Compress-Archive -Path $folder -DestinationPath $zip
-Remove-Item -Recurse -Force $folder
+# Compress-Archive interprets brackets in the destination as wildcards
+# even with -LiteralPath. Include the versioned folder in the archive.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::CreateFromDirectory($folder, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
+Remove-Item -Recurse -Force -LiteralPath $folder
 Write-Sha256 $zip
 
 if ($Installer) {
@@ -235,7 +239,7 @@ if ($Installer) {
     $numeric = ($version -split '[-+]', 2)[0]
     $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
     if (-not $iscc) {
-        $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+        $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     }
     if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) was not found. Install it, or leave out -Installer.' }
     Invoke-Checked 'installer (Inno Setup)' {
@@ -252,4 +256,4 @@ if ($Installer) {
     Sign-File $msi
     Write-Sha256 $msi
 }
-Get-ChildItem $dist -File | Format-Table Name, Length | Out-Host
+Get-ChildItem -LiteralPath $dist -File | Format-Table Name, Length | Out-Host

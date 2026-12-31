@@ -9,5 +9,10 @@
 # scripts/install-macos.sh, which does the work with the app that
 # scripts/bundle-blood-macos.sh builds.
 set -euo pipefail
+unset CDPATH
+script=$0
+if [[ -L "$script" ]]; then
+  script=$(perl -MCwd=abs_path -e 'print abs_path(shift) // die "cannot resolve script"' -- "$script")
+fi
 export PLANCK_BUNDLE_SCRIPT=scripts/bundle-blood-macos.sh
-exec "$(dirname "$0")/install-macos.sh" "$@"
+exec "$(dirname "$script")/install-macos.sh" "$@"

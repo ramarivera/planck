@@ -9,9 +9,8 @@
 # bundles). Blood 0.0.22 ships a macos-arm64 compiler only, so on an Intel Mac
 # the installer never silently falls back to Go: it installs a verified Intel
 # Blood bundle built on Apple silicon (--bundle PATH, PLANCK_APP_BUNDLE, or a
-# staged bundle under dist/blood/ or dist/). Pass --go (or make install-go, or
-# PLANCK_BUNDLE_SCRIPT=scripts/bundle-macos.sh) to build the Go reference
-# explicitly.
+# staged bundle under dist/blood/ or dist/). Pass --go or make install-go to build the
+# Go reference explicitly.
 #
 # The app is built or verified into a temporary directory, verified, and only
 # then swapped into --dest (default /Applications/Planck.app). A running copy
@@ -43,9 +42,14 @@
 # the team for both programs. An existing Developer ID install keeps its
 # identity.
 set -euo pipefail
+unset CDPATH
+script=$0
+[[ "$script" == /* ]] || script=$PWD/$script
+if [[ -L "$script" ]]; then
+  script=$(perl -MCwd=abs_path -e 'print abs_path(shift) // die "cannot resolve script"' -- "$script")
+fi
 caller_pwd=$PWD
-root=$(cd "$(dirname "$0")/.." && pwd)
-cd "$root"
+cd "$(dirname "$script")/.."
 
 resolve_input_path() {
   local p=$1
@@ -74,7 +78,7 @@ bundle_path=${PLANCK_APP_BUNDLE:-}
 bundle_sha256=${PLANCK_BUNDLE_SHA256:-}
 use_go=0
 
-usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo/p' "$script" | sed '$d' | sed 's/^# \{0,1\}//'; }
 die() { echo "error: $*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
@@ -112,7 +116,7 @@ if [[ -n "$bundle_sha256" && ! "$bundle_sha256" =~ ^[0-9A-Fa-f]{64}$ ]]; then
 fi
 
 sign_keychain=""
-if [[ -n "${PLANCK_SIGN_KEYCHAIN:-}" ]]; then
+if [[ "$adhoc" == 0 && "$identity" != "-" && -n "${PLANCK_SIGN_KEYCHAIN:-}" ]]; then
   sign_keychain=$(resolve_input_path "$PLANCK_SIGN_KEYCHAIN")
   [[ -f "$sign_keychain" && -r "$sign_keychain" ]] || die "PLANCK_SIGN_KEYCHAIN is not a readable file: $PLANCK_SIGN_KEYCHAIN"
   sign_keychain="$(cd "$(dirname "$sign_keychain")" && pwd -P)/$(basename "$sign_keychain")"
@@ -160,7 +164,7 @@ find_staged_blood_bundle() {
   for c in \
     "dist/blood/macos-$arch/Planck.app" \
     "dist/macos-$arch/Planck.app"; do
-    if [[ -d "$c" ]]; then
+    if [[ -d "$c" && -s "$c/Contents/Resources/licenses/Blood.txt" ]]; then
       app_ver=$(read_app_version "$c" || true)
       if [[ "$app_ver" == "$version" ]]; then
         printf '%s' "$c"
@@ -178,7 +182,9 @@ if [[ "$use_go" == 1 ]]; then
   bundle=scripts/bundle-macos.sh
 elif [[ -n "$bundle_path" ]]; then
   mode=prebuilt
-elif [[ "$host_arch" != arm64 && ( -z "${PLANCK_BUNDLE_SCRIPT:-}" || "${PLANCK_BUNDLE_SCRIPT}" == *bundle-blood-macos.sh ) ]]; then
+elif [[ "$bundle" == *bundle-macos.sh ]]; then
+  die "use --go to build the Go reference"
+elif [[ "$host_arch" != arm64 ]]; then
   if bundle_path=$(find_staged_blood_bundle); then
     mode=prebuilt
     echo "==> Intel Mac: using staged Blood bundle $bundle_path"
@@ -206,6 +212,12 @@ fi
 dest_dir=$(dirname "$dest")
 [[ -d "$dest_dir" ]] && dest_dir=$(cd "$dest_dir" && pwd -P)
 dest="$dest_dir/$(basename "$dest")"
+if [[ -L "$dest" ]]; then
+  [[ -d "$dest" ]] || die "destination is a dangling or invalid symlink: $dest"
+  dest=$(perl -MCwd=abs_path -e 'print abs_path(shift) // die "cannot resolve destination"' -- "$dest")
+  [[ "$dest" == *.app ]] || die "destination symlink must point to an .app: $dest"
+  dest_dir=$(dirname "$dest")
+fi
 if [[ -z "$launch" ]]; then
   [[ "$dest" == "$default_dest" ]] && launch=1 || launch=0
 fi
@@ -271,15 +283,15 @@ verify_dmg_sha256() {
   else
     die "--sha256 must be a 64-character hex digest or an existing checksum file: $spec"
   fi
-  got=$(shasum -a 256 "$dmg" | awk '{print tolower($1)}')
+  got=$(shasum -a 256 < "$dmg" | awk '{print tolower($1)}')
   [[ "$got" == "$want" ]] || die "SHA-256 mismatch for $dmg (got $got, want $want)"
   echo "==> SHA-256 ok: $name"
 }
 
 verify_prebuilt_blood_app() {
-  local app=$1 program file archs
+  local app=$1 program file archs libraries commands
   [[ -f "$app/Contents/Info.plist" ]] || die "$app is missing Contents/Info.plist"
-  [[ -f "$app/Contents/Resources/licenses/Blood.txt" ]] || die "$app is not a Blood bundle (missing Contents/Resources/licenses/Blood.txt); pass --go for the Go reference build"
+  [[ -s "$app/Contents/Resources/licenses/Blood.txt" ]] || die "$app is not a Blood bundle (missing Contents/Resources/licenses/Blood.txt); pass --go for the Go reference build"
   for program in planck-client planck-host; do
     file="$app/Contents/MacOS/$program"
     [[ -x "$file" ]] || die "$app is missing executable Contents/MacOS/$program"
@@ -287,10 +299,12 @@ verify_prebuilt_blood_app() {
     if ! grep -qw "$lipo_arch" <<< "$archs"; then
       die "$program in $app has arch '$archs', want '$lipo_arch'"
     fi
-    if otool -L "$file" | tail -n +2 | grep -vE '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
+    libraries=$(otool -arch "$lipo_arch" -L "$file") || die "cannot inspect libraries of $file"
+    commands=$(otool -arch "$lipo_arch" -l "$file") || die "cannot inspect load commands of $file"
+    if tail -n +2 <<< "$libraries" | grep -vE '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
       die "$program in $app loads libraries that are not part of macOS"
     fi
-    if otool -l "$file" | grep -A 2 LC_RPATH; then
+    if grep -A 2 LC_RPATH <<< "$commands"; then
       die "$program in $app looks for libraries in a private folder"
     fi
   done
@@ -431,6 +445,9 @@ else
     PLANCK_SIGN_KEYCHAIN="" PLANCK_SIGN_IDENTITY="$identity" PLANCK_DIST_DIR="$stage" "$bundle" --arch "$arch"
   fi
   built="$stage/macos-$arch/Planck.app"
+  if [[ "$use_go" == 0 && ! -s "$built/Contents/Resources/licenses/Blood.txt" ]]; then
+    die "$bundle did not produce a Blood bundle"
+  fi
   installed_version=$version
 fi
 
@@ -442,7 +459,7 @@ scripts/verify-macos-signature.sh "$new" "$team" "$previous"
 
 # Only processes whose executable is inside --dest are stopped.
 running_pids() {
-  ps -axo pid=,comm= | awk -v prefix="$dest/Contents/" '{ pid=$1; sub(/^ *[0-9]+ +/, ""); if (index($0, prefix) == 1) print pid }'
+  ps -axo pid=,comm= | PREFIX="$dest/Contents/" awk '{ pid=$1; sub(/^ *[0-9]+ +/, ""); if (index($0, ENVIRON["PREFIX"]) == 1) print pid }'
 }
 pids=$(running_pids)
 if [[ -n "$pids" ]]; then
