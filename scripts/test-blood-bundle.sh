@@ -53,11 +53,26 @@ if [[ -f "$target" ]]; then
   stem=${tar_file%.tar.gz}
   parse_archive_name "$stem"
   if [[ -f "$tar_dir/$tar_file.sha256" ]]; then
+    want_sha=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line=${line%$'\r'}
+      [[ -n "$line" ]] || continue
+      if [[ "$line" =~ ^([0-9A-Fa-f]{64})[[:space:]]+\*?(.+)$ ]]; then
+        h=$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')
+        f=${BASH_REMATCH[2]}
+        if [[ "$f" == "$tar_file" || "$f" == "./$tar_file" ]]; then
+          [[ -z "$want_sha" || "$want_sha" == "$h" ]] || die "conflicting SHA-256 entries for $tar_file in $tar_file.sha256"
+          want_sha=$h
+        fi
+      fi
+    done < "$tar_dir/$tar_file.sha256"
+    [[ -n "$want_sha" ]] || die "$tar_file.sha256 has no SHA-256 entry for $tar_file"
     if command -v sha256sum >/dev/null; then
-      (cd "$tar_dir" && sha256sum -c "$tar_file.sha256" >/dev/null) || die "SHA-256 mismatch for $tar_file"
+      got_sha=$(sha256sum "$tar_dir/$tar_file" | awk '{print tolower($1)}')
     else
-      (cd "$tar_dir" && shasum -a 256 -c "$tar_file.sha256" >/dev/null) || die "SHA-256 mismatch for $tar_file"
+      got_sha=$(shasum -a 256 "$tar_dir/$tar_file" | awk '{print tolower($1)}')
     fi
+    [[ "$got_sha" == "$want_sha" ]] || die "SHA-256 mismatch for $tar_file (got $got_sha, want $want_sha)"
     echo "ok: $tar_file matches its .sha256"
   fi
   entry_count=0
