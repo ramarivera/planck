@@ -8,7 +8,15 @@ This fork builds Planck's host and native desktop client in Blood by default. [B
 - **Website:** [planck.gg](https://planck.gg)
 - **License:** [Apache-2.0](LICENSE)
 
-## Upstream Go downloads
+## Downloads
+
+This fork's Blood release bundles are published on the [fork Releases](https://github.com/ramarivera/planck/releases) page with `SHA256SUMS.txt`, using the same seven release filenames below:
+
+- **Windows x64:** `planck-<version>-windows-x64-setup.exe`, `planck-<version>-windows-x64.msi`, and portable `planck-<version>-windows-x64.zip`.
+- **macOS 14+ (Apple silicon and Intel):** `planck-<version>-macos-arm64.dmg` and `planck-<version>-macos-amd64.dmg` (Intel DMGs are cross-compiled with Blood on Apple silicon).
+- **Linux x86_64 and aarch64:** `planck-<version>-linux-x86_64.tar.gz` and `planck-<version>-linux-aarch64.tar.gz`, carrying the native Vulkan desktop client, headless host, fonts, licences, and `./install.sh` (no Blood toolchain required on the target machine).
+
+### Upstream Go downloads
 
 | Platform | File |
 |---|---|
@@ -16,7 +24,7 @@ This fork builds Planck's host and native desktop client in Blood by default. [B
 | macOS 14 or later | [Apple silicon DMG](https://planck.gg/api/download?platform=macos) (`planck-<version>-macos-arm64.dmg`), or `planck-<version>-macos-amd64.dmg` for Intel Macs |
 | Linux x86_64, aarch64 (beta) | [Tarball](https://planck.gg/api/download?platform=linux) (`planck-<version>-linux-x86_64.tar.gz` or `aarch64`): GTK 4 desktop client and headless host for X11 and Wayland (verified in CI, not yet tested on bare-metal hardware) |
 
-These downloads contain the upstream Go programs. Every file is on the [Releases](https://github.com/planckdotgg/planck/releases) page, with `SHA256SUMS.txt`.
+The `planck.gg` links and [upstream Releases](https://github.com/planckdotgg/planck/releases) page contain the upstream Go programs, with `SHA256SUMS.txt`.
 
 The Windows installer defaults to all users. Accept the UAC prompt and keep the recommended Planck Host service selected to stream the secure desktop and control elevated apps. The service starts automatically, independently of the Hosting switch. For a client-only PC, uncheck the service. Without administrator rights, choose **Install for me only** in the EXE or use the portable zip. Both installers include `planck-client.exe` (the app) and `planck-host.exe` (a command-line host for headless machines). The macOS app holds both in `Planck.app/Contents/MacOS/`.
 
@@ -62,9 +70,9 @@ Put [Blood](https://github.com/anomalyco/blood) 0.0.22 on your PATH. The first b
 
 | Platform | Tools | `make build` output under `dist/blood/` |
 |---|---|---|
-| Linux x86_64 or aarch64 | Clang, Wayland protocols and the [desktop development packages](packaging/linux/blood-build.Dockerfile) | A tarball for this machine's architecture and glibc |
-| macOS 14 or later, Apple silicon | Xcode command line tools | `macos-arm64/Planck.app`, signed ad hoc unless you set `PLANCK_SIGN_IDENTITY` |
-| Windows x64 | Visual Studio C++ tools with CMake and Ninja, Perl | Portable zip and `windows-x64/Planck/` |
+| Linux x86_64 or aarch64 | Clang, Wayland protocols and the [desktop development packages](packaging/linux/blood-build.Dockerfile) | A tarball (`planck-<version>-linux-<arch>.tar.gz` + `.sha256`) for this machine's architecture and glibc |
+| macOS 14 or later, Apple silicon | Xcode command line tools | `macos-arm64/Planck.app`, signed ad hoc unless you set `PLANCK_SIGN_IDENTITY` (`scripts/bundle-blood-macos.sh --arch amd64` cross-builds `macos-amd64/Planck.app`) |
+| Windows x64 | Visual Studio C++ tools with CMake and Ninja, Windows Perl (such as Strawberry Perl) | Portable zip (`planck-<version>-windows-x64.zip` + `.sha256`) and `windows-x64/Planck/` |
 
 ```sh
 make build
@@ -86,7 +94,7 @@ To stream a generated picture between the two built programs, see [testing the r
 
 ### Go reference
 
-Blood 0.0.22 ships a `macos-arm64` compiler only, so compiling Blood for Intel Macs requires cross-building on Apple silicon (`--arch amd64`); on an Intel Mac, `scripts/install-macos.sh` installs that verified Intel Blood bundle (`--bundle`) instead of silently falling back to Go. For explicit Go source builds or comparisons, install the Go version in `go.mod` and use `make build-go`, `make test-go`, `make install-go`, `make install-go-no-launch`, or `scripts/install-macos.sh --go`. `make build-go` writes both programs to `dist/go/`. The [Go release scripts](docs/releasing.md) are still available.
+Blood 0.0.22 ships a `macos-arm64` compiler only, so compiling Blood for Intel Macs requires cross-building on Apple silicon (`--arch amd64`); on an Intel Mac, `scripts/install-macos.sh` installs that verified Intel Blood bundle (`--bundle`) instead of silently falling back to Go. For explicit Go source builds or comparisons, install the Go version in `go.mod` and use `make build-go`, `make test-go`, `make install-go`, `make install-go-no-launch`, `scripts/install-go-linux.sh`, `scripts/install-macos.sh --go`, or `scripts\install-windows.ps1 -GoBuild`. `make build-go` writes both programs to `dist/go/`. The [Go release scripts](docs/releasing.md) are still available.
 
 The `cmd/spike-*` and `cmd/planck-spike2` programs are Phase 0 experiments, and `cmd/planck-trace` and `cmd/planck-vdd` are developer tools. None of them ship.
 
@@ -97,13 +105,18 @@ The normal installers install the Blood client and host on Linux, macOS (compile
 ```sh
 make install              # macOS: /Applications/Planck.app, then launches it
 make install-no-launch    # same, without launching
+make install-blood        # macOS only: explicit Blood install wrapper
+make install-go           # explicit Go reference install (Linux, macOS, Windows)
 ```
 
-`mise run install` uses the same defaults without launching the client.
+`mise run install` uses the same Blood defaults without launching the client.
 
-On Linux, `make install` uses `~/.local`. To install elsewhere, run `make install PREFIX=/path/to/planck`. Blood and Go use the same installed names, so installing one over the other replaces it.
+On Linux, there are two Blood install paths that produce the same layout under `~/.local` (binaries, desktop entry, icons, fonts, and licences):
 
-On macOS, the installer verifies the new app before stopping the running copy. For a Developer ID installation, it checks that both the app and the host keep their signing team and designated requirements. This lets macOS recognize the same programs after an update. Use `--identity`, `PLANCK_SIGN_IDENTITY` or a git-ignored `.env.local` to choose a signing identity. With no override, the installer uses the only Developer ID Application identity in your keychain. If there are several, choose one explicitly. If there are none, an ad hoc build can go into a separate destination. See `scripts/install-blood-macos.sh --help`.
+- **Release tarball (no Blood toolchain needed):** unpack `planck-<version>-linux-<arch>.tar.gz` and run `./install.sh` (supports `--prefix DIR`, `--systemd` for `~/.config/systemd/user/planck-host.service`, and `--arch x86_64|aarch64`).
+- **Source checkout:** run `make install` (or `scripts/install-linux.sh` / `scripts/install-blood-linux.sh` directly, with `--prefix DIR` or `--systemd`). To install elsewhere with Make, run `make install PREFIX=/path/to/planck`; `PREFIX` is passed literally, custom prefixes outside XDG data paths get an explicit icon path in `planck.desktop`, and running binaries are replaced atomically. Use `make install-go` (also honoring `PREFIX=...`) or `scripts/install-go-linux.sh` for the Go reference build. Blood and Go use the same installed names, so installing one over the other replaces it.
+
+On macOS, the installer verifies the new app before stopping the running copy. For a Developer ID installation, it checks that both the app and the host keep their signing team and designated requirements. This lets macOS recognize the same programs after an update. Use `--identity`, `PLANCK_SIGN_IDENTITY` or a git-ignored `.env.local` to choose a signing identity. With no override, a prebuilt bundle keeps a valid Developer ID signature, while a source build (or ad hoc bundle) uses the only Developer ID Application identity in your keychain. If there are several, choose one explicitly. If there are none, an ad hoc build can go into a separate `--dest`. On Intel Macs, pass `--bundle /path/to/planck-<version>-macos-amd64.dmg` (or a `Planck.app`, or set `PLANCK_APP_BUNDLE`); a sibling `<file>.sha256` is verified automatically, or pass `--sha256 FILE|HEX` (`PLANCK_BUNDLE_SHA256`) with a hex digest, `.sha256` sidecar, or `SHA256SUMS.txt`. `make install-blood` invokes `scripts/install-blood-macos.sh`; `make install-go` and `make install-go-no-launch` pass `--go` and reject conflicting `--bundle`/`PLANCK_APP_BUNDLE`/`--sha256` settings. See `scripts/install-macos.sh --help`.
 
 For repeated tests on the project's Mac mini, run these tasks in the signed-in user's session.
 
@@ -116,14 +129,16 @@ The first task installs the Blood build at `/Applications/Planck.app` without la
 
 macOS can approve Planck.app while denying Screen Recording to the separate `planck-host` executable. To host without a window under the app's own identity, launch the signed app through Launch Services with `-host` as its first argument. The remaining arguments are the usual `planck-host run` flags. The app still checks macOS permission before sharing a display. For interactive use, the Hosting switch runs under the same identity and lets you stop the stream from the app.
 
-On Windows, choose one of these PowerShell commands.
+On Windows, use the [release packages](docs/releasing.md#windows-deployment) (`planck-<version>-windows-x64-setup.exe`, `planck-<version>-windows-x64.msi`, or portable `planck-<version>-windows-x64.zip`) for normal end-user installs, or choose one of these PowerShell commands from a checkout:
 
 ```powershell
 make install  # client and host service, in an elevated shell
 powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -HostMode none  # client only
 ```
 
-The client goes to `%LOCALAPPDATA%\Programs\Planck` with a Start Menu shortcut. The default host installation needs an elevated shell and runs as the `PlanckHost` service. Use `-HostMode task` for a per-user scheduled task or `-HostMode none` to leave the host alone.
+By default `scripts\install-windows.ps1` builds Blood from source (resolving `blood.exe` from `PATH`, whether in `<toolchain>\bin` or `<toolchain>`). To install a prebuilt or unpacked Blood `Planck` folder (for example `dist\blood\windows-x64\Planck`) without rebuilding, set `PLANCK_APP_DIR` to that folder before running `scripts\install-windows.ps1`. Pass `-GoBuild` (or run `make install-go`) to build the Go reference instead (`PLANCK_APP_DIR` is ignored and Blood-only `fonts\`/`licenses\` files are cleaned up).
+
+The client goes to `%LOCALAPPDATA%\Programs\Planck` with a Start Menu shortcut (pass `-LaunchClient` to launch afterwards, or `-Uninstall` to remove). The default host installation needs an elevated shell and installs `planck-host.exe` to `%ProgramFiles%\Planck` as the `PlanckHost` service. Use `-HostMode task` for a per-user scheduled task or `-HostMode none` to leave the host alone.
 
 ## License
 
