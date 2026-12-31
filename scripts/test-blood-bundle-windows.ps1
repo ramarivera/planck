@@ -64,7 +64,7 @@ function Get-FileManifest([string]$rootDir) {
     return $map
 }
 try {
-    if ($zip.BaseName -notmatch '^planck-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-windows-x64$') {
+    if ($zip.BaseName -notmatch '^planck-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)-windows-x64$') {
         throw "FAILED: unexpected Windows bundle filename '$($zip.Name)'"
     }
     $version = $matches[1]
