@@ -31,7 +31,7 @@ names for them and a missing one is reported by name:
 Host input. The host injects keys, mouse and gamepads through /dev/uinput,
 which works on X.Org and Wayland. Your user needs access to it:
 
-  sudo cp share/planck/60-planck-uinput.rules /etc/udev/rules.d/
+  sudo install -m 0644 share/planck/60-planck-uinput.rules /etc/udev/rules.d/60-planck-uinput.rules
   echo uinput | sudo tee /etc/modules-load.d/uinput.conf
   sudo modprobe uinput
   sudo udevadm control --reload-rules
@@ -52,6 +52,20 @@ It starts with your graphical session, so the host sees your display.
 Gamepads. A client reads controllers from /dev/input/event*; the desktop
 grants the logged-in user access. The host presents virtual Xbox 360
 controllers through uinput.
+
+Uninstall. Replace ~/.local with DIR if you installed with --prefix DIR:
+
+  systemctl --user disable --now planck-host 2>/dev/null || true
+  rm -f ~/.config/systemd/user/planck-host.service
+  systemctl --user daemon-reload 2>/dev/null || true
+  rm -f ~/.local/bin/planck-client ~/.local/bin/planck-host \
+        ~/.local/share/applications/planck.desktop \
+        ~/.local/share/icons/hicolor/*/apps/planck.png
+
+If you installed the udev rule and no longer need it:
+
+  sudo rm -f /etc/udev/rules.d/60-planck-uinput.rules /etc/modules-load.d/uinput.conf
+  sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=uinput
 
 Planck is Apache-2.0 (LICENSE). Third-party notices: THIRD_PARTY_NOTICES.md.
 https://planck.gg  https://github.com/planckdotgg/planck

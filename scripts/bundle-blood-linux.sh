@@ -16,11 +16,13 @@
 # PLANCK_OFFICIAL_BUILD and PLANCK_TELEMETRY_APP_ID do what they do in
 # scripts/bundle-linux.sh.
 set -euo pipefail
+umask 022
 cd "$(dirname "$0")/.."
 repo=$PWD
 
 native=0
 arch=$(uname -m)
+[[ "$arch" == arm64 ]] && arch=aarch64
 host_arch=$arch
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -39,13 +41,17 @@ command -v blood >/dev/null || die "blood is not installed; workspace.blood name
 version=$(scripts/version.sh)
 commit=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-toolchain=$(dirname "$(readlink -f "$(command -v blood)")")
+toolchain_bin=$(dirname "$(readlink -f "$(command -v blood)")")
+toolchain=$toolchain_bin
+if [[ ! -f "$toolchain/LICENSE" && -f "$(dirname "$toolchain")/LICENSE" ]]; then
+  toolchain=$(dirname "$toolchain")
+fi
 name="planck-$version-linux-$arch"
 dist=${PLANCK_DIST_DIR:-dist/blood}
 mkdir -p "$dist"
 dist=$(cd "$dist" && pwd -P)
 work=$(mktemp -d "$dist/.linux-$arch.XXXXXX")
-trap 'rm -rf -- "$work"' EXIT
+trap '[[ -d "${work:-}" ]] && find "$work" -depth -delete' EXIT
 root="$work/$name"
 mkdir -p "$root/bin" "$root/licenses" "$root/share/applications" "$root/share/planck" "$root/share/systemd/user"
 
@@ -65,6 +71,7 @@ steps='set -e; PLANCK_DEPS=$(scripts/build-blood-deps.sh); export PLANCK_DEPS
 # The programs must also start on the oldest CPU of their kind. A container's own
 # libraries run there. This machine's may not.
 if [[ $native -eq 0 || -e /.dockerenv || -e /run/.containerenv ]]; then
+  # shellcheck disable=SC2016
   steps+='
   for run in "planck-host -version" "planck-client -version" "planck-client -headless-smoke"; do
     "qemu-$3" -cpu "$4" "$1/${run% *}" "${run#* }" > /dev/null || { echo "error: $run does not run on a $4 CPU" >&2; exit 1; }
@@ -80,7 +87,7 @@ else
   user=()
   [[ "$engine" == *docker ]] && user=(--user "$(id -u):$(id -g)")
   "$engine" run --rm --memory "${PLANCK_BUILD_MEMORY:-12g}" "${user[@]}" \
-    -v "$repo:/src" -v "$toolchain:/blood:ro" -v "$deps_root:/deps" -v "$work:/work" -w /src \
+    -v "$repo:/src" -v "$toolchain_bin:/blood:ro" -v "$deps_root:/deps" -v "$work:/work" -w /src \
     -e PLANCK_TELEMETRY_APP_ID -e PLANCK_OFFICIAL_BUILD \
     -e HOME=/work/scratch -e PATH=/blood:/usr/bin:/bin -e BLOOD_TOOLCHAIN=local -e PLANCK_DEPS_ROOT=/deps \
     -e BLOOD_GUI_SCRATCH=/work/scratch -e PLANCK_HOST_OUT="/work/$name/bin/planck-host" \
@@ -95,18 +102,40 @@ system=' libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-x86-64.so.2 ld-linux-aarch64
   libwayland-client.so.0 libwayland-cursor.so.0 libxkbcommon.so.0 libxcb.so.1 libxcb-randr.so.0
   libxcb-render.so.0 libxcb-shm.so.0 libxcb-xfixes.so.0 libxcb-xinput.so.0
   libfontconfig.so.1 libfreetype.so.6 libharfbuzz.so.0 libdbus-1.so.3 libpulse.so.0 libpipewire-0.3.so.0 '
-glibc=0
+case "$arch" in x86_64) machine=3e00 ;; aarch64) machine=b700 ;; esac
+max_glibc=${PLANCK_MAX_GLIBC:-2.36}
+glibc=""
 for program in planck-client planck-host; do
   file="$root/bin/$program"
+  [[ $(od -An -tx1 -N6 "$file" | tr -d ' \n') == "7f454c460201" ]] || die "$program is not a 64-bit little-endian ELF binary"
+  [[ $(od -An -tx1 -j18 -N2 "$file" | tr -d ' \n') == "$machine" ]] || die "$program is not for $arch"
   dynamic=$(LC_ALL=C readelf -dW "$file")
-  if grep -E 'RPATH|RUNPATH' <<<"$dynamic"; then die "$program looks for libraries in a private folder"; fi
-  if LC_ALL=C readelf -VW "$file" | grep -q GLIBC_ABI_DT_RELR; then die "$program has packed relocations, which need glibc 2.36"; fi
+  if grep -qE '\((RPATH|RUNPATH)\)' <<<"$dynamic"; then
+    grep -E '\((RPATH|RUNPATH)\)' <<<"$dynamic" >&2
+    die "$program looks for libraries in a private folder"
+  fi
+  if LC_ALL=C readelf -VW "$file" | grep -q GLIBC_ABI_DT_RELR || grep -qE '\((RELR|RELRSZ|RELRENT)\)' <<<"$dynamic"; then
+    die "$program has packed relocations, which need glibc 2.36"
+  fi
+  needed_count=0
+  has_libc=0
   while read -r lib; do
+    [[ -n "$lib" ]] || continue
+    needed_count=$((needed_count + 1))
+    [[ "$lib" == "libc.so.6" ]] && has_libc=1
     [[ " ${system//$'\n'/ } " == *" $lib "* ]] || die "$program needs $lib, which is not in the tarball"
   done < <(sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' <<<"$dynamic")
-  glibc=$( { echo "$glibc"; LC_ALL=C readelf -VW "$file" | grep -o 'GLIBC_[0-9.]*' | cut -d_ -f2; } | sort -V | tail -1)
-  [[ "$("$file" -version)" == "$program $version ($commit, $build_date)" ]] || die "$program -version is wrong: $("$file" -version)"
+  [[ $needed_count -gt 0 && $has_libc -eq 1 ]] || die "could not read dynamic libraries of $program"
+  prog_glibc=$(LC_ALL=C readelf -VW "$file" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | cut -d_ -f2 | sort -V | tail -1 || true)
+  [[ -n "$prog_glibc" ]] || die "could not determine minimum glibc version of $program"
+  glibc=$(printf '%s\n%s\n' "${glibc:-0}" "$prog_glibc" | sort -V | tail -1)
+  got_version=$("$file" -version)
+  [[ "$got_version" == "$program $version ($commit, $build_date)" ]] || die "$program -version is wrong: $got_version"
 done
+if [[ $native -eq 0 && "$max_glibc" != "0" ]]; then
+  highest=$(printf '%s\n%s\n' "$glibc" "$max_glibc" | sort -V | tail -1)
+  [[ "$highest" == "$max_glibc" ]] || die "binaries require glibc $glibc, exceeding the $max_glibc release floor"
+fi
 echo "    glibc $glibc or later"
 
 cp LICENSE THIRD_PARTY_NOTICES.md "$root/"
@@ -117,11 +146,15 @@ if [[ -n "${PLANCK_TELEMETRY_APP_ID:-}" ]]; then
 planck-host -no-telemetry. "Privacy" in the README at the address below lists\
 every field.'
 fi
-sed -e "s/__VERSION__/$version/" -e "s/__ARCH__/$arch/" -e "s/__GLIBC__/$glibc/" -e "s/__TELEMETRY__/$telemetry/" packaging/linux/README-blood.txt > "$root/README.txt"
+sed -e "s|__VERSION__|$version|g" -e "s|__ARCH__|$arch|g" -e "s|__GLIBC__|$glibc|g" -e "s|__TELEMETRY__|$telemetry|g" packaging/linux/README-blood.txt > "$root/README.txt"
+if grep -qE '__(VERSION|ARCH|GLIBC|TELEMETRY)__' "$root/README.txt"; then
+  die "README.txt still has an unexpanded placeholder"
+fi
 cp packaging/linux/planck.desktop "$root/share/applications/planck.desktop"
 cp packaging/linux/60-planck-uinput.rules "$root/share/planck/60-planck-uinput.rules"
 cp packaging/linux/planck-host.service "$root/share/systemd/user/planck-host.service"
 cp scripts/install-blood-linux.sh "$root/install.sh"
+chmod 0755 "$root/bin/planck-client" "$root/bin/planck-host" "$root/install.sh"
 mkdir -p "$root/share/planck/fonts"
 cp assets/fonts/*.ttf assets/fonts/*.otf "$root/share/planck/fonts/"
 for png in assets/png/linux-hicolor/planck-*.png; do
@@ -130,7 +163,11 @@ for png in assets/png/linux-hicolor/planck-*.png; do
   mkdir -p "$root/share/icons/hicolor/${size}x${size}/apps"
   cp "$png" "$root/share/icons/hicolor/${size}x${size}/apps/planck.png"
 done
-tar --no-xattrs --owner=0 --group=0 --numeric-owner -C "$work" -czf "$work/$name.tar.gz" "$name"
+smoke=$(HOME="$work/scratch" XDG_CONFIG_HOME="$work/scratch/.config" XDG_DATA_HOME="$work/scratch/.local/share" \
+  env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR \
+  "$root/bin/planck-client" -headless-smoke)
+[[ "$smoke" == '{"ok":true,'* && "$smoke" == *'"typefaces":true'* ]] || die "bundled planck-client -headless-smoke failed: $smoke"
+tar --sort=name --no-xattrs --owner=0 --group=0 --numeric-owner -C "$work" -czf "$work/$name.tar.gz" "$name"
 (cd "$work" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 mv "$work/$name.tar.gz" "$work/$name.tar.gz.sha256" "$dist/"
 /bin/ls -lh "$dist/$name.tar.gz"
