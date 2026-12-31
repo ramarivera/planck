@@ -1,5 +1,6 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 #import "PlanckVideoDecoder.h"
+#import <TargetConditionals.h>
 #import <VideoToolbox/VideoToolbox.h>
 
 @implementation PlanckVideoDecoder {
@@ -57,9 +58,14 @@
 
     [self invalidate];
     _format = format;
+#if TARGET_OS_SIMULATOR
+    // The iOS Simulator provides software VideoToolbox decoders only.
+    NSDictionary *spec = nil;
+#else
     NSDictionary *spec = @{
         (__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES,
     };
+#endif
     // Preserve the decoder's native pixel format and color attachments.
     NSDictionary *attrs = @{
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
