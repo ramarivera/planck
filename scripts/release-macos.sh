@@ -2,11 +2,22 @@
 # Build the macOS release files in dist/: planck-<version>-macos-<arch>.dmg
 # and its .sha256.
 #
-#   scripts/release-macos.sh [--arch arm64|amd64] [--skip-sign] [--skip-notarize]
+#   scripts/release-macos.sh [--arch arm64|amd64] [--prebuilt-app PATH]
+#                            [--skip-sign] [--skip-notarize]
 #
-# --skip-sign      sign ad hoc, even when PLANCK_SIGN_IDENTITY is set. The
-#                  DMG is not signed and nothing goes to Apple.
-# --skip-notarize  sign, but send nothing to Apple.
+# --prebuilt-app PATH  package an already-built Planck.app instead of building
+#                      from source. Verifies both binaries match --arch,
+#                      re-signs when PLANCK_SIGN_IDENTITY is set and not "-",
+#                      verifies signatures, and builds the DMG + .sha256.
+# --skip-sign          sign ad hoc (or keep the prebuilt app's existing
+#                      signature), even when PLANCK_SIGN_IDENTITY is set. The
+#                      DMG is not signed and nothing goes to Apple.
+# --skip-notarize      sign, but send nothing to Apple.
+#
+# Signing: PLANCK_SIGN_IDENTITY names a codesigning identity, such as
+# "Developer ID Application: Name (TEAMID)". PLANCK_SIGN_KEYCHAIN optionally
+# points to a keychain file (passed to `codesign --keychain`) so noninteractive
+# SSH/CI builds can sign without modifying the user keychain search list.
 #
 # With a Developer ID identity (PLANCK_SIGN_IDENTITY) the app and the DMG
 # are notarized and stapled unless --skip-notarize is given; the
@@ -16,26 +27,68 @@
 #   PLANCK_NOTARY_PROFILE
 #       a keychain profile from `xcrun notarytool store-credentials`
 set -euo pipefail
+caller_pwd=$PWD
 cd "$(dirname "$0")/.."
 # scripts/release-blood-macos.sh points these at the Blood build.
 bundle=${PLANCK_BUNDLE_SCRIPT:-scripts/bundle-macos.sh}
 dist=${PLANCK_RELEASE_DIR:-dist}
 
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+die() { echo "error: $*" >&2; exit 1; }
+resolve_input_path() {
+  local p=$1
+  case "$p" in
+    /*) printf '%s' "$p" ;;
+    *)
+      if [[ -e "$caller_pwd/$p" ]]; then
+        printf '%s' "$caller_pwd/$p"
+      else
+        printf '%s' "$p"
+      fi
+      ;;
+  esac
+}
+
 arch=$(uname -m)
 [[ "$arch" == x86_64 ]] && arch=amd64
+prebuilt_app=""
 sign=1
 notarize=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --arch) arch=${2:?--arch needs arm64 or amd64}; shift 2 ;;
+    --arch)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "error: --arch needs arm64 or amd64" >&2; exit 2; }
+      arch=$2; shift 2 ;;
+    --prebuilt-app)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "error: --prebuilt-app needs a Planck.app path" >&2; exit 2; }
+      [[ -z "$prebuilt_app" ]] || { echo "error: --prebuilt-app specified more than once" >&2; exit 2; }
+      prebuilt_app=$2; shift 2 ;;
     --skip-sign) sign=0; shift ;;
     --skip-notarize) notarize=0; shift ;;
-    *) echo "usage: $0 [--arch arm64|amd64] [--skip-sign] [--skip-notarize]" >&2; exit 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "usage: $0 [--arch arm64|amd64] [--prebuilt-app PATH] [--skip-sign] [--skip-notarize]" >&2; exit 2 ;;
   esac
 done
+[[ "$arch" == arm64 || "$arch" == amd64 ]] || { echo "error: --arch must be arm64 or amd64, not $arch" >&2; exit 2; }
 
-[[ $sign -eq 0 ]] && export PLANCK_SIGN_IDENTITY=-
+sign_keychain=""
+if [[ -n "${PLANCK_SIGN_KEYCHAIN:-}" ]]; then
+  sign_keychain=$(resolve_input_path "$PLANCK_SIGN_KEYCHAIN")
+  [[ -f "$sign_keychain" && -r "$sign_keychain" ]] || die "PLANCK_SIGN_KEYCHAIN is not a readable file: $PLANCK_SIGN_KEYCHAIN"
+  sign_keychain="$(cd "$(dirname "$sign_keychain")" && pwd -P)/$(basename "$sign_keychain")"
+fi
+
+if [[ $sign -eq 0 ]]; then
+  export PLANCK_SIGN_IDENTITY=-
+  unset PLANCK_SIGN_KEYCHAIN
+  sign_keychain=""
+elif [[ -n "$sign_keychain" ]]; then
+  export PLANCK_SIGN_KEYCHAIN="$sign_keychain"
+fi
 identity="${PLANCK_SIGN_IDENTITY:--}"
+if [[ -n "$sign_keychain" && "$identity" == "-" ]]; then
+  die "PLANCK_SIGN_KEYCHAIN requires a non-ad-hoc PLANCK_SIGN_IDENTITY"
+fi
 if [[ "$identity" == "-" ]]; then
   [[ $notarize -eq 1 ]] && echo "warning: no Developer ID identity, so nothing is notarized. Gatekeeper will refuse this DMG on other Macs." >&2
   notarize=0
@@ -44,12 +97,48 @@ elif [[ $notarize -eq 1 && -z "${APPLE_API_KEY_PATH:-}" && -z "${PLANCK_NOTARY_P
   exit 1
 fi
 
-export PLANCK_DIST_DIR=$dist
-"$bundle" --arch "$arch"
-app="$dist/macos-$arch/Planck.app"
-version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")
+if [[ -n "$prebuilt_app" ]]; then
+  prebuilt_app=$(resolve_input_path "$prebuilt_app")
+  if [[ -f "$prebuilt_app" && "$prebuilt_app" == *.dmg ]]; then
+    die "--prebuilt-app expects a Planck.app bundle directory, not a disk image: $prebuilt_app"
+  fi
+  [[ -d "$prebuilt_app" && "$(basename "$prebuilt_app")" == *.app ]] || die "--prebuilt-app must be an existing .app bundle directory: $prebuilt_app"
+  [[ -f "$prebuilt_app/Contents/Info.plist" ]] || die "$prebuilt_app is missing Contents/Info.plist"
+  lipo_arch=$arch
+  [[ "$arch" == amd64 ]] && lipo_arch=x86_64
+  for program in planck-client planck-host; do
+    bin="$prebuilt_app/Contents/MacOS/$program"
+    [[ -x "$bin" ]] || die "$prebuilt_app is missing executable Contents/MacOS/$program"
+    bin_archs=$(lipo -archs "$bin") || die "could not inspect architecture of $bin"
+    [[ "$bin_archs" == "$lipo_arch" ]] || die "$program in $prebuilt_app has arch '$bin_archs', want '$lipo_arch' (for --arch $arch)"
+  done
+fi
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+mkdir -p "$dist"
+
+if [[ -n "$prebuilt_app" ]]; then
+  app="$work/Planck.app"
+  echo "==> stage prebuilt app: $prebuilt_app"
+  ditto "$prebuilt_app" "$app"
+  if [[ "$identity" != "-" ]]; then
+    ent=packaging/macos/Planck.entitlements
+    [[ -f "$ent" ]] || die "missing entitlements file: $ent"
+    app_sign=(codesign --force --options runtime --timestamp -s "$identity")
+    [[ -n "$sign_keychain" ]] && app_sign+=(--keychain "$sign_keychain")
+    echo "==> re-sign ($identity)"
+    "${app_sign[@]}" --identifier gg.planck.app.host "$app/Contents/MacOS/planck-host"
+    "${app_sign[@]}" --entitlements "$ent" --identifier gg.planck.app "$app"
+  fi
+  codesign --verify --deep --strict "$app"
+else
+  export PLANCK_DIST_DIR=$dist
+  "$bundle" --arch "$arch"
+  app="$dist/macos-$arch/Planck.app"
+fi
+version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")
+[[ -n "$version" ]] || die "missing CFBundleShortVersionString in $app/Contents/Info.plist"
 dmg="$work/planck-$version-macos-$arch.dmg"
 
 notarize_file() {
@@ -111,7 +200,9 @@ fi
 hdiutil verify -nocache "$dmg" >/dev/null
 
 if [[ "$identity" != "-" ]]; then
-  codesign --force --timestamp -s "$identity" "$dmg"
+  dmg_sign=(codesign --force --timestamp -s "$identity")
+  [[ -n "$sign_keychain" ]] && dmg_sign+=(--keychain "$sign_keychain")
+  "${dmg_sign[@]}" "$dmg"
   codesign --verify --strict "$dmg"
 fi
 if [[ $notarize -eq 1 ]]; then
