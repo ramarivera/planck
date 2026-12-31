@@ -1,0 +1,260 @@
+// Copyright Planck Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Clean-room Wayland `ext-image-copy-capture-v1` + `ext-image-capture-source-v1`
+/// screen capture backend (`libwayland-client` + double-buffered `wl_shm`).
+namespace planck.capture_linux
+
+/// Reports whether the Wayland compositor advertises BOTH
+/// `ext_image_copy_capture_manager_v1` and
+/// `ext_output_image_capture_source_manager_v1`.
+pub fn ext_copy_available() -> bool needs { Native } {
+    Native.ext_copy_available() != 0i32
+}
+
+/// Cumulative count of `planck_ext_copy_open` invocations in this process
+/// (used by lifecycle and security tests).
+pub fn ext_copy_open_count() -> u64 needs { Native } {
+    Native.ext_copy_open_count()
+}
+
+/// Number of currently open `ExtCopySource` instances in this process
+/// (drops to 0 once every session is closed).
+pub fn ext_copy_active_count() -> u64 needs { Native } {
+    Native.ext_copy_active_count()
+}
+
+priv fn decode_ext_copy_displays(buf: [u8]) -> Vec<planck.capture.Display> {
+    let out: Vec<planck.capture.Display> = []
+    let pos: u64 = 0u64
+    let n = buf.len()
+    let any_primary = false
+    while pos + 25u64 <= n {
+        let x = std.bytes.load_i32_le(buf, pos)
+        let y = std.bytes.load_i32_le(buf, pos + 4u64)
+        let width = std.bytes.load_u32_le(buf, pos + 8u64)
+        let height = std.bytes.load_u32_le(buf, pos + 12u64)
+        let centihz = std.bytes.load_u32_le(buf, pos + 16u64)
+        let primary = buf[pos + 20u64] != 0u8
+        let id_len = std.bytes.load_u16_le(buf, pos + 21u64).to_u64()
+        let name_len = std.bytes.load_u16_le(buf, pos + 23u64).to_u64()
+        let id_start = pos + 25u64
+        let id_end = id_start + id_len
+        let name_end = id_end + name_len
+        if name_end > n {
+            break
+        }
+        let id = std.text.from_utf8_lossy(buf[id_start..id_end])
+        let name = if name_len > 0u64 {
+            std.text.from_utf8_lossy(buf[id_end..name_end])
+        } else {
+            id.clone()
+        }
+        if primary {
+            any_primary = true
+        }
+        out.push(planck.capture.Display {
+            id,
+            name,
+            adapter: planck.gpu.Adapter.empty(),
+            x,
+            y,
+            width,
+            height,
+            refresh: centihz.to_f64() / 100.0,
+            hdr: false,
+            primary,
+        })
+        pos = name_end
+    }
+    if out.len() > 0u64 && !any_primary {
+        out[0u64].primary = true
+    }
+    out
+}
+
+/// Lists Wayland outputs capturable through `ext-image-copy-capture-v1`.
+pub fn ext_copy_displays() -> Vec<planck.capture.Display> needs { Native } fails { Error } {
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let needed = std.ffi.CSize.from_u64(0u64)
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = Native.ext_copy_list_displays(
+        mut buf.items.slice_mut(0u64, 2048u64),
+        mut needed,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc == SHIM_ERR_BUF_TOO_SMALL {
+        let cap = needed.to_u64()
+        buf = Vec.filled(cap, 0u8)
+        rc = Native.ext_copy_list_displays(
+            mut buf.items.slice_mut(0u64, cap),
+            mut needed,
+            mut err_buf.slice_mut(0u64, 256u64),
+        )
+    }
+    if rc != SHIM_OK {
+        fail shim_error(rc, cstr_buf_to_str(err_buf.view_of()), "ext-copy: failed to list Wayland displays")
+    }
+    decode_ext_copy_displays(buf.view_of()[0..needed.to_u64()])
+}
+
+/// Linear Wayland `ext-image-copy-capture-v1` capture source for a single output.
+/// Captures with `PAINT_CURSORS` so the compositor embeds the cursor in-frame.
+pub linear struct ExtCopySource {
+    priv ptr: std.ffi.MutPtr<u8>,
+    priv disp: planck.capture.Display,
+}
+
+/// Opens `ext-image-copy-capture-v1` capture on the Wayland output matching `id`
+/// (`"wayland:<name>"`, `<name>`, or empty string for the primary output).
+pub fn ExtCopySource.open(id: str, fps: u32) -> ExtCopySource needs { Native } fails { Error } {
+    let id_bytes: [u8] = id
+    let geom = [0i32; 4]
+    let refresh_centihz: u32 = 0u32
+    let fourcc: u32 = 0u32
+    let stride: u32 = 0u32
+    let res_id_buf = std.bytes.Bytes.zeroed(160u64)
+    let res_id_len = std.ffi.CSize.from_u64(0u64)
+    let res_name_buf = std.bytes.Bytes.zeroed(256u64)
+    let res_name_len = std.ffi.CSize.from_u64(0u64)
+    let err_code: i32 = SHIM_ERR_BACKEND
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+
+    let .Some(ptr) = Native.ext_copy_open(
+        id_bytes,
+        fps,
+        mut geom,
+        mut refresh_centihz,
+        mut fourcc,
+        mut stride,
+        mut res_id_buf.slice_mut(0u64, 160u64),
+        mut res_id_len,
+        mut res_name_buf.slice_mut(0u64, 256u64),
+        mut res_name_len,
+        mut err_code,
+        mut err_buf.slice_mut(0u64, 256u64),
+    ) else {
+        fail shim_error(err_code, cstr_buf_to_str(err_buf.view_of()), "ext-copy: failed to open capture session")
+    }
+
+    let resolved_id = if res_id_len.to_u64() > 0u64 {
+        std.text.from_utf8_lossy(res_id_buf.view_of()[0..res_id_len.to_u64()])
+    } else if !id.is_empty() {
+        id.clone()
+    } else {
+        "wayland:output"
+    }
+    let resolved_name = if res_name_len.to_u64() > 0u64 {
+        std.text.from_utf8_lossy(res_name_buf.view_of()[0..res_name_len.to_u64()])
+    } else {
+        resolved_id.clone()
+    }
+    let refresh = if refresh_centihz > 0u32 {
+        refresh_centihz.to_f64() / 100.0
+    } else if fps > 0u32 {
+        fps.to_f64()
+    } else {
+        60.0
+    }
+    let disp = planck.capture.Display {
+        id: resolved_id,
+        name: resolved_name,
+        adapter: planck.gpu.Adapter.empty(),
+        x: geom[0u64],
+        y: geom[1u64],
+        width: geom[2u64].to_u32(),
+        height: geom[3u64].to_u32(),
+        refresh,
+        hdr: false,
+        primary: true,
+    }
+    ExtCopySource { ptr, disp: move disp }
+}
+
+pub fn ExtCopySource.display(s: ExtCopySource) -> planck.capture.Display {
+    clone_display(s.disp)
+}
+
+/// Captures the next Wayland frame via `ext_image_copy_capture_frame_v1`,
+/// waiting up to `timeout_ns` for compositor damage/readiness.
+pub fn ExtCopySource.next(s: ExtCopySource, timeout_ns: u64) -> CapturedFrame needs { Native } fails { Error } {
+    let timeout_ms: u32 = if timeout_ns == 0u64 {
+        0u32
+    } else {
+        let ms = (timeout_ns + 999999u64) / 1000000u64
+        if ms > 0xffffffffu64 { 0xffffffffu32 } else { ms.to_u32() }
+    }
+    let fourcc: u32 = 0u32
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let stride: u32 = 0u32
+    let serial: u64 = 0u64
+    let cpu_addr: u64 = 0u64
+    let presented_ns: u64 = 0u64
+    let acquired_ns: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+
+    let rc = Native.ext_copy_next(
+        s.ptr,
+        timeout_ms,
+        mut fourcc,
+        mut width,
+        mut height,
+        mut stride,
+        mut serial,
+        mut cpu_addr,
+        mut presented_ns,
+        mut acquired_ns,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    if rc != SHIM_OK {
+        fail shim_error(rc, cstr_buf_to_str(err_buf.view_of()), "ext-copy: no new frame")
+    }
+    let dmabuf = planck.capture.DmaBuf {
+        fourcc,
+        modifier: planck.capture.MODIFIER_LINEAR,
+        width,
+        height,
+        planes: 1u32,
+        fds: [-1i32, -1i32, -1i32, -1i32],
+        offsets: [0u32, 0u32, 0u32, 0u32],
+        pitches: [stride, 0u32, 0u32, 0u32],
+        memory: true,
+        serial,
+    }
+    let frame = planck.capture.Frame {
+        surface: cpu_addr,
+        adapter: planck.gpu.Luid.zero(),
+        format: .Bgra8,
+        width,
+        height,
+        hdr: false,
+        presented_ns,
+        acquired_ns,
+        dirty: [],
+    }
+    CapturedFrame {
+        frame,
+        dmabuf,
+        cpu_addr,
+    }
+}
+
+/// Copies the currently held Wayland frame pixels into `dst` (safe Blood pixel readback).
+pub fn ExtCopySource.copy_pixels(s: ExtCopySource, mut dst: [u8]) needs { Native } fails { Error } {
+    let rc = Native.ext_copy_copy_pixels(s.ptr, mut dst)
+    if rc != SHIM_OK {
+        fail shim_error(rc, "", "ext-copy: copy pixels failed")
+    }
+}
+
+/// Releases the currently held frame so its SHM slot may be reused.
+pub fn ExtCopySource.release(s: ExtCopySource) needs { Native } {
+    Native.ext_copy_release(s.ptr)
+}
+
+/// Destroys the Wayland capture session, source, SHM pools, and display connection.
+pub fn ExtCopySource.close(move s: ExtCopySource) needs { Native } {
+    let ExtCopySource { ptr, .. } = move s
+    Native.ext_copy_close(ptr)
+}

@@ -1,12 +1,13 @@
 // Copyright Planck Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Unified Linux display chooser selecting XDG Desktop Portal / PipeWire on
-/// Wayland vs MIT-SHM on X11 (`pkg/capture/display/{display.go,open_linux.go}`).
+/// Unified Linux display chooser selecting Wayland `ext-image-copy-capture-v1`,
+/// XDG Desktop Portal / PipeWire, or MIT-SHM on X11 (`pkg/capture/display/{display.go,open_linux.go}`).
 namespace planck.capture_linux
 
 pub const BACKEND_X11: str = "x11"
 pub const BACKEND_PORTAL: str = "portal"
+pub const BACKEND_EXT_COPY: str = "ext-copy"
 
 /// Options configuring `DisplaySource.open`.
 @derive(Copy, Eq, Show)
@@ -37,16 +38,28 @@ pub struct SessionEnv {
     pub session_type: str = "",
     pub wayland_display: str = "",
     pub x11_display: str = "",
+    pub has_portal_restore_token: bool = false,
+    pub has_ext_copy: bool = false,
 }
 
 /// Pure backend selector taking explicit environment variable values
-/// (`PLANCK_CAPTURE_BACKEND`, `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`).
+/// (`PLANCK_CAPTURE_BACKEND`, `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`)
+/// plus Wayland restore-token / protocol probe flags.
 pub fn backend_from_env(env: SessionEnv) -> str {
     let f = ascii_lower(env.forced)
     if !f.is_empty() {
+        if f == "wlr" {
+            return BACKEND_EXT_COPY
+        }
         return f
     }
     if env.session_type == "wayland" || !env.wayland_display.is_empty() {
+        if env.has_portal_restore_token {
+            return BACKEND_PORTAL
+        }
+        if env.has_ext_copy {
+            return BACKEND_EXT_COPY
+        }
         return BACKEND_PORTAL
     }
     if !env.x11_display.is_empty() {
@@ -55,13 +68,32 @@ pub fn backend_from_env(env: SessionEnv) -> str {
     ""
 }
 
+priv fn has_saved_portal_restore_token() -> bool needs { std.sys.Fs, std.sys.Env } {
+    match restore_token_path() {
+        .Some(path) => load_restore_token(path).is_some(),
+        .None => false,
+    }
+}
+
 /// Returns the active Linux capture backend for this session.
-pub fn backend() -> str needs { std.sys.Env } {
+pub fn backend() -> str needs { std.sys.Fs, std.sys.Env, Native } {
+    let forced = std.sys.Env.var("PLANCK_CAPTURE_BACKEND") ?? ""
+    if !forced.is_empty() {
+        return backend_from_env(SessionEnv { forced })
+    }
+    let session_type = std.sys.Env.var("XDG_SESSION_TYPE") ?? ""
+    let wayland_display = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let x11_display = std.sys.Env.var("DISPLAY") ?? ""
+    let is_wayland = session_type == "wayland" || !wayland_display.is_empty()
+    let has_token = if is_wayland { has_saved_portal_restore_token() } else { false }
+    let has_ext = if is_wayland && !has_token { ext_copy_available() } else { false }
     backend_from_env(SessionEnv {
-        forced: std.sys.Env.var("PLANCK_CAPTURE_BACKEND") ?? "",
-        session_type: std.sys.Env.var("XDG_SESSION_TYPE") ?? "",
-        wayland_display: std.sys.Env.var("WAYLAND_DISPLAY") ?? "",
-        x11_display: std.sys.Env.var("DISPLAY") ?? "",
+        forced: "",
+        session_type,
+        wayland_display,
+        x11_display,
+        has_portal_restore_token: has_token,
+        has_ext_copy: has_ext,
     })
 }
 
@@ -70,6 +102,9 @@ pub fn list_displays() -> Vec<planck.capture.Display> needs { std.sys.Fs, std.sy
     let b = backend()
     if b == BACKEND_X11 {
         return x11_displays()?
+    }
+    if b == BACKEND_EXT_COPY {
+        return ext_copy_displays()?
     }
     if b == BACKEND_PORTAL {
         return portal_displays()?
@@ -83,10 +118,11 @@ pub fn list_displays() -> Vec<planck.capture.Display> needs { std.sys.Fs, std.sy
     fail Error { kind: .Unsupported, detail: "display: unknown capture backend \"$b\"" }
 }
 
-/// Unified linear Linux display capture source (X11 MIT-SHM or Wayland PipeWire).
+/// Unified linear Linux display capture source (X11 MIT-SHM, Wayland ext-copy, or Wayland PipeWire).
 pub linear struct DisplaySource {
     priv disp: planck.capture.Display,
     priv x11: Option<X11Source>,
+    priv ext_copy: Option<ExtCopySource>,
     priv pipewire: Option<PipeWireSource>,
 }
 
@@ -104,12 +140,17 @@ pub fn DisplaySource.open(id: str, opts: DisplayOptions) -> DisplaySource needs 
         }
         let src = X11Source.open(id, opts.fps)?
         let disp = src.display()
-        return DisplaySource { disp: move disp, x11: .Some(move src), pipewire: .None }
+        return DisplaySource { disp: move disp, x11: .Some(move src), ext_copy: .None, pipewire: .None }
+    }
+    if b == BACKEND_EXT_COPY {
+        let src = ExtCopySource.open(id, opts.fps)?
+        let disp = src.display()
+        return DisplaySource { disp: move disp, x11: .None, ext_copy: .Some(move src), pipewire: .None }
     }
     if b == BACKEND_PORTAL {
         let src = PipeWireSource.open(opts.fps)?
         let disp = src.display()
-        return DisplaySource { disp: move disp, x11: .None, pipewire: .Some(move src) }
+        return DisplaySource { disp: move disp, x11: .None, ext_copy: .None, pipewire: .Some(move src) }
     }
     if b.is_empty() {
         fail Error {
@@ -122,6 +163,7 @@ pub fn DisplaySource.open(id: str, opts: DisplayOptions) -> DisplaySource needs 
 
 /// Whether `open` returns soon. A shared Wayland screen may need the user's answer
 /// to a dialog first, which this asks for in the background: call it again later.
+/// `BACKEND_EXT_COPY` requires no dialog and is immediately ready.
 pub fn DisplaySource.ready() -> bool needs { std.sys.Fs, std.sys.Env, Native } {
     backend() != BACKEND_PORTAL || ScreenCastSession.ready()
 }
@@ -133,7 +175,21 @@ pub fn DisplaySource.display(s: DisplaySource) -> planck.capture.Display {
     clone_display(s.disp)
 }
 
+/// Reports whether this capture source paints the cursor into its frames
+/// (true for PipeWire portal and Wayland `ext-copy`, false for X11 MIT-SHM).
+pub fn DisplaySource.embeds_cursor(s: DisplaySource) -> bool {
+    s.pipewire.is_some() || s.ext_copy.is_some()
+}
+
 priv fn put_back_x11(mut slot: Option<X11Source>, move src: X11Source) needs { Native } {
+    let old = std.mem.replace(mut slot, .Some(move src))
+    match old {
+        .Some(o) => o.close()
+        .None => {}
+    }
+}
+
+priv fn put_back_ext_copy(mut slot: Option<ExtCopySource>, move src: ExtCopySource) needs { Native } {
     let old = std.mem.replace(mut slot, .Some(move src))
     match old {
         .Some(o) => o.close()
@@ -156,6 +212,14 @@ pub fn DisplaySource.next(mut s: DisplaySource, timeout_ns: u64) -> CapturedFram
         }
         let res = try src.next(timeout_ns)
         put_back_x11(mut s.x11, move src)
+        return res?
+    }
+    if s.ext_copy.is_some() {
+        let .Some(src) = s.ext_copy.take() else {
+            fail Error { kind: .Closed, detail: "capture: display source closed" }
+        }
+        let res = try src.next(timeout_ns)
+        put_back_ext_copy(mut s.ext_copy, move src)
         return res?
     }
     if s.pipewire.is_some() {
@@ -185,6 +249,14 @@ pub fn DisplaySource.held_pixels(
     if s.pipewire is .Some(src) {
         pixels = Native.pw_stream_pixels(src.stream_ptr, frame.width, frame.height, frame.pitches[0], mut size)
     }
+    if s.ext_copy is .Some(src) {
+        if frame.fourcc == planck.capture.FOURCC_XRGB8888
+            || frame.fourcc == planck.capture.FOURCC_ARGB8888
+            || frame.fourcc == planck.capture.FOURCC_XBGR8888
+            || frame.fourcc == planck.capture.FOURCC_ABGR8888 {
+            pixels = Native.ext_copy_pixels(src.ptr, frame.width, frame.height, frame.pitches[0], mut size)
+        }
+    }
     if s.x11.take() is .Some(src) {
         if src.held.load(.Relaxed) != 0u8 && frame.fourcc == planck.capture.FOURCC_XRGB8888 {
             pixels = Native.x11_source_pixels(src.ptr, frame.width, frame.height, frame.pitches[0], mut size)
@@ -207,11 +279,29 @@ pub fn DisplaySource.copy_x11_pixels(mut s: DisplaySource, mut dst: [u8]) needs 
     result?
 }
 
+/// Copies the currently held Wayland `ext-copy` image before release or next capture.
+pub fn DisplaySource.copy_ext_copy_pixels(mut s: DisplaySource, mut dst: [u8]) needs { Native } fails { Error } {
+    let .Some(src) = s.ext_copy.take() else {
+        fail Error { kind: .Unsupported, detail: "capture: expected a Wayland ext-copy shared-memory image" }
+    }
+    let result = try src.copy_pixels(mut dst)
+    put_back_ext_copy(mut s.ext_copy, move src)
+    result?
+}
+
 pub fn DisplaySource.release(mut s: DisplaySource) needs { Native } {
     match s.x11.take() {
         .Some(src) => {
             src.release()
             put_back_x11(mut s.x11, move src)
+            return
+        }
+        .None => {}
+    }
+    match s.ext_copy.take() {
+        .Some(src) => {
+            src.release()
+            put_back_ext_copy(mut s.ext_copy, move src)
             return
         }
         .None => {}
@@ -226,8 +316,12 @@ pub fn DisplaySource.release(mut s: DisplaySource) needs { Native } {
 }
 
 pub fn DisplaySource.close(move s: DisplaySource) needs { Native } {
-    let DisplaySource { disp: _, x11, pipewire } = move s
+    let DisplaySource { disp: _, x11, ext_copy, pipewire } = move s
     match x11 {
+        .Some(src) => src.close()
+        .None => {}
+    }
+    match ext_copy {
         .Some(src) => src.close()
         .None => {}
     }
