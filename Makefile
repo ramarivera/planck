@@ -18,7 +18,8 @@ TEST = ./scripts/test-blood-unix.sh
 INSTALL = ./scripts/install-linux.sh
 GO_INSTALL = ./scripts/install-go-linux.sh
 ifdef PREFIX
-INSTALL_PREFIX = --prefix "$(PREFIX)"
+export PLANCK_INSTALL_PREFIX := $(value PREFIX)
+INSTALL_PREFIX = --prefix "$$PLANCK_INSTALL_PREFIX"
 endif
 else
 UNSUPPORTED = $(error Planck requires macOS, Windows or Linux)
