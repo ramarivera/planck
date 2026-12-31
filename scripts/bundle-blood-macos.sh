@@ -5,11 +5,12 @@
 # Contents/MacOS, plus the licences of the libraries inside them in
 # Contents/Resources/licenses.
 #
-#   scripts/bundle-blood-macos.sh [--arch arm64]
+#   scripts/bundle-blood-macos.sh [--arch arm64|amd64]
 #
-# Blood 0.0.22 builds this for Apple silicon only: for Intel Macs its compiler
-# stops with "unsupported relocation with subtraction expression". The bundle goes to
-# ${PLANCK_DIST_DIR:-dist/blood}/macos-<arch>/Planck.app.
+# Run on an Apple silicon Mac (Blood 0.0.22 only ships a macos-arm64 compiler).
+# --arch amd64 cross-compiles the Intel Mac bundle on Apple silicon using
+# --target x86_64-apple-darwin --strip-blame and BLOOD_CPU=x86-64. The bundle
+# goes to ${PLANCK_DIST_DIR:-dist/blood}/macos-<arch>/Planck.app.
 #
 # Signing: PLANCK_SIGN_IDENTITY names a codesigning identity, such as
 # "Developer ID Application: Name (TEAMID)". Unset or "-", the bundle is
@@ -23,13 +24,13 @@ cd "$(dirname "$0")/.."
 arch=arm64
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --arch) arch=${2:?--arch needs arm64}; shift 2 ;;
-    *) echo "usage: $0 [--arch arm64]" >&2; exit 2 ;;
+    --arch) arch=${2:?--arch needs arm64 or amd64}; shift 2 ;;
+    *) echo "usage: $0 [--arch arm64|amd64]" >&2; exit 2 ;;
   esac
 done
 die() { echo "error: $*" >&2; exit 1; }
-[[ "$arch" == arm64 ]] || die "Blood 0.0.22 can't build Planck for $arch Macs, only for arm64. The Go build has both."
-[[ "$(uname -sm)" == "Darwin arm64" ]] || die "run this on a Mac with Apple silicon"
+[[ "$arch" == arm64 || "$arch" == amd64 ]] || die "--arch must be arm64 or amd64, not $arch"
+[[ "$(uname -sm)" == "Darwin arm64" ]] || die "run this on a Mac with Apple silicon (Blood 0.0.22 only ships a macos-arm64 compiler)"
 command -v blood >/dev/null || die "blood is not installed; workspace.blood names the version"
 
 version=$(scripts/version.sh)
@@ -47,7 +48,7 @@ MACOSX_DEPLOYMENT_TARGET=$(plutil -extract LSMinimumSystemVersion raw -o - packa
 export MACOSX_DEPLOYMENT_TARGET
 
 echo "==> planck-client, planck-host ($version, darwin/$arch)"
-deps=$(scripts/build-blood-deps.sh)
+deps=$(scripts/build-blood-deps.sh --arch "$arch")
 work=$(mktemp -d "$out/.build.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/src" "$work/bin"
@@ -56,15 +57,28 @@ scripts/stamp-blood-version.sh "$work/src" "$commit" "$build_date"
 # Link the pinned static libraries instead of Homebrew's shared ones. The
 # compiler wrapper does that, so Blood must not call the linker itself.
 export PLANCK_DEPS=$deps BLOOD_CC="$PWD/scripts/blood-macos-cc.sh" BLOOD_DIRECT_LD=0
+blood_args=(--release)
+lipo_arch=$arch
+if [[ "$arch" == amd64 ]]; then
+  # Blood 0.0.22 emits cross-shard Mach-O subtraction relocations for trap
+  # blame sites that LLVM rejects on x86_64-apple-darwin (fixed upstream in
+  # Blood v0.0.24). --strip-blame folds trap sites to a local symbol without
+  # cross-shard relocations. BLOOD_CPU=x86-64 matches Linux/Windows so the
+  # binary starts on any Intel Mac and Rosetta 2; GF(256) and OpenSSL dispatch
+  # AVX2 and AES-NI at run time.
+  blood_args+=(--target x86_64-apple-darwin --strip-blame)
+  export BLOOD_CPU=x86-64
+  lipo_arch=x86_64
+fi
 (cd "$work/src"
   blood pkg fetch
-  blood build --release blood/cmd/planck_gui -o "$work/bin/planck-client"
-  blood build --release blood/cmd/planck_host -o "$work/bin/planck-host")
+  blood build "${blood_args[@]}" blood/cmd/planck_gui -o "$work/bin/planck-client"
+  blood build "${blood_args[@]}" blood/cmd/planck_host -o "$work/bin/planck-host")
 
 echo "==> check what the programs load"
 for program in planck-client planck-host; do
   file="$work/bin/$program"
-  [[ "$(lipo -archs "$file")" == "$arch" ]] || die "$program is not $arch"
+  [[ "$(lipo -archs "$file")" == "$lipo_arch" ]] || die "$program is not $lipo_arch"
   if otool -L "$file" | tail -n +2 | grep -vE '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
     die "$program loads libraries that are not part of macOS"
   fi
