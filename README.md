@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Blood port in progress (`ramarivera/planck` fork):** This fork is porting Planck from Go to [Blood](https://github.com/anomalyco/blood) (pinned at `0.0.22`). **Blood is early pre-alpha, and Blood's own cryptography (`std.crypto`) and TLS (`pkg/tls`) are unaudited** — do not rely on them for production security guarantees. See [docs/blood-port/package-map.md](docs/blood-port/package-map.md) and [docs/perf/blood-port-baseline.md](docs/perf/blood-port-baseline.md).
 
-This fork builds Planck's host and native desktop client in Blood by default. [Build from source](#build-from-source) to try them. The [release workflow](docs/releasing.md) packages Blood for all supported platforms (Linux x86_64 and aarch64, Windows x64, Apple silicon and Intel Macs, with Intel Mac DMGs cross-compiled on Apple silicon). Local source installs run directly on an Intel Mac still use Go because Blood 0.0.22 ships no `macos-x86_64` host compiler. The Go programs remain available for comparison.
+This fork builds Planck's host and native desktop client in Blood by default. [Build from source](#build-from-source) to try them. The [release workflow](docs/releasing.md) packages Blood for all supported platforms (Linux x86_64 and aarch64, Windows x64, Apple silicon and Intel Macs, with Intel Mac DMGs cross-compiled on Apple silicon). On Intel Macs, `scripts/install-macos.sh` installs a verified Intel Blood bundle built on Apple silicon instead of silently falling back to Go (pass `--go` or use `make install-go` to build the Go reference explicitly). The Go programs remain available for comparison.
 
 - **Website:** [planck.gg](https://planck.gg)
 - **License:** [Apache-2.0](LICENSE)
@@ -86,13 +86,13 @@ To stream a generated picture between the two built programs, see [testing the r
 
 ### Go reference
 
-Blood 0.0.22 ships a `macos-arm64` compiler only, so source builds started directly on an Intel Mac still use Go (while Apple silicon Macs can cross-build Intel Mac Blood bundles with `--arch amd64`). For native Intel Mac source builds or comparisons, install the Go version in `go.mod` and use `make build-go`, `make test-go`, `make install-go` or `make install-go-no-launch`. `make build-go` writes both programs to `dist/go/`. The [Go release scripts](docs/releasing.md) are still available.
+Blood 0.0.22 ships a `macos-arm64` compiler only, so compiling Blood for Intel Macs requires cross-building on Apple silicon (`--arch amd64`); on an Intel Mac, `scripts/install-macos.sh` installs that verified Intel Blood bundle (`--bundle`) instead of silently falling back to Go. For explicit Go source builds or comparisons, install the Go version in `go.mod` and use `make build-go`, `make test-go`, `make install-go`, `make install-go-no-launch`, or `scripts/install-macos.sh --go`. `make build-go` writes both programs to `dist/go/`. The [Go release scripts](docs/releasing.md) are still available.
 
 The `cmd/spike-*` and `cmd/planck-spike2` programs are Phase 0 experiments, and `cmd/planck-trace` and `cmd/planck-vdd` are developer tools. None of them ship.
 
 ## Local development install
 
-The normal installers build the Blood client and host on Linux, Apple silicon (both `arm64` and cross-built `amd64`) and Windows x64. Source installs run directly on an Intel Mac are not migrated and still fall back to Go because Blood 0.0.22 ships no `macos-x86_64` compiler. The same defaults apply when you run `scripts/install-linux.sh`, `scripts/install-macos.sh` or `scripts/install-windows.ps1` directly. Use `make install-go` to install the reference build instead.
+The normal installers install the Blood client and host on Linux, macOS (compiled on Apple silicon for `arm64` and cross-built `amd64`, or installed from a verified Apple-silicon-built Blood `.dmg`/`.app` bundle on Intel Macs via `--bundle`, `PLANCK_APP_BUNDLE`, or staged files under `dist/blood/` or `dist/`) and Windows x64. On Intel Macs, `scripts/install-macos.sh` never silently falls back to Go; pass `--go` or run `make install-go` to build the Go reference explicitly. The same defaults apply when you run `scripts/install-linux.sh`, `scripts/install-macos.sh` or `scripts/install-windows.ps1` directly. Use `make install-go` to install the reference build instead.
 
 ```sh
 make install              # macOS: /Applications/Planck.app, then launches it

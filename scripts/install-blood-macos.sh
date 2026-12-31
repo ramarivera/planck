@@ -3,6 +3,7 @@
 #
 #   scripts/install-blood-macos.sh [--arch arm64|amd64] [--dest PATH] [--identity ID]
 #                            [--adhoc] [--launch | --no-launch]
+#                            [--bundle PATH] [--sha256 FILE|HEX]
 #
 # The options, the signing identity and the swap into place are those of
 # scripts/install-macos.sh, which does the work with the app that
