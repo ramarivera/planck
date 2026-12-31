@@ -66,11 +66,9 @@ if ($BuildDate -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') { throw "bad build
 $official = if ($env:PLANCK_OFFICIAL_BUILD -eq '1') { '1' } else { '' }
 $appId = "$env:PLANCK_TELEMETRY_APP_ID"
 if ($appId -notmatch '^[0-9A-Za-z-]*$') { throw 'PLANCK_TELEMETRY_APP_ID is not an App ID' }
-$blood = (Get-Command blood.exe -ErrorAction SilentlyContinue).Source
-if (-not $blood) { throw 'blood is not on PATH; workspace.blood names the version' }
-# blood.exe is in <toolchain>\bin, or straight in <toolchain>.
-$toolchain = Split-Path -Parent $blood
-if (-not (Test-Path (Join-Path $toolchain 'LICENSE'))) { $toolchain = Split-Path -Parent $toolchain }
+$bloodInfo = Resolve-BloodToolchain $root
+$blood = $bloodInfo.Exe
+$toolchain = $bloodInfo.Root
 
 $deps = & (Join-Path $PSScriptRoot 'build-blood-deps-windows.ps1') | Select-Object -Last 1
 Import-VisualStudio
@@ -89,8 +87,9 @@ $client = Join-Path $app 'planck-client.exe'
 $hostExe = Join-Path $app 'planck-host.exe'
 $helper = Join-Path $stage 'service-setup.exe'
 $saved = @{}
-foreach ($n in 'INCLUDE', 'CPATH', 'LIB', '_LINK_', 'BLOOD_JOBS', 'BLOOD_CPU') { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
+foreach ($n in 'PATH', 'INCLUDE', 'CPATH', 'LIB', '_LINK_', 'BLOOD_JOBS', 'BLOOD_CPU') { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
 try {
+    $env:Path = "$(Split-Path -Parent $blood);$env:Path"
     # Stamp a copy, never the checkout: Blood has no -ldflags -X. The twin of
     # scripts/stamp-blood-version.sh.
     $src = Join-Path $work 'src'
@@ -233,7 +232,7 @@ Write-Sha256 $zip
 
 if ($Installer) {
     Sign-File $helper
-    $numeric = ($version -split '-', 2)[0]
+    $numeric = ($version -split '[-+]', 2)[0]
     $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
     if (-not $iscc) {
         $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
