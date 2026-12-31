@@ -1,0 +1,78 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.mobile_audio
+
+test "accepts only 10 ms desktop Opus packets" {
+    let q = Queue.new()
+    assert !q.push(planck.wire.AudioHeader { flow: .Mic }, b"mic")
+    assert !q.push(planck.wire.AudioHeader { codec: .Pcm16 }, b"pcm")
+    assert !q.push(planck.wire.AudioHeader { frame_quarter_ms: 20u8 }, b"short")
+    assert !q.push(planck.wire.AudioHeader {}, b"")
+    assert !q.push(planck.wire.AudioHeader {}, [0u8; 1276])
+    assert q.packets == 0u64
+    assert q.push(planck.wire.AudioHeader { frame_quarter_ms: 40u8 }, b"opus")
+    assert q.packets == 1u64
+}
+
+test "plays desktop Opus in sequence through rollover and packet loss" {
+    provide { Native, planck.audio.Native } {
+        let enc = planck.audio.OpusEncoder.open(planck.audio.EncoderConfig {})?
+        defer enc.close()
+        let q = Queue.new()
+        let out = Output { decoder: .Some(planck.audio.OpusDecoder.open(FRAME_NS)?) }
+        defer out.close()
+        let pcm = [0i16; 960]
+        for i in 0u64..960u64 { pcm[i] = if i % 96u64 < 48u64 { 4096i16 } else { -4096i16 } }
+        let data = [0u8; 1291]
+        let packets: Vec<Vec<u8>> = []
+        for i in 0u32..5u32 {
+            planck.wire.AudioHeader { seq: 65535u32 + i }.put(mut data)
+            let n = enc.encode(pcm, mut data[16..1291])?
+            packets.push(data[0..16u64 + n].to_vec())
+        }
+        // Packet 3 is lost. 2 arrives twice before 1.
+        for i in [0u64, 2u64, 2u64, 1u64, 4u64] {
+            let (header, bytes) = planck.wire.parse_audio(packets[i])?
+            assert q.push(header, bytes)
+        }
+        assert q.jitter.stats().duplicate == 1u64
+        for _ in 0..5 { render(mut out, mut q, mut pcm) }
+        assert out.decoded == 4u64 && out.peak > 0i32 && out.errors == 0u64
+        assert q.jitter.stats().lost == 1u64 && q.jitter.stats().depth_ns == 0u64
+        for _ in 0..8 { render(mut out, mut q, mut pcm) }
+        for sample in pcm { assert sample == 0i16 }
+    }
+}
+
+test "a missing output waits for a full queue and backs off without consuming packets" {
+    provide { Native, planck.audio.Native } {
+        // Host tests use the desktop bridge, where no iOS device is available.
+        let q = Queue.new()
+        let out = Output.new()
+        defer out.close()
+        for i in 0u32..2u32 { assert q.push(planck.wire.AudioHeader { seq: i }, b"opus") }
+        out.pump(mut q, 0u64)
+        assert out.errors == 0u64
+        assert q.push(planck.wire.AudioHeader { seq: 2u32 }, b"opus")
+        out.pump(mut q, 1u64)
+        out.pump(mut q, RETRY_NS)
+        assert out.errors == 1u64
+        out.pump(mut q, RETRY_NS + 1u64)
+        assert out.errors == 2u64 && out.decoded == 0u64 && out.submitted == 0u64
+        assert q.jitter.stats().depth_ns == START_NS
+    }
+}
+
+test "damaged Opus does not replay the previous frame" {
+    provide { Native, planck.audio.Native } {
+        let q = Queue.new()
+        let out = Output { decoder: .Some(planck.audio.OpusDecoder.open(FRAME_NS)?) }
+        defer out.close()
+        // The Opus TOC requests a frame count byte which is absent.
+        for i in 0u32..3u32 { assert q.push(planck.wire.AudioHeader { seq: i }, [3u8]) }
+        let pcm = [8192i16; 960]
+        render(mut out, mut q, mut pcm)
+        assert out.errors == 1u64 && !out.last_error.is_empty()
+        assert out.decoded == 0u64
+        for sample in pcm { assert sample == 0i16 }
+    }
+}
