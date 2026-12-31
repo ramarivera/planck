@@ -68,6 +68,7 @@ xcodebuild -project ios/Planck.xcodeproj -scheme Planck -configuration Release -
   PLANCK_CORE="$out/core" PLANCK_DEPS="$deps" PLANCK_LICENSES="$licenses_stage" \
   "${sign_args[@]}" build
 app="$out/Build/Products/Release-$sdk/Planck.app"
+test -f "$app/Assets.car"
 test -f "$app/Licenses/Blood.txt"
 if [[ "$sign" == 1 ]]; then
   test -f "$app/embedded.mobileprovision"
