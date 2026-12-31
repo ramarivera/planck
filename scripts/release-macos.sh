@@ -27,13 +27,19 @@
 #   PLANCK_NOTARY_PROFILE
 #       a keychain profile from `xcrun notarytool store-credentials`
 set -euo pipefail
+unset CDPATH
+script=$0
+[[ "$script" == /* ]] || script=$PWD/$script
+if [[ -L "$script" ]]; then
+  script=$(perl -MCwd=abs_path -e 'print abs_path(shift) // die "cannot resolve script"' -- "$script")
+fi
 caller_pwd=$PWD
-cd "$(dirname "$0")/.."
+cd "$(dirname "$script")/.."
 # scripts/release-blood-macos.sh points these at the Blood build.
 bundle=${PLANCK_BUNDLE_SCRIPT:-scripts/bundle-macos.sh}
 dist=${PLANCK_RELEASE_DIR:-dist}
 
-usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo/p' "$script" | sed '$d' | sed 's/^# \{0,1\}//'; }
 die() { echo "error: $*" >&2; exit 1; }
 resolve_input_path() {
   local p=$1
@@ -72,7 +78,7 @@ done
 [[ "$arch" == arm64 || "$arch" == amd64 ]] || { echo "error: --arch must be arm64 or amd64, not $arch" >&2; exit 2; }
 
 sign_keychain=""
-if [[ -n "${PLANCK_SIGN_KEYCHAIN:-}" ]]; then
+if [[ $sign -eq 1 && -n "${PLANCK_SIGN_KEYCHAIN:-}" ]]; then
   sign_keychain=$(resolve_input_path "$PLANCK_SIGN_KEYCHAIN")
   [[ -f "$sign_keychain" && -r "$sign_keychain" ]] || die "PLANCK_SIGN_KEYCHAIN is not a readable file: $PLANCK_SIGN_KEYCHAIN"
   sign_keychain="$(cd "$(dirname "$sign_keychain")" && pwd -P)/$(basename "$sign_keychain")"
@@ -104,6 +110,9 @@ if [[ -n "$prebuilt_app" ]]; then
   fi
   [[ -d "$prebuilt_app" && "$(basename "$prebuilt_app")" == *.app ]] || die "--prebuilt-app must be an existing .app bundle directory: $prebuilt_app"
   [[ -f "$prebuilt_app/Contents/Info.plist" ]] || die "$prebuilt_app is missing Contents/Info.plist"
+  if [[ "$bundle" == *bundle-blood-macos.sh && ! -s "$prebuilt_app/Contents/Resources/licenses/Blood.txt" ]]; then
+    die "$prebuilt_app is not a Blood bundle (missing Contents/Resources/licenses/Blood.txt)"
+  fi
   lipo_arch=$arch
   [[ "$arch" == amd64 ]] && lipo_arch=x86_64
   for program in planck-client planck-host; do

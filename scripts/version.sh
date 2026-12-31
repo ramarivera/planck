@@ -5,6 +5,7 @@
 #   scripts/version.sh           prints 0.1.0
 #   scripts/version.sh v0.1.0    also fails unless the tag is v<version>
 set -euo pipefail
+unset CDPATH
 if [[ $# -gt 1 ]]; then
   echo "usage: $0 [v<version>]" >&2
   exit 2

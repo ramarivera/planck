@@ -5,19 +5,19 @@ unset CDPATH
 
 self=$(readlink -f -- "$0" 2>/dev/null || printf '%s\n' "$0")
 dir=$(cd -- "$(dirname -- "$self")" && pwd -P)
-if [[ -f "$dir/install-blood-linux.sh" ]]; then
+if [[ -f "$dir/install-blood-linux.sh" && ! "$self" -ef "$dir/install-blood-linux.sh" ]]; then
   if [[ -x "$dir/install-blood-linux.sh" ]]; then
     exec "$dir/install-blood-linux.sh" "$@"
   fi
   exec bash "$dir/install-blood-linux.sh" "$@"
 fi
 
-here=$(cd -- "$(dirname -- "$0")" && pwd -P)
-if [[ -f "$here/bin/planck-client" && -f "$here/bin/planck-host" && -f "$here/install.sh" && "$self" != "$here/install.sh" ]]; then
-  if [[ -x "$here/install.sh" ]]; then
-    exec "$here/install.sh" "$@"
+if [[ -f "$dir/bin/planck-client" && -f "$dir/bin/planck-host" && -f "$dir/install.sh" &&
+      -s "$dir/licenses/Blood.txt" && ! "$self" -ef "$dir/install.sh" ]]; then
+  if [[ -x "$dir/install.sh" ]]; then
+    exec "$dir/install.sh" "$@"
   fi
-  exec bash "$here/install.sh" "$@"
+  exec bash "$dir/install.sh" "$@"
 fi
 
 echo "error: install-blood-linux.sh not found next to $self" >&2

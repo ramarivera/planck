@@ -14,6 +14,7 @@
 # and PLANCK_TELEMETRY_APP_ID is the TelemetryDeck App ID of the official app.
 # Without that ID the programs send no telemetry.
 set -euo pipefail
+unset CDPATH
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 [[ $# -ge 1 && $# -le 3 ]] || { echo "usage: $0 <source copy> [commit] [build date]" >&2; exit 2; }
 [[ -d "$1" ]] || { echo "error: source copy directory not found: $1" >&2; exit 1; }

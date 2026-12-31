@@ -59,7 +59,18 @@ param(
 $prebuilt = if (!$GoBuild) { $env:PLANCK_APP_DIR }
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-Set-Location $root
+# Resolve caller-relative inputs before changing to the checkout. The process
+# working directory can differ from PowerShell's current location.
+function Get-InputPath([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path)) { throw 'Expected a non-empty path' }
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+}
+$InstallDir = Get-InputPath $InstallDir
+$ServiceDir = Get-InputPath $ServiceDir
+$ServiceConfig = Get-InputPath $ServiceConfig
+if (!$Uninstall -and $prebuilt) { $prebuilt = Get-InputPath $prebuilt }
+if (!$Uninstall -and $SignCert) { $SignCert = Get-InputPath $SignCert }
+Set-Location -LiteralPath $root
 
 function Invoke-Checked([string]$what, [scriptblock]$block) {
     Write-Host "==> $what"
@@ -208,32 +219,29 @@ function Remove-BloodFiles {
 }
 
 if ($NoHostTask) { $HostMode = 'none' }
-$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
-$ServiceDir = [System.IO.Path]::GetFullPath($ServiceDir)
-$ServiceConfig = [System.IO.Path]::GetFullPath($ServiceConfig)
 $hasService = [bool](Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)
 
 if ($Uninstall) {
-    if ($hasService -or (Test-Path $ServiceDir)) { Assert-Elevated 'Removing the Planck Host service' }
+    if ($hasService -or (Test-Path -LiteralPath $ServiceDir)) { Assert-Elevated 'Removing the Planck Host service' }
     Remove-HostService
     $dirs = Stop-HostTask
     Remove-HostTask
     Stop-ProcessesUnder 'planck-host.exe' (@($InstallDir, $ServiceDir) + $dirs)
     Stop-ProcessesUnder 'planck-client.exe' @($InstallDir)
     foreach ($f in @('planck-client.exe', 'planck-host.exe', 'run-host.cmd', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.md')) {
-        Remove-Item (Join-Path $InstallDir $f) -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Join-Path $InstallDir $f) -Force -ErrorAction SilentlyContinue
     }
     Remove-BloodFiles
-    if (Test-Path $ServiceDir) {
+    if (Test-Path -LiteralPath $ServiceDir) {
         foreach ($f in @('planck-host.exe', 'LICENSE.txt')) {
-            Remove-Item (Join-Path $ServiceDir $f) -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $ServiceDir $f) -Force -ErrorAction SilentlyContinue
         }
-        if (-not (Get-ChildItem $ServiceDir -Force)) { Remove-Item $ServiceDir -Force }
+        if (-not (Get-ChildItem -LiteralPath $ServiceDir -Force)) { Remove-Item -LiteralPath $ServiceDir -Force }
     }
-    Remove-Item (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Planck.lnk') -Force -ErrorAction SilentlyContinue
-    if ($PurgeConfig -and (Test-Path $ServiceConfig)) {
+    Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Planck.lnk') -Force -ErrorAction SilentlyContinue
+    if ($PurgeConfig -and (Test-Path -LiteralPath $ServiceConfig)) {
         Write-Host "==> deleting $ServiceConfig"
-        Remove-Item -Recurse -Force $ServiceConfig
+        Remove-Item -Recurse -Force -LiteralPath $ServiceConfig
     }
     Write-Host "==> uninstalled; $(Join-Path $env:APPDATA 'planck') is left as it was"
     return
@@ -244,8 +252,11 @@ if ($HostMode -eq 'task' -and $hasService) {
     Assert-Elevated "Switching to -HostMode task removes the $ServiceName service and"
 }
 if ($EnableSAS) { Assert-Elevated '-EnableSAS' }
-if ($InstallDir -match '[%"&|<>^!]') {
-    throw "-InstallDir '$InstallDir' contains one of % `" & | < > ^ !. cmd.exe expands or interprets them in run-host.cmd, and they break the shortcut target. Choose a path without those characters."
+if ($HostMode -eq 'task' -and $InstallDir -match '[%"&|<>^!]') {
+    throw "-InstallDir '$InstallDir' contains a cmd.exe metacharacter. Choose another path for -HostMode task."
+}
+if (!$NoShortcut -and $InstallDir -match '%') {
+    throw "-InstallDir '$InstallDir' contains %. Shortcut targets expand environment variables. Choose another path or pass -NoShortcut."
 }
 
 if ($prebuilt) {
@@ -253,8 +264,7 @@ if ($prebuilt) {
         throw "PLANCK_APP_DIR '$prebuilt' does not exist"
     }
     $prebuilt = (Resolve-Path -LiteralPath $prebuilt).ProviderPath
-    $installDirFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
-    if ($prebuilt.TrimEnd('\', '/') -ieq $installDirFull.TrimEnd('\', '/')) {
+    if ($prebuilt.TrimEnd('\', '/') -ieq $InstallDir.TrimEnd('\', '/')) {
         throw "PLANCK_APP_DIR and -InstallDir cannot be the same folder ($InstallDir)"
     }
 }
@@ -285,7 +295,7 @@ if ($GoBuild) {
 
 $signtool = $null
 if ($SignCert) {
-    if (-not (Test-Path $SignCert)) { throw "the signing certificate $SignCert does not exist" }
+    if (-not (Test-Path -LiteralPath $SignCert)) { throw "the signing certificate $SignCert does not exist" }
     $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
     if (-not $signtool) {
         $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName
@@ -311,8 +321,22 @@ try {
     $hostExe = Join-Path $stage 'planck-host.exe'
     if ($prebuilt) {
         foreach ($folder in $bloodFiles.Keys) {
-            $unknown = Get-ChildItem -LiteralPath (Join-Path $prebuilt $folder) | Where-Object { $_.Name -notmatch $bloodFiles[$folder] }
+            $files = @(Get-ChildItem -LiteralPath (Join-Path $prebuilt $folder))
+            $unknown = $files | Where-Object { $_.PSIsContainer -or $_.Name -notmatch $bloodFiles[$folder] }
             if ($unknown) { throw "$folder\$($unknown.Name -join ', '): not a file this script knows, so it could not remove it again" }
+            # Capture resources before removing the old version. A junction
+            # can make two different input paths refer to the same folder.
+            $resourceDir = Join-Path $stage $folder
+            New-Item -ItemType Directory $resourceDir | Out-Null
+            foreach ($file in $files) {
+                Copy-Item -LiteralPath $file.FullName -Destination $resourceDir
+            }
+        }
+        foreach ($required in 'licenses\Blood.txt', 'fonts\PlanckIcons.otf') {
+            $resource = Join-Path $stage $required
+            if (-not (Test-Path -LiteralPath $resource -PathType Leaf) -or (Get-Item -LiteralPath $resource).Length -eq 0) {
+                throw "Incomplete Blood bundle at $prebuilt (missing $required)"
+            }
         }
         Copy-Item -LiteralPath (Join-Path $prebuilt 'planck-client.exe') -Destination $client
         Copy-Item -LiteralPath (Join-Path $prebuilt 'planck-host.exe') -Destination $hostExe
@@ -332,6 +356,13 @@ try {
         }
     }
 
+    $licenseSrc = if ($prebuilt -and (Test-Path -LiteralPath (Join-Path $prebuilt 'LICENSE.txt') -PathType Leaf)) { Join-Path $prebuilt 'LICENSE.txt' } else { 'LICENSE' }
+    $noticesSrc = if ($prebuilt -and (Test-Path -LiteralPath (Join-Path $prebuilt 'THIRD_PARTY_NOTICES.md') -PathType Leaf)) { Join-Path $prebuilt 'THIRD_PARTY_NOTICES.md' } else { 'THIRD_PARTY_NOTICES.md' }
+    $licenseStaged = Join-Path $stage 'LICENSE.txt'
+    $noticesStaged = Join-Path $stage 'THIRD_PARTY_NOTICES.md'
+    Copy-Item -LiteralPath $licenseSrc -Destination $licenseStaged -Force
+    Copy-Item -LiteralPath $noticesSrc -Destination $noticesStaged -Force
+
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
     Stop-ProcessesUnder 'planck-client.exe' @($InstallDir)
 
@@ -341,15 +372,9 @@ try {
         Stop-ProcessesUnder 'planck-host.exe' $searchDirs
     }
 
-    $licenseSrc = if ($prebuilt -and (Test-Path -LiteralPath (Join-Path $prebuilt 'LICENSE.txt') -PathType Leaf)) { Join-Path $prebuilt 'LICENSE.txt' } else { 'LICENSE' }
-    $noticesSrc = if ($prebuilt -and (Test-Path -LiteralPath (Join-Path $prebuilt 'THIRD_PARTY_NOTICES.md') -PathType Leaf)) { Join-Path $prebuilt 'THIRD_PARTY_NOTICES.md' } else { 'THIRD_PARTY_NOTICES.md' }
-    $licenseStaged = Join-Path $stage 'LICENSE.txt'
-    $noticesStaged = Join-Path $stage 'THIRD_PARTY_NOTICES.md'
-    Copy-Item -LiteralPath $licenseSrc -Destination $licenseStaged -Force
-    Copy-Item -LiteralPath $noticesSrc -Destination $noticesStaged -Force
     Write-Host "==> install $InstallDir"
-    Copy-Item $client $InstallDir -Force
-    if ($HostMode -ne 'service') { Copy-Item $hostExe $InstallDir -Force }
+    Copy-Item -LiteralPath $client -Destination $InstallDir -Force
+    if ($HostMode -ne 'service') { Copy-Item -LiteralPath $hostExe -Destination $InstallDir -Force }
     Copy-Item -LiteralPath $licenseStaged -Destination (Join-Path $InstallDir 'LICENSE.txt') -Force
     Copy-Item -LiteralPath $noticesStaged -Destination (Join-Path $InstallDir 'THIRD_PARTY_NOTICES.md') -Force
     # Go's programs come without these; do not leave a Blood build's behind.
@@ -358,7 +383,7 @@ try {
         foreach ($folder in $bloodFiles.Keys) {
             $dstFolder = Join-Path $InstallDir $folder
             New-Item -ItemType Directory -Force $dstFolder | Out-Null
-            Get-ChildItem -LiteralPath (Join-Path $prebuilt $folder) | ForEach-Object {
+            Get-ChildItem -LiteralPath (Join-Path $stage $folder) | ForEach-Object {
                 Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dstFolder $_.Name) -Force
             }
         }
@@ -376,7 +401,7 @@ try {
             Write-Host "==> install $ServiceDir"
             New-Item -ItemType Directory -Force $ServiceDir | Out-Null
             $svcExe = Join-Path $ServiceDir 'planck-host.exe'
-            Copy-Item $hostExe $svcExe -Force
+            Copy-Item -LiteralPath $hostExe -Destination $svcExe -Force
             Copy-Item -LiteralPath $licenseStaged -Destination (Join-Path $ServiceDir 'LICENSE.txt') -Force
             Invoke-Checked "move the host's config to $ServiceConfig" {
                 Invoke-Native $svcExe @('migrate-config', '-from', (Join-Path $env:APPDATA 'planck'), '-to', $ServiceConfig)
@@ -420,7 +445,10 @@ try {
             throw
         }
         Remove-HostTask
-        Remove-Item (Join-Path $InstallDir 'planck-host.exe'), (Join-Path $InstallDir 'run-host.cmd') -Force -ErrorAction SilentlyContinue
+        if ($InstallDir.TrimEnd('\', '/') -ine $ServiceDir.TrimEnd('\', '/')) {
+            Remove-Item -LiteralPath (Join-Path $InstallDir 'planck-host.exe') -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath (Join-Path $InstallDir 'run-host.cmd') -Force -ErrorAction SilentlyContinue
     }
 
     if ($HostMode -eq 'task') {
@@ -428,8 +456,8 @@ try {
         $cmdPath = Join-Path $InstallDir 'run-host.cmd'
         $lines = @(
             '@echo off',
-            "cd /d `"$InstallDir`"",
-            "`"$InstallDir\planck-host.exe`" $HostArgs > `"$InstallDir\planck-host.out.log`" 2> `"$InstallDir\planck-host.err.log`""
+            'cd /d "%~dp0"',
+            "`"%~dp0planck-host.exe`" $HostArgs > `"%~dp0planck-host.out.log`" 2> `"%~dp0planck-host.err.log`""
         )
         [System.IO.File]::WriteAllText($cmdPath, (($lines -join "`r`n") + "`r`n"), [System.Text.Encoding]::ASCII)
         $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless cmd.exe /d /c `"$cmdPath`"" -WorkingDirectory $InstallDir
@@ -464,5 +492,5 @@ try {
     }
     Write-Host "==> installed $version to $InstallDir"
 } finally {
-    Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -LiteralPath $stage -ErrorAction SilentlyContinue
 }

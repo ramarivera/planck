@@ -49,16 +49,22 @@ if [[ "$arch" == aarch64 ]] && ! grep -qw asimddp /proc/cpuinfo; then export BLO
 # A line break would introduce another desktop entry or unit directive.
 unset CDPATH
 [[ "$prefix" != *[[:cntrl:]]* ]] || die "control character in prefix"
-prefix=$(mkdir -p -- "$prefix" && cd -- "$prefix" && pwd -P)
+mkdir -p -- "$prefix"
+# Command substitution would trim a trailing newline in a symlink target.
+IFS= read -r -d '' prefix < <(readlink -fz -- "$prefix")
 [[ "$prefix" != *[[:cntrl:]]* ]] || die "control character in resolved prefix"
 
-here=$(cd "$(dirname "$0")" && pwd)
+self=$(readlink -f -- "$0")
+here=$(dirname -- "$self")
 if [[ -f "$here/bin/planck-client" && -f "$here/bin/planck-host" ]]; then
   mode=archive
   src=$here
+  [[ -s "$src/licenses/Blood.txt" ]] || die "not a Blood archive: missing licenses/Blood.txt"
   # The archive name can change. Check e_machine in both little-endian ELF files.
   case "$arch" in x86_64) machine=3e00 ;; aarch64) machine=b700 ;; esac
   for program in planck-client planck-host; do
+    [[ $(od -An -tx1 -N6 "$src/bin/$program" | tr -d ' ') == 7f454c460201 ]] ||
+      die "archive $program is not a 64-bit little-endian ELF binary"
     [[ $(od -An -tx1 -j18 -N2 "$src/bin/$program" | tr -d ' ') == "$machine" ]] ||
       die "archive $program is not for $arch"
   done
@@ -66,6 +72,12 @@ if [[ -f "$here/bin/planck-client" && -f "$here/bin/planck-host" ]]; then
   icons=$src/share/icons/hicolor
   rules=$src/share/planck/60-planck-uinput.rules
   unit=$src/share/systemd/user/planck-host.service
+  # Catch incomplete extractions before replacing either installed program.
+  for asset in "$desktop" "$unit" "$rules" "$icons/512x512/apps/planck.png" \
+      "$src/share/planck/fonts/PlanckIcons.otf" "$src/share/planck/fonts/Archivo-Regular.ttf" \
+      "$src/LICENSE" "$src/THIRD_PARTY_NOTICES.md"; do
+    [[ -s "$asset" ]] || die "archive is missing $asset"
+  done
 else
   mode=checkout
   src=$(cd "$here/.." && pwd)
@@ -83,10 +95,12 @@ trap 'find "$stage" -depth -delete' EXIT
 
 if [[ "$mode" == checkout ]]; then
   command -v blood >/dev/null || die "blood is not installed; install Blood, or use a release archive"
+  "$src/scripts/blood-licenses.sh" "$(dirname "$(readlink -f "$(command -v blood)")")" "$stage/licenses"
   echo "==> build planck-client and planck-host (linux/$arch)"
   build=$(mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}" && mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/planck-build.XXXXXX")
   trap 'find "$build" "$stage" -depth -delete' EXIT
   deps=$("$src/scripts/build-blood-deps.sh")
+  cp "$deps"/licenses/* "$stage/licenses/"
   PLANCK_DEPS=$deps BLOOD_GUI_SCRATCH=$build PLANCK_HOST_OUT="$stage/planck-host" \
     "$src/scripts/build-blood-gui-linux.sh" "$stage/planck-client"
 else
@@ -143,8 +157,7 @@ cp --remove-destination "$src/LICENSE" "$src/THIRD_PARTY_NOTICES.md" "$doc/"
 if [[ "$mode" == archive ]]; then
   cp --remove-destination "$src"/licenses/* "$doc/licenses/"
 else
-  "$src/scripts/blood-licenses.sh" "$(dirname "$(readlink -f "$(command -v blood)")")" "$stage/licenses"
-  cp --remove-destination "$deps"/licenses/* "$stage"/licenses/* "$doc/licenses/"
+  cp --remove-destination "$stage"/licenses/* "$doc/licenses/"
 fi
 
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t -f "$prefix/share/icons/hicolor" 2>/dev/null || true

@@ -1,5 +1,9 @@
 .PHONY: build test install install-no-launch build-go test-go install-go install-go-no-launch
 
+# Make expands exported command-line variables even for $(shell uname ...).
+# Pass only the literal value below, without evaluating make syntax in paths.
+unexport PREFIX
+
 ifeq ($(OS),Windows_NT)
 PS = powershell -NoProfile -ExecutionPolicy Bypass -File
 BUILD = $(PS) scripts/bundle-blood-windows.ps1
@@ -17,6 +21,7 @@ else ifeq ($(shell uname -s),Linux)
 BUILD = ./scripts/bundle-blood-linux.sh --native
 TEST = ./scripts/test-blood-unix.sh
 INSTALL = ./scripts/install-linux.sh
+BLOOD_INSTALL = ./scripts/install-blood-linux.sh
 GO_INSTALL = ./scripts/install-go-linux.sh
 ifdef PREFIX
 export PLANCK_INSTALL_PREFIX := $(value PREFIX)
