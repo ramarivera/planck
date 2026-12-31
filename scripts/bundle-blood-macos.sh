@@ -15,10 +15,14 @@
 # Signing: PLANCK_SIGN_IDENTITY names a codesigning identity, such as
 # "Developer ID Application: Name (TEAMID)". Unset or "-", the bundle is
 # signed ad hoc: it runs on this Mac but Gatekeeper refuses it elsewhere.
+# PLANCK_SIGN_KEYCHAIN optionally points to a keychain file (passed to
+# `codesign --keychain`) so noninteractive SSH/CI builds can sign without
+# modifying the user keychain search list.
 #
 # BLOOD_JOBS sets the number of compile jobs. PLANCK_OFFICIAL_BUILD and
 # PLANCK_TELEMETRY_APP_ID do what they do in scripts/bundle-macos.sh.
 set -euo pipefail
+caller_pwd=$PWD
 cd "$(dirname "$0")/.."
 
 arch=arm64
@@ -30,6 +34,24 @@ while [[ $# -gt 0 ]]; do
 done
 die() { echo "error: $*" >&2; exit 1; }
 [[ "$arch" == arm64 || "$arch" == amd64 ]] || die "--arch must be arm64 or amd64, not $arch"
+
+identity="${PLANCK_SIGN_IDENTITY:--}"
+sign_keychain=""
+if [[ -n "${PLANCK_SIGN_KEYCHAIN:-}" ]]; then
+  sign_keychain=$PLANCK_SIGN_KEYCHAIN
+  case "$sign_keychain" in
+    /*) ;;
+    *)
+      if [[ -e "$caller_pwd/$sign_keychain" ]]; then
+        sign_keychain="$caller_pwd/$sign_keychain"
+      fi
+      ;;
+  esac
+  [[ -f "$sign_keychain" && -r "$sign_keychain" ]] || die "PLANCK_SIGN_KEYCHAIN is not a readable file: $PLANCK_SIGN_KEYCHAIN"
+  sign_keychain="$(cd "$(dirname "$sign_keychain")" && pwd -P)/$(basename "$sign_keychain")"
+  [[ "$identity" != "-" ]] || die "PLANCK_SIGN_KEYCHAIN requires a non-ad-hoc PLANCK_SIGN_IDENTITY"
+fi
+
 [[ "$(uname -sm)" == "Darwin arm64" ]] || die "run this on a Mac with Apple silicon (Blood 0.0.22 only ships a macos-arm64 compiler)"
 command -v blood >/dev/null || die "blood is not installed; workspace.blood names the version"
 
@@ -37,7 +59,6 @@ version=$(scripts/version.sh)
 commit=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 build=$(date -u +%Y%m%d%H%M)
-identity="${PLANCK_SIGN_IDENTITY:--}"
 out="${PLANCK_DIST_DIR:-dist/blood}/macos-$arch"
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
@@ -105,6 +126,7 @@ if [[ "$identity" == "-" ]]; then
   echo "warning: signing ad hoc. Set PLANCK_SIGN_IDENTITY to a Developer ID Application identity for a build other Macs accept." >&2
 else
   sign+=(--timestamp)
+  [[ -n "$sign_keychain" ]] && sign+=(--keychain "$sign_keychain")
 fi
 echo "==> sign ($identity)"
 "${sign[@]}" --identifier gg.planck.app.host "$app/Contents/MacOS/planck-host"

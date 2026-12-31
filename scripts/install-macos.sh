@@ -33,6 +33,9 @@
 #   --identity ID                        a name or hash from `security find-identity`
 #   PLANCK_SIGN_IDENTITY                 the same, from the environment
 #   PLANCK_SIGN_IDENTITY in .env.local   the same, from a git-ignored file in the repo root
+# PLANCK_SIGN_KEYCHAIN optionally points to a keychain file (passed to
+# `codesign --keychain` and `security find-identity`) so noninteractive
+# SSH/CI installs can sign without modifying the user keychain search list.
 # With none of these, a prebuilt bundle keeps a valid Developer ID signature,
 # or (for source builds and ad hoc bundles) a single "Developer ID Application"
 # identity in the keychain is used. Several is an error. Without one, ad hoc
@@ -106,6 +109,13 @@ if [[ -n "$bundle_path" ]]; then
 fi
 if [[ -n "$bundle_sha256" && ! "$bundle_sha256" =~ ^[0-9A-Fa-f]{64}$ ]]; then
   bundle_sha256=$(resolve_input_path "$bundle_sha256")
+fi
+
+sign_keychain=""
+if [[ -n "${PLANCK_SIGN_KEYCHAIN:-}" ]]; then
+  sign_keychain=$(resolve_input_path "$PLANCK_SIGN_KEYCHAIN")
+  [[ -f "$sign_keychain" && -r "$sign_keychain" ]] || die "PLANCK_SIGN_KEYCHAIN is not a readable file: $PLANCK_SIGN_KEYCHAIN"
+  sign_keychain="$(cd "$(dirname "$sign_keychain")" && pwd -P)/$(basename "$sign_keychain")"
 fi
 
 version=$(scripts/version.sh)
@@ -221,10 +231,11 @@ env_local_identity() {
 }
 
 find_keychain_identity() {
-  local found=() name
+  local found=() name cmd=(security find-identity -v -p codesigning)
+  [[ -n "$sign_keychain" ]] && cmd+=("$sign_keychain")
   while IFS= read -r name; do
     [[ -n "$name" ]] && found+=("$name")
-  done < <(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^[^"]*"\(Developer ID Application:[^"]*\)".*/\1/p' | sort -u)
+  done < <("${cmd[@]}" 2>/dev/null | sed -n 's/^[^"]*"\(Developer ID Application:[^"]*\)".*/\1/p' | sort -u)
   if [[ ${#found[@]} -eq 1 ]]; then
     identity=${found[0]}
     echo "==> signing with the only Developer ID Application identity: $identity"
@@ -289,7 +300,10 @@ verify_prebuilt_blood_app() {
 resign_app() {
   local app=$1 id=$2 ent=packaging/macos/Planck.entitlements
   local sign=(codesign --force --options runtime -s "$id")
-  [[ "$id" == "-" ]] || sign+=(--timestamp)
+  if [[ "$id" != "-" ]]; then
+    sign+=(--timestamp)
+    [[ -n "$sign_keychain" ]] && sign+=(--keychain "$sign_keychain")
+  fi
   echo "==> sign staged bundle ($id)"
   "${sign[@]}" --identifier gg.planck.app.host "$app/Contents/MacOS/planck-host"
   "${sign[@]}" --entitlements "$ent" --identifier gg.planck.app "$app"
@@ -411,7 +425,11 @@ if [[ "$mode" == prebuilt ]]; then
   installed_version=$(read_app_version "$built" || true)
   [[ -n "$installed_version" ]] || installed_version=$version
 else
-  PLANCK_SIGN_IDENTITY="$identity" PLANCK_DIST_DIR="$stage" "$bundle" --arch "$arch"
+  if [[ "$identity" != "-" && -n "$sign_keychain" ]]; then
+    PLANCK_SIGN_KEYCHAIN="$sign_keychain" PLANCK_SIGN_IDENTITY="$identity" PLANCK_DIST_DIR="$stage" "$bundle" --arch "$arch"
+  else
+    PLANCK_SIGN_KEYCHAIN="" PLANCK_SIGN_IDENTITY="$identity" PLANCK_DIST_DIR="$stage" "$bundle" --arch "$arch"
+  fi
   built="$stage/macos-$arch/Planck.app"
   installed_version=$version
 fi
