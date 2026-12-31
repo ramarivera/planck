@@ -10,7 +10,8 @@ else ifeq ($(shell uname -s),Darwin)
 BUILD = ./scripts/bundle-blood-macos.sh
 TEST = ./scripts/test-blood-unix.sh
 INSTALL = ./scripts/install-macos.sh
-GO_INSTALL = PLANCK_BUNDLE_SCRIPT=scripts/bundle-macos.sh ./scripts/install-macos.sh
+BLOOD_INSTALL = ./scripts/install-blood-macos.sh
+GO_INSTALL = ./scripts/install-macos.sh --go
 NO_LAUNCH = --no-launch
 else ifeq ($(shell uname -s),Linux)
 BUILD = ./scripts/bundle-blood-linux.sh --native
@@ -39,6 +40,12 @@ install:
 
 install-no-launch:
 	$(INSTALL) $(INSTALL_PREFIX) $(NO_LAUNCH)
+
+ifdef BLOOD_INSTALL
+.PHONY: install-blood
+install-blood:
+	$(BLOOD_INSTALL) $(INSTALL_PREFIX)
+endif
 
 # Keep the Go reference available for comparison and interoperability tests.
 GO_DIST_DIR ?= dist/go
