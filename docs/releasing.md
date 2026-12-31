@@ -1,6 +1,6 @@
 # How to release Planck
 
-A tag such as `v0.2.1` runs this fork's [Release workflow](../.github/workflows/release.yml). It builds the Blood host and viewer for Linux x86_64 and aarch64, Windows x64 and Apple silicon. The Intel Mac DMG still uses Go because Blood 0.0.22 cannot compile Planck for that target.
+A tag such as `v0.2.1` runs this fork's [Release workflow](../.github/workflows/release.yml). It builds the Blood host and viewer for Linux x86_64 and aarch64, Windows x64, Apple silicon and Intel Macs (cross-compiled on Apple silicon).
 
 The workflow checks all seven files and writes `SHA256SUMS.txt` before publishing a [fork release](https://github.com/ramarivera/planck/releases). The downloads on planck.gg belong to upstream.
 
@@ -9,7 +9,7 @@ The workflow checks all seven files and writes `SHA256SUMS.txt` before publishin
 | File | Built by | Job |
 |---|---|---|
 | `planck-<v>-macos-arm64.dmg` | `scripts/release-blood-macos.sh --arch arm64` | `macos` |
-| `planck-<v>-macos-amd64.dmg` | `scripts/release-macos.sh --arch amd64` | `macos` |
+| `planck-<v>-macos-amd64.dmg` | `scripts/release-blood-macos.sh --arch amd64` | `macos` |
 | `planck-<v>-windows-x64-setup.exe` | `scripts\bundle-blood-windows.ps1 -Installer` (Inno Setup, `packaging/windows/Planck.iss`) | `windows` |
 | `planck-<v>-windows-x64.msi` | the same script (WiX 5, `packaging/windows/Planck.wxs`) | `windows` |
 | `planck-<v>-windows-x64.zip` | the same script: the portable app folder | `windows` |
@@ -144,11 +144,11 @@ powershell -ExecutionPolicy Bypass -File scripts\bundle-blood-windows.ps1 -Insta
 
 ### macOS: build and check both DMGs
 
-Run on an Apple silicon Mac with Blood, Go and Xcode. For a local test, sign the app ad hoc and leave the disk image unsigned. Neither command uploads anything to Apple.
+Run on an Apple silicon Mac with Blood and Xcode. For a local test, sign the app ad hoc and leave the disk image unsigned. Neither command uploads anything to Apple.
 
 ```sh
 PLANCK_RELEASE_DIR=dist scripts/release-blood-macos.sh --arch arm64 --skip-sign --skip-notarize
-scripts/release-macos.sh --arch amd64 --skip-sign --skip-notarize
+PLANCK_RELEASE_DIR=dist scripts/release-blood-macos.sh --arch amd64 --skip-sign --skip-notarize
 (cd dist && shasum -a 256 -c *.dmg.sha256)
 ```
 
@@ -182,7 +182,7 @@ powershell -ExecutionPolicy Bypass -File scripts\test-blood-bundle-windows.ps1  
 - **Libraries.** `scripts/build-blood-deps.sh` builds OpenSSL, ngtcp2 and Opus from pinned sources as static libraries, and takes wgpu-native's published one for Linux. The programs then load only what the system provides, and the bundle scripts fail on anything else. The licences go in `licenses/` (`Contents/Resources/licenses` on macOS). When an OpenSSL, ngtcp2 or Opus security fix comes out, change its version and SHA-256 there and release again. After a wgpu-native change, regenerate `packaging/licenses/wgpu-native-*.txt` too.
 - **Linux.** The programs are compiled in a Debian 12 container (`packaging/linux/blood-build.Dockerfile`), so they run with glibc 2.35 or later. They need the system's display, sound and graphics libraries, which `packaging/linux/README-blood.txt` lists. An aarch64 tarball has to be built on aarch64 Linux. A container on an Apple silicon Mac will do: build `packaging/linux/blood-build.Dockerfile` there, and in it run `scripts/bundle-blood-linux.sh --native` with Blood's `linux-arm64` toolchain on `PATH`. It takes two minutes and less than 3 GB.
 - **Old CPUs.** Blood compiles for AVX2, or on ARM Linux for ARMv8.2, by default. The bundle scripts set `BLOOD_CPU` to `x86-64` on Linux and Windows and to `generic` for aarch64 Linux, so a release starts on any CPU of its kind, as Go's does. Error correction picks AVX2 or SSSE3 at run time (`blood/pkg/transport_core/gf256_shim.c`); encryption finds the AES instructions by itself. The Linux script then starts both programs on an emulated old CPU and fails if one doesn't.
-- **macOS.** `PLANCK_SIGN_IDENTITY`, notarization and the skip flags work as above. On Intel Mac builds, Blood 0.0.22 reports `unsupported relocation with subtraction expression` with and without link-time optimization. The Intel installer and DMG use Go.
+- **macOS.** `PLANCK_SIGN_IDENTITY`, notarization and the skip flags work as above. On Intel Mac (`--arch amd64`) cross-builds, `scripts/bundle-blood-macos.sh` passes `--target x86_64-apple-darwin --strip-blame` and `BLOOD_CPU=x86-64` to work around Blood 0.0.22's cross-shard x86_64 Mach-O trap-site subtraction relocation error (fixed upstream in Blood v0.0.24). Because Blood 0.0.22 ships only a `macos-arm64` host compiler, Intel Mac Blood builds cross-compile on Apple silicon; local source installs run directly on an Intel Mac still fall back to Go.
 - **Windows.** `scripts\build-blood-deps-windows.ps1` builds the same pinned libraries, once, in about ten minutes. Microsoft's vcruntime is linked in too, so the programs carry no DLL, and the script fails if one needs a DLL that isn't part of Windows. Blood takes no linker option for a program without a console, so the script passes it in `_LINK_`, which the linker reads. Blood also links its own name and version into every program, which `blood/cmd/planck_winres` replaces with Planck's icon and version before signing. Both builds use the same installer IDs in `packaging/windows`, so a Blood installer upgrades a Go install and vice versa.
 - **Windows service.** `scripts\test-windows-service-blood.ps1` tests the service on a real machine under names of its own. `scripts\test-windows-installers.ps1 -Dist dist\blood -WixArgs '-d','LicensesDir=licenses'` installs the packages for real, so it only runs on a disposable GitHub runner.
 
