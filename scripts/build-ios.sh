@@ -55,7 +55,9 @@ if [[ "$sign" == 1 ]]; then
     sign_args+=("CODE_SIGN_IDENTITY=$PLANCK_IOS_SIGN_IDENTITY")
   fi
   if [[ -n "${PLANCK_SIGN_KEYCHAIN:-}" ]]; then
-    sign_args+=("OTHER_CODE_SIGN_FLAGS=--keychain $PLANCK_SIGN_KEYCHAIN")
+    keychain_escaped="${PLANCK_SIGN_KEYCHAIN//\\/\\\\}"
+    keychain_escaped="${keychain_escaped//\"/\\\"}"
+    sign_args+=("OTHER_CODE_SIGN_FLAGS=--keychain \"$keychain_escaped\"")
   fi
 else
   sign_args+=(CODE_SIGNING_ALLOWED=NO)
