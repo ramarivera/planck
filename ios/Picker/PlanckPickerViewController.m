@@ -4,7 +4,31 @@
 // Compile it here once so the picker can specialize the keyboard and drain actions.
 #import "../../.blood/pkgs/ba006ec0627757f1e1b53ea642fc2f28ef4b506ee068c5f06714096e9d806da4/ios/BloodViewController.m"
 
+// One worker per visible picker. The worker holds its token, never the scene.
+@interface PlanckBrowser : NSObject
+@property(atomic) BOOL cancelled;
+@property(nonatomic, weak) BloodSurface *surface;
+@end
+@implementation PlanckBrowser
+@end
+
+int32_t planck_ios_browser_active(uint64_t context) {
+    return ![(__bridge PlanckBrowser *)(void *)context cancelled];
+}
+
+void planck_ios_browser_publish(uint64_t context, const uint8_t *bytes, size_t length) {
+    PlanckBrowser *browser = (__bridge PlanckBrowser *)(void *)context;
+    NSData *hosts = [NSData dataWithBytes:bytes length:length];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BloodSurface *surface = browser.surface;
+        if (browser.cancelled || !surface) return;
+        if (planck_ios_picker_nearby(surface.handle, hosts.bytes, hosts.length))
+            [surface send:Tick mods:0 a:0 b:0 text:nil];
+    });
+}
+
 @interface PlanckPickerSurface : BloodSurface
+@property(nonatomic, strong) PlanckBrowser *browser;
 @property(nonatomic, weak) PlanckPickerViewController *owner;
 @property(nonatomic, strong) UIToolbar *pinBar;
 @property(nonatomic, strong) NSNumber *addressID;
@@ -25,6 +49,32 @@
         ];
     }
     return self;
+}
+
+- (void)suspend:(NSNotification *)notification {
+    self.browser.cancelled = YES;
+    self.browser = nil;
+    [super suspend:notification];
+}
+
+- (void)startBrowser {
+    PlanckBrowser *browser = [PlanckBrowser new];
+    browser.surface = self;
+    self.browser = browser;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        planck_ios_browse((uintptr_t)(__bridge void *)browser);
+    });
+}
+
+- (void)forget:(NSData *)endpoint {
+    NSData *path = [self.snapshotURL.URLByDeletingLastPathComponent.path dataUsingEncoding:NSUTF8StringEncoding];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL removed = planck_ios_forget(path.bytes, path.length, endpoint.bytes, endpoint.length);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (planck_ios_picker_forgotten(self.handle, removed))
+                [self send:Tick mods:0 a:0 b:0 text:nil];
+        });
+    });
 }
 
 - (void)submitPIN {
@@ -56,6 +106,7 @@
             (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleLight);
     }
     if (![super send:kind mods:mods a:a b:b text:text]) return NO;
+    if (kind == Resize && !self.browser) [self startBrowser];
     for (NSNumber *field in @[self.addressID, self.pinID]) {
         UIAccessibilityElement *element = self.elements[field];
         element.accessibilityTraits = UIAccessibilityTraitButton;
@@ -73,6 +124,10 @@
         return YES;
     }
     const uint8_t *split = n <= sizeof bytes ? memchr(bytes, '\n', n) : NULL;
+    if (split == bytes) {
+        [self forget:[NSData dataWithBytes:bytes + 1 length:n - 1]];
+        return YES;
+    }
     if (!split || !picker.connectHost) {
         [picker connectionEnded:@"Couldn't start the connection."];
         return NO;
@@ -114,18 +169,19 @@
         }];
 }
 
-- (void)report:(NSString *)message connected:(BOOL)connected {
+- (void)report:(NSString *)message endpoint:(NSString *)endpoint {
     NSData *value = [message dataUsingEncoding:NSUTF8StringEncoding];
-    if (!planck_ios_picker_status(_picker.handle, connected, value.bytes, value.length)) return;
+    NSData *remote = [endpoint dataUsingEncoding:NSUTF8StringEncoding];
+    if (!planck_ios_picker_status(_picker.handle, value.bytes, value.length, remote.bytes, remote.length)) return;
     [_picker send:Tick mods:0 a:0 b:0 text:nil];
-    if (message.length && !connected) UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
+    if (message.length && !endpoint) UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
 }
 
-- (void)connectedToHost:(NSString *)peerName {
-    [self report:peerName connected:YES];
+- (void)connectedToHost:(NSString *)peerName endpoint:(NSString *)endpoint {
+    [self report:peerName endpoint:endpoint];
 }
 
 - (void)connectionEnded:(NSString *)errorMessage {
-    [self report:errorMessage ?: @"" connected:NO];
+    [self report:errorMessage ?: @"" endpoint:nil];
 }
 @end

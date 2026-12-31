@@ -51,12 +51,14 @@ static NSString *textFromBytes(const uint8_t *bytes, size_t size) {
 }
 
 void planck_ios_connected(uint64_t context, const uint8_t *name, size_t size,
+                          const uint8_t *remote, size_t remoteSize,
                           uint16_t width, uint16_t height, uint16_t fps) {
     Stream *stream = session(context);
     NSString *peer = textFromBytes(name, size);
+    NSString *endpoint = textFromBytes(remote, remoteSize);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (stream.stopping) return;
-        [stream.picker connectedToHost:peer];
+        [stream.picker connectedToHost:peer endpoint:endpoint];
         [stream.picker presentViewController:stream animated:NO completion:nil];
         [stream.input start];
         UIApplication.sharedApplication.idleTimerDisabled = YES;

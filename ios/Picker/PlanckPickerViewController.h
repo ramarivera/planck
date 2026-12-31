@@ -9,7 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) void (^connectHost)(NSString *address, NSString *pin);
 @property(nonatomic, copy, nullable) void (^cancelConnection)(void);
 /// Call after authentication, before presenting the stream.
-- (void)connectedToHost:(NSString *)peerName;
+- (void)connectedToHost:(NSString *)peerName endpoint:(NSString *)endpoint;
 /// Call after the session stops, including cancellation. Pass nil for a normal disconnect.
 - (void)connectionEnded:(nullable NSString *)errorMessage;
 @end
