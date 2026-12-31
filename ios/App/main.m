@@ -12,9 +12,18 @@
 @property(nonatomic, weak) PlanckPickerViewController *picker;
 @property(nonatomic, copy) NSString *failure;
 @property(atomic) BOOL stopping;
+@property(nonatomic) uint64_t dialHandle;
 @end
 
 static Stream *session(uint64_t context) { return (__bridge Stream *)(void *)context; }
+
+int32_t planck_ios_set_dial(uint64_t context, uint64_t handle) {
+    Stream *stream = session(context);
+    @synchronized (stream) {
+        stream.dialHandle = handle;
+        return stream.stopping;
+    }
+}
 
 int32_t planck_ios_stopped(uint64_t context) {
     Stream *stream = session(context);
@@ -65,7 +74,10 @@ void planck_ios_failure(uint64_t context, const uint8_t *bytes, size_t size) {
 - (void)stop {
     if (self.stopping) return;
     [self.input stop];
-    self.stopping = YES;
+    @synchronized (self) {
+        self.stopping = YES;
+        if (self.dialHandle) planck_ios_cancel(self.dialHandle);
+    }
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
