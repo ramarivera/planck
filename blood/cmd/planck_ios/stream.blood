@@ -1,0 +1,126 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.ios
+
+priv extern service App {
+    fn set_dial(context: u64, handle: u64) -> i32 = "planck_ios_set_dial"
+    fn stopped(context: u64) -> i32 = "planck_ios_stopped"
+    fn next_input(context: u64, mut out: [u8]) -> i32 = "planck_ios_next_input"
+    fn connected(context: u64, name: [u8], width: u16, height: u16, fps: u16) = "planck_ios_connected"
+    fn audio_stats(decoded: u64, returned: u64, errors: u64, peak: i32) = "planck_ios_audio_stats"
+    fn failure(context: u64, message: [u8]) = "planck_ios_failure"
+}
+
+@export("planck_mobile_input")
+pub fn mobile_input(op: u32, sample: [f32], mut out: [u8]) -> u32 {
+    planck.mobile_input.encode(op, sample, mut out)
+}
+
+// The picker supplies a port. Resolve names here so DNS never blocks UIKit.
+priv fn address(raw: str) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if (try std.sys.SocketAddr.parse(raw)) is .Ok(addr) { return .Some(addr) }
+    let bytes: [u8] = raw
+    for i in 1u64..bytes.len() {
+        if bytes[i] != 58u8 { continue }
+        let .Ok(local) = (try std.sys.SocketAddr.parse("127.0.0.1${raw[i..bytes.len()]}")) else { return .None }
+        let .Ok(names) = (try std.sys.Dns.resolve(raw[0u64..i].clone())) else { return .None }
+        let first: Option<std.sys.SocketAddr> = .None
+        for name in names {
+            if (try std.sys.IpAddr.parse(name)) is .Ok(ip) {
+                let addr = std.sys.SocketAddr.from_ip(ip, local.port())
+                if ip is .V4(_) { return .Some(addr) }
+                if first is .None { first = .Some(addr) }
+            }
+        }
+        return first
+    }
+    .None
+}
+
+// The worker owns the source. UIKit can cancel its shared handle only
+// between publication and removal under the stream lock.
+@export("planck_ios_cancel")
+pub fn cancel_dial(handle: u64) {
+    planck.mobile_session.cancel_dial(handle)
+}
+
+priv fn dial(context: u64, remote: std.sys.SocketAddr, cfg: planck.mobile_session.Config)
+    -> planck.mobile_session.Client needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs,
+    planck.transport_core.Native, planck.quic_mtls.Native, App,
+} fails { planck.transport.Error } {
+    let source = std.tasks.CancelSource.new()
+    defer source.close()
+    let handle = planck.mobile_session.share_dial(source)?
+    defer {
+        let _ = App.set_dial(context, 0)
+        planck.mobile_session.release_dial(handle)
+    }
+    if App.set_dial(context, handle) != 0 { fail .Cancelled }
+    planck.mobile_session.Client.connect_until(remote, cfg, source)?
+}
+
+priv fn stream(context: u64, video: u64, target: str, pin: str, directory: str) needs {
+    std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs,
+    planck.transport_core.Native, planck.quic_mtls.Native, planck.audio.Native,
+    planck.mobile_audio.Native, planck.mobile_video.Native, App,
+} fails { planck.transport.Error } {
+    let .Some(remote) = address(target) else {
+        fail .InvalidConfig { detail: "Could not resolve the host address." }
+    }
+    if App.stopped(context) != 0 { return }
+    let client = dial(context, remote, planck.mobile_session.Config {
+        config_dir: directory.clone(), pin: pin.clone(), codec: .Hevc,
+        width: 1920u16, height: 1080u16, fps: 60u16, audio: true,
+    })?
+    defer client.close()
+    if App.stopped(context) != 0 { return }
+    let cfg = client.config
+    App.connected(context, client.peer_name, cfg.width, cfg.height, cfg.fps)
+    let sound = planck.mobile_audio.Output.new()
+    defer {
+        App.audio_stats(sound.decoded, sound.returned, sound.errors, sound.peak)
+        sound.close()
+    }
+    let queue = planck.mobile_audio.Queue.new()
+    let packet = [0u8; 32]
+    let rejected = 0u32
+    while App.stopped(context) == 0 {
+        // Bound each drain so continuous touch input can't starve playout.
+        for _ in 0..32 {
+            if App.next_input(context, mut packet) == 0 { break }
+            if (try planck.wire.Input.parse(packet)) is .Ok(input) { client.send_input(input)? }
+        }
+        let batch = client.pump(3u64)?
+        for audio in batch.audio {
+            let _ = queue.push(audio.header, audio.data.view_of())
+        }
+        sound.pump(mut queue, std.sys.Clock.now())
+        for frame in batch.video {
+            let status = planck.mobile_video.submit(video, cfg.codec.to_u8(), frame.data.view_of(), frame.info.capture_ts / 1000i64)
+            if status == 0 { rejected = 0u32; continue }
+            rejected += 1u32
+            if rejected >= 3u32 {
+                fail .Protocol { detail: "VideoToolbox could not decode the stream ($status)." }
+            }
+            client.request_keyframe()?
+            break
+        }
+    }
+}
+
+@export("planck_ios_run")
+pub fn run(context: u64, video: u64, target: [u8], pin: [u8], directory: [u8]) -> i32 {
+    provide {
+        std.sys.Host, planck.transport_core.Native, planck.quic_mtls.Native, planck.audio.Native,
+        planck.mobile_audio.Native, planck.mobile_video.Native, App,
+    } {
+        let .Ok(host) = (try std.bytes.to_str(target)) else { return -1 }
+        let .Ok(code) = (try std.bytes.to_str(pin)) else { return -1 }
+        let .Ok(path) = (try std.bytes.to_str(directory)) else { return -1 }
+        if (try stream(context, video, host, code, path)) is .Err(err) {
+            App.failure(context, "$err")
+            return -1
+        }
+        1
+    }
+}
