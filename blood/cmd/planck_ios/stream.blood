@@ -61,48 +61,25 @@ priv fn dial(context: u64, remote: std.sys.SocketAddr, cfg: planck.mobile_sessio
     planck.mobile_session.Client.connect_until(remote, cfg, source)?
 }
 
-priv struct AudioInbox {
-    queue: planck.mobile_audio.Queue,
-    stopped: bool = false,
-    decoded: u64 = 0u64,
-    returned: u64 = 0u64,
-    errors: u64 = 0u64,
-    peak: i32 = 0i32,
+priv linear struct AudioWorkerArgs {
+    queue: planck.mobile_audio.SyncQueue,
+    stop: std.tasks.CancelSource,
 }
 
 /// Entry point invoked by the dedicated real-time iOS audio pthread.
 @export("planck_ios_audio_worker_entry")
 pub fn audio_worker_entry(handle: u64) {
-    provide { std.sys.Host, planck.audio.Native, planck.mobile_audio.Native } {
+    provide { std.sys.Host, planck.audio.Native, planck.mobile_audio.Native, App } {
+        let AudioWorkerArgs { queue, stop } = std.hot.box_into_inner<AudioWorkerArgs>(handle)
         let sound = planck.mobile_audio.Output.new()
-        loop {
-            let (stop, depth_ns) = std.hot.try_with_box<AudioInbox, (bool, u64)>(handle) { w =>
-                (w.stopped, w.queue.depth_ns())
-            } ?? (true, 0u64)
-            if stop { break }
-            let now = std.sys.Clock.now()
-            let slots = sound.slots_ready(depth_ns, now)
-            let pkt = [0u8; 1275]
-            for _ in 0u32..slots {
-                let (n, st) = std.hot.try_with_box_mut<AudioInbox, (u64, planck.audio.PopStatus)>(handle) { mut w =>
-                    w.queue.pop(mut pkt)
-                } ?? (0u64, planck.audio.PopStatus.Buffering)
-                if !sound.write_slot(pkt[0..n], st, now) { break }
-            }
+        while !stop.is_cancelled() {
+            sound.pump_sync(queue, std.sys.Clock.now())
             std.sys.Clock.sleep(std.time.millis(4i64))
         }
-        let decoded = sound.decoded
-        let returned = sound.returned
-        let errors = sound.errors
-        let peak = sound.peak
+        App.audio_stats(sound.decoded, sound.returned, sound.errors, sound.peak)
         sound.close()
-        let _ = std.hot.try_with_box_mut<AudioInbox, bool>(handle) { mut w =>
-            w.decoded = decoded
-            w.returned = returned
-            w.errors = errors
-            w.peak = peak
-            true
-        }
+        queue.release()
+        stop.close()
     }
 }
 
@@ -124,22 +101,42 @@ priv fn stream(context: u64, video: u64, target: str, pin: str, directory: str) 
     let cfg = client.config
     App.connected(context, client.peer_name, remote.text(), cfg.width, cfg.height, cfg.fps)
 
-    let inbox = std.hot.box_new(AudioInbox { queue: planck.mobile_audio.Queue.new() })
-    let thread = App.spawn_audio(inbox)
+    let queue = planck.mobile_audio.SyncQueue.new()
+    defer queue.release()
+    let audio_stop = std.tasks.CancelSource.new()
+    defer audio_stop.close()
+
+    let thread = 0u64
+    let shared_args = std.hot.try_box_new_shared(AudioWorkerArgs {
+        queue: queue.share(),
+        stop: audio_stop.share(),
+    })
+    match move shared_args {
+        .Ok(args_handle) => {
+            thread = App.spawn_audio(args_handle)
+            if thread == 0u64 {
+                let AudioWorkerArgs { queue: unused_q, stop: unused_s } =
+                    std.hot.box_into_inner<AudioWorkerArgs>(args_handle)
+                unused_q.release()
+                unused_s.close()
+            }
+        }
+        .Err(unused) => {
+            let AudioWorkerArgs { queue: unused_q, stop: unused_s } = move unused
+            unused_q.release()
+            unused_s.close()
+        }
+    }
+
     let fallback = planck.mobile_audio.Output.new()
     defer {
-        let _ = std.hot.try_with_box_mut<AudioInbox, bool>(inbox) { mut w => w.stopped = true; true }
+        audio_stop.cancel()
         if thread != 0u64 {
             App.join_audio(thread)
-            let stats = std.hot.try_with_box<AudioInbox, (u64, u64, u64, i32)>(inbox) { w =>
-                (w.decoded, w.returned, w.errors, w.peak)
-            } ?? (0u64, 0u64, 0u64, 0i32)
-            App.audio_stats(stats.0, stats.1, stats.2, stats.3)
         } else {
             App.audio_stats(fallback.decoded, fallback.returned, fallback.errors, fallback.peak)
         }
         fallback.close()
-        let _ = std.hot.try_box_drop<AudioInbox>(inbox)
     }
 
     let packet = [0u8; 32]
@@ -151,19 +148,11 @@ priv fn stream(context: u64, video: u64, target: str, pin: str, directory: str) 
             if (try planck.wire.Input.parse(packet)) is .Ok(input) { client.send_input(input)? }
         }
         let batch = client.pump(3u64)?
-        if !batch.audio.is_empty() {
-            let _ = std.hot.try_with_box_mut<AudioInbox, bool>(inbox) { mut w =>
-                for audio in batch.audio {
-                    let _ = w.queue.push(audio.header, audio.data.view_of())
-                }
-                true
-            }
+        for audio in batch.audio {
+            let _ = queue.push(audio.header, audio.data.view_of())
         }
         if thread == 0u64 {
-            let _ = std.hot.try_with_box_mut<AudioInbox, bool>(inbox) { mut w =>
-                fallback.pump(mut w.queue, std.sys.Clock.now())
-                true
-            }
+            fallback.pump_sync(queue, std.sys.Clock.now())
         }
         for frame in batch.video {
             let status = planck.mobile_video.submit(video, cfg.codec.to_u8(), frame.data.view_of(), frame.info.capture_ts / 1000i64)

@@ -6,6 +6,10 @@
 #import "PlanckCore.h"
 #include <string.h>
 
+@interface PlanckPickerViewController (NearbyInternal)
+- (void)handleNearbyData:(NSData *)hosts;
+@end
+
 @interface PlanckBrowser : NSObject
 @property(atomic) BOOL cancelled;
 @property(nonatomic, weak) PlanckPickerViewController *owner;
@@ -23,7 +27,7 @@ void planck_ios_browser_publish(uint64_t context, const uint8_t *bytes, size_t l
     dispatch_async(dispatch_get_main_queue(), ^{
         PlanckPickerViewController *owner = browser.owner;
         if (browser.cancelled || !owner) return;
-        [owner performSelector:@selector(handleNearbyData:) withObject:hosts];
+        [owner handleNearbyData:hosts];
     });
 }
 

@@ -48,13 +48,6 @@ pub fn Queue.push(mut q: Queue, hdr: planck.wire.AudioHeader, payload: [u8]) -> 
     true
 }
 
-pub fn Queue.depth_ns(q: Queue) -> u64 { q.jitter.stats().depth_ns }
-
-/// Pops the next queued Opus packet into `dst` without holding a decoder lock.
-pub fn Queue.pop(mut q: Queue, mut dst: [u8]) -> (u64, planck.audio.PopStatus) {
-    q.jitter.pop(mut dst)
-}
-
 /// Thread-safe reorder queue so the network receive loop can feed a dedicated
 /// audio playout thread without stalling behind synchronous VideoToolbox decode.
 pub struct SyncQueue {
@@ -88,7 +81,6 @@ pub linear struct Output {
     priv decoder: Option<planck.audio.OpusDecoder> = .None,
     priv device: Option<std.ffi.MutPtr<u8>> = .None,
     priv playout: planck.audio.Playout = planck.audio.Playout.new(),
-    priv slot_concealed: u64 = 0u64,
     priv last_write_ns: u64 = 0u64,
     priv retry_ns: u64 = 0u64,
     pub decoded: u64 = 0u64,
@@ -220,74 +212,4 @@ pub fn Output.pump_sync(mut out: Output, q: SyncQueue, now_ns: u64) needs { Nati
         out.submitted += 1u64
         out.last_write_ns = now_ns
     }
-}
-
-/// Prepares the output device and returns how many hardware buffers can be filled now.
-pub fn Output.slots_ready(mut out: Output, depth_ns: u64, now_ns: u64) -> u32 needs { Native, planck.audio.Native } {
-    let .Some((handle, opening)) = prepare_device(mut out, depth_ns, now_ns) else { return 0u32 }
-    let slots = Native.available(handle)
-    if !opening { out.returned += slots.to_u64() }
-    if slots == 0u32 && now_ns > out.last_write_ns + RETRY_NS {
-        retry(mut out, now_ns, "Audio output stopped returning buffers")
-        return 0u32
-    }
-    slots
-}
-
-/// Decodes a single pre-popped Opus packet or conceals/buffers when absent,
-/// writing one frame to the active output device. Returns false if the device closed for retry.
-pub fn Output.write_slot(
-    mut out: Output,
-    pkt: [u8],
-    st: planck.audio.PopStatus,
-    now_ns: u64,
-) -> bool needs { Native, planck.audio.Native } {
-    let .Some(handle) = out.device else { return false }
-    let .Some(dec) = out.decoder.take() else { return false }
-    let pcm = [0i16; 960]
-    let failed = false
-    match st {
-        .Packet => {
-            out.slot_concealed = 0u64
-            match try dec.decode(pkt, mut pcm) {
-                .Ok(_) => out.decoded += 1u64
-                .Err(e) => {
-                    out.errors += 1u64
-                    out.last_error = "$e"
-                    failed = true
-                }
-            }
-        }
-        .Missing => {
-            out.slot_concealed += 1u64
-            if out.slot_concealed <= planck.audio.CONCEAL_FRAMES + 1u64 {
-                match try dec.conceal(mut pcm) {
-                    .Ok(_) => {
-                        if out.slot_concealed == planck.audio.CONCEAL_FRAMES + 1u64 {
-                            planck.audio.fade_out(mut pcm, 2u64)
-                        }
-                    }
-                    .Err(e) => {
-                        out.errors += 1u64
-                        out.last_error = "$e"
-                        failed = true
-                    }
-                }
-            }
-        }
-        .Buffering => {
-            out.slot_concealed = 0u64
-        }
-    }
-    close_decoder(std.mem.replace(mut out.decoder, .Some(move dec)))
-    if failed {
-        pcm = [0i16; 960]
-    } else {
-        record_peak(mut out, pcm)
-    }
-    let w = Native.write(handle, pcm)
-    if w != 0i32 { retry(mut out, now_ns, "Audio Queue error $w"); return false }
-    out.submitted += 1u64
-    out.last_write_ns = now_ns
-    true
 }
