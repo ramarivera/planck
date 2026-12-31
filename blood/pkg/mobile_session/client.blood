@@ -1,0 +1,107 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.mobile_session
+
+pub struct Config {
+    /// App-private persistent storage shared by this viewer's connections.
+    pub config_dir: str,
+    /// Six digits for first pairing. Leave empty to use a saved pairing.
+    pub pin: str = "",
+    pub name: str = "Planck Mobile",
+    pub codec: planck.wire.Codec = .Hevc,
+    pub width: u16 = 1920,
+    pub height: u16 = 1080,
+    pub fps: u16 = 60,
+    pub bitrate_kbps: u32 = 20_000,
+    pub audio: bool = true,
+}
+
+pub linear struct Client {
+    pub config: planck.wire.SessionConfig,
+    pub peer_name: str,
+    pub fingerprint: str,
+    priv session: planck.transport.Session,
+    priv receiver: Receiver,
+    priv input: InputRefresh = InputRefresh {},
+}
+
+fn Config.request(cfg: Config) -> planck.wire.SessionConfig fails { planck.transport.Error } {
+    if cfg.config_dir.is_empty() || cfg.name.is_empty() {
+        fail .InvalidConfig { detail: "Missing viewer name or private storage directory" }
+    }
+    if !(cfg.codec is .Hevc | .H264) || cfg.width == 0 || cfg.height == 0 || cfg.fps == 0 || cfg.bitrate_kbps == 0 {
+        fail .InvalidConfig { detail: "Expected H.264 or HEVC with a positive size, frame rate and bitrate" }
+    }
+    if !cfg.pin.is_empty() {
+        if cfg.pin.len() != 6 { fail .InvalidConfig { detail: "Expected a six-digit PIN" } }
+        for c in cfg.pin.chars() {
+            if c < '0' || c > '9' { fail .InvalidConfig { detail: "Expected a six-digit PIN" } }
+        }
+    }
+    planck.wire.SessionConfig {
+        codec: cfg.codec, chroma: .Yuv420, width: cfg.width, height: cfg.height,
+        fps: cfg.fps, bitrate_kbps: cfg.bitrate_kbps, slices: 1,
+        audio_sample_rate: if cfg.audio { 48_000u32 } else { 0u32 },
+        audio_channels: if cfg.audio { 2u8 } else { 0u8 },
+    }
+}
+
+pub fn Client.connect(remote: std.sys.SocketAddr, cfg: Config) -> Client needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
+    planck.transport_core.Native, planck.quic_mtls.Native,
+} fails { planck.transport.Error } {
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    Client.connect_until(remote, cfg, cancel)?
+}
+
+/// Call on the viewer's network worker. Authentication, session negotiation
+/// and the encrypted media probe all finish before publishing the pairing.
+pub fn Client.connect_until(
+    remote: std.sys.SocketAddr, cfg: Config, cancel: std.tasks.CancelSource,
+) -> Client needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
+    planck.transport_core.Native, planck.quic_mtls.Native,
+} fails { planck.transport.Error } {
+    if cancel.is_cancelled() { fail .Cancelled }
+    let request = cfg.request()?
+    let lock = pairing_lock(cfg.config_dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = host_path(cfg.config_dir, remote)
+    let policy = host_policy(path, cfg.pin)?
+    let identity = planck.quic_mtls.Identity.load_or_create(
+        std.path.join(cfg.config_dir, "client-cert.pem"),
+        std.path.join(cfg.config_dir, "client-key.pem"),
+        cfg.name,
+    ) catch { e => fail .Quic(move e) }
+    // A fixed codec and 4:2:0 use the v1 SessionConfig negotiation path.
+    // No desktop hardware probing, display switching or file transfers.
+    let session = planck.transport.dial_until(remote, planck.transport.ClientConfig {
+        identity: move identity, host_policy: policy, name: cfg.name.clone(),
+        pin: cfg.pin.clone(), session_config: request, disable_files: true,
+    }, cancel)?
+    errdefer session.close(.ProtocolError, "viewer could not open stream")
+    let config = session.config
+    if !(config.codec is .Hevc | .H264) || !(config.chroma is .Yuv420)
+        || config.width == 0 || config.height == 0 || config.fps == 0 {
+        fail .Protocol { detail: "Unsupported mobile video stream" }
+    }
+    let fingerprint = planck.quic_mtls.fingerprint_hex(session.peer_fingerprint)
+    if policy is .AnyVerifiedPeer {
+        std.sys.Fs.write(path, std.bytes.of_str(fingerprint)) catch {
+            e => fail .Io { detail: "Could not save paired host (${e.kind})" }
+        }
+    }
+    Client {
+        config, peer_name: session.peer_name.clone(), fingerprint, session: move session,
+        receiver: Receiver { audio_enabled: cfg.audio && config.audio_channels == 2 && config.audio_sample_rate == 48_000 },
+    }
+}
+
+pub fn Client.stats(c: Client) -> planck.transport.SessionStats { c.session.stats() }
+
+pub fn Client.close(move c: Client) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.transport_core.Native, planck.quic_mtls.Native,
+} {
+    let Client { session, .. } = move c
+    session.close(.Normal, "viewer closed")
+}
