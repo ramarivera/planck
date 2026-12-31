@@ -225,7 +225,9 @@ if ($Uninstall) {
     }
     Remove-BloodFiles
     if (Test-Path $ServiceDir) {
-        Remove-Item (Join-Path $ServiceDir 'planck-host.exe') -Force -ErrorAction SilentlyContinue
+        foreach ($f in @('planck-host.exe', 'LICENSE.txt')) {
+            Remove-Item (Join-Path $ServiceDir $f) -Force -ErrorAction SilentlyContinue
+        }
         if (-not (Get-ChildItem $ServiceDir -Force)) { Remove-Item $ServiceDir -Force }
     }
     Remove-Item (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Planck.lnk') -Force -ErrorAction SilentlyContinue
@@ -246,8 +248,23 @@ if ($InstallDir -match '[%"&|<>^!]') {
     throw "-InstallDir '$InstallDir' contains one of % `" & | < > ^ !. cmd.exe expands or interprets them in run-host.cmd, and they break the shortcut target. Choose a path without those characters."
 }
 
-$version = (Select-String -Path internal\version\version.go -Pattern '^var Version = "(.+)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
-if (-not $version) { throw 'no version in internal\version\version.go' }
+if ($prebuilt) {
+    if (-not (Test-Path -LiteralPath $prebuilt -PathType Container)) {
+        throw "PLANCK_APP_DIR '$prebuilt' does not exist"
+    }
+    $prebuilt = (Resolve-Path -LiteralPath $prebuilt).ProviderPath
+    $installDirFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+    if ($prebuilt.TrimEnd('\', '/') -ieq $installDirFull.TrimEnd('\', '/')) {
+        throw "PLANCK_APP_DIR and -InstallDir cannot be the same folder ($InstallDir)"
+    }
+}
+
+$version = $null
+if (Test-Path -LiteralPath 'internal\version\version.go' -PathType Leaf) {
+    $m = Select-String -LiteralPath 'internal\version\version.go' -Pattern '^var Version = "(.+)"$' | Select-Object -First 1
+    if ($m) { $version = $m.Matches[0].Groups[1].Value }
+}
+if (-not $version -and -not $prebuilt) { throw 'no version in internal\version\version.go' }
 # Outside a checkout, Windows PowerShell raises what git writes to stderr.
 $commit = try { git rev-parse --short=12 HEAD 2>$null } catch { }
 if (-not $commit) { $commit = 'unknown' }
@@ -294,11 +311,13 @@ try {
     $hostExe = Join-Path $stage 'planck-host.exe'
     if ($prebuilt) {
         foreach ($folder in $bloodFiles.Keys) {
-            $unknown = Get-ChildItem (Join-Path $prebuilt $folder) | Where-Object { $_.Name -notmatch $bloodFiles[$folder] }
+            $unknown = Get-ChildItem -LiteralPath (Join-Path $prebuilt $folder) | Where-Object { $_.Name -notmatch $bloodFiles[$folder] }
             if ($unknown) { throw "$folder\$($unknown.Name -join ', '): not a file this script knows, so it could not remove it again" }
         }
-        Copy-Item (Join-Path $prebuilt 'planck-client.exe') $client
-        Copy-Item (Join-Path $prebuilt 'planck-host.exe') $hostExe
+        Copy-Item -LiteralPath (Join-Path $prebuilt 'planck-client.exe') -Destination $client
+        Copy-Item -LiteralPath (Join-Path $prebuilt 'planck-host.exe') -Destination $hostExe
+        $prebuiltVersion = (Get-Item -LiteralPath $client).VersionInfo.ProductVersion
+        if ($prebuiltVersion) { $version = $prebuiltVersion }
     } else {
         Invoke-Checked "planck-client $version" { go build -trimpath -tags mygo_noinspector "-ldflags=$ldflags -H=windowsgui" -o $client .\cmd\planck-client }
         Invoke-Checked "planck-host $version" { go build -trimpath "-ldflags=$ldflags" -o $hostExe .\cmd\planck-host }
@@ -322,17 +341,26 @@ try {
         Stop-ProcessesUnder 'planck-host.exe' $searchDirs
     }
 
+    $licenseSrc = if ($prebuilt -and (Test-Path -LiteralPath (Join-Path $prebuilt 'LICENSE.txt') -PathType Leaf)) { Join-Path $prebuilt 'LICENSE.txt' } else { 'LICENSE' }
+    $noticesSrc = if ($prebuilt -and (Test-Path -LiteralPath (Join-Path $prebuilt 'THIRD_PARTY_NOTICES.md') -PathType Leaf)) { Join-Path $prebuilt 'THIRD_PARTY_NOTICES.md' } else { 'THIRD_PARTY_NOTICES.md' }
+    $licenseStaged = Join-Path $stage 'LICENSE.txt'
+    $noticesStaged = Join-Path $stage 'THIRD_PARTY_NOTICES.md'
+    Copy-Item -LiteralPath $licenseSrc -Destination $licenseStaged -Force
+    Copy-Item -LiteralPath $noticesSrc -Destination $noticesStaged -Force
     Write-Host "==> install $InstallDir"
     Copy-Item $client $InstallDir -Force
     if ($HostMode -ne 'service') { Copy-Item $hostExe $InstallDir -Force }
-    Copy-Item LICENSE (Join-Path $InstallDir 'LICENSE.txt') -Force
-    Copy-Item THIRD_PARTY_NOTICES.md $InstallDir -Force
+    Copy-Item -LiteralPath $licenseStaged -Destination (Join-Path $InstallDir 'LICENSE.txt') -Force
+    Copy-Item -LiteralPath $noticesStaged -Destination (Join-Path $InstallDir 'THIRD_PARTY_NOTICES.md') -Force
     # Go's programs come without these; do not leave a Blood build's behind.
     Remove-BloodFiles
     if ($prebuilt) {
         foreach ($folder in $bloodFiles.Keys) {
-            New-Item -ItemType Directory -Force (Join-Path $InstallDir $folder) | Out-Null
-            Copy-Item (Join-Path $prebuilt "$folder\*") (Join-Path $InstallDir $folder) -Force
+            $dstFolder = Join-Path $InstallDir $folder
+            New-Item -ItemType Directory -Force $dstFolder | Out-Null
+            Get-ChildItem -LiteralPath (Join-Path $prebuilt $folder) | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dstFolder $_.Name) -Force
+            }
         }
     }
 
@@ -349,7 +377,7 @@ try {
             New-Item -ItemType Directory -Force $ServiceDir | Out-Null
             $svcExe = Join-Path $ServiceDir 'planck-host.exe'
             Copy-Item $hostExe $svcExe -Force
-            Copy-Item LICENSE (Join-Path $ServiceDir 'LICENSE.txt') -Force
+            Copy-Item -LiteralPath $licenseStaged -Destination (Join-Path $ServiceDir 'LICENSE.txt') -Force
             Invoke-Checked "move the host's config to $ServiceConfig" {
                 Invoke-Native $svcExe @('migrate-config', '-from', (Join-Path $env:APPDATA 'planck'), '-to', $ServiceConfig)
             }
