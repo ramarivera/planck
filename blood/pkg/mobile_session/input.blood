@@ -1,0 +1,75 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.mobile_session
+
+@derive(Copy)
+struct PadRepeat {
+    state: planck.wire.Input = planck.wire.Input { kind: .Gamepad },
+    due: u64 = 0,
+    left: u8 = 0,
+}
+
+struct InputRefresh {
+    keys: [bool; 256] = [false; 256],
+    buttons: u8 = 0,
+    due: u64 = 0,
+    pads: [PadRepeat; 4] = [PadRepeat {}; 4],
+}
+
+// Held keys need a reliable snapshot before the host's 500 ms watchdog.
+// A release gets one sooner so a lost datagram cannot leave a drag active.
+fn InputRefresh.note(mut r: InputRefresh, ev: planck.wire.Input, now: u64) {
+    match ev.kind {
+        .Gamepad => {
+            r.pads[ev.pad.to_u64()] = PadRepeat { state: ev, due: now + 16_000_000, left: 3 }
+            return
+        }
+        .Key => r.keys[ev.code.to_u64()] = ev.down
+        .MouseButton => {
+            let mask = 1u8 << ev.button
+            if ev.down { r.buttons |= mask } else { r.buttons &= ~mask }
+        }
+        _ => return
+    }
+    let due = now + if ev.down { 150_000_000u64 } else { 12_000_000u64 }
+    if r.due == 0 || due < r.due { r.due = due }
+}
+
+fn InputRefresh.snapshot(mut r: InputRefresh, now: u64) -> Option<planck.wire.InputState> {
+    if r.due == 0 || now < r.due { return .None }
+    let state = planck.wire.InputState { buttons: r.buttons }
+    for i in 1u64..256u64 {
+        if r.keys[i] { state.keys.push(i.to_u16()) }
+    }
+    r.due = if r.buttons == 0 && state.keys.is_empty() { 0u64 } else { now + 150_000_000 }
+    .Some(move state)
+}
+
+fn InputRefresh.flush(mut r: InputRefresh, mut session: planck.transport.Session, now: u64) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.transport_core.Native, planck.quic_mtls.Native,
+} fails { planck.transport.Error } {
+    if r.snapshot(now) is .Some(state) { session.send_input_state(move state)? }
+    // Like the desktop sender, repeat only the most recent pad report.
+    for pad in mut r.pads {
+        if pad.left == 0 || now < pad.due { continue }
+        session.send_input(pad.state)?
+        pad.due = now + 16_000_000
+        pad.left -= 1
+    }
+}
+
+/// Send one event now. Transport assigns a fresh sequence and timestamp to
+/// every datagram, including repeats, in the same sequence space as snapshots.
+pub fn Client.send_input(mut c: Client, input: planck.wire.Input) needs {
+    planck.transport_core.Native, std.sys.Net,
+} fails { planck.transport.Error } {
+    if (input.kind is .Gamepad && input.pad >= 4)
+        || (input.kind is .Key && (input.code == 0 || input.code >= 256))
+        || (input.kind is .MouseButton && (input.button == 0 || input.button > 5)) {
+        fail .InvalidConfig { detail: "Invalid input slot, key or button" }
+    }
+    let event = input
+    event.seq = 0
+    event.timestamp = 0
+    c.session.send_input(event)?
+    c.input.note(event, planck.transport_core.mono_ns())
+}
