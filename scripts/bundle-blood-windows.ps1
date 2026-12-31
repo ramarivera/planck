@@ -141,8 +141,14 @@ try {
             @('workspace.blood', '"blood/cmd/*"', '"blood/cmd/*", "pkg/**"'),
             # The package store leaves out what only the toolkit's own tests need.
             @('pkg\ui\package.blood', '    test_deps: [Dep { name: "verify" }]', ''))
-        foreach ($p in 'blood\cmd\planck_gui\package.blood', 'blood\pkg\ui_app\package.blood') {
+        $desktop = 'blood\cmd\planck_gui\package.blood', 'blood\pkg\ui_app\package.blood'
+        $ui = $desktop + 'blood\pkg\mobile_ui\package.blood'
+        $ios = 'blood\cmd\planck_ios\package.blood'
+        if (Test-Path -LiteralPath (Join-Path $src $ios)) { $ui += $ios }
+        foreach ($p in $ui) {
             $edits += , @($p, 'name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"]', 'name: "ui", allow_ffi: true')
+        }
+        foreach ($p in $desktop) {
             $edits += , @($p, 'name: "ui.tokens", source: .Blood', 'name: "ui.tokens"')
         }
         foreach ($e in $edits) {

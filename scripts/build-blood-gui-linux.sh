@@ -88,7 +88,11 @@ BUS
     exit 0
 fi
 sed -i 's|"blood/cmd/\*"|"blood/cmd/*", "pkg/**"|' workspace.blood
-sed -i 's/name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: \["blood_ui_live_relayout_cb"\]/name: "ui", allow_ffi: true/; s/name: "ui.tokens", source: .Blood/name: "ui.tokens"/' blood/{cmd/planck_gui,pkg/ui_app}/package.blood
+ui_manifests=(blood/{cmd/planck_gui,pkg/ui_app,pkg/mobile_ui}/package.blood)
+if [[ -f blood/cmd/planck_ios/package.blood ]]; then
+    ui_manifests+=(blood/cmd/planck_ios/package.blood)
+fi
+sed -i 's/name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: \["blood_ui_live_relayout_cb"\]/name: "ui", allow_ffi: true/; s/name: "ui.tokens", source: .Blood/name: "ui.tokens"/' "${ui_manifests[@]}"
 if [[ "${1:-}" == --test || "${1:-}" == --test-all ]]; then
     # Native workspace tests type-check the toolkit's own tests too. Fetch
     # only their missing test dependency from the same upstream revision.
