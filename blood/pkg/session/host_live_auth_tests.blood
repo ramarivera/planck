@@ -1,0 +1,317 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+
+/// Security & lifecycle tests verifying:
+/// 1. Unpaired / untrusted clients are rejected with zero frames and NEVER open
+///    live display capture (`DisplaySource.open`).
+/// 2. Live Wayland `ext-copy` capture opens with `cursor_area == .None` (no X11
+///    cursor polling), uploads cleanly through VA-API `held_pixels`, and closes
+///    its Wayland capture session immediately when closed.
+namespace planck.session
+
+priv struct AuthObserverState {
+    starts: u64 = 0u64,
+    streams: u64 = 0u64,
+    problems: Vec<str> = [],
+}
+
+priv layer AuthWatch(st: std.sync.Shared<std.sync.Mutex<AuthObserverState>>): SessionObserver {
+    fn on_session_start(_name: str, _fp: str, _addr: str, _port: u16) {
+        std.sync.Shared.with_mutex(st) { mut s => s.starts += 1u64 }
+    }
+    fn on_stream(_started: bool, _codec: str, _path: str) {
+        std.sync.Shared.with_mutex(st) { mut s => s.streams += 1u64 }
+    }
+    fn on_session_end(_name: str, _fp: str, _by_host: bool) {}
+    fn on_problem(text: str) {
+        std.sync.Shared.with_mutex(st) { mut s => s.problems.push(text.clone()) }
+    }
+}
+
+priv fn dial_live_video(
+    addr: std.sys.SocketAddr,
+    id: planck.quic_mtls.Identity,
+    host_fp: [u8; 32],
+    name: str,
+    pin: str,
+) -> planck.transport.Session needs {
+    planck.quic_mtls.Native, planck.transport_core.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+} fails { planck.transport.Error } {
+    let caps = ClientCapsEnvelope {}
+    caps.client.decoders = [planck.defaults.CodecCap { codec: .H264 }]
+    caps.client.display = planck.defaults.ClientDisplay {
+        width_px: 1920, height_px: 1080, max_hz: 60, scale: 1.0, hdr: false,
+    }
+    planck.transport.dial(addr, planck.transport.ClientConfig {
+        identity: id.clone(),
+        host_policy: planck.quic_mtls.HostPolicy.pinned(host_fp),
+        name: name.clone(),
+        pin: pin.clone(),
+        capabilities_json: std.bytes.of_str(std.json.encode(caps)),
+        calibration: false,
+        handshake_timeout_ms: 4_000u64,
+        media_timeout_ms: 4_000u64,
+    })?
+}
+
+test "unpaired and untrusted clients are rejected with zero frames and never start live capture" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native, planck.gpu.Native,
+        planck.encode_vaapi.Native, planck.encode_nvenc.Native, planck.encode_vt.Native, planck.encode_amf.Native,
+        planck.pyrowave_d3d11.Native, planck.encode_vpl.Native, planck.audio.Native, planck.capture_linux.Native,
+        planck.capture_darwin.Native, planck.capture_win.Native, planck.input.XTestFFI, planck.input.PortalFFI,
+        planck.darwin_io.Native, planck.win.Native, FileStorageNative, planck.vdd.Native, planck.linkinfo.RouteSys,
+        planck.win_io.Native, planck.gamepad.EvdevFFI,
+    } {
+        let host_id = planck.quic_mtls.Identity.generate("host")?
+        let host_fp = host_id.fingerprint()
+        let stranger_id = planck.quic_mtls.Identity.generate("stranger")?
+        let bad_pin_id = planck.quic_mtls.Identity.generate("bad-pin")?
+
+        let ports = std.sync.Channel.new<u64>(1u64)
+        defer ports.release()
+        let stop = std.sync.Atomic.new(false)
+        let obs = std.sync.Shared.new_mutex(AuthObserverState {})
+        defer std.sync.Shared.release_mutex(move obs)
+
+        let opens_before = planck.capture_linux.ext_copy_open_count()
+        let active_before = planck.capture_linux.ext_copy_active_count()
+
+        let wl = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+        let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+        let env = std.sys.EnvMap.from([
+            ("PLANCK_CAPTURE_BACKEND", "ext-copy"),
+            ("WAYLAND_DISPLAY", wl),
+            ("XDG_RUNTIME_DIR", runtime),
+        ])?
+
+        let served = scope {
+            let server = fork {
+                let tx = ports.sink()
+                defer tx.release()
+                // Live capture mode (synth: false), strict pairing (allow_all: false, no trusted fingerprints).
+                let started = provide { std.sys.Env.Fixed(env.clone()) } {
+                    try Host.start_synth(HostConfig {
+                        name: "host",
+                        listen_addr: std.sys.SocketAddr.localhost(0u16),
+                        synth: false,
+                        allow_all: false,
+                        pin: "246810",
+                        fixed_pin: true,
+                        identity: .Some(host_id.clone()),
+                        trusted_fingerprints: [],
+                        capabilities_override: .Some(planck.defaults.HostCapabilities {
+                            os: "linux",
+                            displays: [planck.defaults.HostDisplay {
+                                id: "wayland:DP-1", primary: true, width: 1920, height: 1080,
+                            }],
+                            encoders: [planck.defaults.EncoderCap {
+                                adapter: planck.defaults.Adapter { vendor: planck.defaults.VENDOR_AMD, name: "Radeon" },
+                                api: planck.defaults.API_VAAPI,
+                                codecs: [planck.defaults.CodecCap { codec: .H264 }],
+                                engines: 1,
+                            }],
+                        }),
+                        handshake_timeout_ms: 4_000u64,
+                        media_timeout_ms: 4_000u64,
+                    })
+                }
+                match move started {
+                    .Err(_) => {
+                        let _ = tx.send(0u64)
+                        0u64
+                    }
+                    .Ok(host) => {
+                        let _ = tx.send(host.local_addr().port().to_u64())
+                        while !stop.load(.Acquire) {
+                            let _ = provide { std.sys.Env.Fixed(env.clone()), StopFlag.Never, KickFlag.Never, AuthWatch(obs) } {
+                                try host.serve_next(50u64, true)
+                            }
+                        }
+                        let n = host.sessions_served
+                        host.stop()
+                        n
+                    }
+                }
+            }
+            errdefer {
+                stop.store(true, .Release)
+                let _ = server.join_ok()
+            }
+
+            let port = ports.recv()?
+            assert port != 0u64
+            let addr = std.sys.SocketAddr.localhost(port.to_u16())
+
+            // 1. Unpaired client with no PIN is rejected before any session or capture starts.
+            let unpaired_res = try dial_live_video(addr, stranger_id, host_fp, "stranger", "")
+            let unpaired_rejected = match move unpaired_res {
+                .Err(e) => e is .PinRequired
+                .Ok(s) => { s.close(.Normal, ""); false }
+            }
+            assert unpaired_rejected
+
+            // 2. Untrusted client with wrong PIN is denied before any session or capture starts.
+            let wrong_pin_res = try dial_live_video(addr, bad_pin_id, host_fp, "bad-pin", "000000")
+            let wrong_pin_denied = match move wrong_pin_res {
+                .Err(e) => e is .AuthDenied { message } && message == "wrong PIN"
+                .Ok(s) => { s.close(.Normal, ""); false }
+            }
+            assert wrong_pin_denied
+
+            stop.store(true, .Release)
+            server.join_ok()
+        }
+
+        // Zero sessions served, zero streams started, zero frames, and live capture was NEVER opened.
+        assert served == 0u64
+        let st = std.sync.Shared.with_mutex(obs) { mut s => AuthObserverState {
+            starts: s.starts, streams: s.streams, problems: s.problems.clone(),
+        } }
+        assert st.starts == 0u64
+        assert st.streams == 0u64
+        assert st.problems.len() == 2u64
+        assert planck.capture_linux.ext_copy_open_count() == opens_before
+        assert planck.capture_linux.ext_copy_active_count() == active_before
+    }
+}
+
+test "live ext-copy pipeline skips X11 cursor polling, uploads to VA-API, and closes cleanly" {
+    if !(std.os.target() is .Linux) { return }
+    provide {
+        std.sys.Host, planck.gpu.Native, planck.encode_vaapi.Native, planck.encode_nvenc.Native,
+        planck.encode_vt.Native, planck.encode_amf.Native, planck.pyrowave_d3d11.Native,
+        planck.encode_vpl.Native, planck.capture_linux.Native, planck.capture_darwin.Native,
+        planck.capture_win.Native, planck.win.Native, planck.win_io.Native, planck.darwin_io.Native, planck.vdd.Native,
+    } {
+        let wl = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+        if wl.is_empty() || !planck.capture_linux.ext_copy_available() {
+            return
+        }
+        let active_before = planck.capture_linux.ext_copy_active_count()
+        let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+        let env = std.sys.EnvMap.from([
+            ("PLANCK_CAPTURE_BACKEND", "ext-copy"),
+            ("WAYLAND_DISPLAY", wl.clone()),
+            ("XDG_RUNTIME_DIR", runtime),
+        ])?
+
+        provide { std.sys.Env.Fixed(move env) } {
+            let params = HostVideoParams {
+                codec: .H264,
+                chroma: .Nv12,
+                width: 1920u32,
+                height: 1080u32,
+                fps: 60u32,
+                bitrate_kbps: 8000u32,
+                slices: 1u32,
+                source: .LiveDisplay { display_id: "" },
+            }
+            let pipe = HostVideoPipeline.open(params, "")?
+            defer pipe.close()
+            // Wayland ext-copy paints cursors in-frame; X11 cursor polling MUST stay disabled.
+            assert pipe.cursor_area.is_none()
+            assert planck.capture_linux.ext_copy_active_count() == active_before + 1u64
+            match pipe.params.source {
+                .LiveDisplay { display_id } => assert display_id.starts_with("wayland:")
+                .Synth => assert false
+            }
+
+            // Capture one live Wayland frame and encode it through VA-API held_pixels.
+            let encoded_bytes: u64 = 0u64
+            let got_key = false
+            match move (pipe.live_source.take()) {
+                .Some(src) => match move src {
+                    .Linux(ds) => {
+                        let cap_res = try ds.next(2_000_000_000u64)
+                        let sz = std.ffi.CSize.from_u64(0u64)
+                        let enc_res: Result<HostEncodedMeta, SessionError> = match cap_res {
+                            .Ok(cap) => {
+                                match try ds.held_pixels(cap.dmabuf, mut sz) {
+                                    .Ok(ptr) => {
+                                        let r = try host_encoder_encode_linux(
+                                            mut pipe.encoder,
+                                            .Pixels { data: ptr, size: sz, frame: cap.dmabuf },
+                                            true,
+                                            mut pipe.enc_buf,
+                                        )
+                                        ds.release()
+                                        r
+                                    }
+                                    .Err(ce) => {
+                                        ds.release()
+                                        .Err(err(.Capture, ce.detail))
+                                    }
+                                }
+                            }
+                            .Err(ce) => .Err(err(.Capture, ce.detail))
+                        }
+                        put_back_live_source(mut pipe.live_source, .Linux(move ds))
+                        let meta = enc_res?
+                        encoded_bytes = meta.bytes_written
+                        got_key = meta.keyframe
+                    }
+                    other => {
+                        close_host_live_source(move other)
+                        assert false
+                    }
+                }
+                .None => assert false
+            }
+            assert encoded_bytes > 100u64
+            assert got_key
+
+            // Verify static-desktop recovery: repeat_last() re-exposes the cached
+            // frame and encodes a fresh keyframe even when nothing on screen moves.
+            match move (pipe.live_source.take()) {
+                .Some(src) => match move src {
+                    .Linux(ds) => {
+                        let rep_res = try ds.repeat_last()
+                        let sz2 = std.ffi.CSize.from_u64(0u64)
+                        let enc2_res: Result<HostEncodedMeta, SessionError> = match rep_res {
+                            .Ok(rep) => match try ds.held_pixels(rep.dmabuf, mut sz2) {
+                                .Ok(ptr2) => {
+                                    let r = try host_encoder_encode_linux(
+                                        mut pipe.encoder,
+                                        .Pixels { data: ptr2, size: sz2, frame: rep.dmabuf },
+                                        true,
+                                        mut pipe.enc_buf,
+                                    )
+                                    ds.release()
+                                    r
+                                }
+                                .Err(ce) => {
+                                    ds.release()
+                                    .Err(err(.Capture, ce.detail))
+                                }
+                            }
+                            .Err(ce) => .Err(err(.Capture, ce.detail))
+                        }
+                        put_back_live_source(mut pipe.live_source, .Linux(move ds))
+                        let meta2 = enc2_res?
+                        assert meta2.bytes_written > 100u64
+                        assert meta2.keyframe
+                    }
+                    other => {
+                        close_host_live_source(move other)
+                        assert false
+                    }
+                }
+                .None => assert false
+            }
+
+            // Verify absolute input mapping resolves the selected Wayland output's bounds.
+            match pipe.params.source {
+                .LiveDisplay { display_id } => {
+                    let area = display_area(display_id)
+                    assert area.is_some()
+                    if area is .Some((target, desktop)) {
+                        assert target.w > 0i32 && target.h > 0i32
+                        assert desktop.w >= target.w && desktop.h >= target.h
+                    }
+                }
+                .Synth => assert false
+            }
+        }
+        assert planck.capture_linux.ext_copy_active_count() == active_before
+    }
+}

@@ -244,3 +244,92 @@ const uint8_t *planck_pw_stream_pixels(
     return NULL;
 }
 void planck_pw_stream_close(uint8_t *stream) { (void)stream; }
+
+int32_t planck_ext_copy_available(void) { return 0; }
+uint64_t planck_ext_copy_open_count(void) { return 0u; }
+uint64_t planck_ext_copy_active_count(void) { return 0u; }
+
+int32_t planck_ext_copy_list_displays(
+    uint8_t *out, size_t out_cap, size_t *needed_out, uint8_t *err_out, size_t err_cap
+) {
+    (void)out; (void)out_cap;
+    if (needed_out) *needed_out = 0u;
+    cap_set_err(err_out, err_cap, "ext-copy capture is Linux-only");
+    return -11;
+}
+
+uint8_t *planck_ext_copy_open(
+    const uint8_t *id, size_t id_len, uint32_t fps,
+    int32_t *geom_out, size_t geom_len,
+    uint32_t *refresh_centihz_out, uint32_t *fourcc_out, uint32_t *stride_out,
+    uint8_t *resolved_id_out, size_t resolved_id_cap, size_t *resolved_id_len_out,
+    uint8_t *resolved_name_out, size_t resolved_name_cap, size_t *resolved_name_len_out,
+    int32_t *err_code_out, uint8_t *err_out, size_t err_cap
+) {
+    (void)id; (void)id_len; (void)fps; (void)geom_out; (void)geom_len;
+    (void)resolved_id_out; (void)resolved_id_cap;
+    (void)resolved_name_out; (void)resolved_name_cap;
+    if (refresh_centihz_out) *refresh_centihz_out = 0u;
+    if (fourcc_out) *fourcc_out = 0u;
+    if (stride_out) *stride_out = 0u;
+    if (resolved_id_len_out) *resolved_id_len_out = 0u;
+    if (resolved_name_len_out) *resolved_name_len_out = 0u;
+    if (err_code_out) *err_code_out = -11;
+    cap_set_err(err_out, err_cap, "ext-copy capture is Linux-only");
+    return NULL;
+}
+
+int32_t planck_ext_copy_next(
+    uint8_t *raw, uint32_t timeout_ms,
+    uint32_t *fourcc_out, uint32_t *width_out, uint32_t *height_out, uint32_t *stride_out,
+    uint64_t *serial_out, uint64_t *cpu_addr_out,
+    uint64_t *presented_ns_out, uint64_t *acquired_ns_out,
+    uint8_t *err_out, size_t err_cap
+) {
+    (void)raw; (void)timeout_ms;
+    if (fourcc_out) *fourcc_out = 0u;
+    if (width_out) *width_out = 0u;
+    if (height_out) *height_out = 0u;
+    if (stride_out) *stride_out = 0u;
+    if (serial_out) *serial_out = 0u;
+    if (cpu_addr_out) *cpu_addr_out = 0u;
+    if (presented_ns_out) *presented_ns_out = 0u;
+    if (acquired_ns_out) *acquired_ns_out = 0u;
+    cap_set_err(err_out, err_cap, "ext-copy capture is Linux-only");
+    return -11;
+}
+
+int32_t planck_ext_copy_repeat_last(
+    uint8_t *raw,
+    uint32_t *fourcc_out, uint32_t *width_out, uint32_t *height_out, uint32_t *stride_out,
+    uint64_t *serial_out, uint64_t *cpu_addr_out,
+    uint64_t *presented_ns_out, uint64_t *acquired_ns_out,
+    uint8_t *err_out, size_t err_cap
+) {
+    (void)raw;
+    if (fourcc_out) *fourcc_out = 0u;
+    if (width_out) *width_out = 0u;
+    if (height_out) *height_out = 0u;
+    if (stride_out) *stride_out = 0u;
+    if (serial_out) *serial_out = 0u;
+    if (cpu_addr_out) *cpu_addr_out = 0u;
+    if (presented_ns_out) *presented_ns_out = 0u;
+    if (acquired_ns_out) *acquired_ns_out = 0u;
+    cap_set_err(err_out, err_cap, "ext-copy capture is Linux-only");
+    return -11;
+}
+
+const uint8_t *planck_ext_copy_pixels(
+    uint8_t *raw, uint32_t width, uint32_t height, uint32_t pitch, size_t *size_out
+) {
+    (void)raw; (void)width; (void)height; (void)pitch; (void)size_out;
+    return NULL;
+}
+
+int32_t planck_ext_copy_copy_pixels(uint8_t *raw, uint8_t *dst, size_t dst_len) {
+    (void)raw; (void)dst; (void)dst_len;
+    return -11;
+}
+
+void planck_ext_copy_release(uint8_t *raw) { (void)raw; }
+void planck_ext_copy_close(uint8_t *raw) { (void)raw; }
