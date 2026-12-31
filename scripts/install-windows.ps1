@@ -252,8 +252,9 @@ if ($prebuilt) {
     if (-not (Test-Path -LiteralPath $prebuilt -PathType Container)) {
         throw "PLANCK_APP_DIR '$prebuilt' does not exist"
     }
-    $prebuilt = [System.IO.Path]::GetFullPath($prebuilt)
-    if ($prebuilt.TrimEnd('\') -ieq $InstallDir.TrimEnd('\')) {
+    $prebuilt = (Resolve-Path -LiteralPath $prebuilt).ProviderPath
+    $installDirFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+    if ($prebuilt.TrimEnd('\', '/') -ieq $installDirFull.TrimEnd('\', '/')) {
         throw "PLANCK_APP_DIR and -InstallDir cannot be the same folder ($InstallDir)"
     }
 }
