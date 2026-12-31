@@ -343,17 +343,24 @@ try {
 
     $licenseSrc = if ($prebuilt -and (Test-Path -LiteralPath (Join-Path $prebuilt 'LICENSE.txt') -PathType Leaf)) { Join-Path $prebuilt 'LICENSE.txt' } else { 'LICENSE' }
     $noticesSrc = if ($prebuilt -and (Test-Path -LiteralPath (Join-Path $prebuilt 'THIRD_PARTY_NOTICES.md') -PathType Leaf)) { Join-Path $prebuilt 'THIRD_PARTY_NOTICES.md' } else { 'THIRD_PARTY_NOTICES.md' }
+    $licenseStaged = Join-Path $stage 'LICENSE.txt'
+    $noticesStaged = Join-Path $stage 'THIRD_PARTY_NOTICES.md'
+    Copy-Item -LiteralPath $licenseSrc -Destination $licenseStaged -Force
+    Copy-Item -LiteralPath $noticesSrc -Destination $noticesStaged -Force
     Write-Host "==> install $InstallDir"
     Copy-Item $client $InstallDir -Force
     if ($HostMode -ne 'service') { Copy-Item $hostExe $InstallDir -Force }
-    Copy-Item -LiteralPath $licenseSrc -Destination (Join-Path $InstallDir 'LICENSE.txt') -Force
-    Copy-Item -LiteralPath $noticesSrc -Destination $InstallDir -Force
+    Copy-Item -LiteralPath $licenseStaged -Destination (Join-Path $InstallDir 'LICENSE.txt') -Force
+    Copy-Item -LiteralPath $noticesStaged -Destination (Join-Path $InstallDir 'THIRD_PARTY_NOTICES.md') -Force
     # Go's programs come without these; do not leave a Blood build's behind.
     Remove-BloodFiles
     if ($prebuilt) {
         foreach ($folder in $bloodFiles.Keys) {
-            New-Item -ItemType Directory -Force (Join-Path $InstallDir $folder) | Out-Null
-            Copy-Item (Join-Path $prebuilt "$folder\*") (Join-Path $InstallDir $folder) -Force
+            $dstFolder = Join-Path $InstallDir $folder
+            New-Item -ItemType Directory -Force $dstFolder | Out-Null
+            Get-ChildItem -LiteralPath (Join-Path $prebuilt $folder) | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dstFolder $_.Name) -Force
+            }
         }
     }
 
@@ -370,7 +377,7 @@ try {
             New-Item -ItemType Directory -Force $ServiceDir | Out-Null
             $svcExe = Join-Path $ServiceDir 'planck-host.exe'
             Copy-Item $hostExe $svcExe -Force
-            Copy-Item -LiteralPath $licenseSrc -Destination (Join-Path $ServiceDir 'LICENSE.txt') -Force
+            Copy-Item -LiteralPath $licenseStaged -Destination (Join-Path $ServiceDir 'LICENSE.txt') -Force
             Invoke-Checked "move the host's config to $ServiceConfig" {
                 Invoke-Native $svcExe @('migrate-config', '-from', (Join-Path $env:APPDATA 'planck'), '-to', $ServiceConfig)
             }
