@@ -24,7 +24,7 @@ on:
         type: boolean
         default: true
       version:
-        description: 'Optional: the version you expect (X.Y.Z); the run stops unless internal/version/version.go has it'
+        description: 'Optional: the version you expect (X.Y.Z or X.Y.Z-rc.1); the run stops unless internal/version/version.go has it'
         type: string
         required: false
 
@@ -44,6 +44,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
       publish: ${{ steps.v.outputs.publish }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,7 +60,11 @@ jobs:
         run: |
           version=$(scripts/version.sh)
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::internal/version/version.go has '$version', which is not X.Y.Z."
+            echo "::error::internal/version/version.go has '$version', which is not X.Y.Z or X.Y.Z-prerelease."
+            exit 1
+          fi
+          if ! grep -qF "pub fn version() -> str { \"$version\" }" blood/pkg/version/version.blood; then
+            echo "::error::blood/pkg/version/version.blood does not match internal/version/version.go ($version)."
             exit 1
           fi
           publish=false
@@ -74,12 +79,27 @@ jobs:
             fi
             [[ "$INPUT_DRY_RUN" == false ]] && publish=true
           fi
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          if [[ "$publish" == true ]]; then
+            notes=$(awk -v h="## [$version]" '
+              { sub(/\r$/, "") }
+              !on && ($0 == h || index($0, h " ") == 1) { on = 1; next }
+              on && /^## / { exit }
+              on { print }
+            ' CHANGELOG.md)
+            if [[ -z "$(printf '%s' "$notes" | tr -d '[:space:]')" ]]; then
+              echo "::error::CHANGELOG.md has no section '## [$version]'."
+              exit 1
+            fi
+          fi
           {
             echo "version=$version"
             echo "tag=v$version"
             echo "publish=$publish"
+            echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
-          echo "Planck $version, publish: $publish" >> "$GITHUB_STEP_SUMMARY"
+          echo "Planck $version, publish: $publish, prerelease: $prerelease" >> "$GITHUB_STEP_SUMMARY"
 
   macos:
     name: macOS (arm64, amd64)
@@ -134,22 +154,23 @@ jobs:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           SIGN_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY }}
         run: |
+          umask 077
           keychain="$RUNNER_TEMP/signing.keychain-db"
           keychain_password=$(openssl rand -hex 24)
-          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          printf '%s' "$MACOS_CERTIFICATE_P12" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/certificate.p12"
           security create-keychain -p "$keychain_password" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$RUNNER_TEMP/certificate.p12" -P "$MACOS_CERTIFICATE_PASSWORD" -f pkcs12 -k "$keychain" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" >/dev/null
+          security import "$RUNNER_TEMP/certificate.p12" -P "$MACOS_CERTIFICATE_PASSWORD" -f pkcs12 -k "$keychain" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
           security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
           rm "$RUNNER_TEMP/certificate.p12"
           if [[ -z "$SIGN_IDENTITY" ]]; then
             SIGN_IDENTITY=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
           fi
           [[ -n "$SIGN_IDENTITY" ]] || { echo "::error::The certificate has no Developer ID Application identity."; exit 1; }
           echo "PLANCK_SIGN_IDENTITY=$SIGN_IDENTITY" >> "$GITHUB_ENV"
-          umask 077
           printf '%s\n' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
           echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
 
@@ -166,66 +187,97 @@ jobs:
           PLANCK_RELEASE_DIR=dist scripts/release-blood-macos.sh --arch arm64 "${flags[@]}"
           PLANCK_RELEASE_DIR=dist scripts/release-blood-macos.sh --arch amd64 "${flags[@]}"
 
-      - name: Exercise the x86_64 client and host
+      - name: Verify the macOS signatures and checksums
+        env:
+          SIGN: ${{ steps.signing.outputs.sign }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          (cd dist && shasum -a 256 -c \
+            "planck-$VERSION-macos-arm64.dmg.sha256" \
+            "planck-$VERSION-macos-amd64.dmg.sha256")
+          team=""
+          if [[ "$SIGN" == true ]]; then
+            team=$(codesign -dv dist/macos-arm64/Planck.app 2>&1 | sed -n 's/^TeamIdentifier=//p')
+            if [[ ! "$team" =~ ^[A-Z0-9]{10}$ ]]; then
+              echo "::error::Expected a 10-character Apple TeamIdentifier on dist/macos-arm64/Planck.app, got '${team:-empty}'."
+              exit 1
+            fi
+          fi
+          scripts/verify-macos-signature.sh dist/macos-arm64/Planck.app "$team"
+          scripts/verify-macos-signature.sh dist/macos-amd64/Planck.app "$team"
+
+      - name: Exercise the macOS arm64 and x86_64 bundles
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
             softwareupdate --install-rosetta --agree-to-license
           fi
-          bin="dist/macos-amd64/Planck.app/Contents/MacOS"
-          work=$(mktemp -d "$RUNNER_TEMP/planck-x86_64-check.XXXXXX")
-          host=""
-          cleanup() {
-            [[ -z "$host" ]] || { kill -INT "$host" 2>/dev/null || true; wait "$host" || true; }
-            rm -rf -- "$work"
+
+          exercise_bundle() {
+            local label=$1 arch_flag=$2 bin=$3
+            (
+              work=$(mktemp -d "$RUNNER_TEMP/planck-$label-check.XXXXXX")
+              host=""
+              stop_host() {
+                [[ -z "$host" ]] || { kill -INT "$host" 2>/dev/null || true; wait "$host" || true; }
+                host=""
+              }
+              cleanup() {
+                stop_host
+                rm -rf -- "$work"
+              }
+              trap cleanup EXIT
+              mkdir -p "$work/home" "$work/host" "$work/client"
+              export HOME="$work/home"
+
+              client_version=$(arch "$arch_flag" "$bin/planck-client" -version)
+              host_version=$(arch "$arch_flag" "$bin/planck-host" -version)
+              echo "[$label] $client_version"
+              echo "[$label] $host_version"
+              [[ "$client_version" == "planck-client $VERSION ("*")" ]]
+              [[ "${client_version#planck-client }" == "${host_version#planck-host }" ]]
+
+              smoke=$(arch "$arch_flag" "$bin/planck-client" -headless-smoke)
+              echo "[$label] $smoke"
+              [[ "$smoke" == '{"ok":true,'* ]]
+              [[ "$smoke" == *'"typefaces":true'* ]]
+
+              port=$((42000 + RANDOM % 8000))
+              pin=$(printf '%06d' $(((RANDOM * 32768 + RANDOM) % 1000000)))
+              arch "$arch_flag" "$bin/planck-host" -synth -width 1280 -height 720 -fps 60 -codec hevc \
+                -listen "127.0.0.1:$port" -media-port $((port + 1)) -discovery-port 0 \
+                -no-audio -no-input -no-tailscale -mic-device off -no-telemetry -clipboard off \
+                -pin "$pin" -config "$work/host" > "$work/host.log" 2>&1 &
+              host=$!
+              for _ in $(seq 1 100); do
+                [[ -e "$work/host/host.ready" ]] && break
+                kill -0 "$host" 2>/dev/null || break
+                sleep 0.1
+              done
+              if [[ ! -e "$work/host/host.ready" ]]; then
+                echo "::error::$label planck-host did not reach host.ready"
+                sed "s/$pin/<pin>/g" "$work/host.log"
+                exit 1
+              fi
+
+              if ! arch "$arch_flag" "$bin/planck-client" -calibrate -json -no-tailscale \
+                -connect "127.0.0.1:$port" -pin "$pin" -config "$work/client" \
+                > "$work/calibrate.json" 2> "$work/client.log"; then
+                echo "::error::$label planck-client -calibrate failed"
+                sed "s/$pin/<pin>/g" "$work/host.log" "$work/client.log"
+                exit 1
+              fi
+              cat "$work/calibrate.json"
+              grep -q '"hostKey"' "$work/calibrate.json"
+              grep -q '"link"' "$work/calibrate.json"
+              stop_host
+              [[ ! -e "$work/host/host.ready" ]]
+            )
           }
-          trap cleanup EXIT
-          mkdir -p "$work/home" "$work/host" "$work/client"
-          export HOME="$work/home"
 
-          client_version=$(arch -x86_64 "$bin/planck-client" -version)
-          host_version=$(arch -x86_64 "$bin/planck-host" -version)
-          echo "$client_version"
-          echo "$host_version"
-          [[ "$client_version" =~ ^planck-client\ [0-9]+\.[0-9]+\.[0-9]+[^\ ]*\ \([^\)]+\)$ ]]
-          [[ "${client_version#planck-client }" == "${host_version#planck-host }" ]]
-
-          smoke=$(arch -x86_64 "$bin/planck-client" -headless-smoke)
-          echo "$smoke"
-          [[ "$smoke" == '{"ok":true,'* ]]
-          [[ "$smoke" == *'"typefaces":true'* ]]
-
-          port=$((42000 + RANDOM % 8000))
-          pin=$(printf '%06d' $((RANDOM * 32768 % 1000000 + RANDOM % 30)))
-          arch -x86_64 "$bin/planck-host" -synth -width 1280 -height 720 -fps 60 -codec hevc \
-            -listen "127.0.0.1:$port" -media-port $((port + 1)) -discovery-port 0 \
-            -no-audio -no-input -no-tailscale -mic-device off -no-telemetry -clipboard off \
-            -pin "$pin" -config "$work/host" > "$work/host.log" 2>&1 &
-          host=$!
-          for _ in $(seq 1 100); do
-            [[ -e "$work/host/host.ready" ]] && break
-            kill -0 "$host" 2>/dev/null || break
-            sleep 0.1
-          done
-          if [[ ! -e "$work/host/host.ready" ]]; then
-            echo "::error::x86_64 planck-host did not reach host.ready"
-            sed "s/$pin/<pin>/g" "$work/host.log"
-            exit 1
-          fi
-
-          if ! arch -x86_64 "$bin/planck-client" -calibrate -json -no-tailscale \
-            -connect "127.0.0.1:$port" -pin "$pin" -config "$work/client" \
-            > "$work/calibrate.json" 2> "$work/client.log"; then
-            echo "::error::x86_64 planck-client -calibrate failed"
-            sed "s/$pin/<pin>/g" "$work/host.log" "$work/client.log"
-            exit 1
-          fi
-          cat "$work/calibrate.json"
-          grep -q '"hostKey"' "$work/calibrate.json"
-          grep -q '"link"' "$work/calibrate.json"
-          kill -INT "$host"
-          wait "$host" || true
-          host=""
-          [[ ! -e "$work/host/host.ready" ]]
+          exercise_bundle arm64 -arm64 dist/macos-arm64/Planck.app/Contents/MacOS
+          exercise_bundle x86_64 -x86_64 dist/macos-amd64/Planck.app/Contents/MacOS
 
       - name: Keep the DMGs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -264,14 +316,22 @@ jobs:
           WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
-          if ($env:WINDOWS_CERTIFICATE_PFX -and $env:WINDOWS_CERTIFICATE_PASSWORD -and $env:PUBLISH -eq 'true') {
+          if ($env:PUBLISH -ne 'true') {
+            Write-Output "::notice::Dry run: the Windows build is not signed."
+            exit 0
+          }
+          $hasPfx = -not [string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PFX)
+          $hasPassword = -not [string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PASSWORD)
+          if ($hasPfx -xor $hasPassword) {
+            Write-Output "::error::Only one of WINDOWS_CERTIFICATE_PFX and WINDOWS_CERTIFICATE_PASSWORD is set. Set both or neither. See docs/releasing.md."
+            exit 1
+          }
+          if ($hasPfx -and $hasPassword) {
             $path = Join-Path $env:RUNNER_TEMP 'certificate.pfx'
             [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX))
             "PLANCK_SIGN_CERT=$path" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          } elseif ($env:PUBLISH -eq 'true') {
-            Write-Output "::warning::WINDOWS_CERTIFICATE_PFX and WINDOWS_CERTIFICATE_PASSWORD are not both set, so the Windows build is not signed and SmartScreen will warn. See docs/releasing.md."
           } else {
-            Write-Output "::notice::Dry run: the Windows build is not signed."
+            Write-Output "::warning::WINDOWS_CERTIFICATE_PFX and WINDOWS_CERTIFICATE_PASSWORD are not set, so the Windows build is not signed and SmartScreen will warn. See docs/releasing.md."
           }
 
       - name: Build the zip and both installers
@@ -283,6 +343,101 @@ jobs:
 
       - name: Test machine installs and service opt-out
         run: scripts\test-windows-installers.ps1 -Dist dist\blood -WixArgs '-d','LicensesDir=licenses'
+
+      - name: Verify and exercise the Windows zip bundle
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $dist = (Resolve-Path 'dist\blood').Path
+          $prefix = "planck-$($env:VERSION)-windows-x64"
+          foreach ($file in "$prefix-setup.exe", "$prefix.msi", "$prefix.zip") {
+            $path = Join-Path $dist $file
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing Windows artifact: $file" }
+            $want = ((Get-Content -LiteralPath "$path.sha256" -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+            if ($got -ne $want) { throw "$file SHA-256 mismatch (got $got, want $want)" }
+          }
+
+          $work = Join-Path $env:RUNNER_TEMP ('planck-zip-check-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+          New-Item -ItemType Directory -Force "$work\home", "$work\host", "$work\client" | Out-Null
+          $saved = @{}
+          foreach ($n in 'PATH', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE') { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
+          $streamHost = $null
+          function Invoke-Captured([string]$exe, [string]$arguments, [int]$seconds, [string]$out) {
+            $p = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+            $null = $p.Handle
+            if (-not $p.WaitForExit($seconds * 1000)) { $p.Kill(); throw "$(Split-Path -Leaf $exe) $arguments timed out" }
+            return $p.ExitCode
+          }
+          try {
+            Expand-Archive -LiteralPath (Join-Path $dist "$prefix.zip") -DestinationPath $work
+            $bin = Join-Path $work $prefix
+            foreach ($rel in 'planck-client.exe', 'planck-host.exe', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.md', 'fonts\PlanckIcons.otf', 'licenses\Blood.txt') {
+              if (-not (Test-Path -LiteralPath (Join-Path $bin $rel) -PathType Leaf)) { throw "Zip is missing $rel" }
+            }
+            if (Get-ChildItem -LiteralPath $bin -Recurse -File -Filter *.dll) { throw 'Zip must not contain DLLs' }
+
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            $env:USERPROFILE = "$work\home"
+            $env:APPDATA = "$work\home\Roaming"
+            $env:LOCALAPPDATA = "$work\home\Local"
+
+            $full = @{}
+            foreach ($name in 'planck-client', 'planck-host') {
+              $exe = Join-Path $bin "$name.exe"
+              $info = (Get-Item -LiteralPath $exe).VersionInfo
+              if ($info.ProductName -ne 'Planck' -or $info.ProductVersion -ne $env:VERSION -or $info.OriginalFilename -ne "$name.exe") {
+                throw "$name.exe VersionInfo mismatch: ProductName='$($info.ProductName)' ProductVersion='$($info.ProductVersion)' OriginalFilename='$($info.OriginalFilename)'"
+              }
+              $code = Invoke-Captured $exe '-version' 30 "$work\$name.txt"
+              $said = "$(Get-Content -LiteralPath "$work\$name.txt" -Raw)".Trim()
+              Write-Output $said
+              if ($code -ne 0 -or $said -notmatch "^$name $([regex]::Escape($env:VERSION)) \([^)]+\)$") {
+                throw "$name.exe -version failed (exit $code): $said"
+              }
+              $full[$name] = $said -replace "^$name ", ''
+            }
+            if ($full['planck-client'] -ne $full['planck-host']) { throw 'planck-client.exe and planck-host.exe build stamps differ' }
+
+            $code = Invoke-Captured (Join-Path $bin 'planck-client.exe') '-headless-smoke' 60 "$work\smoke.json"
+            $smoke = "$(Get-Content -LiteralPath "$work\smoke.json" -Raw)".Trim()
+            Write-Output $smoke
+            if ($code -ne 0 -or -not $smoke.StartsWith('{"ok":true,') -or -not $smoke.Contains('"typefaces":true')) {
+              throw "planck-client.exe -headless-smoke failed (exit $code): $smoke"
+            }
+
+            $port = Get-Random -Minimum 42000 -Maximum 49000
+            $pin = '{0:d6}' -f (Get-Random -Maximum 1000000)
+            $streamHost = Start-Process -FilePath (Join-Path $bin 'planck-host.exe') -PassThru -NoNewWindow `
+              -RedirectStandardOutput "$work\host.log" -RedirectStandardError "$work\host.err" -ArgumentList (
+                "-synth -width 1280 -height 720 -fps 60 -codec hevc -listen 127.0.0.1:$port -media-port $($port + 1) -discovery-port 0 " +
+                "-no-audio -no-input -no-tailscale -mic-device off -no-telemetry -clipboard off -vdd off -pin $pin -config `"$work\host`"")
+            $deadline = (Get-Date).AddSeconds(20)
+            while (-not (Test-Path -LiteralPath "$work\host\host.ready") -and -not $streamHost.HasExited -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Milliseconds 100
+            }
+            if (-not (Test-Path -LiteralPath "$work\host\host.ready")) {
+              foreach ($f in 'host.log', 'host.err') {
+                if (Test-Path -LiteralPath "$work\$f") { "$(Get-Content -LiteralPath "$work\$f" -Raw)".Replace($pin, '<pin>') | Write-Output }
+              }
+              throw 'Windows planck-host.exe did not reach host.ready'
+            }
+
+            $code = Invoke-Captured (Join-Path $bin 'planck-client.exe') `
+              "-calibrate -json -no-tailscale -connect 127.0.0.1:$port -pin $pin -config `"$work\client`"" 60 "$work\calibrate.json"
+            $cal = if (Test-Path -LiteralPath "$work\calibrate.json") { "$(Get-Content -LiteralPath "$work\calibrate.json" -Raw)" } else { '' }
+            if ($code -ne 0 -or -not $cal -or -not $cal.Contains('"hostKey"') -or -not $cal.Contains('"link"')) {
+              foreach ($f in 'host.log', 'host.err', 'calibrate.json.err') {
+                if (Test-Path -LiteralPath "$work\$f") { "$(Get-Content -LiteralPath "$work\$f" -Raw)".Replace($pin, '<pin>') | Write-Output }
+              }
+              throw "Windows planck-client.exe -calibrate failed (exit $code)"
+            }
+            Write-Output $cal
+          } finally {
+            if ($streamHost -and -not $streamHost.HasExited) { $streamHost.Kill(); $streamHost.WaitForExit() }
+            foreach ($n in $saved.Keys) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) }
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Keep the Windows files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -309,7 +464,7 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PUBLISH: ${{ needs.version.outputs.publish }}
     steps:
@@ -330,6 +485,74 @@ jobs:
           PLANCK_OFFICIAL_BUILD: ${{ env.PUBLISH == 'true' && '1' || '' }}
           PLANCK_TELEMETRY_APP_ID: ${{ secrets.PLANCK_TELEMETRY_APP_ID }}
         run: scripts/bundle-blood-linux.sh ${{ matrix.arch }}
+      - name: Verify and exercise the Linux tarball
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          name="planck-$VERSION-linux-$ARCH"
+          (cd dist/blood && sha256sum -c "$name.tar.gz.sha256")
+          work=$(mktemp -d "$RUNNER_TEMP/planck-linux-$ARCH-check.XXXXXX")
+          host=""
+          stop_host() {
+            [[ -z "$host" ]] || { kill -INT "$host" 2>/dev/null || true; wait "$host" || true; }
+            host=""
+          }
+          cleanup() {
+            stop_host
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          mkdir -p "$work/home" "$work/host" "$work/client"
+          export HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config"
+          unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS PULSE_SERVER
+
+          tar -xzf "dist/blood/$name.tar.gz" -C "$work"
+          "$work/$name/install.sh" --prefix "$work/prefix"
+          bin="$work/prefix/bin"
+
+          client_version=$("$bin/planck-client" -version)
+          host_version=$("$bin/planck-host" -version)
+          echo "$client_version"
+          echo "$host_version"
+          [[ "$client_version" == "planck-client $VERSION ("*")" ]]
+          [[ "${client_version#planck-client }" == "${host_version#planck-host }" ]]
+
+          smoke=$("$bin/planck-client" -headless-smoke)
+          echo "$smoke"
+          [[ "$smoke" == '{"ok":true,'* ]]
+          [[ "$smoke" == *'"typefaces":true'* ]]
+
+          port=$((42000 + RANDOM % 8000))
+          pin=$(printf '%06d' $(((RANDOM * 32768 + RANDOM) % 1000000)))
+          "$bin/planck-host" -synth -width 1280 -height 720 -fps 60 -codec hevc \
+            -listen "127.0.0.1:$port" -media-port $((port + 1)) -discovery-port 0 \
+            -no-audio -no-input -no-tailscale -mic-device off -no-telemetry -clipboard off \
+            -pin "$pin" -config "$work/host" > "$work/host.log" 2>&1 &
+          host=$!
+          for _ in $(seq 1 100); do
+            [[ -e "$work/host/host.ready" ]] && break
+            kill -0 "$host" 2>/dev/null || break
+            sleep 0.1
+          done
+          if [[ ! -e "$work/host/host.ready" ]]; then
+            echo "::error::Linux $ARCH planck-host did not reach host.ready"
+            sed "s/$pin/<pin>/g" "$work/host.log"
+            exit 1
+          fi
+
+          if ! "$bin/planck-client" -calibrate -json -no-tailscale \
+            -connect "127.0.0.1:$port" -pin "$pin" -config "$work/client" \
+            > "$work/calibrate.json" 2> "$work/client.log"; then
+            echo "::error::Linux $ARCH planck-client -calibrate failed"
+            sed "s/$pin/<pin>/g" "$work/host.log" "$work/client.log"
+            exit 1
+          fi
+          cat "$work/calibrate.json"
+          grep -q '"hostKey"' "$work/calibrate.json"
+          grep -q '"link"' "$work/calibrate.json"
+          stop_host
+          [[ ! -e "$work/host/host.ready" ]]
       - name: Keep the tarballs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -348,6 +571,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       TAG: ${{ needs.version.outputs.tag }}
       PUBLISH: ${{ needs.version.outputs.publish }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -362,6 +586,7 @@ jobs:
 
       - name: Check the files and write SHA256SUMS.txt
         run: |
+          shopt -s dotglob nullglob
           cd dist
           expected=(
             "planck-$VERSION-macos-arm64.dmg"
@@ -391,12 +616,14 @@ jobs:
         with:
           name: sha256sums
           path: dist/SHA256SUMS.txt
+          if-no-files-found: error
 
       - name: Write the release notes
         if: env.PUBLISH == 'true'
         run: |
-          awk -v v="$VERSION" '
-            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+          awk -v h="## [$VERSION]" '
+            { sub(/\r$/, "") }
+            !on && ($0 == h || index($0, h " ") == 1) { on = 1; next }
             on && /^## / { exit }
             on { print }
           ' CHANGELOG.md > notes.md
@@ -425,11 +652,11 @@ jobs:
             exit 1
           fi
           prerelease=()
-          [[ "$VERSION" == *-* ]] && prerelease=(--prerelease)
+          [[ "$PRERELEASE" == true ]] && prerelease=(--prerelease)
           gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Planck $VERSION" --notes-file notes.md "${prerelease[@]}" dist/*
-          if [[ "$VERSION" == *-* ]]; then
-            gh release edit "$TAG" --draft=false --latest=false
+          if [[ "$PRERELEASE" == true ]]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
           else
-            gh release edit "$TAG" --draft=false --latest
+            gh release edit "$TAG" --draft=false --prerelease=false --latest
           fi
           echo "Published $TAG: $(gh release view "$TAG" --json url --jq .url)" >> "$GITHUB_STEP_SUMMARY"
