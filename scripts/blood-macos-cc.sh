@@ -7,7 +7,7 @@ set -eu
 args=("-I$PLANCK_DEPS/include" "-I$PLANCK_DEPS/include/opus" "-L$PLANCK_DEPS/lib")
 for arg in "$@"; do
     case "$arg" in
-        -[IL]/opt/homebrew/*|-[IL]/usr/local/*|-Wl,-rpath,/opt/homebrew/*) ;;
+        -[IL]/opt/homebrew/*|-[IL]/usr/local/*|-Wl,-rpath,/opt/homebrew/*|-Wl,-rpath,/usr/local/*) ;;
         *) args+=("$arg") ;;
     esac
 done

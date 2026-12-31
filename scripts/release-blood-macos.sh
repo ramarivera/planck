@@ -2,7 +2,7 @@
 # Build the macOS release files of the Blood port in dist/blood/:
 # planck-<version>-macos-<arch>.dmg and its .sha256.
 #
-#   scripts/release-blood-macos.sh [--arch arm64] [--skip-sign] [--skip-notarize]
+#   scripts/release-blood-macos.sh [--arch arm64|amd64] [--skip-sign] [--skip-notarize]
 #
 # The options, signing, notarization and the disk image are those of
 # scripts/release-macos.sh, which does the work with the app that

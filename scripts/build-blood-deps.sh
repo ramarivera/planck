@@ -2,13 +2,15 @@
 # Build the libraries a Blood release links into planck-client and
 # planck-host, and print the folder they are in.
 #
-#   scripts/build-blood-deps.sh
+#   scripts/build-blood-deps.sh [--arch arm64|amd64|x86_64|aarch64]
 #
 # OpenSSL, ngtcp2 and Opus are built from pinned sources as static libraries,
 # and Linux gets wgpu-native's published static library. A release then needs
 # no library from Homebrew, the distribution's package build or a toolbox
 # folder. Copies of those would not do: Homebrew's need the macOS version of
 # the build machine, and a distribution may compile its own for newer CPUs.
+# On Apple silicon macOS, --arch amd64 (or x86_64) cross-builds the x86_64
+# static libraries for Intel Mac bundles.
 #
 # The result is kept in ${PLANCK_DEPS_ROOT:-~/.local/share/toolbox/planck}/
 # blood-deps-<os>-<arch>-<hash of this script> and reused. Linux adds the
@@ -32,12 +34,31 @@ macos_min=14.0 # LSMinimumSystemVersion in packaging/macos/Info.plist
 self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
-arch=$(uname -m)
-[[ "$arch" == arm64 && "$os" == linux ]] && arch=aarch64
+host_arch=$(uname -m)
+[[ "$host_arch" == arm64 && "$os" == linux ]] && host_arch=aarch64
+arch=$host_arch
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --arch) arch=${2:?--arch needs a value}; shift 2 ;;
+    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "usage: $0 [--arch arm64|amd64|x86_64|aarch64]" >&2; exit 2 ;;
+  esac
+done
+case "$os-$arch" in
+  linux-arm64) arch=aarch64 ;;
+  linux-amd64) arch=x86_64 ;;
+  darwin-amd64) arch=x86_64 ;;
+  darwin-aarch64) arch=arm64 ;;
+esac
+if [[ "$os" == linux && "$arch" != "$host_arch" ]]; then
+  echo "error: Linux Blood release libraries must be built natively ($host_arch, not $arch)" >&2
+  exit 1
+fi
 case "$os-$arch" in
   linux-x86_64) target=linux-x86_64 ;;
   linux-aarch64) target=linux-aarch64 ;;
   darwin-arm64) target=darwin64-arm64-cc ;;
+  darwin-x86_64) target=darwin64-x86_64-cc ;;
   *) echo "error: no Blood release libraries for $os $arch" >&2; exit 1 ;;
 esac
 
@@ -86,14 +107,20 @@ for lib in openssl ngtcp2 opus; do
 done
 
 export CFLAGS="-O2 -fPIC"
+autoconf_args=()
+autoconf_env=()
 if [[ "$os" == darwin ]]; then
   export MACOSX_DEPLOYMENT_TARGET=$macos_min
   syslibs=""
+  if [[ "$arch" != "$host_arch" ]]; then
+    autoconf_args+=(--host="$arch-apple-darwin")
+    autoconf_env=(CC="/usr/bin/clang -arch $arch" LDFLAGS="-arch $arch")
+  fi
 else
   syslibs="-ldl -pthread"
 fi
 
-echo "==> OpenSSL $openssl"
+echo "==> OpenSSL $openssl ($target)"
 # no-autoload-config: the program must not read an openssl.cnf that belongs
 # to another OpenSSL version on the user's machine.
 (cd "$work/openssl"
@@ -106,12 +133,14 @@ cp "$work/openssl/libssl.a" "$work/openssl/libcrypto.a" "$stage/lib/"
 
 echo "==> ngtcp2 $ngtcp2 and Opus $opus"
 (cd "$work/ngtcp2"
-  ./configure --enable-lib-only --enable-static --disable-shared --with-openssl --prefix="$stage" \
+  ./configure ${autoconf_args[@]+"${autoconf_args[@]}"} --enable-lib-only --enable-static --disable-shared --with-openssl --prefix="$stage" \
+    ${autoconf_env[@]+"${autoconf_env[@]}"} \
     PKG_CONFIG=true OPENSSL_CFLAGS="-I$stage/include" OPENSSL_LIBS="-L$stage/lib -lssl -lcrypto $syslibs"
   make -s -j"$jobs" && make -s install) > "$work/ngtcp2.log" 2>&1 &
 ngtcp2_job=$!
 (cd "$work/opus"
-  ./configure --enable-static --disable-shared --disable-doc --disable-extra-programs --prefix="$stage"
+  ./configure ${autoconf_args[@]+"${autoconf_args[@]}"} --enable-static --disable-shared --disable-doc --disable-extra-programs --prefix="$stage" \
+    ${autoconf_env[@]+"${autoconf_env[@]}"}
   make -s -j"$jobs" && make -s install) > "$work/opus.log" 2>&1 &
 opus_job=$!
 wait "$ngtcp2_job" || { tail -40 "$work/ngtcp2.log"; exit 1; }
@@ -129,6 +158,11 @@ if [[ "$os" == linux ]]; then
   cp -R "$work/wgpu/include/webgpu" "$stage/include/"
   cp "$work/wgpu/lib/libwgpu_native.a" "$stage/lib/"
 else
+  for lib in "$stage"/lib/*.a; do
+    [[ -L "$lib" ]] && continue
+    got=$(lipo -archs "$lib")
+    [[ "$got" == "$arch" ]] || { echo "error: $lib has arch '$got', expected '$arch'" >&2; exit 1; }
+  done
   # The Blood packages ask the linker for OpenSSL by Homebrew's versioned names.
   ln -s libssl.a "$stage/lib/libssl.4.a"
   ln -s libcrypto.a "$stage/lib/libcrypto.4.a"

@@ -4,7 +4,9 @@
 #   scripts/install-macos.sh [--arch arm64|amd64] [--dest PATH] [--identity ID]
 #                            [--adhoc] [--launch | --no-launch]
 #
-# The default build uses Blood on Apple silicon and Go on Intel Macs.
+# The default build uses Blood on Apple silicon (for both arm64 and amd64
+# bundles) and Go when run directly on an Intel Mac (Blood 0.0.22 ships a
+# macos-arm64 compiler only).
 # The app is built and signed into a temporary
 # directory, verified, and only then swapped into --dest (default
 # /Applications/Planck.app). A running copy inside --dest is stopped first.
@@ -49,11 +51,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ "$arch" == arm64 || "$arch" == amd64 ]] || { echo "error: --arch must be arm64 or amd64, not $arch" >&2; exit 2; }
-# Blood 0.0.22 cannot compile Planck for Intel Macs.
+# Blood 0.0.22 ships a macos-arm64 compiler only; cross-builds for amd64 run on
+# Apple silicon, while builds started directly on an Intel Mac fall back to Go.
 bundle=${PLANCK_BUNDLE_SCRIPT:-scripts/bundle-blood-macos.sh}
-if [[ "$arch" == amd64 && -z "${PLANCK_BUNDLE_SCRIPT:-}" ]]; then
+if [[ "$(uname -m)" != arm64 && -z "${PLANCK_BUNDLE_SCRIPT:-}" ]]; then
   bundle=scripts/bundle-macos.sh
-  echo "==> Intel Mac: using the Go build"
+  echo "==> Intel Mac host: Blood 0.0.22 has no macOS x86_64 compiler; using the Go build"
 fi
 [[ "$(basename "$dest")" == *.app ]] || die "--dest must end in .app: $dest"
 
