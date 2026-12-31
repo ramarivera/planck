@@ -81,16 +81,6 @@ static const NSUInteger PlanckPinLength = 6;
         [_textField addTarget:self action:@selector(editingChanged) forControlEvents:UIControlEventEditingChanged];
         [_textField addTarget:self action:@selector(refreshAppearance) forControlEvents:UIControlEventEditingDidBegin];
         [_textField addTarget:self action:@selector(refreshAppearance) forControlEvents:UIControlEventEditingDidEnd];
-
-        UIToolbar *bar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
-        [bar sizeToFit];
-        UIBarButtonItem *pair = [[UIBarButtonItem alloc] initWithTitle:@"Pair and connect"
-                                                                 style:UIBarButtonItemStyleDone
-                                                                target:self
-                                                                action:@selector(submitTapped)];
-        pair.tintColor = PlanckTheme.crimson;
-        bar.items = @[[UIBarButtonItem flexibleSpaceItem], pair];
-        _textField.inputAccessoryView = bar;
         [self addSubview:_textField];
 
         [NSLayoutConstraint activateConstraints:@[

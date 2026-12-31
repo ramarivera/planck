@@ -1,10 +1,30 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern void planck_ios_audio_worker_entry(uint64_t worker);
+
+// Reference-counted holder shared between PlanckAudio and AVAudioSession
+// notification blocks so a concurrent notification callback can never write
+// to freed memory during teardown.
+@interface PlanckAudioNoticeState : NSObject {
+@public
+    atomic_bool needs_reopen;
+}
+@end
+
+@implementation PlanckAudioNoticeState
+- (instancetype)init {
+    if ((self = [super init])) atomic_init(&needs_reopen, false);
+    return self;
+}
+@end
 
 // Six 10 ms buffers (60 ms ring). Blood primes PrimeCount buffers on its
 // dedicated playout thread before starting playback so WAN jitter or brief
@@ -15,9 +35,9 @@ typedef struct {
     AudioQueueBufferRef buffers[BufferCount];
     atomic_bool available[BufferCount];
     atomic_uint in_flight;
-    atomic_bool needs_reopen;
     unsigned primed;
     bool started;
+    void *noticeState;
     void *interruptionObserver;
     void *routeObserver;
 } PlanckAudio;
@@ -51,6 +71,11 @@ void planck_mobile_audio_close(void *handle) {
             [nc removeObserver:obs];
             audio->routeObserver = NULL;
         }
+        if (audio->noticeState) {
+            PlanckAudioNoticeState *state = (__bridge_transfer PlanckAudioNoticeState *)audio->noticeState;
+            (void)state;
+            audio->noticeState = NULL;
+        }
     }
     if (audio->queue) {
         AudioQueueStop(audio->queue, true);
@@ -74,9 +99,10 @@ void *planck_mobile_audio_open(void) {
         PlanckAudio *audio = calloc(1, sizeof(*audio));
         if (!audio) return NULL;
         atomic_init(&audio->in_flight, 0);
-        atomic_init(&audio->needs_reopen, false);
+        PlanckAudioNoticeState *state = [PlanckAudioNoticeState new];
+        audio->noticeState = (__bridge_retained void *)state;
         if (![session setActive:YES error:nil]) {
-            free(audio);
+            planck_mobile_audio_close(audio);
             return NULL;
         }
         const AudioStreamBasicDescription format = {
@@ -110,7 +136,7 @@ void *planck_mobile_audio_open(void) {
                                     NSUInteger type = [note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
                                     if (type == AVAudioSessionInterruptionTypeBegan ||
                                         type == AVAudioSessionInterruptionTypeEnded) {
-                                        atomic_store_explicit(&audio->needs_reopen, true, memory_order_release);
+                                        atomic_store_explicit(&state->needs_reopen, true, memory_order_release);
                                     }
                                 }];
         id routeObs = [nc addObserverForName:AVAudioSessionRouteChangeNotification
@@ -121,7 +147,7 @@ void *planck_mobile_audio_open(void) {
                                       if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable ||
                                           reason == AVAudioSessionRouteChangeReasonNewDeviceAvailable ||
                                           reason == AVAudioSessionRouteChangeReasonCategoryChange) {
-                                          atomic_store_explicit(&audio->needs_reopen, true, memory_order_release);
+                                          atomic_store_explicit(&state->needs_reopen, true, memory_order_release);
                                       }
                                   }];
         audio->interruptionObserver = (__bridge_retained void *)intObs;
@@ -133,7 +159,8 @@ void *planck_mobile_audio_open(void) {
 uint32_t planck_mobile_audio_available(void *handle) {
     PlanckAudio *audio = handle;
     if (!audio) return 0;
-    if (atomic_load_explicit(&audio->needs_reopen, memory_order_acquire)) return 1;
+    PlanckAudioNoticeState *state = (__bridge PlanckAudioNoticeState *)audio->noticeState;
+    if (state && atomic_load_explicit(&state->needs_reopen, memory_order_acquire)) return 1;
     uint32_t count = 0;
     for (unsigned i = 0; i < BufferCount; ++i) {
         if (atomic_load_explicit(&audio->available[i], memory_order_acquire)) ++count;
@@ -144,7 +171,8 @@ uint32_t planck_mobile_audio_available(void *handle) {
 int32_t planck_mobile_audio_write(void *handle, const int16_t *pcm, size_t count) {
     PlanckAudio *audio = handle;
     if (!audio || !pcm || count != SamplesPerBuffer) return -1;
-    if (atomic_load_explicit(&audio->needs_reopen, memory_order_acquire)) return -2;
+    PlanckAudioNoticeState *state = (__bridge PlanckAudioNoticeState *)audio->noticeState;
+    if (state && atomic_load_explicit(&state->needs_reopen, memory_order_acquire)) return -2;
 
     // If the hardware queue drained completely, pause cleanly and re-prime
     // PrimeCount frames before restarting so playout resumes without clicks.
@@ -163,6 +191,7 @@ int32_t planck_mobile_audio_write(void *handle, const int16_t *pcm, size_t count
         atomic_fetch_add_explicit(&audio->in_flight, 1, memory_order_acq_rel);
         OSStatus status = AudioQueueEnqueueBuffer(audio->queue, buffer, 0, NULL);
         if (status != noErr) {
+            atomic_fetch_sub_explicit(&audio->in_flight, 1, memory_order_acq_rel);
             atomic_store_explicit(&audio->available[i], true, memory_order_release);
             return status;
         }
@@ -174,4 +203,27 @@ int32_t planck_mobile_audio_write(void *handle, const int16_t *pcm, size_t count
         return noErr;
     }
     return -1;
+}
+
+static void *planck_audio_thread_main(void *arg) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    planck_ios_audio_worker_entry((uint64_t)(uintptr_t)arg);
+    return NULL;
+}
+
+uint64_t planck_ios_audio_spawn(uint64_t worker) {
+    pthread_t *thread = calloc(1, sizeof(*thread));
+    if (!thread) return 0;
+    if (pthread_create(thread, NULL, planck_audio_thread_main, (void *)(uintptr_t)worker) != 0) {
+        free(thread);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)thread;
+}
+
+void planck_ios_audio_join(uint64_t handle) {
+    pthread_t *thread = (pthread_t *)(uintptr_t)handle;
+    if (!thread) return;
+    pthread_join(*thread, NULL);
+    free(thread);
 }

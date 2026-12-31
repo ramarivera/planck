@@ -138,27 +138,29 @@ static BOOL PlanckIsCapsuleControl(NSInteger tag) {
     BOOL portrait = h > w;
     if (portrait) {
         // Pack all controls neatly into the lower letterbox zone below the centered 16:9 desktop
-        // so the live desktop remains unobstructed.
+        // with explicit non-overlapping gaps between shoulders, face buttons, and thumbsticks.
         CGFloat padW = MIN(w - 16, 420);
         CGFloat leftEdge = CGRectGetMidX(safe) - padW / 2;
         CGFloat rightEdge = CGRectGetMidX(safe) + padW / 2;
         CGFloat midX = CGRectGetMidX(safe);
-        CGFloat maxPadH = MIN(224, MAX(156, h * 0.36));
-        CGFloat s = MIN(1.0, MIN(padW / 340.0, maxPadH / 206.0));
-        CGFloat baseY = CGRectGetMaxY(safe) - 10;
+        CGFloat maxPadH = MIN(252, MAX(176, h * 0.37));
+        CGFloat s = MIN(1.0, MIN(padW / 340.0, maxPadH / 236.0));
+        CGFloat baseY = CGRectGetMaxY(safe) - 8;
 
-        CGFloat btnD = round(36 * s);
-        CGFloat stickD = round(78 * s);
+        CGFloat btnD = round(34 * s);
+        CGFloat stickD = round(74 * s);
         CGFloat capW = round(44 * s);
-        CGFloat capH = round(26 * s);
-        CGFloat dpadStep = round(33 * s);
+        CGFloat capH = round(24 * s);
+        CGFloat dpadStep = round(32 * s);
+        CGFloat gap = MAX(10.0, round(12 * s));
 
         CGFloat lx = leftEdge + stickD * 0.54;
         CGFloat rx = rightEdge - stickD * 0.54;
-        CGFloat topRowY = baseY - round(184 * s);
-        CGFloat midClusterY = baseY - round(122 * s);
-        CGFloat stickY = baseY - round(44 * s);
-        CGFloat menuY = baseY - round(16 * s);
+        CGFloat stickY = baseY - stickD * 0.5 - 2;
+        CGFloat downY = stickY - stickD * 0.5 - gap - btnD * 0.5;
+        CGFloat midClusterY = downY - dpadStep;
+        CGFloat topRowY = midClusterY - dpadStep - btnD * 0.5 - gap - capH * 0.5;
+        CGFloat menuY = baseY - capH * 0.5 - 2;
 
         const CGPoint centers[Channels] = {
             [LT] = {leftEdge + capW * 0.52, topRowY},
@@ -166,17 +168,17 @@ static BOOL PlanckIsCapsuleControl(NSInteger tag) {
             [RB] = {rightEdge - capW * 1.66, topRowY},
             [RT] = {rightEdge - capW * 0.52, topRowY},
             [Up] = {lx, midClusterY - dpadStep},
-            [Down] = {lx, midClusterY + dpadStep},
+            [Down] = {lx, downY},
             [Left] = {lx - dpadStep, midClusterY},
             [Right] = {lx + dpadStep, midClusterY},
             [Y] = {rx, midClusterY - dpadStep},
-            [A] = {rx, midClusterY + dpadStep},
+            [A] = {rx, downY},
             [X] = {rx - dpadStep, midClusterY},
             [B] = {rx + dpadStep, midClusterY},
             [LX] = {lx, stickY},
             [RX] = {rx, stickY},
-            [L3] = {midX - round(26 * s), stickY - round(14 * s)},
-            [R3] = {midX + round(26 * s), stickY - round(14 * s)},
+            [L3] = {midX - round(25 * s), stickY - round(18 * s)},
+            [R3] = {midX + round(25 * s), stickY - round(18 * s)},
             [Back] = {midX - round(46 * s), menuY},
             [Guide] = {midX, menuY},
             [Start] = {midX + round(46 * s), menuY},
@@ -210,8 +212,8 @@ static BOOL PlanckIsCapsuleControl(NSInteger tag) {
     const CGPoint centers[Channels] = {
         [LT] = {CGRectGetMinX(safe) + capW * 0.60, shoulderY},
         [LB] = {CGRectGetMinX(safe) + capW * 1.76, shoulderY},
-        [RB] = {CGRectGetMaxX(safe) - capW * 1.76, shoulderY + round(36 * s)},
-        [RT] = {CGRectGetMaxX(safe) - capW * 0.60, shoulderY + round(36 * s)},
+        [RB] = {CGRectGetMaxX(safe) - 118 - capW * 1.66, shoulderY},
+        [RT] = {CGRectGetMaxX(safe) - 118 - capW * 0.50, shoulderY},
         [Up] = {leftX, upperY - step},
         [Down] = {leftX, upperY + step},
         [Left] = {leftX - step, upperY},
