@@ -224,6 +224,11 @@ int32_t planck_udp_set_recv_timeout_ms(uint64_t fd, uint32_t timeout_ms) {
 }
 
 #ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
+/* The iOS SDK has no public sendmsg_x/recvmsg_x API. Use POSIX there. */
+#if defined(__APPLE__) && TARGET_OS_OSX
 struct pu_msghdr_x {
     void *msg_name;
     socklen_t msg_namelen;
@@ -269,7 +274,7 @@ int32_t planck_udp_send_batch(
         msg_name = &ss;
     }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && TARGET_OS_OSX
     struct iovec iovs[PU_UDP_BATCH_MAX];
     struct pu_msghdr_x hdrs[PU_UDP_BATCH_MAX];
     size_t off = 0;
@@ -396,7 +401,7 @@ int32_t planck_udp_recv_batch(
 
     struct sockaddr_storage addrs[PU_UDP_BATCH_MAX];
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && TARGET_OS_OSX
     struct iovec iovs[PU_UDP_BATCH_MAX];
     struct pu_msghdr_x hdrs[PU_UDP_BATCH_MAX];
     for (size_t i = 0; i < max_pkts; i++) {

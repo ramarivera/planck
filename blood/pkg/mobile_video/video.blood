@@ -1,0 +1,84 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.mobile_video
+
+pub shareable extern service Native {
+    priv fn decode(
+        handle: u64,
+        hevc: u32,
+        sync: u32,
+        sets: [u8],
+        sample: [u8],
+        pts_us: i64,
+    ) -> i32 = "planck_ios_video_decode"
+}
+
+priv struct Picture {
+    hevc: bool,
+    sync: bool = false,
+    sets: std.bytes.Bytes,
+    sample: std.bytes.Bytes,
+}
+
+// The host repeats complete parameter sets on random access pictures. Keep
+// every PPS (including Main 10 streams) and every slice in stream order.
+// Both buffers use the same four-byte lengths as planck.decode_vt, without
+// bringing its desktop capture, GPU probing and AppKit dependencies to iOS.
+priv fn picture(codec: u8, au: [u8]) -> Option<Picture> {
+    let hevc = match planck.wire.Codec.from_u8(codec) {
+        .H264 => false,
+        .Hevc => true,
+        _ => return .None,
+    }
+    if au.len() > std.u32.MAX.to_u64() { return .None }
+    let spans = planck.codec_hevc.nal_spans(au)
+    let out = Picture {
+        hevc,
+        sets: std.bytes.Bytes.new(),
+        sample: std.bytes.Bytes.with_capacity(au.len() + spans.len()),
+    }
+    let has_slice = false
+    let vps = !hevc
+    let sps = false
+    let pps = false
+    for span in spans {
+        let nal = au[span.start..span.end]
+        if nal.is_empty() { continue }
+        if nal[0] & 0x80 != 0 { return .None }
+        let parameter = false
+        if hevc {
+            if nal.len() < 3 || nal[1] & 7 == 0 { return .None }
+            let t = planck.codec_hevc.nal_type(nal)
+            if t == planck.codec_hevc.NAL_VPS { vps = true; parameter = true }
+            if t == planck.codec_hevc.NAL_SPS { sps = true; parameter = true }
+            if t == planck.codec_hevc.NAL_PPS { pps = true; parameter = true }
+            if t < planck.codec_hevc.NAL_VPS { has_slice = true }
+            if planck.codec_hevc.is_irap(t) { out.sync = true }
+        } else {
+            if nal.len() < 2 { return .None }
+            let t = nal[0] & 0x1f
+            if t == 7 { sps = true; parameter = true }
+            if t == 8 { pps = true; parameter = true }
+            if t >= 1 && t <= 5 { has_slice = true }
+            if t == 5 { out.sync = true }
+        }
+        if parameter {
+            out.sets.push_u32_be(nal.len().to_u32())
+            out.sets.push_bytes(nal)
+        } else {
+            out.sample.push_u32_be(nal.len().to_u32())
+            out.sample.push_bytes(nal)
+        }
+    }
+    if !has_slice || (!out.sets.is_empty() && !(vps && sps && pps)) { return .None }
+    .Some(move out)
+}
+
+/// Call in decode order from one worker with a complete Annex B picture.
+/// The view owns handle and must outlive the worker. Request a keyframe on
+/// nonzero status. Blood may recycle the input as soon as this returns.
+pub fn submit(handle: u64, codec: u8, au: [u8], pts_us: i64) -> i32 needs { Native } {
+    if handle == 0 { return -1 }
+    let .Some(frame) = picture(codec, au) else { return -1 }
+    Native.decode(handle, if frame.hevc { 1 } else { 0 }, if frame.sync { 1 } else { 0 },
+        frame.sets, frame.sample, pts_us)
+}

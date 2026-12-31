@@ -1,0 +1,84 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.mobile_session
+
+/// A complete Annex B access unit. Bytes outlive the next network pump.
+pub struct Video {
+    pub info: planck.wire.VideoInfo,
+    pub data: Vec<u8>,
+}
+
+/// A desktop Opus packet with the host's sequence and timing for playout.
+pub struct Audio {
+    pub header: planck.wire.AudioHeader,
+    pub data: Vec<u8>,
+}
+
+pub struct Batch {
+    pub video: Vec<Video> = [],
+    pub audio: Vec<Audio> = [],
+}
+
+struct Receiver {
+    audio_enabled: bool,
+    batch: Batch = Batch {},
+    previous: Option<u32> = .None,
+    need_key: bool = false,
+    retry_ns: u64 = 0,
+    closed: Option<planck.transport.Error> = .None,
+}
+
+impl planck.transport.SessionHandler for Receiver {
+    // A mobile decoder gets a fresh random access point after a gap. Do not
+    // also ask the transport to request reference invalidation for that gap.
+    fn handles_loss_pli(h: Self) -> bool { true }
+
+    fn on_video_frame(mut h: Self, meta: planck.transport.VideoFrameMeta, data: [u8]) {
+        let info = meta.info
+        if meta.partial || data.is_empty() { return }
+        if h.previous is .Some(prev) {
+            let step = info.frame_id.wrapping_sub(prev).to_i32()
+            if step <= 0 { return }
+            if step > 1 { h.need_key = true }
+        } else {
+            h.need_key = true
+        }
+        if info.keyframe { h.need_key = false }
+        if h.need_key { return }
+        h.previous = .Some(info.frame_id)
+        h.batch.video.push(Video { info, data: data.to_vec() })
+    }
+
+    fn on_audio(mut h: Self, hdr: planck.wire.AudioHeader, payload: [u8]) {
+        if h.audio_enabled && hdr.flow is .Desktop && hdr.codec is .Opus
+            && !payload.is_empty() && payload.len() <= 1275 {
+            h.batch.audio.push(Audio { header: hdr, data: payload.to_vec() })
+        }
+    }
+
+    fn on_goodbye(mut h: Self, goodbye: planck.wire.Goodbye) {
+        h.closed = .Some(.ClosedByPeer { reason: goodbye.reason, message: goodbye.message.clone() })
+    }
+}
+
+/// Call this when the platform decoder loses its references.
+pub fn Client.request_keyframe(mut c: Client) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.transport_core.Native, planck.quic_mtls.Native,
+} fails { planck.transport.Error } {
+    c.receiver.need_key = true
+    c.receiver.retry_ns = planck.transport_core.mono_ns() + 250_000_000u64
+    c.session.send_pli()?
+}
+
+/// Drive QUIC control, encrypted media, feedback and keepalives. A zero
+/// timeout polls once. An idle pump may return early with an empty batch.
+pub fn Client.pump(mut c: Client, timeout_ms: u64) -> Batch needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, planck.transport_core.Native, planck.quic_mtls.Native,
+} fails { planck.transport.Error } {
+    let _ = c.session.pump(mut c.receiver, timeout_ms)?
+    if c.receiver.closed.take() is .Some(e) { fail move e }
+    if c.session.is_closed() { fail .Closed }
+    let now = planck.transport_core.mono_ns()
+    c.input.flush(mut c.session, now)?
+    if c.receiver.need_key && now >= c.receiver.retry_ns { c.request_keyframe()? }
+    std.mem.replace(mut c.receiver.batch, Batch {})
+}

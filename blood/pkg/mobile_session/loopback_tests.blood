@@ -1,0 +1,113 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.mobile_session
+
+@derive(Copy)
+priv struct PadReader {
+    received: bool = false,
+}
+
+impl planck.transport.SessionHandler for PadReader {
+    fn on_input(mut h: Self, input: planck.wire.Input) {
+        if input.kind is .Gamepad && input.pad == 2 && input.buttons == 17
+            && input.lx == -300 && input.rt == 127 && input.seq != 0 && input.timestamp > 0 {
+            h.received = true
+        }
+    }
+}
+
+// One actual mTLS listener. After the PIN exchange only the authenticated
+// viewer's certificate can reconnect. No desktop service runs in these tests.
+priv fn serve_pair(
+    id: planck.quic_mtls.Identity, port: std.sync.Sink<u16>,
+) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, planck.transport_core.Native, planck.quic_mtls.Native,
+} fails { planck.transport.Error } {
+    let server = planck.transport.listen(std.sys.SocketAddr.localhost(0), planck.transport.ServerConfig {
+        identity: id.clone(), name: "test host", pin: "095138",
+    })?
+    defer server.close()
+    let _ = port.send(server.local_addr().port())
+    let hooks = planck.transport.DefaultHooks {}
+    for round in 0u32..2u32 {
+        let session = server.accept_with(mut hooks, 5_000)?
+        defer session.close(.Normal, "test finished")
+        if round == 0 { hooks.trusted_fingerprints.push(session.peer_fingerprint) }
+        let _ = session.send_video_frame(planck.wire.VideoInfo {
+            frame_id: 1, keyframe: true, slice_count: 1, capture_ts: 123,
+        }, b"encoded picture")?
+        session.send_audio(.Desktop, .Opus, 0, 456, b"opus")?
+        let reader = PadReader {}
+        let deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while !reader.received && !session.is_closed() && std.sys.Clock.now() < deadline {
+            let _ = session.pump(mut reader, 1)?
+        }
+        if !reader.received { fail .Protocol { detail: "Missing gamepad input" } }
+    }
+}
+
+test "mobile pairing rejects wrong credentials then streams and reconnects with both certificates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, planck.quic_mtls.Native, planck.transport_core.Native } {
+        let dir = std.r#test.TempDir.with_prefix("planck-mobile-")?
+        defer { let _ = try dir.close() }
+        let id = planck.quic_mtls.Identity.generate("test host")?
+        let channel = std.sync.Channel.new<u16>(1)
+        defer channel.release()
+        scope {
+            let host = fork {
+                let port = channel.sink()
+                defer port.release()
+                try serve_pair(id, port)
+            }
+            errdefer { let _ = host.join_ok() }
+            let remote = std.sys.SocketAddr.localhost(channel.recv()?)
+            let cfg = Config { config_dir: dir.join("viewer")? }
+            let path = host_path(cfg.config_dir, remote)
+            match move (try Client.connect(remote, cfg)) {
+                .Ok(c) => { c.close(); assert false }
+                .Err(e) => assert e is .PinRequired
+            }
+            cfg.pin = "123456"
+            match move (try Client.connect(remote, cfg)) {
+                .Ok(c) => { c.close(); assert false }
+                .Err(e) => assert e is .AuthDenied { .. }
+            }
+            assert !std.sys.Fs.exists(path)?
+            cfg.pin = "095138"
+            let other = Config { config_dir: dir.join("other")?, pin: cfg.pin.clone() }
+            std.sys.Fs.make_dir_all(other.config_dir)?
+            let other_path = host_path(other.config_dir, remote)
+            let other_fp = planck.quic_mtls.Identity.generate("other host")?.fingerprint_hex()
+            std.sys.write_text(other_path, other_fp)?
+            match move (try Client.connect(remote, other)) {
+                .Ok(c) => { c.close(); assert false }
+                .Err(e) => assert e is .HostNotTrusted
+            }
+            assert std.sys.Fs.read_text(other_path)? == other_fp
+            for _ in 0u64..2u64 {
+                let c = Client.connect(remote, cfg)?
+                defer c.close()
+                assert c.peer_name == "test host"
+                assert c.fingerprint == id.fingerprint_hex()
+                assert std.sys.Fs.read_text(path)? == c.fingerprint
+                assert c.config.codec is .Hevc && c.config.fps == 60
+                assert c.config.width == 1920 && c.config.height == 1080
+                let video = false
+                let sound = false
+                let deadline = std.sys.Clock.now() + 2_000_000_000u64
+                while !(video && sound) && std.sys.Clock.now() < deadline {
+                    let batch = c.pump(1)?
+                    for frame in batch.video {
+                        video = frame.info.keyframe && frame.info.capture_ts == 123 && frame.data.view_of().eq(b"encoded picture")
+                    }
+                    for p in batch.audio {
+                        sound = p.header.seq == 1 && p.header.timestamp == 456 && p.data.view_of().eq(b"opus")
+                    }
+                }
+                assert video && sound
+                c.send_input(planck.wire.Input { kind: .Gamepad, pad: 2, buttons: 17, lx: -300, rt: 127 })?
+                cfg.pin = ""
+            }
+            assert host.join_ok().is_ok()
+        }
+    }
+}
