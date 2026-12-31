@@ -10,6 +10,11 @@ enum { PadCount = 4, Move = 4, Scroll, LeftTap, RightTap, DragBegin, DragEnd };
 enum { A, B, X, Y, Up, Down, Left, Right, LB, RB, L3, R3, Back, Start, Guide,
        LT, RT, LX, LY, RX, RY, Channels };
 
+static BOOL PlanckIsCapsuleControl(NSInteger tag) {
+    return tag == LB || tag == RB || tag == LT || tag == RT || tag == L3 || tag == R3
+        || tag == Back || tag == Start || tag == Guide;
+}
+
 // Each control owns its finger until release. A stick keeps tracking outside
 // its bounds, even while other fingers press buttons or use the trackpad.
 @interface PlanckPadControl : UIControl
@@ -22,21 +27,27 @@ enum { A, B, X, Y, Up, Down, Left, Right, LB, RB, L3, R3, Back, Start, Guide,
     [super layoutSubviews];
     self.layer.cornerRadius = self.bounds.size.height / 2;
     BOOL stick = self.tag == LX || self.tag == RX;
-    CGFloat radius = self.layer.cornerRadius;
-    CGFloat size = stick ? radius : 2 * radius;
-    self.cap.bounds = CGRectMake(0, 0, size, size);
-    self.cap.layer.cornerRadius = size / 2;
-    self.cap.center = CGPointMake(radius, radius);
     if (stick) {
-        CGFloat scale = radius / (2 * MAX(1, hypot(_displacement.x, _displacement.y)));
-        self.cap.center = CGPointMake(radius + _displacement.x * scale, radius + _displacement.y * scale);
+        CGFloat radius = self.bounds.size.height / 2;
+        CGFloat nub = round(radius * 0.88);
+        self.cap.bounds = CGRectMake(0, 0, nub, nub);
+        self.cap.layer.cornerRadius = nub / 2;
+        CGFloat travel = radius * 0.48 / MAX(1.0, hypot(_displacement.x, _displacement.y));
+        self.cap.center = CGPointMake(radius + _displacement.x * travel, radius + _displacement.y * travel);
+    } else {
+        self.cap.frame = self.bounds;
+        self.cap.layer.cornerRadius = self.layer.cornerRadius;
     }
 }
 
 - (void)update:(UITouch *)touch {
     self.highlighted = touch != nil;
-    self.backgroundColor = touch ? [UIColor colorWithRed:0.1 green:0.55 blue:0.9 alpha:0.65]
-                                 : [UIColor colorWithWhite:0 alpha:0.32];
+    self.backgroundColor = touch
+        ? [UIColor colorWithRed:0.878 green:0.141 blue:0.243 alpha:0.74]
+        : [UIColor colorWithRed:0.05 green:0.05 blue:0.07 alpha:0.38];
+    self.layer.borderColor = touch
+        ? [UIColor colorWithRed:1.0 green:0.42 blue:0.50 alpha:0.85].CGColor
+        : [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
     self.displacement = CGPointZero;
     if (touch && (self.tag == LX || self.tag == RX)) {
         CGPoint p = [touch locationInView:self];
@@ -92,18 +103,21 @@ enum { A, B, X, Y, Up, Down, Left, Right, LB, RB, L3, R3, Back, Start, Guide,
     NSMutableArray *controls = [NSMutableArray array];
     NSArray *titles = @[@"A", @"B", @"X", @"Y", @"▲", @"▼", @"◀", @"▶",
                         @"LB", @"RB", @"L3", @"R3", @"−", @"+", @"⌂", @"LT", @"RT", @"L", @"R"];
+    NSArray *a11y = @[@"A", @"B", @"X", @"Y", @"Up", @"Down", @"Left", @"Right",
+                      @"LB", @"RB", @"L3", @"R3", @"Back", @"Start", @"Guide", @"LT", @"RT",
+                      @"Left stick", @"Right stick"];
     for (NSUInteger i = 0; i < titles.count; ++i) {
         PlanckPadControl *key = [PlanckPadControl new];
         key.tag = i == LX + 1 ? RX : i;
+        key.accessibilityLabel = a11y[i];
         key.cap = [UILabel new];
         key.cap.text = titles[i];
         key.cap.textAlignment = NSTextAlignmentCenter;
-        key.cap.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-        key.cap.textColor = UIColor.whiteColor;
+        key.cap.font = [UIFont systemFontOfSize:PlanckIsCapsuleControl(key.tag) ? 12 : 14 weight:UIFontWeightSemibold];
+        key.cap.textColor = [UIColor colorWithWhite:1.0 alpha:0.92];
         key.cap.clipsToBounds = YES;
-        if (key.tag >= LX) key.cap.backgroundColor = [UIColor colorWithWhite:1 alpha:0.28];
-        key.layer.borderWidth = 1;
-        key.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.65].CGColor;
+        if (key.tag >= LX) key.cap.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+        key.layer.borderWidth = 1.0;
         [key addSubview:key.cap];
         [key update:nil];
         [key addTarget:self action:@selector(virtualChange) forControlEvents:UIControlEventValueChanged];
@@ -119,31 +133,106 @@ enum { A, B, X, Y, Up, Down, Left, Right, LB, RB, L3, R3, Back, Start, Guide,
     [super layoutSubviews];
     CGRect safe = UIEdgeInsetsInsetRect(self.bounds, self.safeAreaInsets);
     CGFloat w = safe.size.width, h = safe.size.height;
-    if (w <= 0 || h <= 52) return;
-    // Leave the top 52 points for the stream's gamepad and exit buttons.
-    CGFloat available = h - 52;
-    CGFloat scale = MIN(1.15, MIN(w / 318, available / 268));
-    // Keep thumbs near the lower corners. Stack the center row above the
-    // controls on narrow displays to avoid covering either stick.
-    BOOL narrow = w < 544 * scale;
-    if (narrow) scale = MIN(scale, available / 374);
-    CGFloat left = 78, right = w / scale - 78, mid = w / scale / 2;
-    CGFloat row = narrow ? 344 : 40;
+    if (w <= 0 || h <= 60) return;
+
+    BOOL portrait = h > w;
+    if (portrait) {
+        // Pack all controls neatly into the lower letterbox zone below the centered 16:9 desktop
+        // so the live desktop remains unobstructed.
+        CGFloat padW = MIN(w - 16, 420);
+        CGFloat leftEdge = CGRectGetMidX(safe) - padW / 2;
+        CGFloat rightEdge = CGRectGetMidX(safe) + padW / 2;
+        CGFloat midX = CGRectGetMidX(safe);
+        CGFloat maxPadH = MIN(224, MAX(156, h * 0.36));
+        CGFloat s = MIN(1.0, MIN(padW / 340.0, maxPadH / 206.0));
+        CGFloat baseY = CGRectGetMaxY(safe) - 10;
+
+        CGFloat btnD = round(36 * s);
+        CGFloat stickD = round(78 * s);
+        CGFloat capW = round(44 * s);
+        CGFloat capH = round(26 * s);
+        CGFloat dpadStep = round(33 * s);
+
+        CGFloat lx = leftEdge + stickD * 0.54;
+        CGFloat rx = rightEdge - stickD * 0.54;
+        CGFloat topRowY = baseY - round(184 * s);
+        CGFloat midClusterY = baseY - round(122 * s);
+        CGFloat stickY = baseY - round(44 * s);
+        CGFloat menuY = baseY - round(16 * s);
+
+        const CGPoint centers[Channels] = {
+            [LT] = {leftEdge + capW * 0.52, topRowY},
+            [LB] = {leftEdge + capW * 1.66, topRowY},
+            [RB] = {rightEdge - capW * 1.66, topRowY},
+            [RT] = {rightEdge - capW * 0.52, topRowY},
+            [Up] = {lx, midClusterY - dpadStep},
+            [Down] = {lx, midClusterY + dpadStep},
+            [Left] = {lx - dpadStep, midClusterY},
+            [Right] = {lx + dpadStep, midClusterY},
+            [Y] = {rx, midClusterY - dpadStep},
+            [A] = {rx, midClusterY + dpadStep},
+            [X] = {rx - dpadStep, midClusterY},
+            [B] = {rx + dpadStep, midClusterY},
+            [LX] = {lx, stickY},
+            [RX] = {rx, stickY},
+            [L3] = {midX - round(26 * s), stickY - round(14 * s)},
+            [R3] = {midX + round(26 * s), stickY - round(14 * s)},
+            [Back] = {midX - round(46 * s), menuY},
+            [Guide] = {midX, menuY},
+            [Start] = {midX + round(46 * s), menuY},
+        };
+        for (PlanckPadControl *key in _controls) {
+            CGSize sz = key.tag >= LX ? CGSizeMake(stickD, stickD)
+                : (PlanckIsCapsuleControl(key.tag) ? CGSizeMake(capW, capH) : CGSizeMake(btnD, btnD));
+            key.bounds = CGRectMake(0, 0, sz.width, sz.height);
+            key.center = centers[key.tag];
+        }
+        return;
+    }
+
+    // Landscape: hug the left and right edges tightly so the center desktop stays wide open.
+    CGFloat availableH = h - 52;
+    CGFloat s = MIN(1.05, MIN(w / 620.0, availableH / 260.0));
+    CGFloat btnD = round(38 * s);
+    CGFloat stickD = round(84 * s);
+    CGFloat capW = round(48 * s);
+    CGFloat capH = round(28 * s);
+    CGFloat step = round(36 * s);
+
+    CGFloat leftX = CGRectGetMinX(safe) + round(62 * s);
+    CGFloat rightX = CGRectGetMaxX(safe) - round(62 * s);
+    CGFloat midX = CGRectGetMidX(safe);
+    CGFloat shoulderY = CGRectGetMinY(safe) + round(24 * s);
+    CGFloat upperY = CGRectGetMaxY(safe) - round(166 * s);
+    CGFloat stickY = CGRectGetMaxY(safe) - round(54 * s);
+    CGFloat bottomMenuY = CGRectGetMaxY(safe) - round(20 * s);
+
     const CGPoint centers[Channels] = {
-        [A] = {right,150}, [B] = {right+46,196}, [X] = {right-46,196}, [Y] = {right,242},
-        [Up] = {left,242}, [Down] = {left,150}, [Left] = {left-46,196}, [Right] = {left+46,196},
-        [LB] = {left + (narrow ? 25 : 102), narrow ? 290 : 171},
-        [RB] = {right - (narrow ? 25 : 102), narrow ? 290 : 171},
-        [LT] = {left + (narrow ? -25 : 102), narrow ? 290 : 221},
-        [RT] = {right - (narrow ? -25 : 102), narrow ? 290 : 221},
-        [L3] = {mid-96,row}, [R3] = {mid+96,row}, [Back] = {mid-48,row}, [Start] = {mid+48,row},
-        [Guide] = {mid,row}, [LX] = {left,68}, [RX] = {right,68},
+        [LT] = {CGRectGetMinX(safe) + capW * 0.60, shoulderY},
+        [LB] = {CGRectGetMinX(safe) + capW * 1.76, shoulderY},
+        [RB] = {CGRectGetMaxX(safe) - capW * 1.76, shoulderY + round(36 * s)},
+        [RT] = {CGRectGetMaxX(safe) - capW * 0.60, shoulderY + round(36 * s)},
+        [Up] = {leftX, upperY - step},
+        [Down] = {leftX, upperY + step},
+        [Left] = {leftX - step, upperY},
+        [Right] = {leftX + step, upperY},
+        [Y] = {rightX, upperY - step},
+        [A] = {rightX, upperY + step},
+        [X] = {rightX - step, upperY},
+        [B] = {rightX + step, upperY},
+        [LX] = {leftX, stickY},
+        [RX] = {rightX, stickY},
+        [L3] = {leftX + round(76 * s), bottomMenuY},
+        [R3] = {rightX - round(76 * s), bottomMenuY},
+        [Back] = {midX - round(52 * s), bottomMenuY},
+        [Guide] = {midX, bottomMenuY},
+        [Start] = {midX + round(52 * s), bottomMenuY},
     };
     for (PlanckPadControl *key in _controls) {
-        CGPoint p = centers[key.tag];
-        CGFloat d = scale * (key.tag >= LX ? 112 : 44);
-        key.bounds = CGRectMake(0, 0, d, d);
-        key.center = CGPointMake(CGRectGetMinX(safe) + p.x * scale, CGRectGetMaxY(safe) - p.y * scale);
+        CGSize sz = key.tag >= LX ? CGSizeMake(stickD, stickD)
+            : (PlanckIsCapsuleControl(key.tag) ? CGSizeMake(capW, capH) : CGSizeMake(btnD, btnD));
+        key.bounds = CGRectMake(0, 0, sz.width, sz.height);
+        key.center = centers[key.tag];
     }
 }
 

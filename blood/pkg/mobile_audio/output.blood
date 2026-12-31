@@ -1,7 +1,7 @@
 // Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
 namespace planck.mobile_audio
 
-/// The session thread owns the decoder and the output. Only Audio Queue's
+/// The playout task owns the decoder and the output. Only Audio Queue's
 /// buffer return callback runs elsewhere, without calling back into Blood.
 pub shareable extern service Native {
     priv fn open() -> Option<std.ffi.MutPtr<u8>> = "planck_mobile_audio_open"
@@ -11,8 +11,24 @@ pub shareable extern service Native {
 }
 
 priv const FRAME_NS: u64 = planck.audio.DEFAULT_FRAME_DURATION_NS
-priv const START_NS: u64 = 3u64 * FRAME_NS
+priv const MIN_NS: u64 = 2u64 * FRAME_NS
+priv const START_NS: u64 = 4u64 * FRAME_NS
+priv const MAX_NS: u64 = 18u64 * FRAME_NS
 priv const RETRY_NS: u64 = 500_000_000u64
+
+priv fn valid_desktop_opus(hdr: planck.wire.AudioHeader, payload: [u8]) -> bool {
+    (hdr.flow is .Desktop) && (hdr.codec is .Opus)
+        && (hdr.frame_quarter_ms == 0u8 || hdr.frame_quarter_ms == 40u8)
+        && !payload.is_empty() && payload.len() <= planck.audio.MAX_PACKET_SIZE
+}
+
+priv fn jitter_config() -> planck.audio.JitterConfig {
+    planck.audio.JitterConfig {
+        min_depth_ns: MIN_NS,
+        target_depth_ns: START_NS,
+        max_depth_ns: MAX_NS,
+    }
+}
 
 pub struct Queue {
     priv jitter: planck.audio.JitterBuffer,
@@ -20,22 +36,45 @@ pub struct Queue {
 }
 
 pub fn Queue.new() -> Queue {
-    Queue { jitter: planck.audio.JitterBuffer.new(planck.audio.JitterConfig {
-        target_depth_ns: START_NS, max_depth_ns: 6u64 * FRAME_NS,
-    }) }
+    Queue { jitter: planck.audio.JitterBuffer.new(jitter_config()) }
 }
 
 /// The Blood desktop sender leaves duration at zero for its 10 ms default.
 /// The reorder buffer retains its own copy and extends the low 16 sequence bits.
 pub fn Queue.push(mut q: Queue, hdr: planck.wire.AudioHeader, payload: [u8]) -> bool {
-    if !(hdr.flow is .Desktop) || !(hdr.codec is .Opus)
-        || (hdr.frame_quarter_ms != 0u8 && hdr.frame_quarter_ms != 40u8)
-        || payload.is_empty() || payload.len() > planck.audio.MAX_PACKET_SIZE {
-        return false
-    }
+    if !valid_desktop_opus(hdr, payload) { return false }
     q.jitter.push(hdr.seq.to_u16(), payload)
     q.packets += 1u64
     true
+}
+
+/// Thread-safe reorder queue so the network receive loop can feed a dedicated
+/// audio playout thread without stalling behind synchronous VideoToolbox decode.
+pub struct SyncQueue {
+    priv jitter: planck.audio.SyncJitterBuffer,
+}
+
+pub fn SyncQueue.new() -> SyncQueue {
+    SyncQueue { jitter: planck.audio.SyncJitterBuffer.new(jitter_config()) }
+}
+
+pub fn SyncQueue.share(q: SyncQueue) -> SyncQueue {
+    SyncQueue { jitter: q.jitter.share() }
+}
+
+pub fn SyncQueue.release(move q: SyncQueue) {
+    let SyncQueue { jitter } = move q
+    jitter.release()
+}
+
+pub fn SyncQueue.push(q: SyncQueue, hdr: planck.wire.AudioHeader, payload: [u8]) -> bool {
+    if !valid_desktop_opus(hdr, payload) { return false }
+    q.jitter.push(hdr.seq.to_u16(), payload)
+    true
+}
+
+pub fn SyncQueue.stats(q: SyncQueue) -> planck.audio.JitterStats {
+    q.jitter.stats()
 }
 
 pub linear struct Output {
@@ -72,8 +111,15 @@ priv fn retry(mut out: Output, now_ns: u64, move message: str) needs { Native } 
     out.retry_ns = now_ns + RETRY_NS
 }
 
+priv fn record_peak(mut out: Output, pcm: [i16]) {
+    for sample in pcm {
+        let v = sample.to_i32()
+        out.peak = std.num.max(out.peak, if v < 0i32 { -v } else { v })
+    }
+}
+
 // Each slot starts cleared. Even a damaged or short Opus frame must never
-// replay the tail of the previous frame.
+// replay the previous frame.
 priv fn render(mut out: Output, mut q: Queue, mut pcm: [i16; 960]) needs { planck.audio.Native } {
     pcm = [0i16; 960]
     let .Some(dec) = out.decoder.take() else { return }
@@ -89,31 +135,52 @@ priv fn render(mut out: Output, mut q: Queue, mut pcm: [i16; 960]) needs { planc
             return
         }
     }
-    for sample in pcm {
-        let v = sample.to_i32()
-        out.peak = std.num.max(out.peak, if v < 0i32 { -v } else { v })
-    }
+    record_peak(mut out, pcm)
 }
 
-/// Call after each network poll. Let the hardware clock request one frame
-/// per returned buffer. A late poll can refill only the bounded device queue.
-pub fn Output.pump(mut out: Output, mut q: Queue, now_ns: u64) needs { Native, planck.audio.Native } {
-    if now_ns < out.retry_ns { return }
+priv fn render_sync(mut out: Output, q: SyncQueue, mut pcm: [i16; 960]) needs { planck.audio.Native } {
+    pcm = [0i16; 960]
+    let .Some(dec) = out.decoder.take() else { return }
+    let status = try out.playout.next_opus_sync(q.jitter, mut dec, mut pcm)
+    close_decoder(std.mem.replace(mut out.decoder, .Some(move dec)))
+    match status {
+        .Ok(.Packet) => out.decoded += 1u64
+        .Ok(.Buffering) | .Ok(.Missing) => {}
+        .Err(e) => {
+            out.errors += 1u64
+            out.last_error = "$e"
+            pcm = [0i16; 960]
+            return
+        }
+    }
+    record_peak(mut out, pcm)
+}
+
+priv fn prepare_device(mut out: Output, depth_ns: u64, now_ns: u64) -> Option<(std.ffi.MutPtr<u8>, bool)>
+    needs { Native, planck.audio.Native }
+{
+    if now_ns < out.retry_ns { return .None }
     let opening = out.device.is_none()
     if opening {
-        if q.jitter.stats().depth_ns < START_NS { return }
+        if depth_ns < START_NS { return .None }
         if out.decoder.is_none() {
             let dec = planck.audio.OpusDecoder.open(FRAME_NS) catch {
-                e => { retry(mut out, now_ns, "$e"); return }
+                e => { retry(mut out, now_ns, "$e"); return .None }
             }
             close_decoder(std.mem.replace(mut out.decoder, .Some(move dec)))
         }
         out.device = Native.open()
     }
-    let .Some(handle) = out.device else { retry(mut out, now_ns, "Cannot open audio output"); return }
+    let .Some(handle) = out.device else { retry(mut out, now_ns, "Cannot open audio output"); return .None }
+    .Some((handle, opening))
+}
+
+/// Call after each network poll. Let the hardware clock request one frame
+/// per returned buffer. A late poll can refill only the bounded device queue.
+pub fn Output.pump(mut out: Output, mut q: Queue, now_ns: u64) needs { Native, planck.audio.Native } {
+    let .Some((handle, opening)) = prepare_device(mut out, q.jitter.stats().depth_ns, now_ns) else { return }
     let slots = Native.available(handle)
     if !opening { out.returned += slots.to_u64() }
-    // An interruption or a media server restart can stop returning buffers.
     if slots == 0u32 && now_ns > out.last_write_ns + RETRY_NS {
         retry(mut out, now_ns, "Audio output stopped returning buffers")
         return
@@ -121,6 +188,25 @@ pub fn Output.pump(mut out: Output, mut q: Queue, now_ns: u64) needs { Native, p
     let pcm = [0i16; 960]
     for _ in 0u32..slots {
         render(mut out, mut q, mut pcm)
+        let status = Native.write(handle, pcm)
+        if status != 0i32 { retry(mut out, now_ns, "Audio Queue error $status"); return }
+        out.submitted += 1u64
+        out.last_write_ns = now_ns
+    }
+}
+
+/// Dedicated-thread playout pump backed by `SyncQueue`.
+pub fn Output.pump_sync(mut out: Output, q: SyncQueue, now_ns: u64) needs { Native, planck.audio.Native } {
+    let .Some((handle, opening)) = prepare_device(mut out, q.jitter.stats().depth_ns, now_ns) else { return }
+    let slots = Native.available(handle)
+    if !opening { out.returned += slots.to_u64() }
+    if slots == 0u32 && now_ns > out.last_write_ns + RETRY_NS {
+        retry(mut out, now_ns, "Audio output stopped returning buffers")
+        return
+    }
+    let pcm = [0i16; 960]
+    for _ in 0u32..slots {
+        render_sync(mut out, q, mut pcm)
         let status = Native.write(handle, pcm)
         if status != 0i32 { retry(mut out, now_ns, "Audio Queue error $status"); return }
         out.submitted += 1u64

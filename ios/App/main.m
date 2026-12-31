@@ -8,6 +8,7 @@
 @interface Stream : UIViewController
 @property(nonatomic, strong) PlanckVideoView *video;
 @property(nonatomic, strong) PlanckInputView *input;
+@property(nonatomic, strong) UIButton *padButton;
 @property(nonatomic, strong) NSMutableArray<NSData *> *packets;
 @property(nonatomic, weak) PlanckPickerViewController *picker;
 @property(nonatomic, copy) NSString *failure;
@@ -117,19 +118,37 @@ void planck_ios_failure(uint64_t context, const uint8_t *bytes, size_t size) {
     for (NSString *symbol in @[@"gamecontroller", @"xmark"]) {
         BOOL pad = [symbol isEqualToString:@"gamecontroller"];
         UIButtonConfiguration *style = UIButtonConfiguration.filledButtonConfiguration;
-        style.image = [UIImage systemImageNamed:symbol];
+        style.image = [UIImage systemImageNamed:symbol
+            withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold]];
         style.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-        style.baseBackgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.65];
+        style.baseBackgroundColor = [UIColor colorWithRed:0.05 green:0.05 blue:0.07 alpha:0.62];
+        style.baseForegroundColor = UIColor.whiteColor;
+        style.background.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.22];
+        style.background.strokeWidth = 1.0;
         UIButton *button = [UIButton buttonWithConfiguration:style primaryAction:nil];
         button.accessibilityLabel = pad ? @"Toggle gamepad" : @"Disconnect";
         [button addTarget:self action:pad ? @selector(togglePad) : @selector(stop)
          forControlEvents:UIControlEventTouchUpInside];
-        [button.widthAnchor constraintEqualToConstant:48].active = YES;
+        [button.widthAnchor constraintEqualToConstant:44].active = YES;
         [button.heightAnchor constraintEqualToConstant:44].active = YES;
+        if (pad) self.padButton = button;
         [controls addArrangedSubview:button];
     }
 }
-- (void)togglePad { self.input.gamepadVisible = !self.input.gamepadVisible; }
+- (void)togglePad {
+    BOOL next = !self.input.gamepadVisible;
+    self.input.gamepadVisible = next;
+    UIButtonConfiguration *cfg = self.padButton.configuration;
+    if (cfg) {
+        cfg.baseBackgroundColor = next
+            ? [UIColor colorWithRed:0.878 green:0.141 blue:0.243 alpha:0.82]
+            : [UIColor colorWithRed:0.05 green:0.05 blue:0.07 alpha:0.62];
+        cfg.background.strokeColor = next
+            ? [UIColor colorWithRed:1.0 green:0.42 blue:0.50 alpha:0.85]
+            : [UIColor colorWithWhite:1.0 alpha:0.22];
+        self.padButton.configuration = cfg;
+    }
+}
 @end
 
 @interface PlanckScene : UIResponder <UIWindowSceneDelegate>

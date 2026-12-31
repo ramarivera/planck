@@ -59,8 +59,21 @@ priv fn dial(context: u64, remote: std.sys.SocketAddr, cfg: planck.mobile_sessio
     planck.mobile_session.Client.connect_until(remote, cfg, source)?
 }
 
+priv fn run_audio_worker(queue: planck.mobile_audio.SyncQueue, stop: std.tasks.CancelSource)
+    -> (u64, u64, u64, i32) needs { std.sys.Clock, planck.audio.Native, planck.mobile_audio.Native }
+{
+    let sound = planck.mobile_audio.Output.new()
+    while !stop.is_cancelled() {
+        sound.pump_sync(queue, std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.millis(4i64))
+    }
+    let stats = (sound.decoded, sound.returned, sound.errors, sound.peak)
+    sound.close()
+    stats
+}
+
 priv fn stream(context: u64, video: u64, target: str, pin: str, directory: str) needs {
-    std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs,
+    std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.tasks.Tasks,
     planck.transport_core.Native, planck.quic_mtls.Native, planck.audio.Native,
     planck.mobile_audio.Native, planck.mobile_video.Native, App,
 } fails { planck.transport.Error } {
@@ -76,42 +89,57 @@ priv fn stream(context: u64, video: u64, target: str, pin: str, directory: str) 
     if App.stopped(context) != 0 { return }
     let cfg = client.config
     App.connected(context, client.peer_name, remote.text(), cfg.width, cfg.height, cfg.fps)
-    let sound = planck.mobile_audio.Output.new()
-    defer {
-        App.audio_stats(sound.decoded, sound.returned, sound.errors, sound.peak)
-        sound.close()
-    }
-    let queue = planck.mobile_audio.Queue.new()
-    let packet = [0u8; 32]
-    let rejected = 0u32
-    while App.stopped(context) == 0 {
-        // Bound each drain so continuous touch input can't starve playout.
-        for _ in 0..32 {
-            if App.next_input(context, mut packet) == 0 { break }
-            if (try planck.wire.Input.parse(packet)) is .Ok(input) { client.send_input(input)? }
+
+    let queue = planck.mobile_audio.SyncQueue.new()
+    defer queue.release()
+    let audio_stop = std.tasks.CancelSource.new()
+    defer audio_stop.close()
+
+    let (result, stats) = scope {
+        let audio_task = fork {
+            let audio_queue = queue.share()
+            let s = run_audio_worker(audio_queue, audio_stop)
+            audio_queue.release()
+            s
         }
-        let batch = client.pump(3u64)?
-        for audio in batch.audio {
-            let _ = queue.push(audio.header, audio.data.view_of())
-        }
-        sound.pump(mut queue, std.sys.Clock.now())
-        for frame in batch.video {
-            let status = planck.mobile_video.submit(video, cfg.codec.to_u8(), frame.data.view_of(), frame.info.capture_ts / 1000i64)
-            if status == 0 { rejected = 0u32; continue }
-            rejected += 1u32
-            if rejected >= 3u32 {
-                fail .Protocol { detail: "VideoToolbox could not decode the stream ($status)." }
+        let loop_res = try {
+            let packet = [0u8; 32]
+            let rejected = 0u32
+            while App.stopped(context) == 0 {
+                // Bound each drain so continuous touch input can't starve playout.
+                for _ in 0..32 {
+                    if App.next_input(context, mut packet) == 0 { break }
+                    if (try planck.wire.Input.parse(packet)) is .Ok(input) { client.send_input(input)? }
+                }
+                let batch = client.pump(3u64)?
+                for audio in batch.audio {
+                    let _ = queue.push(audio.header, audio.data.view_of())
+                }
+                for frame in batch.video {
+                    let status = planck.mobile_video.submit(video, cfg.codec.to_u8(), frame.data.view_of(), frame.info.capture_ts / 1000i64)
+                    if status == 0 { rejected = 0u32; continue }
+                    rejected += 1u32
+                    if rejected >= 3u32 {
+                        fail .Protocol { detail: "VideoToolbox could not decode the stream ($status)." }
+                    }
+                    client.request_keyframe()?
+                    break
+                }
             }
-            client.request_keyframe()?
-            break
         }
+        audio_stop.cancel()
+        let s = audio_task.join_ok()
+        (move loop_res, s)
     }
+    App.audio_stats(stats.0, stats.1, stats.2, stats.3)
+    result?
 }
 
 @export("planck_ios_run")
 pub fn run(context: u64, video: u64, target: [u8], pin: [u8], directory: [u8]) -> i32 {
     provide {
-        std.sys.Host, planck.transport_core.Native, planck.quic_mtls.Native, planck.audio.Native,
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks,
+        planck.transport_core.Native, planck.quic_mtls.Native, planck.audio.Native,
         planck.mobile_audio.Native, planck.mobile_video.Native, App,
     } {
         let .Ok(host) = (try std.bytes.to_str(target)) else { return -1 }

@@ -128,7 +128,12 @@ int32_t planck_ios_video_decode(uint64_t handle, uint32_t hevc, uint32_t sync,
         CMVideoCodecType codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
         OSStatus status = [decoder decode:codec sync:sync sets:sets length:setLength
                                    sample:sample length:length pts:pts];
-        if (status) [decoder invalidate];
+        // Preserve the session on transient non-sync frame drops so recovery on
+        // the next IDR is instant; invalidate on fatal session/parameter failures.
+        if (status && (sync || status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr
+                       || status == kVTVideoDecoderNotAvailableNowErr)) {
+            [decoder invalidate];
+        }
         return status;
     }
 }
