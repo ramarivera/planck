@@ -112,16 +112,50 @@ version=$(scripts/version.sh)
 lipo_arch=$arch
 [[ "$arch" == amd64 ]] && lipo_arch=x86_64
 
+read_app_version() {
+  local plist="$1/Contents/Info.plist"
+  [[ -f "$plist" ]] || return 1
+  if [[ -x /usr/libexec/PlistBuddy ]]; then
+    /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist" 2>/dev/null
+  else
+    awk '
+      /<key>CFBundleShortVersionString<\/key>/ {
+        if (match($0, /<string>[^<]*<\/string>/)) {
+          print substr($0, RSTART + 8, RLENGTH - 17)
+          exit
+        }
+        want = 1
+        next
+      }
+      want && /<string>/ {
+        if (match($0, /<string>[^<]*<\/string>/)) {
+          print substr($0, RSTART + 8, RLENGTH - 17)
+          exit
+        }
+      }
+    ' "$plist"
+  fi
+}
+
 find_staged_blood_bundle() {
-  local c
+  local c app_ver
   for c in \
     "dist/blood/planck-$version-macos-$arch.dmg" \
-    "dist/planck-$version-macos-$arch.dmg" \
-    "dist/blood/macos-$arch/Planck.app" \
-    "dist/macos-$arch/Planck.app"; do
-    if [[ -e "$c" ]]; then
+    "dist/planck-$version-macos-$arch.dmg"; do
+    if [[ -f "$c" ]]; then
       printf '%s' "$c"
       return 0
+    fi
+  done
+  for c in \
+    "dist/blood/macos-$arch/Planck.app" \
+    "dist/macos-$arch/Planck.app"; do
+    if [[ -d "$c" ]]; then
+      app_ver=$(read_app_version "$c" || true)
+      if [[ "$app_ver" == "$version" ]]; then
+        printf '%s' "$c"
+        return 0
+      fi
     fi
   done
   return 1
@@ -312,7 +346,13 @@ old="$dest_dir/.Planck.app.old.$$"
 dmg_mount=""
 cleanup() {
   if [[ -n "$dmg_mount" ]]; then
-    hdiutil detach "$dmg_mount" -force >/dev/null 2>&1 || true
+    if hdiutil detach "$dmg_mount" >/dev/null 2>&1 || hdiutil detach "$dmg_mount" -force >/dev/null 2>&1; then
+      dmg_mount=""
+    else
+      echo "warning: could not detach $dmg_mount; leaving staging directory $stage intact" >&2
+      rm -rf "$new"
+      return
+    fi
   fi
   rm -rf "$stage" "$new"
 }
@@ -331,13 +371,15 @@ if [[ "$mode" == prebuilt ]]; then
     fi
     echo "==> verify disk image $bundle_path"
     hdiutil verify -nocache "$bundle_path" >/dev/null
-    dmg_mount="$stage/dmg-mount"
-    mkdir -p "$dmg_mount"
-    hdiutil attach -nobrowse -readonly -mountpoint "$dmg_mount" "$bundle_path" >/dev/null
+    mount_point="$stage/dmg-mount"
+    mkdir -p "$mount_point"
+    hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" "$bundle_path" >/dev/null
+    dmg_mount="$mount_point"
     [[ -d "$dmg_mount/Planck.app" ]] || die "$bundle_path does not contain Planck.app"
     ditto "$dmg_mount/Planck.app" "$built"
-    hdiutil detach "$dmg_mount" -force >/dev/null 2>&1 || true
-    dmg_mount=""
+    if hdiutil detach "$dmg_mount" >/dev/null 2>&1 || hdiutil detach "$dmg_mount" -force >/dev/null 2>&1; then
+      dmg_mount=""
+    fi
   elif [[ -d "$bundle_path" && "$(basename "$bundle_path")" == *.app ]]; then
     [[ -z "$bundle_sha256" ]] || die "--sha256 is only valid with a .dmg bundle"
     ditto "$bundle_path" "$built"
@@ -366,7 +408,8 @@ if [[ "$mode" == prebuilt ]]; then
       echo "==> preserving existing bundle signature${built_team:+ (team $built_team)}"
     fi
   fi
-  installed_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$built/Contents/Info.plist" 2>/dev/null || echo "$version")
+  installed_version=$(read_app_version "$built" || true)
+  [[ -n "$installed_version" ]] || installed_version=$version
 else
   PLANCK_SIGN_IDENTITY="$identity" PLANCK_DIST_DIR="$stage" "$bundle" --arch "$arch"
   built="$stage/macos-$arch/Planck.app"
