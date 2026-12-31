@@ -11,9 +11,26 @@ if ((Get-ScheduledTask -TaskName 'Planck Host' -ErrorAction SilentlyContinue) -o
 }
 
 function Run-Installer($file, $arguments) {
+    Write-Host "==> $file $arguments"
     $p = Start-Process $file -ArgumentList $arguments -PassThru
+    $null = $p.Handle
     if (-not $p.WaitForExit(120000)) { throw "$file timed out" }
     if ($p.ExitCode -ne 0) { throw "$file $arguments failed: $($p.ExitCode)" }
+}
+function Uninstall-Inno {
+    Run-Installer "$dir\unins000.exe" $silent
+    # Inno Setup's unins000.exe hands self-deletion to a temp second-phase
+    # process and exits before unins000.exe and $dir are gone. Wait for that
+    # cleanup so the next install does not race with it or create unins001.exe.
+    $innoKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{BECD0868-50DC-4CC9-8F60-630048643082}_is1'
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Test-Path -LiteralPath $innoKey) -or (Test-Path -LiteralPath $dir)) {
+        if ((Get-Date) -ge $deadline) {
+            $left = if (Test-Path -LiteralPath $dir) { (Get-ChildItem -LiteralPath $dir -Force | Select-Object -ExpandProperty Name) -join ', ' } else { '<absent>' }
+            throw "Inno Setup uninstall did not finish cleaning up (reg=$(Test-Path -LiteralPath $innoKey), dir=$left)"
+        }
+        Start-Sleep -Milliseconds 100
+    }
 }
 function Assert-HostService([bool]$expected) {
     $service = Get-CimInstance Win32_Service -Filter "Name='PlanckHost'"
@@ -74,9 +91,10 @@ Run-Installer $setup "$silent /ALLUSERS"
 Assert-StoppedHost $path
 Run-Installer $setup "$silent /ALLUSERS /MERGETASKS=!service"
 Assert-HostService $false
-Run-Installer "$dir\unins000.exe" $silent
+Uninstall-Inno
 Run-Installer $setup "$silent /ALLUSERS /MERGETASKS=service"
-Run-Installer "$dir\unins000.exe" $silent
+Assert-HostService $true
+Uninstall-Inno
 Assert-HostService $false
 Run-Installer msiexec.exe "/i `"$msi`" /qn /norestart ADDLOCAL=App"
 Assert-HostService $false

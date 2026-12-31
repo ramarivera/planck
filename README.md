@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Blood port in progress (`ramarivera/planck` fork):** This fork is porting Planck from Go to [Blood](https://github.com/anomalyco/blood) (pinned at `0.0.22`). **Blood is early pre-alpha, and Blood's own cryptography (`std.crypto`) and TLS (`pkg/tls`) are unaudited** — do not rely on them for production security guarantees. See [docs/blood-port/package-map.md](docs/blood-port/package-map.md) and [docs/perf/blood-port-baseline.md](docs/perf/blood-port-baseline.md).
 
-This fork builds Planck's host and native desktop client in Blood by default. [Build from source](#build-from-source) to try them. The Go programs remain available for comparison.
+This fork builds Planck's host and native desktop client in Blood by default. [Build from source](#build-from-source) to try them. The [release workflow](docs/releasing.md) packages Blood for Linux, Apple silicon and Windows x64. Intel Mac disk images still contain Go. The Go programs remain available for comparison.
 
 - **Website:** [planck.gg](https://planck.gg)
 - **License:** [Apache-2.0](LICENSE)
