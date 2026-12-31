@@ -128,7 +128,12 @@ int32_t planck_ios_video_decode(uint64_t handle, uint32_t hevc, uint32_t sync,
         CMVideoCodecType codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
         OSStatus status = [decoder decode:codec sync:sync sets:sets length:setLength
                                    sample:sample length:length pts:pts];
-        if (status) [decoder invalidate];
+        // Preserve the session on transient non-sync frame drops so recovery on
+        // the next IDR is instant; invalidate on fatal session/parameter failures.
+        if (status && (sync || status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr
+                       || status == kVTVideoDecoderNotAvailableNowErr)) {
+            [decoder invalidate];
+        }
         return status;
     }
 }
@@ -139,10 +144,10 @@ void PlanckRenderVideo(CIContext *context, CIImage *image,
     CGRect src = image.extent;
     CGFloat scale = MIN(texture.width / src.size.width, texture.height / src.size.height);
     CGFloat x = CGRectGetMidX(bounds) - scale * CGRectGetMidX(src);
-    // Core Image uses a bottom-left origin. Row zero of a Metal drawable
-    // is the top of the screen.
-    CGFloat y = CGRectGetMidY(bounds) + scale * CGRectGetMidY(src);
-    CIImage *fit = [image imageByApplyingTransform:CGAffineTransformMake(scale, 0, 0, -scale, x, y)];
+    // Core Image's Metal render target already maps bottom-left CI coordinates
+    // onto top-down Metal drawables; keep +scale so the desktop renders upright.
+    CGFloat y = CGRectGetMidY(bounds) - scale * CGRectGetMidY(src);
+    CIImage *fit = [image imageByApplyingTransform:CGAffineTransformMake(scale, 0, 0, scale, x, y)];
     CIImage *black = [CIImage imageWithColor:CIColor.blackColor];
     static CGColorSpaceRef sRGB;
     static dispatch_once_t once;

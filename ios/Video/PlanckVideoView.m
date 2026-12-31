@@ -61,7 +61,7 @@
                 latest = self->_pending;
                 self->_pending = nil;
             }
-            if (!drawable) return;
+            if (!drawable || !latest) return;
             id<MTLCommandBuffer> commands = [self->_commands commandBuffer];
             if (!commands) return;
             PlanckRenderVideo(self->_context, latest, drawable.texture, commands);
