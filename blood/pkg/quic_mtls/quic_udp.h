@@ -87,6 +87,11 @@ int32_t planck_quic_tune_udp_fd(uint64_t fd, uint32_t buf_bytes) {
 #define PQ_UDP_BATCH_MAX 64u
 
 #ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
+/* The iOS SDK has no public sendmsg_x/recvmsg_x API. Use POSIX there. */
+#if defined(__APPLE__) && TARGET_OS_OSX
 struct pq_msghdr_x {
     void *msg_name;
     socklen_t msg_namelen;
@@ -122,7 +127,7 @@ int32_t planck_quic_udp_send_batch(
         msg_name = &ss;
     }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && TARGET_OS_OSX
     struct iovec iovs[PQ_UDP_BATCH_MAX];
     struct pq_msghdr_x hdrs[PQ_UDP_BATCH_MAX];
     size_t off = 0;
@@ -209,11 +214,11 @@ int32_t planck_quic_udp_recv_batch(
     if (max_pkts > PQ_UDP_BATCH_MAX) max_pkts = PQ_UDP_BATCH_MAX;
 
     struct sockaddr_storage addrs[PQ_UDP_BATCH_MAX];
-#if defined(__APPLE__) || defined(__linux__)
+#if (defined(__APPLE__) && TARGET_OS_OSX) || defined(__linux__)
     struct iovec iovs[PQ_UDP_BATCH_MAX];
 #endif
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && TARGET_OS_OSX
     struct pq_msghdr_x hdrs[PQ_UDP_BATCH_MAX];
     for (size_t i = 0; i < max_pkts; i++) {
         iovs[i].iov_base = buf + i * slot_stride;
@@ -258,10 +263,15 @@ int32_t planck_quic_udp_recv_batch(
     *recv_out = (size_t)n;
     return PQ_OK;
 #else
+#ifdef _WIN32
+    const int flags = 0;
+#else
+    const int flags = MSG_DONTWAIT;
+#endif
     size_t got = 0;
     for (size_t i = 0; i < max_pkts; i++) {
         socklen_t alen = (socklen_t)sizeof(addrs[i]);
-        int64_t n = recvfrom(fd, (char *)buf + i * slot_stride, slot_stride, 0, (struct sockaddr *)&addrs[i], &alen);
+        int64_t n = recvfrom(fd, (char *)buf + i * slot_stride, slot_stride, flags, (struct sockaddr *)&addrs[i], &alen);
         if (n < 0) {
 #ifdef _WIN32
             int err = WSAGetLastError();

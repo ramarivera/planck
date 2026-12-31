@@ -1,6 +1,7 @@
 // Copyright Planck Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#ifndef __linux__
 // Portable non-Linux stub for Linux PulseAudio symbols in `planck.audio`.
 // macOS uses `planck.darwin_io` (CoreAudio); Windows uses `planck.win_io` (WASAPI).
 
@@ -129,3 +130,5 @@ int32_t planck_pulse_recorder_read(void *ptr, int16_t *pcm_out, size_t pcm_len, 
 
 void planck_pulse_recorder_stop(void *ptr) { (void)ptr; }
 void planck_pulse_recorder_close(void *ptr) { (void)ptr; }
+
+#endif
