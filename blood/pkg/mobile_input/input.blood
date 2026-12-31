@@ -1,0 +1,92 @@
+// Copyright 2026 Planck contributors. Licensed under the Apache License, Version 2.0.
+namespace planck.mobile_input
+
+// Order shared with PlanckInputView.m. Physical and touch controls use the same
+// sample layout. Only the touch sticks have Y increasing toward the bottom.
+priv const BUTTONS: [u32; 15] = [
+    planck.gamepad.BUTTON_A, planck.gamepad.BUTTON_B, planck.gamepad.BUTTON_X, planck.gamepad.BUTTON_Y,
+    planck.gamepad.BUTTON_DPAD_UP, planck.gamepad.BUTTON_DPAD_DOWN,
+    planck.gamepad.BUTTON_DPAD_LEFT, planck.gamepad.BUTTON_DPAD_RIGHT,
+    planck.gamepad.BUTTON_LEFT_SHOULDER, planck.gamepad.BUTTON_RIGHT_SHOULDER,
+    planck.gamepad.BUTTON_LEFT_THUMB, planck.gamepad.BUTTON_RIGHT_THUMB,
+    planck.gamepad.BUTTON_BACK, planck.gamepad.BUTTON_START, planck.gamepad.BUTTON_GUIDE,
+]
+priv const CHANNELS: u64 = 21
+
+priv fn trigger(v: f32) -> u8 {
+    std.f64.round(std.f64.clamp(v.to_f64(), 0.0, 1.0) * 255.0).to_u8()
+}
+
+// A finger can travel outside the stick disc. Project onto its circumference
+// before quantizing so e.g. (3, 1) doesn't turn into a 45 degree diagonal.
+priv fn stick(x: f32, y: f32, touch: bool) -> (i16, i16) {
+    let a = x.to_f64()
+    let b = y.to_f64()
+    let scale = if touch { std.f64.max(1.0, std.f64.hypot(a, b)) } else { 1.0 }
+    (planck.gamepad.to_i16(a / scale), planck.gamepad.to_i16(if touch { -b / scale } else { b }))
+}
+
+priv fn pad(sample: [f32], slot: u8) -> Option<planck.wire.Input> {
+    if sample.len() != CHANNELS * 2 { return .None }
+    let buttons: u32 = 0
+    for i in 0..BUTTONS.len() {
+        if sample[i] > 0.5 || sample[i + CHANNELS] > 0.5 { buttons |= BUTTONS[i] }
+    }
+    let state = planck.gamepad.State {
+        buttons,
+        lt: std.num.max(trigger(sample[15]), trigger(sample[CHANNELS + 15])),
+        rt: std.num.max(trigger(sample[16]), trigger(sample[CHANNELS + 16])),
+    }
+    for i in [17u64, 19u64] {
+        let j = CHANNELS + i
+        let touched = sample[j] != 0.0 || sample[j + 1] != 0.0
+        let k = if touched { j } else { i }
+        let (x, y) = stick(sample[k], sample[k + 1], touched)
+        if i == 17 {
+            state.lx = x
+            state.ly = y
+        } else {
+            state.rx = x
+            state.ry = y
+        }
+    }
+    .Some(state.to_wire_input(slot, 0, 0))
+}
+
+// Difference of rounded positions preserves subpixel travel across callbacks.
+// Dragging content down scrolls up. The wire uses 120 units per wheel detent.
+priv fn delta(now: f32, before: f32, scale: f64) -> i32 {
+    let steps = std.f64.round(now.to_f64() * scale) - std.f64.round(before.to_f64() * scale)
+    std.f64.clamp(steps, -32768.0, 32767.0).to_i32()
+}
+
+priv fn motion(sample: [f32], scroll: bool) -> Option<planck.wire.Input> {
+    if sample.len() != 4 { return .None }
+    let x = delta(sample[0], sample[2], if scroll { -3.0 } else { 2.0 })
+    let y = delta(sample[1], sample[3], if scroll { 3.0 } else { 2.0 })
+    if x == 0 && y == 0 { return .None }
+    .Some(planck.wire.Input { kind: if scroll { .Scroll } else { .MouseRel }, x, y })
+}
+
+/// Returns the number of complete wire packets written. Session.send_input
+/// fills the sequence and timestamp after these reach the session thread.
+pub fn encode(op: u32, sample: [f32], mut out: [u8]) -> u32 {
+    let size = planck.wire.INPUT_LEN
+    if out.len() < size { return 0 }
+    let event: planck.wire.Input = match op {
+        0 | 1 | 2 | 3 => pad(sample, op.to_u8()) ?? return 0,
+        4 | 5 => motion(sample, op == 5) ?? return 0,
+        6 | 7 => {
+            if out.len() < size * 2 { return 0 }
+            let click = planck.wire.Input { kind: .MouseButton, button: if op == 6 { 1 } else { 2 }, down: true }
+            click.put(mut out)
+            click.down = false
+            click.put(mut out[size..])
+            return 2
+        }
+        8 | 9 => planck.wire.Input { kind: .MouseButton, button: 1, down: op == 8 },
+        _ => return 0,
+    }
+    event.put(mut out)
+    1
+}
