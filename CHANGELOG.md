@@ -4,7 +4,7 @@ Each release has a section `## [X.Y.Z]`. The Release workflow publishes that sec
 
 ## [Unreleased]
 
-- The release workflow now packages Blood for all seven artifacts, including Intel Mac DMGs cross-compiled on Apple silicon. Local source installs run directly on an Intel Mac still fall back to Go because Blood 0.0.22 ships no macOS x86_64 compiler.
+- The release workflow now packages Blood for all seven artifacts, including Intel Mac DMGs cross-compiled on Apple silicon. On Intel Macs, `scripts/install-macos.sh` installs a verified Apple-silicon-built Blood bundle (`--bundle`, `PLANCK_APP_BUNDLE`, or staged under `dist/blood/` or `dist/`) instead of silently falling back to Go, while preserving explicit Go opt-in (`--go` or `make install-go`).
 - The platform installers and release workflow now use Blood on Linux, Apple silicon and Windows x64.
 - Mac hosts measure latency from frame delivery when the display timestamp is missing, in the future or at least a second old.
 - On macOS, launch Planck.app with `-host` to host without a window under the app's Screen Recording permission.

@@ -1,39 +1,75 @@
 #!/usr/bin/env bash
-# Build Planck.app from this checkout and install it, for local development.
+# Build or install Planck.app from this checkout, for local development.
 #
 #   scripts/install-macos.sh [--arch arm64|amd64] [--dest PATH] [--identity ID]
 #                            [--adhoc] [--launch | --no-launch]
+#                            [--bundle PATH] [--sha256 FILE|HEX] [--go]
 #
 # The default build uses Blood on Apple silicon (for both arm64 and amd64
-# bundles) and Go when run directly on an Intel Mac (Blood 0.0.22 ships a
-# macos-arm64 compiler only).
-# The app is built and signed into a temporary
-# directory, verified, and only then swapped into --dest (default
-# /Applications/Planck.app). A running copy inside --dest is stopped first.
-# --dest /Applications/Planck.app launches the app afterwards; --no-launch
-# never does.
+# bundles). Blood 0.0.22 ships a macos-arm64 compiler only, so on an Intel Mac
+# the installer never silently falls back to Go: it installs a verified Intel
+# Blood bundle built on Apple silicon (--bundle PATH, PLANCK_APP_BUNDLE, or a
+# staged bundle under dist/blood/ or dist/). Pass --go (or make install-go, or
+# PLANCK_BUNDLE_SCRIPT=scripts/bundle-macos.sh) to build the Go reference
+# explicitly.
+#
+# The app is built or verified into a temporary directory, verified, and only
+# then swapped into --dest (default /Applications/Planck.app). A running copy
+# inside --dest is stopped first. --dest /Applications/Planck.app launches the
+# app afterwards; --no-launch never does.
+#
+# Prebuilt Blood bundle (--bundle PATH or PLANCK_APP_BUNDLE):
+#   Accepts a Planck.app folder or a .dmg image (for example from
+#   scripts/release-blood-macos.sh --arch amd64 on Apple silicon). For a .dmg,
+#   a sibling <file>.sha256 is verified automatically if present, or pass
+#   --sha256 FILE|HEX (or PLANCK_BUNDLE_SHA256) with a hex digest, a .sha256
+#   sidecar or SHA256SUMS.txt. Both executables are checked for the target
+#   architecture, system-only dynamic libraries, Blood licences and valid code
+#   signatures. An existing Developer ID signature on the bundle is preserved
+#   unless a signing override is passed explicitly.
 #
 # Signing identity, first match wins:
 #   --adhoc                              ad hoc signature
 #   --identity ID                        a name or hash from `security find-identity`
 #   PLANCK_SIGN_IDENTITY                 the same, from the environment
 #   PLANCK_SIGN_IDENTITY in .env.local   the same, from a git-ignored file in the repo root
-# With none of these, a single "Developer ID Application" identity in the
-# keychain is used. Several is an error. Without one, ad hoc signing is
-# allowed only when no team is required. PLANCK_INSTALL_TEAM pins the team
-# for both programs. An existing Developer ID install keeps its identity.
+# With none of these, a prebuilt bundle keeps a valid Developer ID signature,
+# or (for source builds and ad hoc bundles) a single "Developer ID Application"
+# identity in the keychain is used. Several is an error. Without one, ad hoc
+# signing is allowed only when no team is required. PLANCK_INSTALL_TEAM pins
+# the team for both programs. An existing Developer ID install keeps its
+# identity.
 set -euo pipefail
+caller_pwd=$PWD
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
+resolve_input_path() {
+  local p=$1
+  case "$p" in
+    /*) printf '%s' "$p" ;;
+    *)
+      if [[ -e "$caller_pwd/$p" ]]; then
+        printf '%s' "$caller_pwd/$p"
+      else
+        printf '%s' "$p"
+      fi
+      ;;
+  esac
+}
+
 default_dest=/Applications/Planck.app
-arch=$(uname -m)
+host_arch=$(uname -m)
+arch=$host_arch
 [[ "$arch" == x86_64 ]] && arch=amd64
 dest=$default_dest
 identity=""
 adhoc=0
 launch=""
 no_launch=0
+bundle_path=${PLANCK_APP_BUNDLE:-}
+bundle_sha256=${PLANCK_BUNDLE_SHA256:-}
+use_go=0
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 die() { echo "error: $*" >&2; exit 1; }
@@ -46,20 +82,83 @@ while [[ $# -gt 0 ]]; do
     --adhoc) adhoc=1; shift ;;
     --launch) launch=1; shift ;;
     --no-launch) no_launch=1; shift ;;
+    --bundle) bundle_path=${2:?--bundle needs a .app or .dmg path}; shift 2 ;;
+    --sha256) bundle_sha256=${2:?--sha256 needs a hex digest or checksum file}; shift 2 ;;
+    --go) use_go=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 [[ "$arch" == arm64 || "$arch" == amd64 ]] || { echo "error: --arch must be arm64 or amd64, not $arch" >&2; exit 2; }
-# Blood 0.0.22 ships a macos-arm64 compiler only; cross-builds for amd64 run on
-# Apple silicon, while builds started directly on an Intel Mac fall back to Go.
-bundle=${PLANCK_BUNDLE_SCRIPT:-scripts/bundle-blood-macos.sh}
-if [[ "$(uname -m)" != arm64 && -z "${PLANCK_BUNDLE_SCRIPT:-}" ]]; then
-  bundle=scripts/bundle-macos.sh
-  echo "==> Intel Mac host: Blood 0.0.22 has no macOS x86_64 compiler; using the Go build"
-fi
 [[ "$(basename "$dest")" == *.app ]] || die "--dest must end in .app: $dest"
+if [[ "$use_go" == 1 && -n "$bundle_path" ]]; then
+  die "--go cannot be combined with --bundle or PLANCK_APP_BUNDLE"
+fi
+if [[ "$use_go" == 1 && -n "${PLANCK_BUNDLE_SCRIPT:-}" && "${PLANCK_BUNDLE_SCRIPT}" != *bundle-macos.sh ]]; then
+  die "--go cannot be combined with PLANCK_BUNDLE_SCRIPT=$PLANCK_BUNDLE_SCRIPT"
+fi
+if [[ "$use_go" == 1 && -n "$bundle_sha256" ]]; then
+  die "--sha256 is only valid with a prebuilt .dmg bundle"
+fi
 
+if [[ -n "$bundle_path" ]]; then
+  bundle_path=$(resolve_input_path "$bundle_path")
+fi
+if [[ -n "$bundle_sha256" && ! "$bundle_sha256" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+  bundle_sha256=$(resolve_input_path "$bundle_sha256")
+fi
+
+version=$(scripts/version.sh)
+lipo_arch=$arch
+[[ "$arch" == amd64 ]] && lipo_arch=x86_64
+
+find_staged_blood_bundle() {
+  local c
+  for c in \
+    "dist/blood/planck-$version-macos-$arch.dmg" \
+    "dist/planck-$version-macos-$arch.dmg" \
+    "dist/blood/macos-$arch/Planck.app" \
+    "dist/macos-$arch/Planck.app"; do
+    if [[ -e "$c" ]]; then
+      printf '%s' "$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+mode=build
+bundle=${PLANCK_BUNDLE_SCRIPT:-scripts/bundle-blood-macos.sh}
+if [[ "$use_go" == 1 ]]; then
+  mode=build
+  bundle=scripts/bundle-macos.sh
+elif [[ -n "$bundle_path" ]]; then
+  mode=prebuilt
+elif [[ "$host_arch" != arm64 && ( -z "${PLANCK_BUNDLE_SCRIPT:-}" || "${PLANCK_BUNDLE_SCRIPT}" == *bundle-blood-macos.sh ) ]]; then
+  if bundle_path=$(find_staged_blood_bundle); then
+    mode=prebuilt
+    echo "==> Intel Mac: using staged Blood bundle $bundle_path"
+  else
+    cat >&2 <<EOF
+error: Blood 0.0.22 ships a macos-arm64 compiler only, so this Intel Mac cannot compile Blood from source directly.
+Install a verified Intel Blood bundle built on Apple silicon instead:
+  scripts/install-macos.sh --bundle /path/to/planck-$version-macos-amd64.dmg
+  scripts/install-macos.sh --bundle /path/to/Planck.app
+(or stage it at dist/blood/planck-$version-macos-amd64.dmg or dist/blood/macos-amd64/Planck.app).
+To opt in to the Go reference build explicitly:
+  scripts/install-macos.sh --go   (or: make install-go)
+EOF
+    exit 1
+  fi
+fi
+
+if [[ "$mode" != prebuilt && -n "$bundle_sha256" ]]; then
+  die "--sha256 is only valid with a prebuilt .dmg bundle"
+fi
+
+if [[ "$dest" != /* ]]; then
+  dest="$caller_pwd/$dest"
+fi
 dest_dir=$(dirname "$dest")
 [[ -d "$dest_dir" ]] && dest_dir=$(cd "$dest_dir" && pwd -P)
 dest="$dest_dir/$(basename "$dest")"
@@ -87,6 +186,81 @@ env_local_identity() {
   printf '%s' "$value"
 }
 
+find_keychain_identity() {
+  local found=() name
+  while IFS= read -r name; do
+    [[ -n "$name" ]] && found+=("$name")
+  done < <(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^[^"]*"\(Developer ID Application:[^"]*\)".*/\1/p' | sort -u)
+  if [[ ${#found[@]} -eq 1 ]]; then
+    identity=${found[0]}
+    echo "==> signing with the only Developer ID Application identity: $identity"
+  elif [[ ${#found[@]} -gt 1 ]]; then
+    echo "error: ${#found[@]} Developer ID Application identities found, and none was chosen:" >&2
+    printf '  %s\n' "${found[@]}" >&2
+    echo "Set PLANCK_SIGN_IDENTITY (in the environment or in .env.local), pass --identity \"...\", or pass --adhoc." >&2
+    exit 1
+  else
+    identity="-"
+  fi
+}
+
+verify_dmg_sha256() {
+  local dmg=$1 spec=$2 want="" got name line h f
+  name=$(basename "$dmg")
+  if [[ "$spec" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+    want=$(printf '%s' "$spec" | tr '[:upper:]' '[:lower:]')
+  elif [[ -f "$spec" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line=${line%$'\r'}
+      [[ -n "$line" ]] || continue
+      if [[ "$line" =~ ^([0-9A-Fa-f]{64})[[:space:]]+\*?(.+)$ ]]; then
+        h=$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')
+        f=${BASH_REMATCH[2]}
+        if [[ "$f" == "$name" || "$(basename "$f")" == "$name" ]]; then
+          want=$h
+          break
+        fi
+      fi
+    done < "$spec"
+    [[ -n "$want" ]] || die "$spec has no SHA-256 entry for $name"
+  else
+    die "--sha256 must be a 64-character hex digest or an existing checksum file: $spec"
+  fi
+  got=$(shasum -a 256 "$dmg" | awk '{print tolower($1)}')
+  [[ "$got" == "$want" ]] || die "SHA-256 mismatch for $dmg (got $got, want $want)"
+  echo "==> SHA-256 ok: $name"
+}
+
+verify_prebuilt_blood_app() {
+  local app=$1 program file archs
+  [[ -f "$app/Contents/Info.plist" ]] || die "$app is missing Contents/Info.plist"
+  [[ -f "$app/Contents/Resources/licenses/Blood.txt" ]] || die "$app is not a Blood bundle (missing Contents/Resources/licenses/Blood.txt); pass --go for the Go reference build"
+  for program in planck-client planck-host; do
+    file="$app/Contents/MacOS/$program"
+    [[ -x "$file" ]] || die "$app is missing executable Contents/MacOS/$program"
+    archs=$(lipo -archs "$file")
+    if ! grep -qw "$lipo_arch" <<< "$archs"; then
+      die "$program in $app has arch '$archs', want '$lipo_arch'"
+    fi
+    if otool -L "$file" | tail -n +2 | grep -vE '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
+      die "$program in $app loads libraries that are not part of macOS"
+    fi
+    if otool -l "$file" | grep -A 2 LC_RPATH; then
+      die "$program in $app looks for libraries in a private folder"
+    fi
+  done
+  codesign --verify --deep --strict "$app" || die "existing signature on $app is invalid"
+}
+
+resign_app() {
+  local app=$1 id=$2 ent=packaging/macos/Planck.entitlements
+  local sign=(codesign --force --options runtime -s "$id")
+  [[ "$id" == "-" ]] || sign+=(--timestamp)
+  echo "==> sign staged bundle ($id)"
+  "${sign[@]}" --identifier gg.planck.app.host "$app/Contents/MacOS/planck-host"
+  "${sign[@]}" --entitlements "$ent" --identifier gg.planck.app "$app"
+}
+
 team=${PLANCK_INSTALL_TEAM:-}
 previous=""
 if [[ -e "$dest" ]]; then
@@ -102,48 +276,103 @@ if [[ -e "$dest" ]]; then
   fi
 fi
 
+explicit_sign=0
 if [[ "$adhoc" == 1 ]]; then
   identity="-"
+  explicit_sign=1
   echo "==> signing ad hoc (--adhoc)"
 elif [[ -n "$identity" ]]; then
+  explicit_sign=1
   echo "==> signing identity from --identity: $identity"
 elif [[ -n "${PLANCK_SIGN_IDENTITY:-}" ]]; then
   identity=$PLANCK_SIGN_IDENTITY
+  explicit_sign=1
   echo "==> signing identity from PLANCK_SIGN_IDENTITY: $identity"
 elif [[ -n "$(env_local_identity)" ]]; then
   identity=$(env_local_identity)
+  explicit_sign=1
   echo "==> signing identity from .env.local: $identity"
-else
-  found=()
-  while IFS= read -r name; do
-    [[ -n "$name" ]] && found+=("$name")
-  done < <(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^[^"]*"\(Developer ID Application:[^"]*\)".*/\1/p' | sort -u)
-  if [[ ${#found[@]} -eq 1 ]]; then
-    identity=${found[0]}
-    echo "==> signing with the only Developer ID Application identity: $identity"
-  elif [[ ${#found[@]} -gt 1 ]]; then
-    echo "error: ${#found[@]} Developer ID Application identities found, and none was chosen:" >&2
-    printf '  %s\n' "${found[@]}" >&2
-    echo "Set PLANCK_SIGN_IDENTITY (in the environment or in .env.local), pass --identity \"...\", or pass --adhoc." >&2
-    exit 1
-  else
-    identity="-"
+elif [[ "$mode" == build ]]; then
+  find_keychain_identity
+  if [[ "$identity" == "-" ]]; then
     echo "warning: no Developer ID Application identity found; signing ad hoc." >&2
   fi
 fi
 
-if [[ "$identity" == "-" && -n "$team" ]]; then
+if [[ "$mode" == build && "$identity" == "-" && -n "$team" ]]; then
+  die "a Developer ID Application identity for team $team is required. Use --dest for isolated ad hoc builds."
+fi
+if [[ "$mode" == prebuilt && "$explicit_sign" == 1 && "$identity" == "-" && -n "$team" ]]; then
   die "a Developer ID Application identity for team $team is required. Use --dest for isolated ad hoc builds."
 fi
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/planck-install.XXXXXX")
 new="$dest_dir/.Planck.new.$$.app"
 old="$dest_dir/.Planck.app.old.$$"
-cleanup() { rm -rf "$stage" "$new"; }
+dmg_mount=""
+cleanup() {
+  if [[ -n "$dmg_mount" ]]; then
+    hdiutil detach "$dmg_mount" -force >/dev/null 2>&1 || true
+  fi
+  rm -rf "$stage" "$new"
+}
 trap cleanup EXIT
 
-PLANCK_SIGN_IDENTITY="$identity" PLANCK_DIST_DIR="$stage" "$bundle" --arch "$arch"
-built="$stage/macos-$arch/Planck.app"
+if [[ "$mode" == prebuilt ]]; then
+  [[ -e "$bundle_path" ]] || die "bundle not found: $bundle_path"
+  built="$stage/Planck.app"
+  if [[ -f "$bundle_path" && "$bundle_path" == *.dmg ]]; then
+    sha_spec=$bundle_sha256
+    if [[ -z "$sha_spec" && -f "$bundle_path.sha256" ]]; then
+      sha_spec="$bundle_path.sha256"
+    fi
+    if [[ -n "$sha_spec" ]]; then
+      verify_dmg_sha256 "$bundle_path" "$sha_spec"
+    fi
+    echo "==> verify disk image $bundle_path"
+    hdiutil verify -nocache "$bundle_path" >/dev/null
+    dmg_mount="$stage/dmg-mount"
+    mkdir -p "$dmg_mount"
+    hdiutil attach -nobrowse -readonly -mountpoint "$dmg_mount" "$bundle_path" >/dev/null
+    [[ -d "$dmg_mount/Planck.app" ]] || die "$bundle_path does not contain Planck.app"
+    ditto "$dmg_mount/Planck.app" "$built"
+    hdiutil detach "$dmg_mount" -force >/dev/null 2>&1 || true
+    dmg_mount=""
+  elif [[ -d "$bundle_path" && "$(basename "$bundle_path")" == *.app ]]; then
+    [[ -z "$bundle_sha256" ]] || die "--sha256 is only valid with a .dmg bundle"
+    ditto "$bundle_path" "$built"
+  else
+    die "--bundle must be a Planck.app directory or a .dmg disk image: $bundle_path"
+  fi
+
+  echo "==> verify Blood bundle ($arch)"
+  verify_prebuilt_blood_app "$built"
+
+  if [[ "$explicit_sign" == 1 ]]; then
+    resign_app "$built" "$identity"
+  else
+    built_info=$(codesign -dv "$built" 2>&1) || die "cannot read the signature of $built"
+    if grep -qx 'Signature=adhoc' <<< "$built_info"; then
+      find_keychain_identity
+      if [[ "$identity" != "-" ]]; then
+        resign_app "$built" "$identity"
+      elif [[ -n "$team" ]]; then
+        die "a Developer ID Application identity for team $team is required (or pass a bundle already signed by team $team). Use --dest for isolated ad hoc builds."
+      else
+        echo "warning: installing ad hoc signed bundle (no Developer ID Application identity found)." >&2
+      fi
+    else
+      built_team=$(sed -n 's/^TeamIdentifier=//p' <<< "$built_info")
+      echo "==> preserving existing bundle signature${built_team:+ (team $built_team)}"
+    fi
+  fi
+  installed_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$built/Contents/Info.plist" 2>/dev/null || echo "$version")
+else
+  PLANCK_SIGN_IDENTITY="$identity" PLANCK_DIST_DIR="$stage" "$bundle" --arch "$arch"
+  built="$stage/macos-$arch/Planck.app"
+  installed_version=$version
+fi
+
 echo "==> verify staged bundle"
 codesign --verify --deep --strict "$built"
 mkdir -p "$dest_dir"
@@ -188,7 +417,7 @@ if ! scripts/verify-macos-signature.sh "$dest" "$team"; then
   die "verification of the installed app failed; it was removed"
 fi
 rm -rf "$old"
-echo "==> installed and verified: $dest ($(scripts/version.sh), darwin/$arch)"
+echo "==> installed and verified: $dest ($installed_version, darwin/$arch)"
 if [[ "$launch" == 1 ]]; then
   echo "==> launching"
   open "$dest"
